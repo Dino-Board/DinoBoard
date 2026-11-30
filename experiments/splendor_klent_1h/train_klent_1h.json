@@ -1,0 +1,79 @@
+{
+  "network": {
+    "type": "token_transformer",
+    "d_model": 128,
+    "num_layers": 4,
+    "num_heads": 4,
+    "ffn_dim": 256
+  },
+  "training": {
+    "algorithm": "klent",
+    "klent": {
+      "alpha": 0.03,
+      "beta": 0.3,
+      "tau": 8.0,
+      "epochs": 2,
+      "minibatch_size": 4096,
+      "q_loss_weight": 1.0,
+      "value_loss_weight": 0.5,
+      "zero_init_q": true
+    },
+    "steps": 5000,
+    "episodes_per_step": 2048,
+    "batch_size": 1024,
+    "learning_rate": 0.0003,
+    "lr_schedule": {
+      "type": "cosine",
+      "lr_min": 4e-06
+    },
+    "grad_clip_norm": 1.0,
+    "weight_decay": 0.0002,
+    "train_batches_per_step": 40,
+    "replay_buffer_size": 300000,
+    "compact_replay": {
+      "features_dtype": "float16"
+    },
+    "score_head": {
+      "loss_weight": 0.5,
+      "scale": 15.0
+    },
+    "opponent_pool_enabled": true,
+    "opponent_pool_self_ratio": 0.8,
+    "inference_precision": "fp16",
+    "eval_benchmarks": [
+      "heuristic_free"
+    ],
+    "selfplay_concurrency": {
+      "enabled": true,
+      "leaf_batch_size": 1,
+      "opponent_pool_max_distinct": 4,
+      "evaluator": {
+        "batch_size": 4096,
+        "batch_timeout_us": 30,
+        "max_queue_size": 1048576,
+        "intra_op_num_threads": 1,
+        "num_inference_threads": 2,
+        "providers": []
+      }
+    },
+    "optimizer": {
+      "type": "muon",
+      "momentum": 0.95,
+      "ns_steps": 5
+    }
+  },
+  "heuristic_guidance": {
+    "name": "rule_v1",
+    "hold_steps": 0,
+    "steps": 0,
+    "initial_ratio": 0.0,
+    "temperature": 0.0
+  },
+  "runtime": {
+    "workers": 2048,
+    "eval_every": 0,
+    "eval_games": 100,
+    "save_every": 20,
+    "seed": 20261124
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "_note": "Exact search configs used in Splendor 1h KLENT evaluation. Note gumbel_rescale_values=false (engine default) is critical; KLENT maintains high policy entropy (~1.3) and needs gumbel_c_scale=1.0, whereas low-entropy PPO/AlphaZero models prefer gumbel_c_scale=0.1.",
+  "klent_gumbel": {
+    "algorithm": "gumbel",
+    "c_puct": 1.6,
+    "gumbel_num_considered": 16,
+    "gumbel_c_visit": 50.0,
+    "gumbel_c_scale": 1.0,
+    "gumbel_rescale_values": false,
+    "leaf_batch_size": 64
+  },
+  "ppo_or_az_gumbel": {
+    "algorithm": "gumbel",
+    "c_puct": 1.6,
+    "gumbel_num_considered": 16,
+    "gumbel_c_visit": 50.0,
+    "gumbel_c_scale": 0.1,
+    "gumbel_rescale_values": false,
+    "leaf_batch_size": 256
+  },
+  "puct_baseline": {
+    "algorithm": "puct",
+    "c_puct": 1.6,
+    "fpu_reduction": 0.2,
+    "leaf_batch_size": 32
+  }
+}
