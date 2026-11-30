@@ -246,9 +246,9 @@ def _check_game(seed, policy):
                                  d["board_meeple_pos"]).final()
             assert d["final_score_deltas"] == final, where
             scores = [scores[p] + final[p] for p in (0, 1)]
-            winner = -1 if scores[0] == scores[1] else int(scores[1] > scores[0])
-            assert d["winner"] == winner and d["shared_victory"] == (winner == -1), where
-            assert sorted(gs.winners) == ([0, 1] if winner == -1 else [winner]), where
+            winner = 1 if scores[1] >= scores[0] else 0
+            assert d["winner"] == winner and not d["shared_victory"], where
+            assert sorted(gs.winners) == [winner], where
             assert d["current_tile"] == -1 and d["deck_count"] == 0, where
         else:
             assert d["current_player"] == 1 - before["current_player"] and d["stage"] == 0, where

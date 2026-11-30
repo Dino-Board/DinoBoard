@@ -703,7 +703,7 @@ class TestScoring:
         assert state["is_terminal"]
         assert state["scores"] == [3, 3]
         assert state["final_score_deltas"] == [3, 3]
-        assert state["winner"] == -1 and state["shared_victory"]
+        assert state["winner"] == 1 and not state["shared_victory"]
         bubbles = state["final_meeple_scores"]
         assert sorted([bubbles[strip], bubbles[road]]) == [0, 3]
         assert bubbles[cap] == 3
