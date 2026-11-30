@@ -1,6 +1,8 @@
 """Neural network model for policy-value prediction."""
 from __future__ import annotations
 
+import warnings
+
 from pathlib import Path
 from typing import Sequence
 
@@ -448,7 +450,7 @@ class TokenTransformerPVNet(nn.Module):
         policy, value, _ = self.forward_with_embedding(x)
         return policy, value
 
-    def forward_with_embedding(self, x: torch.Tensor):
+    def forward_tokens(self, x: torch.Tensor):
         if self.variable_tokens:
             tok = x.reshape(x.shape[0], -1, self.token_dim)
             n = tok.shape[1]
@@ -469,8 +471,7 @@ class TokenTransformerPVNet(nn.Module):
                 feats.index_select(1, getattr(self, f"type_slots_{k}")) @ self.type_weight[k] + self.type_bias[k]
                 for k in self.present_types], dim=1).index_select(1, self.slot_order)
         h = h + self.entity_embed(entity)
-        if self.reads_anchor:
-            anchor = tok[:, :, 2].long()
+        anchor = tok[:, :, 2].long() if self.reads_anchor else None
         if self.anchor_embedding:
             h = h + self.anchor_embed(anchor)
         h = torch.cat([self.cls.expand(h.shape[0], -1, -1), h], dim=1)
@@ -479,27 +480,50 @@ class TokenTransformerPVNet(nn.Module):
             h = torch.cat([h, h.new_zeros(h.shape[0], self.seq_pad, h.shape[2])], dim=1)
             key_valid = torch.cat([key_valid, valid.new_zeros(valid.shape[0], self.seq_pad)], dim=1)
         attn_bias = ((1.0 - key_valid) * -1e4)[:, None, None, :]
+        if not torch.onnx.is_in_onnx_export() and tok.is_cuda and torch.is_autocast_enabled("cuda"):
+            attn_dtype = torch.get_autocast_dtype("cuda")
+            attn_bias = attn_bias.to(attn_dtype)
+        else:
+            attn_dtype = None
         if self.token_positions:
             # SDPA is ~10x slower on a non-contiguous bias, hence the contiguous().
-            gather = F.embedding if torch.onnx.is_in_onnx_export() else _BucketGather.apply
-            attn_bias = (gather(self._relative_index(tok), self.rel_bias).permute(0, 3, 1, 2)
-                         + attn_bias).contiguous()
+            if torch.onnx.is_in_onnx_export():
+                rel_idx = self._relative_index(tok)
+                rel_b = F.embedding(rel_idx, self.rel_bias)
+            else:
+                with torch.no_grad():
+                    rel_idx = self._relative_index(tok)
+                rel_table = self.rel_bias.to(attn_dtype) if attn_dtype is not None else self.rel_bias
+                rel_b = _BucketGather.apply(rel_idx, rel_table)
+            attn_bias = rel_b.permute(0, 3, 1, 2) + attn_bias
         if self.relation_key >= 0:
-            attn_bias = (attn_bias + self._relation_bias(tok, kinds)).contiguous()
+            attn_bias = attn_bias + self._relation_bias(tok, kinds)
+        if self.token_positions or self.relation_key >= 0:
+            attn_bias = attn_bias.contiguous()
         for blk in self.blocks:
             h = blk(h, attn_bias)
         h = self.final_norm(h)
-        g = h[:, 0]
-        ptr = self.pointer_head(h)
+        return h, h[:, 0], n, anchor
+
+    def project_action_head(
+        self, h: torch.Tensor, g: torch.Tensor, n: int, anchor: torch.Tensor | None,
+        pointer_head: nn.Linear, global_head: nn.Linear,
+    ) -> torch.Tensor:
+        ptr = pointer_head(h)
         ptr_logits = ptr.flatten(1).index_select(1, self.ptr_index)
-        policy = torch.where(self.ptr_mask, ptr_logits, self.global_policy(g))
+        out = torch.where(self.ptr_mask, ptr_logits, global_head(g))
         if self.num_anchors:
             # Anchors are unique per state, so the scatter is well-defined; all
             # anchorless tokens collide on row 0, which is dropped.
             heads = ptr.shape[-1]
             anchor_logits = ptr.new_zeros(ptr.shape[0], self.num_anchors + 1, heads).scatter(
                 1, anchor.unsqueeze(-1).expand(-1, -1, heads), ptr[:, 1:1 + n])[:, 1:].flatten(1)
-            policy = torch.where(self.anchor_mask, anchor_logits.index_select(1, self.anchor_index), policy)
+            out = torch.where(self.anchor_mask, anchor_logits.index_select(1, self.anchor_index), out)
+        return out
+
+    def forward_with_embedding(self, x: torch.Tensor):
+        h, g, n, anchor = self.forward_tokens(x)
+        policy = self.project_action_head(h, g, n, anchor, self.pointer_head, self.global_policy)
         return policy, self.value_head(g), g
 
     def _init_relations(self, token_layout: dict, num_types: int, num_heads: int, feat_dim: int) -> None:
@@ -527,16 +551,41 @@ class TokenTransformerPVNet(nn.Module):
     def _relation_bias(self, tok: torch.Tensor, kinds: torch.Tensor) -> torch.Tensor:
         """[B, H, S+1, S+1] bias over CLS + tokens (CLS row and column zero):
         relation_bias[type_i, type_j, h] times the links between i and j."""
-        table = self.relation_onehot.to(tok.dtype)
-        key = table[tok[:, :, self.relation_key].long()]
-        links = table[tok[:, :, self.relation_links[0]].long()]
-        for c in self.relation_links[1:]:
-            links = links + table[tok[:, :, c].long()]
-        count = torch.matmul(links, key.transpose(1, 2))
-        count = count + count.transpose(1, 2)
+        if torch.onnx.is_in_onnx_export():
+            table = self.relation_onehot.to(tok.dtype)
+            key = table[tok[:, :, self.relation_key].long()]
+            links = table[tok[:, :, self.relation_links[0]].long()]
+            for c in self.relation_links[1:]:
+                links = links + table[tok[:, :, c].long()]
+            count = torch.matmul(links, key.transpose(1, 2))
+            count = count + count.transpose(1, 2)
+            b, s, t = kinds.shape
+            weight = torch.matmul(kinds, self.relation_bias.to(tok.dtype)).reshape(b, s, t, self.num_heads)
+            pair = torch.matmul(weight.permute(0, 3, 1, 2), kinds.transpose(1, 2).unsqueeze(1))
+            return F.pad(pair * count.unsqueeze(1), (1, 0, 1, 0))
+
+        compute_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if (tok.is_cuda and torch.is_autocast_enabled("cuda"))
+            else tok.dtype
+        )
+        with torch.no_grad():
+            key_ids = tok[:, :, self.relation_key].long()
+            first_link = self.relation_links[0]
+            last_link = self.relation_links[-1] + 1
+            link_ids = tok[:, :, first_link:last_link].long()
+            b, s = key_ids.shape
+            max_id = self.relation_onehot.shape[0]
+            links = torch.zeros(b, s, max_id, device=tok.device, dtype=compute_dtype)
+            links.scatter_add_(2, link_ids, torch.ones_like(link_ids, dtype=compute_dtype))
+            links[:, :, 0] = 0
+            key = self.relation_onehot.to(compute_dtype)[key_ids]
+            count = torch.matmul(links, key.transpose(1, 2))
+            count = count + count.transpose(1, 2)
         b, s, t = kinds.shape
-        weight = torch.matmul(kinds, self.relation_bias.to(tok.dtype)).reshape(b, s, t, self.num_heads)
-        pair = torch.matmul(weight.permute(0, 3, 1, 2), kinds.transpose(1, 2).unsqueeze(1))
+        kinds_c = kinds.to(compute_dtype)
+        weight = torch.matmul(kinds_c, self.relation_bias.to(compute_dtype)).reshape(b, s, t, self.num_heads)
+        pair = torch.matmul(weight.permute(0, 3, 1, 2), kinds_c.transpose(1, 2).unsqueeze(1))
         return F.pad(pair * count.unsqueeze(1), (1, 0, 1, 0))
 
     def _relative_index(self, tok: torch.Tensor) -> torch.Tensor:
@@ -775,6 +824,28 @@ def create_belief_model_from_config(belief_config: dict, *,
                      residual=residual, block_size=block_size)
 
 
+
+def _torchscript_onnx_export(*args, **kwargs) -> None:
+    """Invoke torch.onnx.export with dynamo=False.
+
+    Pinned intentionally on the TorchScript exporter because:
+    1) TokenTransformerPVNet emits custom `com.microsoft::MultiHeadAttention`
+       symbolic ops post-processed by `_place_mha_attention_bias`;
+    2) The runtime environment does not require `onnxscript`.
+    """
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*legacy TorchScript-based ONNX export.*",
+            category=DeprecationWarning,
+        )
+        warnings.filterwarnings(
+            "ignore",
+            message=r".*The feature will be removed\. Please remove usage of this function.*",
+            category=DeprecationWarning,
+        )
+        torch.onnx.export(*args, dynamo=False, **kwargs)
+
 def export_belief_onnx(net: nn.Module, path: Path, input_dim: int) -> str:
     net.eval()
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -789,7 +860,7 @@ def export_belief_onnx(net: nn.Module, path: Path, input_dim: int) -> str:
             # Two inputs: one position's features and any number of prefixes (see the class).
             if input_dim != net.feature_dim:
                 raise ValueError(f"export_belief_onnx: input_dim={input_dim}, the net reads {net.feature_dim} features")
-            torch.onnx.export(
+            _torchscript_onnx_export(
                 # eval(): the exporter puts the module it was given back into the mode it found it
                 # in, and a new wrapper in training mode would take the net with it.
                 _OnePositionBelief(net).eval(),
@@ -800,17 +871,15 @@ def export_belief_onnx(net: nn.Module, path: Path, input_dim: int) -> str:
                 output_names=["logits"],
                 dynamic_axes={"prefix": {0: "rows"}, "logits": {0: "rows"}},
                 opset_version=13,
-                dynamo=False,
             )
             return str(path)
         dummy = torch.zeros((1, input_dim), dtype=torch.float32)
-        torch.onnx.export(
+        _torchscript_onnx_export(
             net, dummy, str(path),
             input_names=["features"],
             output_names=["logits"],
             dynamic_axes={"features": {0: "batch"}, "logits": {0: "batch"}},
             opset_version=13,
-            dynamo=False,
         )
     finally:
         if saved_device.type != "cpu":
@@ -983,14 +1052,13 @@ def export_onnx(net: nn.Module, path: Path, input_dim: int) -> str:
             "policy": {0: "batch"},
             "value": {0: "batch"},
         }
-        torch.onnx.export(
+        _torchscript_onnx_export(
             net, dummy, str(path),
             input_names=["features"],
             output_names=output_names,
             dynamic_axes=dynamic_axes,
             opset_version=13,
             custom_opsets={"com.microsoft": 1},
-            dynamo=False,
         )
         _place_mha_attention_bias(path)
     finally:

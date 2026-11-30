@@ -78,6 +78,7 @@ _PROFILE_FIELDS = {
     "ai_use_action_filter",
     "cover_root_edges",
     "top_k",
+    "search",
 }
 
 # Fields only train.json's `mcts.<selfplay|eval>` profiles may set. The web
@@ -98,6 +99,15 @@ _SELFPLAY_PROFILE_ONLY_FIELDS = {
 _TEMPERATURE_SCHEDULE_FIELDS = {"enabled", "initial", "final", "halflife_plies"}
 
 _ROOT_POLICY_TEMPERATURE_FIELDS = {"initial", "final", "halflife_plies"}
+
+_VALID_SEARCH_ALGORITHMS = {"puct", "gumbel", "rollout"}
+_SEARCH_INT_KEYS = {"gumbel_num_considered", "rollout_depth", "rollout_rollouts_per_action", "rollout_opponent_topk"}
+_SEARCH_FLOAT_KEYS = {
+    "gumbel_c_visit", "gumbel_c_scale",
+    "rollout_temperature", "rollout_mmd_eta", "rollout_mmd_alpha", "rollout_opponent_temperature",
+}
+_SEARCH_BOOL_KEYS = {"gumbel_rescale_values"}
+_SEARCH_ALLOWED_KEYS = {"algorithm"} | _SEARCH_INT_KEYS | _SEARCH_FLOAT_KEYS | _SEARCH_BOOL_KEYS
 
 
 @dataclass(frozen=True)
@@ -150,6 +160,9 @@ class MctsProfile:
     ai_use_action_filter: bool
     cover_root_edges: bool
     top_k: int
+    # Optional search algorithm block (default {} = PUCT). Supports
+    # {"algorithm": "gumbel"|"rollout"|"puct", "gumbel_*": ..., "rollout_*": ...}.
+    search: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 # Implicit defaults applied when neither baseline nor profile specifies a field.
@@ -193,6 +206,7 @@ _BASE_DICT: dict[str, Any] = {
     "ai_use_action_filter": False,
     "cover_root_edges": False,
     "top_k": 0,
+    "search": {},
 }
 
 
@@ -427,6 +441,55 @@ def _flatten_layer(layer: dict[str, Any]) -> dict[str, Any]:
     return _flatten_root_policy_temperature(_flatten_temperature_schedule(layer))
 
 
+def _validate_search_block(name: str, game_id: str, search: Any) -> dict[str, Any]:
+    if search is None:
+        return {}
+    if not isinstance(search, dict):
+        raise ValueError(
+            f"profile {name!r} for game {game_id!r}: 'search' must be a JSON object, "
+            f"got {type(search).__name__}."
+        )
+    if not search:
+        return {}
+    extra = set(search.keys()) - _SEARCH_ALLOWED_KEYS
+    if extra:
+        raise ValueError(
+            f"profile {name!r} for game {game_id!r}: 'search' has unknown key(s) "
+            f"{sorted(extra)}. Allowed: {sorted(_SEARCH_ALLOWED_KEYS)}."
+        )
+    out: dict[str, Any] = {}
+    if "algorithm" in search:
+        algo = search["algorithm"]
+        if not isinstance(algo, str) or algo not in _VALID_SEARCH_ALGORITHMS:
+            raise ValueError(
+                f"profile {name!r} for game {game_id!r}: search.algorithm must be "
+                f"one of {sorted(_VALID_SEARCH_ALGORITHMS)}, got {algo!r}."
+            )
+        out["algorithm"] = algo
+    for k, v in search.items():
+        if k == "algorithm":
+            continue
+        if k in _SEARCH_BOOL_KEYS:
+            if not isinstance(v, bool):
+                raise ValueError(
+                    f"profile {name!r} for game {game_id!r}: search.{k} must be bool, got {v!r}."
+                )
+            out[k] = v
+        elif k in _SEARCH_INT_KEYS:
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                raise ValueError(
+                    f"profile {name!r} for game {game_id!r}: search.{k} must be int >= 0, got {v!r}."
+                )
+            out[k] = int(v)
+        elif k in _SEARCH_FLOAT_KEYS:
+            if not _is_number(v):
+                raise ValueError(
+                    f"profile {name!r} for game {game_id!r}: search.{k} must be a finite number, got {v!r}."
+                )
+            out[k] = float(v)
+    return out
+
+
 def _validate_resolved(name: str, game_id: str, merged: dict[str, Any]) -> None:
     if int(merged["world_cap"]) < 0:
         raise ValueError(
@@ -495,6 +558,7 @@ def _validate_resolved(name: str, game_id: str, merged: dict[str, Any]) -> None:
             raise ValueError(
                 f"profile {name!r} for game {game_id!r}: tail_solve_enabled=true "
                 f"but no tail_solve_trigger is registered in the GameBundle.")
+    merged["search"] = _validate_search_block(name, game_id, merged.get("search", {}))
 
 
 def resolve_profile(game_id: str, profile_name: str) -> MctsProfile:
@@ -522,8 +586,17 @@ def resolve_profile(game_id: str, profile_name: str) -> MctsProfile:
         delta = _load_web_profiles(game_id)[profile_name]
 
     merged = dict(_BASE_DICT)
-    merged.update(_flatten_layer(baseline))
-    merged.update(_flatten_layer(delta))
+    merged["search"] = {}
+    base_flat = _flatten_layer(baseline)
+    delta_flat = _flatten_layer(delta)
+    merged.update(base_flat)
+    if isinstance(base_flat.get("search"), dict) and isinstance(delta_flat.get("search"), dict):
+        merged_search = dict(base_flat["search"])
+        merged_search.update(delta_flat["search"])
+        merged.update(delta_flat)
+        merged["search"] = merged_search
+    else:
+        merged.update(delta_flat)
 
     # dirichlet_on_first_n_plies sentinel: -1 means "the whole game"
     # (= game.json::max_game_plies). Lets each game omit the field
@@ -561,6 +634,7 @@ def resolve_profile(game_id: str, profile_name: str) -> MctsProfile:
         ai_use_action_filter=bool(merged["ai_use_action_filter"]),
         cover_root_edges=bool(merged["cover_root_edges"]),
         top_k=int(merged["top_k"]),
+        search=dict(merged["search"]),
     )
 
     with _CACHE_LOCK:
@@ -641,6 +715,8 @@ def profile_to_seat_config(
         "tail_solve_auxiliary_weight": profile.tail_solve_auxiliary_weight,
         "top_k": profile.top_k,
     }
+    if profile.search:
+        cfg.update(profile.search)
     if overrides:
         cfg.update(overrides)
     return cfg

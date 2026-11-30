@@ -166,5 +166,6 @@ DinoBoard is built on AlphaZero / ISMCTS. These don't fit:
 
 - [FEATURES_OVERVIEW.md](FEATURES_OVERVIEW.md) — capabilities at a glance
 - [ALGORITHM_OVERVIEW.md](ALGORITHM_OVERVIEW.md) — algorithm walkthrough
+- [docs/TRAINING_ALGORITHMS.md](docs/TRAINING_ALGORITHMS.md) — Training algorithms configuration guide (AlphaZero / PPO / KLENT)
 - [docs/FRAMEWORK_DESIGN_RATIONALE.md](docs/FRAMEWORK_DESIGN_RATIONALE.md) — design motivation
 - `docs/games/<game>_api.md` — per-game API integration docs

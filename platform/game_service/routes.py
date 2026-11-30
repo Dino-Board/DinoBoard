@@ -326,6 +326,7 @@ def ai_hint(session_id: str):
                     opponent_selection=sess["opponent_selection"],
                     top_k=sess["top_k"],
                     fpu_reduction=sess["fpu_reduction"],
+                    search=sess.get("search") or {},
                 )
         elif sess["difficulty"] == "heuristic":
             hint = gs.get_heuristic_action(
@@ -343,6 +344,7 @@ def ai_hint(session_id: str):
                 opponent_selection=sess["opponent_selection"],
                 top_k=sess["top_k"],
                 fpu_reduction=sess["fpu_reduction"],
+                search=sess.get("search") or {},
             )
     except Exception as e:
         raise HTTPException(400, str(e))

@@ -163,7 +163,8 @@ def _get_ai_move(gs: engine.GameSession, sess: dict) -> dict:
                   c_puct=c_puct, world_cap=world_cap,
                   opponent_selection=opp_sel,
                   top_k=sess["top_k"],
-                  fpu_reduction=sess["fpu_reduction"])
+                  fpu_reduction=sess["fpu_reduction"],
+                  search=sess.get("search") or {})
     if sess.get("temperature_schedule_enabled"):
         kwargs["temperature_initial"] = sess["temperature_initial"]
         kwargs["temperature_final"] = sess["temperature_final"]

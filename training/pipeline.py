@@ -1,4 +1,10 @@
-"""Self-play training pipeline: selfplay -> collect samples -> train -> export -> repeat."""
+"""Self-play training pipeline: selfplay -> collect samples -> train -> export -> repeat.
+
+Core training loop orchestration. Configuration parsing, optimizers, belief
+training steps, and selfplay/evaluation runners live in dedicated sibling
+modules (`config`, `optimizer`, `belief_train`, `selfplay_eval`) and are
+re-exported here for backwards compatibility.
+"""
 from __future__ import annotations
 
 import contextlib
@@ -8,38 +14,94 @@ import logging
 import math
 import os
 import random
+import shutil
 import signal
 import threading
 import time
 from collections import deque
-from concurrent.futures import (
-    FIRST_COMPLETED,
-    ProcessPoolExecutor,
-    TimeoutError,
-    as_completed,
-    wait,
-)
-from concurrent.futures.process import BrokenProcessPool
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 
+from .belief_train import (
+    _BELIEF_BRANCH1_BASE,
+    _BELIEF_BRANCH1_SIZE,
+    _BELIEF_BRANCH2_BASE,
+    _BELIEF_BRANCH2_SIZE,
+    _BELIEF_LIARSDICE_COUNT_BINS,
+    _BELIEF_LIARSDICE_FACES,
+    _BELIEF_LIARSDICE_K,
+    _belief_feature_batch,
+    _build_two_card_id_table,
+    _hand_counts_to_multiset_id,
+    _train_belief_step,
+    _train_belief_step_bce_multihot,
+    _train_belief_step_coup_two_branch,
+    _train_belief_step_flat_onehot,
+    _train_belief_step_per_face_onehot,
+    _train_belief_step_sequence,
+)
+from .config import (
+    _MIDGAME_START_KEYS,
+    _OPENING_EXPLORATION_KEYS,
+    _SELFPLAY_SEARCH_KEYS,
+    VALID_ALGORITHMS,
+    adaptive_guidance_ratio,
+    compute_schedule_ratio,
+    parse_algorithm,
+    parse_compact_replay,
+    parse_midgame_start,
+    parse_opening_exploration,
+    parse_selfplay_search,
+    selfplay_exploration_args,
+)
+from .klent import KlentQHead, KlentSelfplayWrapper, KlentTrainer, parse_klent_config
 from .mcts_profile import MctsProfile, apply_profile_overrides, max_game_plies, profile_as_dict, resolve_profile
 from .model import (
     BELIEF_SEQUENCE_LOSS,
     AuxHead,
     PVNet,
-    create_belief_model_from_config,
     convert_onnx_fp16,
+    create_belief_model_from_config,
     create_model_from_config,
     export_belief_onnx,
     export_onnx,
     padded_token_count,
 )
 from .opponent_pool import OpponentPool, format_pool_step, parse_pool_config
+from .optimizer import (
+    _LEGACY_GROUP_NAMES,
+    _OPTIMIZER_KEYS,
+    MuonAdamW,
+    build_optimizer,
+    build_pv_optimizer,
+    compute_lr,
+    ema_update,
+    muon_parameter_names,
+    parse_optimizer_config,
+)
 from .ppo import PpoTrainer, parse_ppo_config
+from .selfplay_eval import (
+    PersistentPool,
+    _collect_pool_paths,
+    _run_selfplay_batch_concurrent,
+    _worker_arena,
+    _worker_eval_vs_heuristic,
+    _worker_selfplay_batch,
+    eval_benchmark_setup,
+    executed_simulations,
+    format_match_result,
+    heuristic_simulations,
+    outcome_label,
+    policy_diversity_stats,
+    rotate_z_values,
+    run_eval_batch,
+    run_eval_vs_heuristic,
+    run_selfplay_batch,
+)
 from .symmetry import parse_symmetry_augmentation
 
 logger = logging.getLogger(__name__)
@@ -72,385 +134,6 @@ def atomic_write(path: Path):
         finally:
             os.close(dir_fd)
 
-
-_OPENING_EXPLORATION_KEYS = {"episode_ratio", "min_plies", "max_plies", "temperature", "uniform_mix"}
-_MIDGAME_START_KEYS = {
-    "episode_ratio", "min_plies", "max_plies", "temperature",
-    "fork_min_choices", "fork_max_choices",
-}
-
-
-def parse_opening_exploration(train_cfg: dict, game_max_plies: int) -> dict | None:
-    """Validate `training.opening_exploration` (random starting positions).
-
-    Absent block = disabled (None). With probability `episode_ratio` a selfplay
-    episode opens with uniform{min_plies..max_plies} plies sampled from the raw
-    policy (`temperature`, mixed with `uniform_mix` of uniform-random) instead
-    of searched; those plies are never training samples. See
-    runtime::OpeningExploration in engine/runtime/selfplay_runner.h.
-    `episode_ratio: 0` keeps the block but switches it off (for
-    --config-override, which can change keys but not delete them).
-    """
-    block = train_cfg.get("opening_exploration")
-    if block is None:
-        return None
-    if not isinstance(block, dict) or set(block) != _OPENING_EXPLORATION_KEYS:
-        raise ValueError(
-            f"training.opening_exploration must be an object with exactly "
-            f"{sorted(_OPENING_EXPLORATION_KEYS)}, got {block!r}")
-    for key in ("min_plies", "max_plies"):
-        if isinstance(block[key], bool) or not isinstance(block[key], int):
-            raise ValueError(
-                f"training.opening_exploration.{key} must be an integer, got {block[key]!r}")
-    ratio = float(block["episode_ratio"])
-    min_plies, max_plies = block["min_plies"], block["max_plies"]
-    temperature = float(block["temperature"])
-    uniform_mix = float(block["uniform_mix"])
-    if not (math.isfinite(ratio) and 0.0 <= ratio <= 1.0):
-        raise ValueError(f"training.opening_exploration.episode_ratio must be in [0, 1], got {ratio}")
-    if not 1 <= min_plies <= max_plies:
-        raise ValueError(
-            f"training.opening_exploration needs 1 <= min_plies <= max_plies, "
-            f"got {min_plies}, {max_plies}")
-    if max_plies >= game_max_plies:
-        raise ValueError(
-            f"training.opening_exploration.max_plies ({max_plies}) must be below the "
-            f"game's max_game_plies ({game_max_plies}): the prefix would be the whole game")
-    if not (math.isfinite(temperature) and temperature > 0):
-        raise ValueError(f"training.opening_exploration.temperature must be > 0, got {temperature}")
-    if not (math.isfinite(uniform_mix) and 0.0 <= uniform_mix <= 1.0):
-        raise ValueError(f"training.opening_exploration.uniform_mix must be in [0, 1], got {uniform_mix}")
-    return {"episode_ratio": ratio, "min_plies": min_plies, "max_plies": max_plies,
-            "temperature": temperature, "uniform_mix": uniform_mix}
-
-
-def parse_midgame_start(train_cfg: dict, game_max_plies: int) -> dict | None:
-    """Validate `training.midgame_start` (midgame fast-forward + KataGo fork).
-
-    Absent block = disabled (None). With probability `episode_ratio` (drawn
-    mutually exclusively against `opening_exploration`), a selfplay episode
-    fast-forwards `uniform{min_plies..max_plies}` unsearched plies from the raw
-    policy at `temperature` (typically 0.65-0.8), optionally taking a tournament
-    fork move (`fork_min_choices..fork_max_choices`) on the final prefix ply,
-    and then runs normal MCTS selfplay from that midgame position. Prefix plies
-    are dropped from training. `episode_ratio: 0` disables the block.
-    """
-    block = train_cfg.get("midgame_start")
-    if block is None:
-        return None
-    if not isinstance(block, dict) or set(block) != _MIDGAME_START_KEYS:
-        raise ValueError(
-            f"training.midgame_start must be an object with exactly "
-            f"{sorted(_MIDGAME_START_KEYS)}, got {block!r}")
-    for key in ("min_plies", "max_plies", "fork_min_choices", "fork_max_choices"):
-        if isinstance(block[key], bool) or not isinstance(block[key], int):
-            raise ValueError(
-                f"training.midgame_start.{key} must be an integer, got {block[key]!r}")
-    ratio = float(block["episode_ratio"])
-    min_plies, max_plies = block["min_plies"], block["max_plies"]
-    temperature = float(block["temperature"])
-    fork_min, fork_max = block["fork_min_choices"], block["fork_max_choices"]
-    if not (math.isfinite(ratio) and 0.0 <= ratio <= 1.0):
-        raise ValueError(f"training.midgame_start.episode_ratio must be in [0, 1], got {ratio}")
-    if not 1 <= min_plies <= max_plies:
-        raise ValueError(
-            f"training.midgame_start needs 1 <= min_plies <= max_plies, "
-            f"got {min_plies}, {max_plies}")
-    if max_plies >= game_max_plies:
-        raise ValueError(
-            f"training.midgame_start.max_plies ({max_plies}) must be below the "
-            f"game's max_game_plies ({game_max_plies}): the prefix would be the whole game")
-    if not (math.isfinite(temperature) and temperature > 0):
-        raise ValueError(f"training.midgame_start.temperature must be > 0, got {temperature}")
-    fork_off = (fork_min == 0 and fork_max == 0)
-    fork_on = (1 <= fork_min <= fork_max)
-    if not (fork_off or fork_on):
-        raise ValueError(
-            f"training.midgame_start fork_min_choices / fork_max_choices must both "
-            f"be 0 or satisfy 1 <= fork_min_choices <= fork_max_choices, "
-            f"got {fork_min}, {fork_max}")
-    return {
-        "episode_ratio": ratio,
-        "min_plies": min_plies,
-        "max_plies": max_plies,
-        "temperature": temperature,
-        "fork_min_choices": fork_min,
-        "fork_max_choices": fork_max,
-    }
-
-
-_SELFPLAY_SEARCH_KEYS = {
-    "algorithm", "gumbel_num_considered", "gumbel_c_visit",
-    "gumbel_c_scale", "gumbel_rescale_values",
-}
-
-
-def parse_selfplay_search(train_cfg: dict) -> dict:
-    """training.selfplay_search: the search selfplay runs, forwarded to the
-    engine as the `search` dict. Absent = PUCT. Gumbel AlphaZero:
-    {"algorithm": "gumbel", "gumbel_num_considered": m, "gumbel_c_visit": c,
-    "gumbel_c_scale": s}, the budget n being mcts.selfplay.simulations (or
-    playout_cap.full_simulations); the search then picks the move and the
-    policy target is its improved policy, so root Dirichlet noise / root policy
-    temperature must stay off."""
-    block = train_cfg.get("selfplay_search")
-    if block is None:
-        return {}
-    if not isinstance(block, dict) or "algorithm" not in block or not set(block) <= _SELFPLAY_SEARCH_KEYS:
-        raise ValueError(
-            f"training.selfplay_search must be an object with 'algorithm' and keys from "
-            f"{sorted(_SELFPLAY_SEARCH_KEYS)}, got {block!r}")
-    if block["algorithm"] == "puct":
-        if set(block) != {"algorithm"}:
-            raise ValueError(f"training.selfplay_search: gumbel_* keys need algorithm 'gumbel', got {block!r}")
-    elif block["algorithm"] == "gumbel":
-        required = {"algorithm", "gumbel_num_considered", "gumbel_c_visit", "gumbel_c_scale"}
-        missing = required - set(block)
-        if missing:
-            raise ValueError(f"training.selfplay_search: algorithm 'gumbel' needs {sorted(missing)}")
-    else:
-        raise ValueError(
-            f"training.selfplay_search.algorithm must be 'puct' or 'gumbel', got {block['algorithm']!r}")
-    sc_block = train_cfg.get("selfplay_concurrency")
-    if not (sc_block and sc_block.get("enabled")):
-        raise ValueError("training.selfplay_search requires training.selfplay_concurrency.enabled=true")
-    return dict(block)
-
-
-def selfplay_exploration_args(cfg: dict) -> dict:
-    """The `exploration` argument of the selfplay bindings, from a selfplay cfg
-    (the resolved selfplay MctsProfile as a dict, plus optional
-    `opening_exploration` / `midgame_start` blocks)."""
-    out = {
-        "dirichlet_total_alpha": cfg["dirichlet_total_alpha"],
-        "dirichlet_shaped": cfg["dirichlet_shaped"],
-        "root_policy_temperature_initial": cfg["root_policy_temperature_initial"],
-        "root_policy_temperature_final": cfg["root_policy_temperature_final"],
-        "root_policy_temperature_halflife_plies": cfg["root_policy_temperature_halflife_plies"],
-    }
-    if "opening_exploration" in cfg:
-        out["opening_exploration"] = cfg["opening_exploration"]
-    if "midgame_start" in cfg:
-        out["midgame_start"] = cfg["midgame_start"]
-    return out
-
-
-def policy_diversity_stats(samples: list[dict[str, Any]]) -> dict[str, float] | None:
-    """Step averages of the engine's per-ply search-diversity read-out over
-    `samples` (selfplay sample dicts; those without `has_policy_stats` are
-    skipped). None when no sample carries it, e.g. a fully heuristic-guided
-    step. Keys: prior_ent / search_ent (entropy in nats of the network prior
-    and of the root visit distribution), prior_top1 (largest prior),
-    policy_kl (KL from visits to prior)."""
-    rows = [s for s in samples if s["has_policy_stats"]]
-    if not rows:
-        return None
-    n = len(rows)
-    return {
-        "prior_ent": sum(s["prior_entropy"] for s in rows) / n,
-        "prior_top1": sum(s["prior_top1"] for s in rows) / n,
-        "search_ent": sum(s["visit_entropy"] for s in rows) / n,
-        "policy_kl": sum(s["policy_kl"] for s in rows) / n,
-    }
-
-
-def _worker_selfplay_batch(args: tuple) -> list[dict[str, Any]]:
-    """Run one selfplay episode in C++.
-
-    args:
-        (game_id, seeds, model_paths_per_seat, latest_seat, cfg,
-         belief_paths_per_seat)
-
-    `seeds` is a singleton list (one task = one episode). The C++
-    `run_selfplay_episodes_batch` binding accepts a list, so the wrapper
-    layer is identical for mirror and pool tasks.
-
-    `latest_seat` is None for mirror tasks and an int for pool tasks.
-    For pool tasks it is forwarded to C++ so the latest seat's MCTS
-    installs a SplitPolicyValueEvaluator (opponent network for prior at
-    opponent nodes, latest network for value everywhere). Mirror tasks
-    forward `-1` and the C++ side skips the wrapper.
-
-    `belief_paths_per_seat` is a list[str] of length num_players (or
-    empty for the legacy mirror-belief path). Empty entries fall back to
-    uniform sampling for that seat. For pool tasks the latest seat gets
-    the latest belief and opponent seats get the belief paired with the
-    chosen pool checkpoint.
-
-    Sample filtering by latest_seat is caller-side; the worker just tags
-    each episode dict so the caller knows which seat (if any) to keep.
-    """
-    import dinoboard_engine
-    game_id, seeds, model_paths_per_seat, latest_seat, cfg, belief_paths_per_seat = args
-    if cfg["temperature_schedule_enabled"]:
-        t_initial = cfg["temperature_initial"]
-        t_final = cfg["temperature_final"]
-        t_halflife = cfg["temperature_halflife_plies"]
-    else:
-        t_initial = -1.0
-        t_final = -1.0
-        t_halflife = 0.0
-    out = dinoboard_engine.run_selfplay_episodes_batch(
-        game_id=game_id,
-        seeds=seeds,
-        model_paths=model_paths_per_seat,
-        simulations=cfg["simulations"],
-        world_cap=cfg["world_cap"],
-        c_puct=cfg["c_puct"],
-        temperature=cfg["temperature"],
-        dirichlet_alpha=cfg["dirichlet_alpha"],
-        dirichlet_epsilon=cfg["dirichlet_epsilon"],
-        dirichlet_on_first_n_plies=cfg["dirichlet_on_first_n_plies"],
-        max_game_plies=cfg["max_game_plies"],
-        tail_solve_enabled=cfg["tail_solve_enabled"],
-        tail_solve_depth_limit=cfg["tail_solve_depth_limit"],
-        tail_solve_node_budget=cfg["tail_solve_node_budget"],
-        tail_solve_auxiliary_weight=cfg["tail_solve_auxiliary_weight"],
-        temperature_initial=t_initial,
-        temperature_final=t_final,
-        temperature_halflife_plies=t_halflife,
-        heuristic_guidance_ratio=cfg["heuristic_guidance_ratio"],
-        heuristic_temperature=cfg["heuristic_temperature"],
-        training_filter_ratio=cfg["training_filter_ratio"],
-        opponent_selection=cfg["opponent_selection"],
-        belief_model_path=cfg["belief_model_path"],
-        heuristic_selector=cfg["heuristic_selector"],
-        latest_seat=latest_seat if latest_seat is not None else -1,
-        safe_mode=cfg["safe_mode"],
-        top_k=cfg["top_k"],
-        belief_model_paths=belief_paths_per_seat or [],
-        fpu_reduction=cfg["fpu_reduction"],
-        uct2_arrival_visits=cfg["uct2_arrival_visits"],
-        exploration=selfplay_exploration_args(cfg),
-    )
-    episodes = out["episodes"]
-    opponent = (None if latest_seat is None else
-                next(p for s, p in enumerate(model_paths_per_seat) if s != latest_seat))
-    for ep in episodes:
-        ep["latest_seat"] = latest_seat
-        ep["pool_opponent"] = opponent
-    return episodes
-
-
-class PersistentPool:
-    """Long-lived ProcessPoolExecutor with auto-rebuild on broken state.
-
-    WSL randomly SIGSEGV/SIGKILLs worker processes; once that happens
-    ProcessPoolExecutor enters its `_broken` state and every subsequent
-    submit raises BrokenProcessPool. Rebuilding a pool every step (the
-    old behavior) avoided this but spawned N×steps×3 processes per
-    training run — sheer process churn was its own instability source.
-
-    This wrapper keeps one executor across the whole training loop and
-    only rebuilds when broken. Callers detect breakage via two paths:
-      - `pool.get()` checks `_broken` proactively before returning the executor
-      - `pool.mark_broken()` for callers that catch BrokenProcessPool from
-        future.result()
-    """
-
-    def __init__(self, max_workers: int):
-        self._max_workers = max_workers
-        self._executor: ProcessPoolExecutor | None = None
-
-    def get(self) -> ProcessPoolExecutor:
-        ex = self._executor
-        if ex is None or getattr(ex, "_broken", False):
-            if ex is not None:
-                try:
-                    ex.shutdown(wait=False, cancel_futures=True)
-                except Exception:
-                    pass
-            ex = ProcessPoolExecutor(max_workers=self._max_workers)
-            self._executor = ex
-        return ex
-
-    def mark_broken(self) -> None:
-        ex = self._executor
-        self._executor = None
-        if ex is not None:
-            try:
-                ex.shutdown(wait=False, cancel_futures=True)
-            except Exception:
-                pass
-
-    def close(self) -> None:
-        ex = self._executor
-        self._executor = None
-        if ex is not None:
-            try:
-                ex.shutdown(wait=True)
-            except Exception:
-                pass
-
-
-def _collect_pool_paths(models_dir: Path) -> list[tuple[str, str]]:
-    """All `model_step_*.onnx` checkpoints paired with their belief sibling.
-
-    Returns (pv_path, belief_path) tuples sorted by step number.
-    belief_path is "" when the corresponding belief_step_*.onnx does not
-    exist (games without belief, or steps before belief was enabled).
-
-    Excludes `model_latest.onnx` and `model_init.onnx` by glob pattern.
-    Returns [] before the first checkpoint is saved.
-    """
-    pv_paths = sorted(models_dir.glob("model_step_*.onnx"))
-    result: list[tuple[str, str]] = []
-    for pv in pv_paths:
-        belief = pv.parent / pv.name.replace("model_step_", "belief_step_")
-        result.append((str(pv), str(belief) if belief.exists() else ""))
-    return result
-
-
-def _worker_arena(args: tuple) -> dict[str, Any]:
-    """Run a single arena match in a worker process.
-
-    Task tuple format: (game_id, seed, max_plies, seat_configs, belief_model_path, safe_mode).
-    seat_configs is the per-seat AI config list — see profile_to_seat_config.
-    """
-    import dinoboard_engine
-    game_id, seed, max_plies, seat_configs, belief_model_path, safe_mode = args
-    return dinoboard_engine.run_arena_match(
-        game_id=game_id, seed=seed,
-        max_game_plies=max_plies,
-        seat_configs=seat_configs,
-        belief_model_path=belief_model_path,
-        safe_mode=safe_mode,
-    )
-
-
-def _worker_eval_vs_heuristic(args: tuple) -> dict[str, Any]:
-    """Run a single eval game vs heuristic in a worker process."""
-    import dinoboard_engine
-    (game_id, seed, model_path, simulations, world_cap, c_puct, temperature,
-     model_is_player, constrained, h_temp, opp_sel,
-     tail_solve_enabled, tail_solve_depth_limit, tail_solve_node_budget,
-     tail_solve_auxiliary_weight,
-     belief_model_path, heuristic_selector, safe_mode, top_k, max_game_plies,
-     fpu_reduction, uct2_arrival_visits) = args
-    return dinoboard_engine.run_constrained_eval_vs_heuristic(
-        game_id=game_id,
-        seed=seed,
-        model_path=model_path,
-        max_game_plies=max_game_plies,
-        simulations=simulations,
-        world_cap=world_cap,
-        c_puct=c_puct,
-        temperature=temperature,
-        model_is_player=model_is_player,
-        constrained=constrained,
-        heuristic_temperature=h_temp,
-        opponent_selection=opp_sel,
-        tail_solve_enabled=tail_solve_enabled,
-        tail_solve_depth_limit=tail_solve_depth_limit,
-        tail_solve_node_budget=tail_solve_node_budget,
-        tail_solve_auxiliary_weight=tail_solve_auxiliary_weight,
-        belief_model_path=belief_model_path,
-        heuristic_selector=heuristic_selector,
-        safe_mode=safe_mode,
-        top_k=top_k,
-        fpu_reduction=fpu_reduction,
-        uct2_arrival_visits=uct2_arrival_visits,
-    )
 
 
 def normalize_policy(action_ids: list[int], visits: list[int], action_space: int) -> list[float]:
@@ -503,24 +186,6 @@ def pad_token_rows(rows, token_dim: int) -> np.ndarray:
     for i, r in enumerate(rows):
         out[i, :len(r)] = r
     return out
-
-
-def parse_compact_replay(train_cfg: dict) -> np.dtype | None:
-    """training.compact_replay = {"features_dtype": "float16" | "float32"}:
-    replay rows hold ndarray features in that dtype, a uint8 legal mask and
-    sparse policies instead of Python float lists. Absent = list rows."""
-    block = train_cfg.get("compact_replay")
-    if block is None:
-        return None
-    if not isinstance(block, dict) or set(block) != {"features_dtype"}:
-        raise ValueError(f"training.compact_replay must be an object with exactly 'features_dtype', got {block!r}")
-    if block["features_dtype"] not in ("float16", "float32"):
-        raise ValueError(
-            f"training.compact_replay.features_dtype must be 'float16' or 'float32', got {block['features_dtype']!r}")
-    sc_block = train_cfg.get("selfplay_concurrency")
-    if not (sc_block and sc_block.get("enabled")):
-        raise ValueError("training.compact_replay requires training.selfplay_concurrency.enabled=true")
-    return np.dtype(block["features_dtype"])
 
 
 def train_step(
@@ -616,1613 +281,6 @@ def score_margin_targets(final_scores: list[float], player: int, num_players: in
     return rotate_z_values(margins, player, num_players)
 
 
-@torch.no_grad()
-def ema_update(ema_net: torch.nn.Module, net: torch.nn.Module, decay: float) -> None:
-    for e, p in zip(ema_net.parameters(), net.parameters()):
-        e.mul_(decay).add_(p.detach(), alpha=1.0 - decay)
-    for e, b in zip(ema_net.buffers(), net.buffers()):
-        e.copy_(b)
-
-
-_LEGACY_GROUP_NAMES = ("pv", "score_head")
-
-
-_OPTIMIZER_KEYS = {"type", "momentum", "ns_steps"}
-
-
-def parse_optimizer_config(train_cfg: dict) -> dict:
-    """training.optimizer: {"type": "adamw"} (default when absent) or
-    {"type": "muon", "momentum": m, "ns_steps": k}. Muon (Jordan et al. 2024)
-    updates the 2-D weight matrices of the transformer blocks with
-    orthogonalized momentum, its step scaled to AdamW's update RMS
-    (adjust_lr_fn="match_rms_adamw", Liu et al. 2025) so the run's
-    learning_rate, schedule and weight_decay apply unchanged; every other
-    parameter (embeddings, norms, biases, heads) stays on AdamW."""
-    block = train_cfg.get("optimizer", {"type": "adamw"})
-    if not isinstance(block, dict) or "type" not in block or not set(block) <= _OPTIMIZER_KEYS:
-        raise ValueError(f"training.optimizer must have 'type' and keys from {sorted(_OPTIMIZER_KEYS)}, got {block!r}")
-    if block["type"] == "adamw":
-        if set(block) != {"type"}:
-            raise ValueError(f"training.optimizer: momentum / ns_steps are Muon settings, got {block!r}")
-        return {"type": "adamw"}
-    if block["type"] != "muon":
-        raise ValueError(f"training.optimizer.type must be 'adamw' or 'muon', got {block['type']!r}")
-    if set(block) != _OPTIMIZER_KEYS:
-        raise ValueError(f"training.optimizer type 'muon' needs exactly {sorted(_OPTIMIZER_KEYS)}, got {block!r}")
-    if not 0.0 <= float(block["momentum"]) < 1.0 or int(block["ns_steps"]) < 1:
-        raise ValueError(f"training.optimizer: need 0 <= momentum < 1 and ns_steps >= 1, got {block!r}")
-    return {"type": "muon", "momentum": float(block["momentum"]), "ns_steps": int(block["ns_steps"])}
-
-
-def muon_parameter_names(net: torch.nn.Module) -> list[str]:
-    """The hidden-layer weight matrices Muon updates: 2-D weights inside the
-    transformer blocks."""
-    names = [n for n, p in net.named_parameters() if n.startswith("blocks.") and p.ndim == 2]
-    if not names:
-        raise ValueError("training.optimizer type 'muon' needs a network with transformer blocks "
-                         "(token_transformer); this one has no blocks.* weight matrices")
-    return names
-
-
-class MuonAdamW:
-    """torch.optim.Muon on muon_parameter_names(net), AdamW on everything else
-    (the PV net's remaining parameters as group "pv", each auxiliary head as
-    its own group). Exposes the Optimizer surface the pipeline uses:
-    param_groups (lr is set on all of them), zero_grad, step, state_dict."""
-
-    def __init__(self, net, aux_heads, learning_rate, weight_decay, cfg):
-        muon_names = set(muon_parameter_names(net))
-        muon_params = [p for n, p in net.named_parameters() if n in muon_names]
-        adam_params = [p for n, p in net.named_parameters() if n not in muon_names]
-        self.muon = torch.optim.Muon(
-            [{"params": muon_params, "name": "pv_matrices"}], lr=learning_rate, weight_decay=weight_decay,
-            momentum=cfg["momentum"], ns_steps=cfg["ns_steps"], adjust_lr_fn="match_rms_adamw")
-        self.adamw = torch.optim.AdamW(
-            [{"params": adam_params, "name": "pv"}]
-            + [{"params": list(m.parameters()), "name": n} for n, m in aux_heads.items()],
-            lr=learning_rate, weight_decay=weight_decay)
-
-    @property
-    def param_groups(self):
-        return self.muon.param_groups + self.adamw.param_groups
-
-    def zero_grad(self, set_to_none: bool = True):
-        self.muon.zero_grad(set_to_none=set_to_none)
-        self.adamw.zero_grad(set_to_none=set_to_none)
-
-    def step(self):
-        self.muon.step()
-        self.adamw.step()
-
-    def state_dict(self):
-        return {"type": "muon", "muon": self.muon.state_dict(), "adamw": self.adamw.state_dict()}
-
-    def load_state_dict(self, state):
-        self.muon.load_state_dict(state["muon"])
-        self.adamw.load_state_dict(state["adamw"])
-
-
-def build_optimizer(net: torch.nn.Module, aux_heads: dict[str, torch.nn.Module],
-                    learning_rate: float, weight_decay: float, saved_state: dict | None,
-                    optimizer_cfg: dict):
-    """AdamW (build_pv_optimizer) or Muon+AdamW per training.optimizer. A
-    checkpoint resumes only into the optimizer type that saved it."""
-    saved_muon = saved_state is not None and saved_state.get("type") == "muon"
-    if optimizer_cfg["type"] == "adamw":
-        if saved_muon:
-            raise ValueError("checkpoint optimizer state is Muon but training.optimizer is adamw")
-        return build_pv_optimizer(net, aux_heads, learning_rate, weight_decay, saved_state)
-    if saved_state is not None and not saved_muon:
-        raise ValueError("checkpoint optimizer state is AdamW but training.optimizer is muon")
-    optimizer = MuonAdamW(net, aux_heads, learning_rate, weight_decay, optimizer_cfg)
-    if saved_state is not None:
-        optimizer.load_state_dict(saved_state)
-    return optimizer
-
-
-def build_pv_optimizer(net: torch.nn.Module, aux_heads: dict[str, torch.nn.Module],
-                       learning_rate: float, weight_decay: float,
-                       saved_state: dict | None) -> torch.optim.Optimizer:
-    """AdamW with one named param group per module: "pv" for the PV net plus
-    one per enabled auxiliary head (keyed by its config name).
-
-    Saved groups are matched by name (unnamed groups from older checkpoints
-    are positional: pv, score_head). A head enabled since the save starts
-    with fresh moments, a head disabled since is dropped; any other mismatch
-    raises in load_state_dict."""
-    modules = {"pv": net, **aux_heads}
-    if saved_state is None:
-        return torch.optim.AdamW(
-            [{"params": list(m.parameters()), "name": n} for n, m in modules.items()],
-            lr=learning_rate, weight_decay=weight_decay)
-    saved_groups: dict[str, dict] = {}
-    for i, g in enumerate(saved_state["param_groups"]):
-        name = g.get("name")
-        if name is None:
-            if i >= len(_LEGACY_GROUP_NAMES):
-                raise ValueError(f"saved optimizer has unnamed param group #{i}")
-            name = _LEGACY_GROUP_NAMES[i]
-        saved_groups[name] = {**g, "name": name}
-    if "pv" not in saved_groups:
-        raise ValueError("saved optimizer state has no 'pv' param group")
-    kept = [n for n in modules if n in saved_groups]
-    kept_ids = {pid for n in kept for pid in saved_groups[n]["params"]}
-    for n in saved_groups:
-        if n not in modules:
-            logger.info(f"Resume: dropped optimizer state of disabled '{n}'")
-    optimizer = torch.optim.AdamW(
-        [{"params": list(modules[n].parameters()), "name": n} for n in kept],
-        lr=learning_rate, weight_decay=weight_decay)
-    optimizer.load_state_dict({
-        "state": {k: v for k, v in saved_state["state"].items() if k in kept_ids},
-        "param_groups": [saved_groups[n] for n in kept],
-    })
-    for n, m in modules.items():
-        if n not in saved_groups:
-            optimizer.add_param_group({"params": list(m.parameters()), "name": n})
-            logger.info(f"Resume: '{n}' optimizer state freshly initialized")
-    return optimizer
-
-
-# Two-card multiset enumeration — must match
-# `coup_net_adapter.cpp::TwoCardTable` exactly. m=0..14 with the canonical
-# (R_a, R_b) order R_a ≤ R_b in role-id space (D=0..Con=4).
-_BELIEF_BRANCH2_BASE = 0
-_BELIEF_BRANCH2_SIZE = 15
-_BELIEF_BRANCH1_BASE = 15
-_BELIEF_BRANCH1_SIZE = 5
-
-
-def _build_two_card_id_table(K_role: int) -> list[list[int]]:
-    """id[a][b] = id[b][a] = multiset index for (a,b)."""
-    table = [[0] * K_role for _ in range(K_role)]
-    m = 0
-    for a in range(K_role):
-        for b in range(a, K_role):
-            table[a][b] = m
-            table[b][a] = m
-            m += 1
-    return table
-
-
-def _hand_counts_to_multiset_id(
-    hand_row: list[int], K_role: int, two_card_id: list[list[int]]
-) -> tuple[int, int]:
-    """Map a per-role count row into (alive, multiset_id) ∈
-    ({0,1,2}, branch index). For alive=2 the id is a 0..14 two-card id;
-    for alive=1 the id is the role itself (0..4); alive=0/≥3 → (alive,-1).
-    """
-    alive = sum(hand_row)
-    if alive == 1:
-        for r in range(K_role):
-            if hand_row[r] == 1:
-                return 1, r
-        return 1, -1
-    if alive == 2:
-        roles = []
-        for r in range(K_role):
-            for _ in range(hand_row[r]):
-                roles.append(r)
-        if len(roles) != 2:
-            return 2, -1
-        return 2, two_card_id[roles[0]][roles[1]]
-    return alive, -1
-
-
-def _belief_feature_batch(batch: list, device) -> torch.Tensor:
-    """Belief buffer rows hold features as a list (legacy) or an ndarray (compact)."""
-    return torch.from_numpy(np.stack([np.asarray(s[0], dtype=np.float32) for s in batch])).to(device)
-
-
-def _train_belief_step_coup_two_branch(
-    net: torch.nn.Module,
-    optimizer: torch.optim.Optimizer,
-    buffer: deque,
-    *,
-    num_players: int,
-    K: int,
-    batch_size: int,
-    batches_per_step: int,
-    grad_clip: float,
-) -> float:
-    """Coup-specific belief training (BELIEF_NETWORK.md §6/§7).
-
-    The belief net emits, per opp, a length-20 logit vector — `[0..14]`
-    over two-card multisets and `[15..19]` over single roles. Targets are
-    one-hot multiset ids: alive=2 → 15-way head; alive=1 → 5-way head;
-    alive=0 / alive≥3 rows are skipped (alive=0 = opp eliminated, no
-    belief to learn; alive≥3 = mid-Exchange bookkeeping not covered by
-    either head). Loss is plain CE on the selected branch.
-
-    `K` here is the per-opp output width (`output_logit_count() / (N-1)`)
-    and must equal 20; the underlying role count is fixed at 5 (Coup).
-    """
-    if not buffer or net is None:
-        return float("nan")
-    n_opp = num_players - 1
-    expected_K = _BELIEF_BRANCH2_SIZE + _BELIEF_BRANCH1_SIZE  # 20
-    if n_opp <= 0 or K != expected_K:
-        return float("nan")
-    K_role = _BELIEF_BRANCH1_SIZE  # 5
-    two_card_id = _build_two_card_id_table(K_role)
-
-    device = next(net.parameters()).device
-    buf = list(buffer)
-    n = len(buf)
-    net.train()
-    total = 0.0
-    log_softmax = torch.nn.functional.log_softmax
-    for _ in range(batches_per_step):
-        # feats + (target_id, target_branch) built for ONLY the sampled
-        # minibatch (was: all n rows + an n×n_opp Python target loop every
-        # step). target_id[b,i] = one-hot index inside the chosen branch (or
-        # -1); target_branch[b,i] = 2/1/0 alive count for branch selection.
-        # alive>=3 (mid-Exchange) rows fall through to the else and are skipped.
-        idx = torch.randint(n, (min(batch_size, n),)).tolist()
-        batch = [buf[i] for i in idx]
-        B = len(batch)
-        f = _belief_feature_batch(batch, device)
-        tid_rows = []
-        tbr_rows = []
-        for s in batch:
-            hand = s[1]
-            alive = s[3]
-            ids = []
-            brs = []
-            for oi in range(n_opp):
-                row = hand[oi]
-                a = alive[oi] if oi < len(alive) else 0
-                if a == 2 or (a == 0 and sum(row) == 2):
-                    a_eff, mid = _hand_counts_to_multiset_id(row, K_role,
-                                                             two_card_id)
-                    brs.append(a_eff)
-                    ids.append(mid)
-                elif a == 1:
-                    _, mid = _hand_counts_to_multiset_id(row, K_role, two_card_id)
-                    brs.append(1)
-                    ids.append(mid)
-                else:
-                    brs.append(a)
-                    ids.append(-1)
-            tid_rows.append(ids)
-            tbr_rows.append(brs)
-        tid = torch.tensor(tid_rows, dtype=torch.long, device=device)   # [B, n_opp]
-        tbr = torch.tensor(tbr_rows, dtype=torch.long, device=device)   # [B, n_opp]
-        logits = net(f).view(B, n_opp, K)   # [B, n_opp, 20]
-
-        # Branch 2 (two-card multiset) — alive == 2 rows.
-        b2_logits = logits[..., _BELIEF_BRANCH2_BASE:
-                                  _BELIEF_BRANCH2_BASE + _BELIEF_BRANCH2_SIZE]
-        b2_log_pi = log_softmax(b2_logits, dim=-1)
-        # Branch 1 (single-card) — alive == 1 rows.
-        b1_logits = logits[..., _BELIEF_BRANCH1_BASE:
-                                  _BELIEF_BRANCH1_BASE + _BELIEF_BRANCH1_SIZE]
-        b1_log_pi = log_softmax(b1_logits, dim=-1)
-
-        valid2 = (tbr == 2) & (tid >= 0)
-        valid1 = (tbr == 1) & (tid >= 0)
-
-        nll2 = torch.zeros((), dtype=b2_log_pi.dtype, device=device)
-        nll1 = torch.zeros((), dtype=b1_log_pi.dtype, device=device)
-        # gather indexes every position regardless of mask; clamp per-branch
-        # to that branch's range so non-target rows (which we mask out
-        # afterward) can't trigger out-of-bounds. b2 size=15, b1 size=5.
-        if valid2.any():
-            sel = tid.clamp(min=0, max=_BELIEF_BRANCH2_SIZE - 1).unsqueeze(-1)
-            picked = b2_log_pi.gather(-1, sel).squeeze(-1)
-            nll2 = -(picked[valid2]).sum()
-        if valid1.any():
-            sel = tid.clamp(min=0, max=_BELIEF_BRANCH1_SIZE - 1).unsqueeze(-1)
-            picked = b1_log_pi.gather(-1, sel).squeeze(-1)
-            nll1 = -(picked[valid1]).sum()
-
-        n_valid = (valid2.sum() + valid1.sum()).clamp_min(1).float()
-        loss = (nll2 + nll1) / n_valid
-
-        optimizer.zero_grad()
-        loss.backward()
-        if grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(net.parameters(), grad_clip)
-        optimizer.step()
-        total += float(loss.item())
-    net.eval()
-    return total / max(1, batches_per_step)
-
-
-def _train_belief_step_flat_onehot(
-    net: torch.nn.Module,
-    optimizer: torch.optim.Optimizer,
-    buffer: deque,
-    *,
-    num_players: int,
-    K: int,
-    batch_size: int,
-    batches_per_step: int,
-    grad_clip: float,
-) -> float:
-    """Flat per-opp categorical CE — one head per opp, K classes,
-    target is the one-hot index inside `hand_counts[opp]`.
-
-    Generic fallback for any belief whose target_extractor emits a single
-    one-hot row of length K per opponent and whose net output factors as
-    `[B, n_opp, K]`. No alive/branch logic — every buffer row contributes
-    to the loss. (Liar's Dice uses the per-face variant below; Coup uses
-    its own two-branch trainer.)
-    """
-    if not buffer or net is None:
-        return float("nan")
-    n_opp = num_players - 1
-    if n_opp <= 0 or K <= 0:
-        return float("nan")
-
-    device = next(net.parameters()).device
-    buf = list(buffer)
-    n = len(buf)
-    net.train()
-    total = 0.0
-    log_softmax = torch.nn.functional.log_softmax
-    for _ in range(batches_per_step):
-        # feats + one-hot target index built for ONLY the sampled minibatch
-        # (was: all n rows + an n×n_opp Python target loop every step). Rows
-        # whose row sum != 1 (corrupt one-hot) map to target id -1 (skipped).
-        idx = torch.randint(n, (min(batch_size, n),)).tolist()
-        batch = [buf[i] for i in idx]
-        B = len(batch)
-        f = _belief_feature_batch(batch, device)
-        tid_rows = []
-        for s in batch:
-            rows = s[1]
-            opp_ids = []
-            for oi in range(n_opp):
-                row = rows[oi] if oi < len(rows) else None
-                hot = -1
-                if row is not None and len(row) == K:
-                    ones = 0
-                    for j, v in enumerate(row):
-                        if v == 1:
-                            hot = j
-                            ones += 1
-                        elif v != 0:
-                            ones = -1
-                            break
-                    if not (ones == 1 and 0 <= hot < K):
-                        hot = -1
-                opp_ids.append(hot)
-            tid_rows.append(opp_ids)
-        tid = torch.tensor(tid_rows, dtype=torch.long, device=device)  # [B, n_opp]
-        logits = net(f).view(B, n_opp, K)   # [B, n_opp, K]
-        log_pi = log_softmax(logits, dim=-1)
-
-        valid = tid >= 0
-        if not valid.any():
-            continue
-        sel = tid.clamp_min(0).unsqueeze(-1)
-        picked = log_pi.gather(-1, sel).squeeze(-1)        # [B, n_opp]
-        nll = -(picked[valid]).sum()
-        n_valid = valid.sum().clamp_min(1).float()
-        loss = nll / n_valid
-
-        optimizer.zero_grad()
-        loss.backward()
-        if grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(net.parameters(), grad_clip)
-        optimizer.step()
-        total += float(loss.item())
-    net.eval()
-    return total / max(1, batches_per_step)
-
-
-_BELIEF_LIARSDICE_FACES = 6
-_BELIEF_LIARSDICE_COUNT_BINS = 6  # n_f ∈ [0, kDicePerPlayer=5]
-_BELIEF_LIARSDICE_K = (
-    _BELIEF_LIARSDICE_FACES * _BELIEF_LIARSDICE_COUNT_BINS  # 36
-)
-
-
-def _train_belief_step_per_face_onehot(
-    net: torch.nn.Module,
-    optimizer: torch.optim.Optimizer,
-    buffer: deque,
-    *,
-    num_players: int,
-    K: int,
-    batch_size: int,
-    batches_per_step: int,
-    grad_clip: float,
-) -> float:
-    """Per-face CE × 6 — Liar's Dice 36-dim per-opp head.
-
-    Per-opp logits factor as 6 faces × 6 count bins. Target row is a flat
-    length-36 vector, 6 concatenated 6-way one-hots (slot f * 6 + n_f =
-    1). For each (batch, opp, face) we run an independent 6-way CE. Rows
-    whose any face fails the one-hot check are skipped via target_id ==
-    -1 on that face.
-    """
-    if not buffer or net is None:
-        return float("nan")
-    n_opp = num_players - 1
-    F = _BELIEF_LIARSDICE_FACES
-    C = _BELIEF_LIARSDICE_COUNT_BINS
-    if n_opp <= 0 or K != F * C:
-        return float("nan")
-
-    device = next(net.parameters()).device
-    buf = list(buffer)
-    n = len(buf)
-    net.train()
-    total = 0.0
-    log_softmax = torch.nn.functional.log_softmax
-    for _ in range(batches_per_step):
-        # feats + per-face target index built for ONLY the sampled minibatch
-        # (was: all n rows + an n×n_opp×F Python target loop every step).
-        # target_id[b, o, f] ∈ [0, C) or -1 (skip that face).
-        idx = torch.randint(n, (min(batch_size, n),)).tolist()
-        batch = [buf[i] for i in idx]
-        B = len(batch)
-        f = _belief_feature_batch(batch, device)
-        tid_rows = []
-        for s in batch:
-            rows = s[1]
-            opp_faces = []
-            for oi in range(n_opp):
-                row = rows[oi] if oi < len(rows) else None
-                faces = [-1] * F
-                if row is not None and len(row) == K:
-                    for fi in range(F):
-                        hot = -1
-                        ones = 0
-                        base = fi * C
-                        ok = True
-                        for cj in range(C):
-                            v = row[base + cj]
-                            if v == 1:
-                                hot = cj
-                                ones += 1
-                            elif v != 0:
-                                ok = False
-                                break
-                        if ok and ones == 1 and 0 <= hot < C:
-                            faces[fi] = hot
-                opp_faces.append(faces)
-            tid_rows.append(opp_faces)
-        tid = torch.tensor(tid_rows, dtype=torch.long, device=device)  # [B, n_opp, F]
-        logits = net(f).view(B, n_opp, F, C)          # [B, n_opp, F, C]
-        log_pi = log_softmax(logits, dim=-1)
-
-        valid = tid >= 0                              # [B, n_opp, F]
-        if not valid.any():
-            continue
-        sel = tid.clamp_min(0).unsqueeze(-1)
-        picked = log_pi.gather(-1, sel).squeeze(-1)   # [B, n_opp, F]
-        nll = -(picked[valid]).sum()
-        n_valid = valid.sum().clamp_min(1).float()
-        loss = nll / n_valid
-
-        optimizer.zero_grad()
-        loss.backward()
-        if grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(net.parameters(), grad_clip)
-        optimizer.step()
-        total += float(loss.item())
-    net.eval()
-    return total / max(1, batches_per_step)
-
-
-def _train_belief_step_bce_multihot(
-    net: torch.nn.Module,
-    optimizer: torch.optim.Optimizer,
-    buffer: deque,
-    *,
-    num_players: int,
-    K: int,
-    batch_size: int,
-    batches_per_step: int,
-    grad_clip: float,
-) -> float:
-    """Per-opp BCE-with-logits — multi-hot independent-bernoulli target.
-
-    Each opp row is a length-K {0,1} vector, target = "opp holds card c".
-    Cards are independent (no softmax constraint), so each of K logits is
-    fed through sigmoid + BCE against its own bit. No row-validity skip
-    since every multi-hot is admissible (including the empty row at
-    end-of-game). 6 nimmt! uses K=104.
-    """
-    if not buffer or net is None:
-        return float("nan")
-    n_opp = num_players - 1
-    if n_opp <= 0 or K <= 0:
-        return float("nan")
-
-    device = next(net.parameters()).device
-    buf = list(buffer)
-    n = len(buf)
-    net.train()
-    total = 0.0
-    bce = torch.nn.functional.binary_cross_entropy_with_logits
-    for _ in range(batches_per_step):
-        # Build feats + multi-hot target for ONLY the sampled minibatch. Was:
-        # tensorize all n rows + an n×n_opp×K Python target loop (with per-cell
-        # GPU writes) every step, so belief train time grew with buffer fill.
-        idx = torch.randint(n, (min(batch_size, n),)).tolist()
-        batch = [buf[i] for i in idx]
-        B = len(batch)
-        f = _belief_feature_batch(batch, device)
-        tgt_np = np.zeros((B, n_opp, K), dtype=np.float32)
-        for b, s in enumerate(batch):
-            rows = s[1]
-            for oi in range(min(n_opp, len(rows))):
-                row = np.asarray(rows[oi])
-                if row.shape == (K,):
-                    tgt_np[b, oi] = row == 1
-        tgt = torch.from_numpy(tgt_np).to(device)
-        logits = net(f).view(B, n_opp, K)
-        loss = bce(logits, tgt, reduction="mean")
-
-        optimizer.zero_grad()
-        loss.backward()
-        if grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(net.parameters(), grad_clip)
-        optimizer.step()
-        total += float(loss.item())
-    net.eval()
-    return total / max(1, batches_per_step)
-
-
-def _train_belief_step_sequence(
-    net: torch.nn.Module,
-    optimizer: torch.optim.Optimizer,
-    buffer: deque,
-    *,
-    layout: dict,
-    batch_size: int,
-    batches_per_step: int,
-    grad_clip: float,
-) -> tuple[float, float]:
-    """Autoregressive belief (engine/core/belief_sequence.h): every hidden
-    element of every sampled position is one row — the net reads the position
-    features and the prefix written so far, its logits are added to the uniform
-    deal's log-probabilities of the next element, and the loss is the
-    cross-entropy against the element the true hand has there. The rows come
-    from the engine, which also samples with them.
-
-    Returns (loss, uniform): the net's and the uniform deal's nats per hidden
-    element. Their difference is what the net knows beyond the rules.
-    """
-    import dinoboard_engine
-
-    if not buffer:
-        return float("nan"), float("nan")
-    classes, segments = layout["classes"], layout["segments"]
-    device = next(net.parameters()).device
-    buf = list(buffer)
-    n = len(buf)
-    net.train()
-    total = 0.0
-    total_uniform = 0.0
-    done = 0
-    for _ in range(batches_per_step):
-        idx = torch.randint(n, (min(batch_size, n),)).tolist()
-        batch = [buf[i] for i in idx]
-        pool = np.stack([np.asarray(s[2], dtype=np.int32) for s in batch])
-        hands = np.stack([np.asarray(s[1], dtype=np.int32) for s in batch])
-        rows = dinoboard_engine.belief_sequence_training_rows(classes, segments, pool, hands)
-        if rows["target"].shape[0] == 0:
-            continue  # nothing hidden in any sampled position
-        f = _belief_feature_batch(batch, device)
-        position = torch.from_numpy(rows["position"]).to(device)
-        prefix = torch.from_numpy(rows["prefix"]).to(device)
-        prior = torch.from_numpy(rows["log_prior"]).to(device)
-        target = torch.from_numpy(rows["target"]).to(device)
-        loss = torch.nn.functional.cross_entropy(net(f, prefix, position) + prior, target)
-        optimizer.zero_grad()
-        loss.backward()
-        if grad_clip > 0:
-            torch.nn.utils.clip_grad_norm_(net.parameters(), grad_clip)
-        optimizer.step()
-        total += float(loss.item())
-        total_uniform += float(-prior.gather(1, target.unsqueeze(1)).mean().item())
-        done += 1
-    net.eval()
-    if done == 0:
-        return float("nan"), float("nan")
-    return total / done, total_uniform / done
-
-
-def _train_belief_step(
-    net: torch.nn.Module,
-    optimizer: torch.optim.Optimizer,
-    buffer: deque,
-    *,
-    num_players: int,
-    K: int,
-    batch_size: int,
-    batches_per_step: int,
-    grad_clip: float,
-    loss: str = "ce",
-) -> float:
-    """Dispatch belief training by `loss` (from belief.json::training.loss).
-
-    The belief target's shape is a per-game design choice (see each game's
-    `<game>_net_adapter.cpp::BeliefLabelExtractor`). This entry picks the
-    matching trainer:
-      - loss == "bce" → BCE-with-logits multi-hot (Ark Nova; independent
-        per-card bernoulli — cards don't compete, opp holds many at once)
-      - loss == "ce" + K == 20 → coup two-branch (15 two-card + 5 single)
-      - loss == "ce" + K == 36 → liar's dice per-face CE × 6
-      - loss == "ce" otherwise → flat one-hot CE
-    """
-    if loss == "bce":
-        return _train_belief_step_bce_multihot(
-            net, optimizer, buffer,
-            num_players=num_players, K=K,
-            batch_size=batch_size, batches_per_step=batches_per_step,
-            grad_clip=grad_clip,
-        )
-    coup_K = _BELIEF_BRANCH2_SIZE + _BELIEF_BRANCH1_SIZE  # 20
-    if K == coup_K:
-        return _train_belief_step_coup_two_branch(
-            net, optimizer, buffer,
-            num_players=num_players, K=K,
-            batch_size=batch_size, batches_per_step=batches_per_step,
-            grad_clip=grad_clip,
-        )
-    if K == _BELIEF_LIARSDICE_K:
-        return _train_belief_step_per_face_onehot(
-            net, optimizer, buffer,
-            num_players=num_players, K=K,
-            batch_size=batch_size, batches_per_step=batches_per_step,
-            grad_clip=grad_clip,
-        )
-    return _train_belief_step_flat_onehot(
-        net, optimizer, buffer,
-        num_players=num_players, K=K,
-        batch_size=batch_size, batches_per_step=batches_per_step,
-        grad_clip=grad_clip,
-    )
-
-
-def _run_selfplay_batch_concurrent(
-    *,
-    game_id: str,
-    model_path: str,
-    pool_paths: list[tuple[str, str]],
-    num_episodes: int,
-    base_seed: int,
-    train_cfg: dict,
-    sc_cfg: dict,
-    num_players: int,
-    n_self_workers: int,
-    n_pool_workers: int,
-    pool_size: int,
-    pool_enabled: bool,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Phase 1 batched/threaded selfplay runner.
-
-    Single-process, multi-thread C++ binding (`run_concurrent_selfplay_step`).
-    Replaces the legacy ProcessPoolExecutor path when
-    train.json::training.selfplay_concurrency.enabled=true.
-
-    Self/pool partition is reused unchanged: `n_self_workers + n_pool_workers`
-    are interpreted as C++ thread counts (same number — meaning shifts from
-    "process" to "thread"). Episodes are work-stolen by threads; each thread
-    runs in its fixed mode (self/pool). EvaluatorPool dedups model paths so
-    `latest` and each opp checkpoint share one BatchedEvaluator across all
-    sampling threads.
-    """
-    import dinoboard_engine
-
-    if train_cfg["temperature_schedule_enabled"]:
-        t_initial = train_cfg["temperature_initial"]
-        t_final = train_cfg["temperature_final"]
-        t_halflife = train_cfg["temperature_halflife_plies"]
-    else:
-        t_initial = -1.0
-        t_final = -1.0
-        t_halflife = 0.0
-
-    seeds = list(range(base_seed, base_seed + num_episodes))
-    ev_cfg = sc_cfg["evaluator"]
-
-    # If pool is disabled or has no entries, force pool threads → 0.
-    # pool_paths is list[(pv, belief)]; C++ wants list[str] for PV and
-    # a separate list[str] for belief (paired by index).
-    eff_pool_tuples = pool_paths if (pool_enabled and pool_paths) else []
-    eff_pool_pv = [pv for pv, _belief in eff_pool_tuples]
-    eff_pool_belief = [belief for _pv, belief in eff_pool_tuples]
-    eff_pool_threads = n_pool_workers if eff_pool_pv else 0
-    eff_self_threads = n_self_workers if eff_pool_pv else (n_self_workers + n_pool_workers)
-
-    out = dinoboard_engine.run_concurrent_selfplay_step(
-        game_id=game_id,
-        seeds=seeds,
-        latest_model_path=model_path,
-        pool_paths=eff_pool_pv,
-        num_self_threads=eff_self_threads,
-        num_pool_threads=eff_pool_threads,
-        opponent_pool_max_distinct=int(sc_cfg.get("opponent_pool_max_distinct", 3)),
-        simulations=train_cfg["simulations"],
-        world_cap=train_cfg["world_cap"],
-        c_puct=train_cfg["c_puct"],
-        temperature=train_cfg["temperature"],
-        dirichlet_alpha=train_cfg["dirichlet_alpha"],
-        dirichlet_epsilon=train_cfg["dirichlet_epsilon"],
-        dirichlet_on_first_n_plies=train_cfg["dirichlet_on_first_n_plies"],
-        max_game_plies=train_cfg["max_game_plies"],
-        tail_solve_enabled=train_cfg["tail_solve_enabled"],
-        tail_solve_depth_limit=train_cfg["tail_solve_depth_limit"],
-        tail_solve_node_budget=train_cfg["tail_solve_node_budget"],
-        tail_solve_auxiliary_weight=train_cfg["tail_solve_auxiliary_weight"],
-        temperature_initial=t_initial,
-        temperature_final=t_final,
-        temperature_halflife_plies=t_halflife,
-        # Guidance: forward the same fields the legacy ProcessPool path
-        # forwarded to run_selfplay_episodes_batch. mcts_pv heuristics with
-        # model_path get hot-swapped onto the shared BatchedEvaluator pool
-        # inside the C++ binding so guidance MCTS calls batch with selfplay.
-        heuristic_guidance_ratio=float(train_cfg["heuristic_guidance_ratio"]),
-        heuristic_temperature=float(train_cfg["heuristic_temperature"]),
-        heuristic_selector=str(train_cfg["heuristic_selector"]),
-        training_filter_ratio=train_cfg["training_filter_ratio"],
-        opponent_selection=train_cfg["opponent_selection"],
-        belief_model_path=train_cfg["belief_model_path"],
-        batch_size=int(ev_cfg["batch_size"]),
-        batch_timeout_us=int(ev_cfg["batch_timeout_us"]),
-        max_queue_size=int(ev_cfg["max_queue_size"]),
-        intra_op_num_threads=int(ev_cfg["intra_op_num_threads"]),
-        num_inference_threads=int(ev_cfg["num_inference_threads"]),
-        providers=list(ev_cfg.get("providers", []) or []),
-        devices=list(ev_cfg.get("devices", [])),
-        safe_mode=train_cfg["safe_mode"],
-        top_k=train_cfg["top_k"],
-        pool_belief_paths=eff_pool_belief,
-        leaf_batch_size=int(sc_cfg["leaf_batch_size"]),
-        fast_simulations=int(train_cfg.get("fast_simulations", 0)),
-        full_search_prob=float(train_cfg.get("full_search_prob", 1.0)),
-        fpu_reduction=train_cfg["fpu_reduction"],
-        compact_samples=bool(train_cfg.get("compact_samples", False)),
-        uct2_arrival_visits=train_cfg["uct2_arrival_visits"],
-        exploration=selfplay_exploration_args(train_cfg),
-        search=train_cfg.get("search", {}),
-    )
-    episodes = out["episodes"]
-    # Pipeline downstream expects latest_seat=None for mirror, int>=0 for pool.
-    # The C++ binding emits -1 (and pool_opponent "") for mirror, normalize here.
-    for ep in episodes:
-        if ep.get("latest_seat", -1) < 0:
-            ep["latest_seat"] = None
-            ep["pool_opponent"] = None
-    n_self_done = sum(1 for ep in episodes if ep["latest_seat"] is None)
-    n_pool_done = len(episodes) - n_self_done
-
-    stats = {
-        "n_self": n_self_done,
-        "n_pool": n_pool_done,
-        "n_self_workers": eff_self_threads,
-        "n_pool_workers": eff_pool_threads,
-        "pool_size": pool_size,
-        "pool_enabled": pool_enabled,
-        "dropped": num_episodes - len(episodes),
-    }
-    return episodes, stats
-
-
-def run_selfplay_batch(
-    game_id: str,
-    model_path: str,
-    num_episodes: int,
-    base_seed: int,
-    train_cfg: dict,
-    max_workers: int,
-    *,
-    pool: PersistentPool | None = None,
-    pool_paths: list[tuple[str, str]] | None = None,
-    num_players: int | None = None,
-    pool_enabled: bool = True,
-    self_ratio: float = 0.5,
-) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Run a step's worth of selfplay, split between mirror and pool modes.
-
-    Workers are partitioned by mode, not episodes. `self_ratio` controls
-    the **worker** split: `n_self_workers = round(max_workers *
-    self_ratio)`, the rest are pool workers. Each worker keeps pulling
-    same-mode episodes from a shared remaining-episode counter until the
-    counter reaches zero. A slow mode (e.g. pool with split evaluator)
-    naturally produces fewer episodes for the step — fast workers don't
-    wait for slow ones, and pool latency doesn't dictate self-mode
-    sample volume.
-
-    Mirror episode = all seats use latest model. Pool episode = latest
-    on a randomly chosen `latest_seat`, one frozen pool opponent on the
-    rest, drawn from `random.Random(base_seed)` so two pool episodes in
-    the same step don't share an opponent unless the RNG repeats.
-
-    `pool_enabled=False` (training cfg `opponent_pool_enabled: false`)
-    or empty `pool_paths` ⇒ every worker runs mirror.
-
-    `self_ratio` ∈ [0, 1] is read from training cfg
-    `opponent_pool_self_ratio`.
-
-    Returns (episodes, stats) where stats = {"n_self": ..., "n_pool":
-    ..., "pool_size": ..., "pool_enabled": ..., "dropped": ...}.
-    `n_self` / `n_pool` are observed episode counts (not configured).
-    Each episode dict carries `latest_seat: int | None` (None for
-    mirror episodes; the chosen seat for pool episodes).
-    """
-    if pool_paths is None:
-        pool_paths = []
-    if not pool_enabled:
-        pool_paths = []
-    pool_size = len(pool_paths)
-
-    if num_players is None:
-        import dinoboard_engine
-        num_players = dinoboard_engine.game_metadata(game_id)["num_players"]
-
-    if not (0.0 <= self_ratio <= 1.0):
-        raise ValueError(
-            f"run_selfplay_batch: opponent_pool_self_ratio must be in [0, 1], "
-            f"got {self_ratio}"
-        )
-
-    if num_episodes <= 0:
-        return [], {
-            "n_self": 0, "n_pool": 0,
-            "n_self_workers": 0, "n_pool_workers": 0,
-            "pool_size": pool_size, "pool_enabled": pool_enabled, "dropped": 0,
-        }
-
-    # Worker-mode partition: split the worker pool by `self_ratio`, not
-    # episodes. With pool_size==0, every worker is a self worker.
-    if pool_size == 0:
-        n_self_workers = max_workers
-        n_pool_workers = 0
-    else:
-        n_self_workers = round(max_workers * self_ratio)
-        n_self_workers = max(0, min(max_workers, n_self_workers))
-        # Edge cases: ratio > 0 but rounded to 0 → keep 1 self worker,
-        # likewise for pool. Skip when total workers would exceed
-        # max_workers (e.g. max_workers == 1 with mid ratio).
-        if n_self_workers == 0 and self_ratio > 0.0 and max_workers >= 2:
-            n_self_workers = 1
-        n_pool_workers = max_workers - n_self_workers
-        if n_pool_workers == 0 and self_ratio < 1.0 and max_workers >= 2:
-            n_pool_workers = 1
-            n_self_workers = max_workers - 1
-
-    # ---------------------------------------------------------------
-    # Phase 1 short-circuit: if train.json::training.selfplay_concurrency
-    # has enabled=true, dispatch the entire step to the C++ batched runner
-    # instead of the legacy ProcessPoolExecutor. Same self/pool worker split
-    # is reused (now interpreted as thread counts inside one process).
-    # ---------------------------------------------------------------
-    sc_cfg = train_cfg.get("selfplay_concurrency") or {}
-    if sc_cfg.get("enabled", False):
-        return _run_selfplay_batch_concurrent(
-            game_id=game_id,
-            model_path=model_path,
-            pool_paths=pool_paths,
-            num_episodes=num_episodes,
-            base_seed=base_seed,
-            train_cfg=train_cfg,
-            sc_cfg=sc_cfg,
-            num_players=num_players,
-            n_self_workers=n_self_workers,
-            n_pool_workers=n_pool_workers,
-            pool_size=pool_size,
-            pool_enabled=pool_enabled,
-        )
-    if train_cfg.get("search"):
-        raise ValueError(
-            "selfplay search options (gumbel / policy_sampling) need "
-            "training.selfplay_concurrency.enabled=true")
-
-    rng = random.Random(base_seed)
-    # Shared episode counters: each mode has its own remaining counter so
-    # one mode burning through its share doesn't starve the other. We
-    # don't pre-allocate per-mode budgets — total budget is `num_episodes`,
-    # and the modes consume in proportion to their wallclock throughput.
-    seed_counter = [0]  # mutable closure: monotonic seed per dispatched task
-
-    # Belief routing for the legacy ProcessPool path:
-    #  - mirror task: every seat shares the latest belief in `train_cfg
-    #    ["belief_model_path"]`. Pass [] so C++ falls back to its single-
-    #    evaluator legacy branch (cheaper than per-seat dedup with N
-    #    identical paths).
-    #  - pool task: latest seat → latest belief, opponent seats → the
-    #    belief.onnx paired with the chosen pool checkpoint. Empty when
-    #    the pool entry has no sibling belief file (older steps before
-    #    belief was enabled, or games without belief).
-    latest_belief_path = train_cfg["belief_model_path"]
-
-    def make_self_task() -> tuple:
-        s = base_seed + seed_counter[0]
-        seed_counter[0] += 1
-        return (
-            game_id,
-            [s],
-            [model_path] * num_players,
-            None,
-            train_cfg,
-            [],
-        )
-
-    def make_pool_task() -> tuple:
-        s = base_seed + seed_counter[0]
-        seed_counter[0] += 1
-        latest_seat = rng.randrange(num_players)
-        pool_pv, pool_belief = rng.choice(pool_paths)
-        paths_per_seat = [
-            model_path if seat == latest_seat else pool_pv
-            for seat in range(num_players)
-        ]
-        # Per-seat belief routing. When the latest belief is empty (belief
-        # disabled for this game) we still send [] so C++ skips the
-        # per-seat path entirely.
-        if latest_belief_path:
-            belief_paths_per_seat = [
-                latest_belief_path if seat == latest_seat else pool_belief
-                for seat in range(num_players)
-            ]
-        else:
-            belief_paths_per_seat = []
-        return (
-            game_id,
-            [s],
-            paths_per_seat,
-            latest_seat,
-            train_cfg,
-            belief_paths_per_seat,
-        )
-
-    results: list[dict[str, Any]] = []
-    n_self_done = 0
-    n_pool_done = 0
-    batch_timeout = float(train_cfg.get("selfplay_batch_timeout_seconds", 0.0) or 0.0)
-    deadline = time.monotonic() + batch_timeout if batch_timeout > 0.0 else None
-    timed_out = False
-    pool_broken = False
-    crashed = 0
-    owned_pool = pool is None
-    if owned_pool:
-        pool = PersistentPool(max_workers)
-    executor = pool.get()
-
-    # future -> mode tag ("self"/"pool") so we know which factory to use
-    # when refilling. Initial fill: one task per worker, mode-bound.
-    in_flight: dict[Any, str] = {}
-    remaining = num_episodes
-
-    def submit(mode: str) -> None:
-        nonlocal remaining
-        if remaining <= 0:
-            return
-        task = make_self_task() if mode == "self" else make_pool_task()
-        fut = executor.submit(_worker_selfplay_batch, task)
-        in_flight[fut] = mode
-        remaining -= 1
-
-    for _ in range(n_self_workers):
-        submit("self")
-    for _ in range(n_pool_workers):
-        submit("pool")
-
-    try:
-        while in_flight:
-            timeout_left = None
-            if deadline is not None:
-                timeout_left = deadline - time.monotonic()
-                if timeout_left <= 0:
-                    raise TimeoutError()
-            done, _pending = wait(
-                list(in_flight.keys()),
-                timeout=timeout_left,
-                return_when=FIRST_COMPLETED,
-            )
-            if not done:
-                # wait() returned with empty done set ⇒ timeout
-                raise TimeoutError()
-            for future in done:
-                mode = in_flight.pop(future)
-                try:
-                    eps = future.result()
-                    results.extend(eps)
-                    if mode == "self":
-                        n_self_done += len(eps)
-                    else:
-                        n_pool_done += len(eps)
-                except BrokenProcessPool:
-                    pool_broken = True
-                    break
-                except Exception as exc:
-                    crashed += 1
-                    logger.warning(
-                        "selfplay worker crashed; skipping episode (%s: %s)",
-                        type(exc).__name__, exc,
-                    )
-                # Refill: same-mode replacement so the worker stays bound
-                # to its mode for the rest of the step.
-                submit(mode)
-            if pool_broken:
-                break
-    except TimeoutError:
-        timed_out = True
-    finally:
-        if timed_out or pool_broken:
-            for future in list(in_flight.keys()):
-                future.cancel()
-            in_flight.clear()
-        if pool_broken:
-            pool.mark_broken()
-        if owned_pool:
-            pool.close()
-
-    dropped = num_episodes - len(results)
-    if timed_out:
-        logger.warning(
-            "selfplay batch timed out after %.1fs; keeping %d completed episodes, "
-            "dropping %d unfinished (of which %d crashed)",
-            batch_timeout, len(results), dropped, crashed,
-        )
-    elif pool_broken:
-        logger.warning(
-            "selfplay pool became broken; kept %d completed episodes, dropped %d "
-            "(persistent pool will be rebuilt on next call)",
-            len(results), dropped,
-        )
-    elif crashed > 0:
-        logger.warning(
-            "selfplay batch had %d crashed worker(s); kept %d completed episodes",
-            crashed, len(results),
-        )
-
-    stats = {
-        "n_self": n_self_done,
-        "n_pool": n_pool_done,
-        "n_self_workers": n_self_workers,
-        "n_pool_workers": n_pool_workers,
-        "pool_size": pool_size,
-        "pool_enabled": pool_enabled,
-        "dropped": dropped,
-    }
-    return results, stats
-
-
-def run_eval_vs_heuristic(
-    game_id: str,
-    model_path: str,
-    num_games: int,
-    base_seed: int,
-    simulations: int,
-    world_cap: int,
-    constrained: bool,
-    heuristic_temperature: float,
-    max_workers: int,
-    opponent_selection: str,
-    *,
-    max_game_plies: int,
-    c_puct: float = 1.4,
-    temperature: float = 0.0,
-    tail_solve_enabled: bool = False,
-    tail_solve_depth_limit: int = 10,
-    tail_solve_node_budget: int = 200_000,
-    tail_solve_auxiliary_weight: float = 0.0,
-    pool: PersistentPool | None = None,
-    belief_model_path: str = "",
-    heuristic_selector: str = "",
-    concurrent_cfg: dict | None = None,
-    safe_mode: bool = False,
-    top_k: int = 0,
-    fpu_reduction: float | None = None,
-    uct2_arrival_visits: bool = True,
-) -> dict[str, Any]:
-    import dinoboard_engine
-    num_players = dinoboard_engine.game_metadata(game_id)["num_players"]
-
-    # Single-process batched path: run all games on `num_threads` OS threads
-    # sharing ONE BatchedPolicyValueEvaluator (one ONNX session, batched leaf
-    # inference). This avoids the ProcessPool path's fork-load of a full ONNX
-    # stack per worker — the cause of the 30GB-box OOM at high worker counts —
-    # and lets eval ride the same GPU batching as selfplay. The batched binding
-    # now supports `constrained=true` (FilteredRulesWrapper for the model side)
-    # and hot-swaps mcts_pv heuristic evaluators onto the shared pool too.
-    if concurrent_cfg is not None:
-        batched_tasks = [
-            {"seed": base_seed + i, "model_is_player": i % num_players}
-            for i in range(num_games)
-        ]
-        out = dinoboard_engine.run_concurrent_eval_vs_heuristic_batch(
-            game_id=game_id,
-            model_path=model_path,
-            heuristic_selector=heuristic_selector,
-            tasks=batched_tasks,
-            simulations=simulations,
-            world_cap=world_cap,
-            c_puct=c_puct,
-            temperature=temperature,
-            heuristic_temperature=heuristic_temperature,
-            max_game_plies=max_game_plies,
-            tail_solve_enabled=tail_solve_enabled,
-            tail_solve_depth_limit=tail_solve_depth_limit,
-            tail_solve_node_budget=tail_solve_node_budget,
-            tail_solve_auxiliary_weight=tail_solve_auxiliary_weight,
-            opponent_selection=opponent_selection,
-            belief_model_path=belief_model_path,
-            num_threads=int(concurrent_cfg["num_threads"]),
-            batch_size=int(concurrent_cfg["batch_size"]),
-            batch_timeout_us=int(concurrent_cfg["batch_timeout_us"]),
-            max_queue_size=int(concurrent_cfg["max_queue_size"]),
-            intra_op_num_threads=int(concurrent_cfg["intra_op_num_threads"]),
-            num_inference_threads=int(concurrent_cfg["num_inference_threads"]),
-            providers=list(concurrent_cfg["providers"]),
-            devices=list(concurrent_cfg["devices"]),
-            constrained=constrained,
-            safe_mode=safe_mode,
-            top_k=top_k,
-            leaf_batch_size=int(concurrent_cfg["leaf_batch_size"]),
-            fpu_reduction=fpu_reduction,
-            uct2_arrival_visits=uct2_arrival_visits,
-        )
-        # win_rate = mean candidate share over games, where each game's
-        # candidate share = (z_candidate + 1) / N (see the selfplay log
-        # block for the full rationale). For 2p winner-takes-all this
-        # collapses to wins/(games) with draws contributing 0.5 each;
-        # for liarsdice 3+ loser-pays a candidate that ducks every
-        # challenge gets share 0.5 per game (non-loser bonus).
-        # wins/losses/draws kept as descriptive integer columns: a "win"
-        # is share > 1/N (above null baseline), "loss" is < 1/N, "draw"
-        # is exactly = 1/N (true terminal draws + winner-takes-all draws).
-        share_sum = 0.0
-        wins = losses = draws = 0
-        baseline = 1.0 / num_players
-        for idx, r in enumerate(out["results"]):
-            cand_seat = idx % num_players
-            z = r["terminal_z_values"]
-            if not z:
-                # Defensive: shouldn't happen for terminal results.
-                draws += 1
-                share_sum += baseline
-                continue
-            # share = (z+1)/N per the per-seat candidate share formula.
-            # For 2p winner_takes z∈{-1,0,+1} → share∈{0,0.5,1}; baseline=0.5.
-            # For Np loser_pays a winner gets z=+1/(N-1) → share>baseline → W;
-            # the loser gets z=-1 → share=0 < baseline → L. The earlier
-            # `max(0.0, z)` clamp silently mapped every loss (z=-1) to
-            # share=0 → counted as a draw, hiding all real losses.
-            share = (float(z[cand_seat]) + 1.0) / num_players
-            share_sum += share
-            if share > baseline + 1e-6:
-                wins += 1
-            elif share < baseline - 1e-6:
-                losses += 1
-            else:
-                draws += 1
-        total = max(1, wins + losses + draws)
-        win_rate = share_sum / total
-        return {"wins": wins, "losses": losses, "draws": draws, "win_rate": win_rate}
-
-    tasks = []
-    for i in range(num_games):
-        # Rotate the model's seat across all N players so each seat carries
-        # the same number of games. `i % 2` would only test seats 0 and 1,
-        # leaving 3p/4p seats 2/3 unmeasured.
-        model_side = i % num_players
-        tasks.append((
-            game_id, base_seed + i, model_path, simulations, world_cap,
-            c_puct, temperature,
-            model_side, constrained, heuristic_temperature,
-            opponent_selection,
-            tail_solve_enabled, tail_solve_depth_limit, tail_solve_node_budget,
-            tail_solve_auxiliary_weight,
-            belief_model_path, heuristic_selector, safe_mode, top_k,
-            max_game_plies, fpu_reduction, uct2_arrival_visits,
-        ))
-
-    wins = losses = draws = 0
-    share_sum = 0.0
-    baseline = 1.0 / num_players
-    owned_pool = pool is None
-    if owned_pool:
-        pool = PersistentPool(max_workers)
-    try:
-        executor = pool.get()
-        futures = [executor.submit(_worker_eval_vs_heuristic, t) for t in tasks]
-        pool_broken = False
-        for idx, future in enumerate(futures):
-            if pool_broken:
-                future.cancel()
-                continue
-            try:
-                r = future.result()
-            except BrokenProcessPool:
-                pool_broken = True
-                pool.mark_broken()
-                logger.warning(
-                    "eval pool became broken; skipping remaining %d games",
-                    len(futures) - idx,
-                )
-                continue
-            except Exception as exc:
-                logger.warning(
-                    "eval worker crashed; skipping game (%s: %s)",
-                    type(exc).__name__, exc,
-                )
-                continue
-            # tasks tuple layout (see tasks.append above / _worker_eval_vs_heuristic
-            # unpack): [5]=c_puct, [6]=temperature, [7]=model_side. Index 7 is the
-            # seat the model occupies — using [5] (c_puct, a float) made `w ==
-            # model_side` never match, scoring every non-draw as a loss.
-            model_side = tasks[idx][7]
-            z = r["terminal_z_values"]
-            if not z:
-                draws += 1
-                share_sum += baseline
-                continue
-            # share = (z+1)/N — see the matching block above (~L1237) for
-            # why the earlier `max(0.0, z)` form hid every loss as a draw.
-            share = (float(z[model_side]) + 1.0) / num_players
-            share_sum += share
-            if share > baseline + 1e-6:
-                wins += 1
-            elif share < baseline - 1e-6:
-                losses += 1
-            else:
-                draws += 1
-    finally:
-        if owned_pool:
-            pool.close()
-
-    total = max(1, wins + losses + draws)
-    win_rate = share_sum / total
-    return {"wins": wins, "losses": losses, "draws": draws, "win_rate": win_rate}
-
-
-def run_eval_batch(
-    game_id: str,
-    candidate_path: str,
-    opponent_path: str,
-    num_games: int,
-    base_seed: int,
-    sims_candidate: int,
-    sims_opponent: int,
-    world_cap_candidate: int,
-    world_cap_opponent: int,
-    max_workers: int,
-    max_plies: int,
-    c_puct: float,
-    temperature: float,
-    opponent_selection: str,
-    tail_solve_enabled: bool,
-    tail_solve_depth_limit: int,
-    tail_solve_node_budget: int,
-    tail_solve_auxiliary_weight: float,
-    *,
-    pool: PersistentPool | None = None,
-    belief_model_path: str = "",
-    belief_model_path_opponent: str = "",
-    concurrent_cfg: dict | None = None,
-    safe_mode: bool = False,
-    top_k: int = 0,
-    fpu_reduction: float | None = None,
-    uct2_arrival_visits: bool = True,
-) -> dict[str, Any]:
-    import dinoboard_engine
-    meta = dinoboard_engine.game_metadata(game_id)
-    num_players = meta["num_players"]
-
-    # Effective opponent belief: fall back to candidate's belief when not
-    # specified, so callers that don't care about per-seat belief just pass
-    # one path (the old behavior).
-    eff_belief_opponent = belief_model_path_opponent or belief_model_path
-
-    # Per-seat AI config: candidate vs opponent share every MCTS knob except
-    # model_path / simulations / world_cap. tail_solve_enabled is identical
-    # on both sides — A/B comparisons of tail_solve live in stand-alone tools
-    # (scripts/eval_tail_solve.py), not in this eval batch.
-    def _make_seat_config(
-        model_path: str, sims: int, wcap: int,
-        belief_model_path: str = "",
-    ) -> dict[str, Any]:
-        cfg: dict[str, Any] = {
-            "model_path": model_path,
-            "simulations": sims,
-            "world_cap": wcap,
-            "c_puct": c_puct,
-            "fpu_reduction": fpu_reduction,
-            "uct2_arrival_visits": uct2_arrival_visits,
-            "temperature": temperature,
-            "opponent_selection": opponent_selection,
-            "tail_solve_enabled": tail_solve_enabled,
-            "tail_solve_depth_limit": tail_solve_depth_limit,
-            "tail_solve_node_budget": tail_solve_node_budget,
-            "tail_solve_auxiliary_weight": tail_solve_auxiliary_weight,
-            "top_k": top_k,
-            "safe_mode": safe_mode,
-        }
-        if belief_model_path:
-            cfg["belief_model_path"] = belief_model_path
-        return cfg
-
-    # Single-process batched path (see run_eval_vs_heuristic for rationale):
-    # all matches share one BatchedPolicyValueEvaluator pool across num_threads
-    # OS threads — each distinct model is loaded ONCE, not once-per-worker.
-    # This is the direct fix for the arena OOM: the ProcessPool path fork-loads
-    # candidate + opponent + belief in every worker, and at 100 workers that
-    # blew past a 30GB box.
-    if concurrent_cfg is not None:
-        batched_tasks = []
-        candidate_seats = []
-        for i in range(num_games):
-            seat = i % num_players
-            seat_configs = [
-                _make_seat_config(opponent_path, sims_opponent, world_cap_opponent,
-                                  belief_model_path=eff_belief_opponent)
-                for _ in range(num_players)
-            ]
-            seat_configs[seat] = _make_seat_config(
-                candidate_path, sims_candidate, world_cap_candidate,
-                belief_model_path=belief_model_path)
-            for sc in seat_configs:
-                sc["leaf_batch_size"] = int(concurrent_cfg["leaf_batch_size"])
-            # Per-task belief_model_path: use the candidate's belief for the
-            # match. C++ `run_concurrent_arena_batch` uses one belief evaluator
-            # per task (shared across all seats in that match).
-            batched_tasks.append({
-                "seed": base_seed + i,
-                "seat_configs": seat_configs,
-                "belief_model_path": belief_model_path,
-            })
-            candidate_seats.append(seat)
-        out = dinoboard_engine.run_concurrent_arena_batch(
-            game_id=game_id,
-            tasks=batched_tasks,
-            num_threads=int(concurrent_cfg["num_threads"]),
-            max_game_plies=max_plies,
-            batch_size=int(concurrent_cfg["batch_size"]),
-            batch_timeout_us=int(concurrent_cfg["batch_timeout_us"]),
-            max_queue_size=int(concurrent_cfg["max_queue_size"]),
-            intra_op_num_threads=int(concurrent_cfg["intra_op_num_threads"]),
-            num_inference_threads=int(concurrent_cfg["num_inference_threads"]),
-            providers=list(concurrent_cfg["providers"]),
-            devices=list(concurrent_cfg["devices"]),
-            safe_mode=safe_mode,
-        )
-        share_sum = 0.0
-        wins = losses = draws = 0
-        baseline = 1.0 / num_players
-        for idx, r in enumerate(out["results"]):
-            z = r["terminal_z_values"]
-            if not z:
-                draws += 1
-                share_sum += baseline
-                continue
-            # share = (z+1)/N — see L1237 block for why the prior
-            # `max(0.0, z)` clamp counted every loss as a draw.
-            share = (float(z[candidate_seats[idx]]) + 1.0) / num_players
-            share_sum += share
-            if share > baseline + 1e-6:
-                wins += 1
-            elif share < baseline - 1e-6:
-                losses += 1
-            else:
-                draws += 1
-        total = max(1, wins + losses + draws)
-        win_rate = share_sum / total
-        return {"wins": wins, "losses": losses, "draws": draws, "win_rate": win_rate}
-
-    tasks = []
-    candidate_seats = []
-    for i in range(num_games):
-        seat = i % num_players
-        seat_configs = [
-            _make_seat_config(opponent_path, sims_opponent, world_cap_opponent,
-                              belief_model_path=eff_belief_opponent)
-            for _ in range(num_players)
-        ]
-        seat_configs[seat] = _make_seat_config(
-            candidate_path, sims_candidate, world_cap_candidate,
-            belief_model_path=belief_model_path)
-        tasks.append((game_id, base_seed + i, max_plies, seat_configs, belief_model_path, safe_mode))
-        candidate_seats.append(seat)
-
-    wins = losses = draws = 0
-    share_sum = 0.0
-    baseline = 1.0 / num_players
-    owned_pool = pool is None
-    if owned_pool:
-        pool = PersistentPool(max_workers)
-    try:
-        executor = pool.get()
-        futures = [executor.submit(_worker_arena, t) for t in tasks]
-        pool_broken = False
-        for idx, future in enumerate(futures):
-            if pool_broken:
-                future.cancel()
-                continue
-            try:
-                r = future.result()
-            except BrokenProcessPool:
-                pool_broken = True
-                pool.mark_broken()
-                logger.warning(
-                    "arena pool became broken; skipping remaining %d games",
-                    len(futures) - idx,
-                )
-                continue
-            except Exception as exc:
-                logger.warning(
-                    "arena worker crashed; skipping game (%s: %s)",
-                    type(exc).__name__, exc,
-                )
-                continue
-            z = r["terminal_z_values"]
-            if not z:
-                draws += 1
-                share_sum += baseline
-                continue
-            # share = (z+1)/N — see L1237 block for why the prior
-            # `max(0.0, z)` clamp counted every loss as a draw.
-            share = (float(z[candidate_seats[idx]]) + 1.0) / num_players
-            share_sum += share
-            if share > baseline + 1e-6:
-                wins += 1
-            elif share < baseline - 1e-6:
-                losses += 1
-            else:
-                draws += 1
-    finally:
-        if owned_pool:
-            pool.close()
-
-    total = max(1, wins + losses + draws)
-    win_rate = share_sum / total
-    return {"wins": wins, "losses": losses, "draws": draws, "win_rate": win_rate}
-
-
-def eval_benchmark_setup(game_id: str, eval_profile: MctsProfile, heuristic_name: str | None,
-                         heuristic_temperature: float, leaf_batch_size: int) -> dict[str, Any]:
-    """What each side of `eval vs heuristic` searches with. The candidate uses
-    the eval MCTS profile (as do both sides of a model-vs-model eval); the opponent is the
-    named heuristic as the engine instantiates it (None = no heuristic
-    benchmark). The two need not match (simulation budget, tail solver, FPU),
-    so the win rate is only comparable between runs with the same pair of
-    settings."""
-    import dinoboard_engine
-    candidate = {
-        "simulations": eval_profile.simulations,
-        "world_cap": eval_profile.world_cap,
-        "c_puct": eval_profile.c_puct,
-        "fpu_reduction": eval_profile.fpu_reduction,
-        "uct2_arrival_visits": eval_profile.uct2_arrival_visits,
-        "temperature": eval_profile.temperature,
-        "opponent_selection": eval_profile.opponent_selection,
-        "tail_solve_enabled": eval_profile.tail_solve_enabled,
-        "tail_solve_depth_limit": eval_profile.tail_solve_depth_limit,
-        "tail_solve_node_budget": eval_profile.tail_solve_node_budget,
-        "tail_solve_auxiliary_weight": eval_profile.tail_solve_auxiliary_weight,
-        "top_k": eval_profile.top_k,
-        "leaf_batch_size": leaf_batch_size,
-    }
-    opponent = None
-    if heuristic_name is not None:
-        opponent = dict(dinoboard_engine.heuristic_settings(game_id, heuristic_name))
-        opponent["temperature"] = heuristic_temperature
-    return {"candidate": candidate, "heuristic_opponent": opponent}
-
-
-def executed_simulations(episodes: list[dict[str, Any]]) -> int:
-    """MCTS simulations the selfplay search actually ran for these episodes:
-    the engine's per-ply counts (full or playout-cap fast budget; 0 for forced
-    and tail-solved plies). Heuristic-guided plies count 0 here; see
-    heuristic_simulations."""
-    return sum(s["simulations"] for ep in episodes for s in ep["samples"])
-
-
-def heuristic_simulations(episodes: list[dict[str, Any]]) -> int:
-    """Simulations run inside the guiding heuristic on heuristic-guided plies
-    (an mcts_pv heuristic searches with its own network and budget; rule
-    heuristics report 0)."""
-    return sum(s["heuristic_simulations"] for ep in episodes for s in ep["samples"])
-
-
-def outcome_label(terminal_value: float) -> str:
-    """'win' / 'loss' / 'draw' of one seat from its own terminal value.
-    Terminal values are zero-sum with 0 = all tied, so the sign is the seat's
-    result whatever the number of players: sharing first place among 3-4
-    players is a win (+1/nw), finishing behind tied leaders a loss (-1/nl).
-    Same rule as the eval tallies in this module, which compare the
-    share (z + 1) / N with the 1 / N baseline."""
-    if terminal_value > 1e-6:
-        return "win"
-    if terminal_value < -1e-6:
-        return "loss"
-    return "draw"
-
-
-def rotate_z_values(z_values: list[float], player: int, num_players: int = 0) -> list[float]:
-    if not z_values:
-        raise ValueError("z_values is empty — C++ must always populate z_values for every sample")
-    n = len(z_values)
-    return [z_values[(player + i) % n] for i in range(n)]
-
-
-def format_match_result(r: dict) -> str:
-    """`win_rate` is (W + D/2) / games. `share` is r["win_rate"], the mean
-    candidate share that guidance thresholds compare against; it
-    differs from win_rate when terminal values are not +-1 (score margins,
-    loser-pays)."""
-    games = max(1, r["wins"] + r["losses"] + r["draws"])
-    win_rate = (r["wins"] + 0.5 * r["draws"]) / games
-    return (f"win_rate={win_rate:.1%} (W={r['wins']}, L={r['losses']}, D={r['draws']}, "
-            f"share={r['win_rate']:.1%})")
-
-
-def compute_schedule_ratio(
-    step: int,
-    decay_end_step: int,
-    initial_ratio: float,
-    hold_steps: int = 0,
-) -> float:
-    """Three-segment schedule: hold → linear decay → zero.
-
-    - step <= hold_steps                       → initial_ratio
-    - step >= decay_end_step                   → 0.0
-    - hold_steps < step < decay_end_step       → linear interpolation
-
-    decay_end_step <= 0 disables the schedule (always 0). Configuration
-    error if 0 < decay_end_step <= hold_steps — caller must validate.
-    """
-    if decay_end_step <= 0:
-        return 0.0
-    if decay_end_step <= hold_steps:
-        raise ValueError(
-            f"compute_schedule_ratio: decay_end_step ({decay_end_step}) must be "
-            f"> hold_steps ({hold_steps})"
-        )
-    if step <= hold_steps:
-        return initial_ratio
-    if step >= decay_end_step:
-        return 0.0
-    span = decay_end_step - hold_steps
-    return initial_ratio * (decay_end_step - step) / span
-
-
-def adaptive_guidance_ratio(
-    step: int, trigger_step: int | None, initial_ratio: float, decay_steps: int,
-) -> float:
-    """heuristic_guidance.until_win_rate: initial_ratio until the eval trigger
-    fires at trigger_step, then linear decay to 0 over decay_steps."""
-    if trigger_step is None:
-        return initial_ratio
-    return compute_schedule_ratio(
-        step, trigger_step + decay_steps, initial_ratio, hold_steps=trigger_step)
-
-
-def compute_lr(step: int, total_steps: int, base_lr: float, schedule: dict | None) -> float:
-    """LR schedule. Returns base_lr when schedule is None or disabled.
-
-    schedule = {"type": "cosine"|"step"|"constant", "lr_min": float, ...}
-    - cosine: half-cosine from base_lr at step=1 to lr_min at step=total_steps
-    - step: divide by `gamma` every `step_size` steps (default gamma=10, step_size=total_steps/3)
-    - constant / None: base_lr unchanged
-    """
-    if not schedule or schedule["type"] == "constant":
-        return base_lr
-    sched_type = schedule["type"]
-    if sched_type == "cosine":
-        lr_min = schedule["lr_min"]
-        if total_steps <= 1:
-            return base_lr
-        progress = (step - 1) / (total_steps - 1)
-        progress = max(0.0, min(1.0, progress))
-        return lr_min + (base_lr - lr_min) * 0.5 * (1.0 + math.cos(math.pi * progress))
-    if sched_type == "step":
-        gamma = schedule.get("gamma", 10.0)
-        step_size = schedule.get("step_size", max(1, total_steps // 3))
-        n_drops = (step - 1) // step_size
-        return base_lr / (gamma ** n_drops)
-    raise ValueError(f"unknown lr_schedule type: {sched_type!r}")
-
-
 def run_training_loop(
     game_id: str,
     game_config: dict,
@@ -2284,18 +342,75 @@ def run_training_loop(
             return path
         return convert_onnx_fp16(Path(path), Path(path).parent / "fp16" / Path(path).name)
 
-    # Pick training device. Apple M-series → mps; NVIDIA → cuda; otherwise
-    # CPU. Selfplay runs on its own ONNX session (CPU/CoreMLEP), independent
-    # of this device — they share the GPU only at runtime, not at compile.
+    # Pick training device(s). Apple M-series → mps; NVIDIA → cuda; otherwise
+    # CPU. For on-policy algorithms (PPO / KLENT) with `async_selfplay: true`
+    # (or legacy `ppo_async_selfplay: true`), split GPUs between training and
+    # background selfplay via `training.train_devices` or auto-allocating 1 GPU
+    # to selfplay and N-1 GPUs to training.
+    ppo_async_selfplay = bool(
+        train_cfg.get("async_selfplay", train_cfg.get("ppo_async_selfplay", False))
+    )
+    explicit_train_devices = train_cfg.get("train_devices")
+    sc_cfg_effective: dict[str, Any] = copy.deepcopy(train_cfg.get("selfplay_concurrency") or {})
+    ev_devices_orig = list((sc_cfg_effective.get("evaluator") or {}).get("devices") or [])
+    sp_cuda_indices: list[int] = [int(d) for d in ev_devices_orig]
+
     if torch.cuda.is_available():
         # Explicit index: the ORT CUDA EP switches the calling thread's current
         # device to the last selfplay device, which a bare "cuda" would follow.
-        device = torch.device("cuda:0")
+        if explicit_train_devices:
+            train_devices = [torch.device(f"cuda:{int(d)}") for d in explicit_train_devices]
+        elif (
+            ppo_async_selfplay
+            and train_cfg.get("algorithm", "alphazero") in ("ppo", "klent")
+            and len(ev_devices_orig) >= 2
+        ):
+            # Empirical optimum for PPO policy-sampling selfplay: 1 GPU saturates
+            # CPU-bound selfplay (~72 ep/s on 1x4090 vs ~73 ep/s on 2x4090), so
+            # give N-1 GPUs to training and 1 GPU to background selfplay.
+            # Users wanting another split (e.g. 2+2) can set training.train_devices
+            # and selfplay_concurrency.evaluator.devices explicitly.
+            train_devices = [torch.device(f"cuda:{int(d)}") for d in ev_devices_orig[:-1]]
+            sp_cuda_indices = [int(ev_devices_orig[-1])]
+            ev_block = sc_cfg_effective.setdefault("evaluator", {})
+            ev_block["devices"] = list(sp_cuda_indices)
+            nit = int(ev_block.get("num_inference_threads", 4))
+            ev_block["num_inference_threads"] = max(1, min(nit, 4 * len(sp_cuda_indices)))
+        else:
+            train_devices = (
+                [torch.device(f"cuda:{int(d)}") for d in ev_devices_orig]
+                if ev_devices_orig else [torch.device("cuda:0")]
+            )
+        device = train_devices[0]
+        train_cuda_set = {d.index if d.index is not None else 0 for d in train_devices}
+        devices_disjoint = bool(sp_cuda_indices) and train_cuda_set.isdisjoint(sp_cuda_indices)
+        # Keep num_inference_threads a valid positive multiple of len(sp_cuda_indices)
+        # regardless of how devices were split or overridden via CLI.
+        if sp_cuda_indices and sc_cfg_effective.get("enabled", False):
+            ev_block = sc_cfg_effective.setdefault("evaluator", {})
+            nit = int(ev_block.get("num_inference_threads", len(sp_cuda_indices)))
+            n_sp = len(sp_cuda_indices)
+            if nit < n_sp or nit % n_sp != 0:
+                aligned = max(n_sp, ((nit + n_sp - 1) // n_sp) * n_sp)
+                logger.info(
+                    f"Adjusted selfplay num_inference_threads {nit} -> {aligned} "
+                    f"to match {n_sp} selfplay device(s) {sp_cuda_indices}"
+                )
+                ev_block["num_inference_threads"] = aligned
     elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         device = torch.device("mps")
+        train_devices = [device]
+        devices_disjoint = False
     else:
         device = torch.device("cpu")
-    logger.info(f"Training device: {device}")
+        train_devices = [device]
+        devices_disjoint = False
+    logger.info(
+        f"Training device: {device}"
+        + (f" (multi-GPU: {[str(d) for d in train_devices]})" if len(train_devices) > 1 else "")
+        + (f" | selfplay GPUs: {sp_cuda_indices} (disjoint={devices_disjoint})"
+           if ppo_async_selfplay or explicit_train_devices else "")
+    )
 
     torch.manual_seed(seed)
     import dinoboard_engine as _engine
@@ -2445,8 +560,18 @@ def run_training_loop(
             logger.info("Resume: score breakdown head restored")
         else:
             logger.info("score_breakdown_head: freshly initialized")
+    klent_cfg = parse_klent_config(train_cfg)
+    klent_q_head: KlentQHead | None = None
+    if klent_cfg is not None:
+        klent_q_head = KlentQHead(net, action_space, zero_init=klent_cfg.zero_init_q).to(device)
+        if resume_ckpt is not None and "klent_q_head_state_dict" in resume_ckpt:
+            klent_q_head.load_state_dict(resume_ckpt["klent_q_head_state_dict"])
+            logger.info("Resume: KLENT Q-head restored")
+        else:
+            logger.info(f"klent_q_head: freshly initialized (zero_init={klent_cfg.zero_init_q})")
     aux_heads = {n: h for n, h in (("score_head", score_head),
-                                   ("score_breakdown_head", breakdown_head)) if h is not None}
+                                   ("score_breakdown_head", breakdown_head),
+                                   ("klent_q_head", klent_q_head)) if h is not None}
 
     # EMA of the PV weights. When enabled, the averaged net (not the raw
     # training weights) is what gets exported for selfplay / eval.
@@ -2465,7 +590,13 @@ def run_training_loop(
             logger.info("Resume: EMA weights restored")
         else:
             logger.info("ema: initialized from the current PV weights")
+    ema_klent_q_head: KlentQHead | None = None
+    if ema_net is not None and klent_q_head is not None:
+        ema_klent_q_head = copy.deepcopy(klent_q_head).requires_grad_(False)
+        if resume_ckpt is not None and "ema_klent_q_head_state_dict" in resume_ckpt:
+            ema_klent_q_head.load_state_dict(resume_ckpt["ema_klent_q_head_state_dict"])
     export_net = ema_net if ema_net is not None else net
+    export_klent_q_head = ema_klent_q_head if ema_klent_q_head is not None else klent_q_head
 
     weight_decay = train_cfg.get("weight_decay", 1e-4)
     optimizer_cfg = parse_optimizer_config(train_cfg)
@@ -2486,6 +617,11 @@ def run_training_loop(
     else:
         export_onnx(export_net, initial_onnx, feature_dim)
         current_model_path = str(initial_onnx)
+    klent_selfplay_onnx = models_dir / "model_klent_selfplay.onnx"
+    if klent_cfg is not None and export_klent_q_head is not None:
+        export_onnx(
+            KlentSelfplayWrapper(export_net, export_klent_q_head, klent_cfg.alpha, klent_cfg.beta),
+            klent_selfplay_onnx, feature_dim)
 
     # Scheduling parameters (three-segment: hold → linear decay → zero).
     # heuristic_guidance lives at train.json's top level (it is a training
@@ -2603,6 +739,8 @@ def run_training_loop(
         logger.info(f"Symmetry augmentation: {augmenter.count} board symmetries, one drawn per sampled example")
 
     selfplay_search = parse_selfplay_search(train_cfg)
+    if not selfplay_search and selfplay_profile.search:
+        selfplay_search = dict(selfplay_profile.search)
     ppo_cfg = parse_ppo_config(train_cfg)
     ppo_trainer: PpoTrainer | None = None
     if ppo_cfg is not None:
@@ -2638,12 +776,55 @@ def run_training_loop(
             features_to_tensor=_ppo_features,
             score_head=score_head, score_loss_weight=score_loss_weight,
             score_targets=(lambda ep, seat: score_margin_targets(
-                ep["final_scores"], seat, num_players, score_scale)) if score_head is not None else None)
+                ep["final_scores"], seat, num_players, score_scale)) if score_head is not None else None,
+            devices=train_devices,
+            variable_token_dim=variable_token_dim,
+            amp_mode=str(train_cfg.get("on_policy_amp", train_cfg.get("ppo_amp", "auto"))),
+            microbatch_cap=int(train_cfg.get("on_policy_microbatch_size", train_cfg.get("ppo_microbatch_size", 512))))
         if resume_ckpt is not None and "ppo_state" in resume_ckpt:
             ppo_trainer.load_state_dict(resume_ckpt["ppo_state"], net)
             logger.info(f"Resume: PPO state restored (started at step {ppo_trainer.start_step})")
     ppo_search = ({"policy_sampling": True, "policy_sampling_temperature": ppo_cfg.policy_temperature}
                   if ppo_cfg is not None else {})
+    klent_trainer: KlentTrainer | None = None
+    if klent_cfg is not None:
+        if selfplay_search:
+            raise ValueError("training.selfplay_search does not apply to training.algorithm='klent'")
+        conflicts = [name for name, on in (
+            ("playout_cap", playout_cap is not None),
+            ("score_breakdown_head", breakdown_head is not None),
+            ("symmetry_augmentation", augmenter is not None),
+            ("tail_solve_enabled (mcts.selfplay)", selfplay_profile.tail_solve_enabled),
+        ) if on]
+        if conflicts:
+            raise ValueError(f"training.algorithm='klent' does not support {conflicts}")
+        guidance = train_config["heuristic_guidance"]
+        if guidance["initial_ratio"] > 0 and (
+                "until_win_rate" in guidance or guidance["steps"] != guidance["hold_steps"] + 1):
+            raise ValueError(
+                "training.algorithm='klent': heuristic guidance (the supervised warm start) must end "
+                "in one step (steps == hold_steps + 1, no until_win_rate); KLENT cannot train on "
+                "guided plies")
+        sc_block = train_cfg.get("selfplay_concurrency")
+        if not (sc_block and sc_block.get("enabled")):
+            raise ValueError("training.algorithm='klent' requires training.selfplay_concurrency.enabled=true")
+
+        def _klent_features(rows: list) -> torch.Tensor:
+            if variable_token_dim:
+                return torch.from_numpy(pad_token_rows(rows, variable_token_dim))
+            return torch.from_numpy(np.asarray(rows, dtype=np.float32))
+
+        klent_trainer = KlentTrainer(
+            klent_cfg, num_players=num_players, action_space=action_space, device=device,
+            features_to_tensor=_klent_features,
+            score_head=score_head, score_loss_weight=score_loss_weight,
+            score_targets=(lambda ep, seat: score_margin_targets(
+                ep["final_scores"], seat, num_players, score_scale)) if score_head is not None else None,
+            devices=train_devices,
+            variable_token_dim=variable_token_dim,
+            amp_mode=str(train_cfg.get("on_policy_amp", train_cfg.get("klent_amp", "auto"))),
+            microbatch_cap=int(train_cfg.get("on_policy_microbatch_size", train_cfg.get("klent_microbatch_size", 512))))
+    klent_search = {"policy_sampling": True, "policy_sampling_temperature": 1.0} if klent_cfg is not None else {}
 
     # Belief net plumbing (Plan §2.2 / §2.3). Activated only when the game
     # registers a belief feature extractor AND a 'belief' block is present
@@ -2762,7 +943,14 @@ def run_training_loop(
     logger.info(f"  opening_exploration: {opening_exploration or 'disabled'}")
     logger.info(f"  midgame_start: {midgame_start or 'disabled'}")
     logger.info(f"  selfplay_search: {selfplay_search or 'puct'}")
-    logger.info(f"  algorithm: {'ppo ' + str(ppo_cfg) if ppo_cfg is not None else 'alphazero'}")
+    _algo_desc = ("ppo " + str(ppo_cfg) if ppo_cfg is not None
+                  else ("klent " + str(klent_cfg) if klent_cfg is not None else "alphazero"))
+    logger.info(
+        f"  algorithm: {_algo_desc}"
+        + (f" [devices={[str(d) for d in ppo_trainer.devices]}, amp={'bf16' if ppo_trainer.use_amp else 'fp32'}, "
+           f"bucketed={ppo_trainer.variable_token_dim > 0}, microbatch_cap={ppo_trainer.microbatch_cap}]"
+           if ppo_trainer is not None else "")
+    )
     logger.info(f"  tail_solve (selfplay): enabled={selfplay_profile.tail_solve_enabled}")
     logger.info(f"  opponent_selection (selfplay): {selfplay_profile.opponent_selection}")
     logger.info(
@@ -2787,9 +975,53 @@ def run_training_loop(
     # spawn N×steps×3 processes per run (the old per-step
     # ProcessPoolExecutor was a stability risk on WSL where worker
     # processes occasionally SIGSEGV/SIGKILL during teardown).
-    _sc_cfg = train_cfg.get("selfplay_concurrency") or {}
+    _sc_cfg = sc_cfg_effective
     pool_workers = max_workers
     worker_pool = PersistentPool(pool_workers)
+
+    async_sp_enabled = bool(
+        ppo_async_selfplay
+        and (ppo_trainer is not None or klent_trainer is not None)
+        and _sc_cfg.get("enabled", False)
+    )
+    if ppo_async_selfplay and not async_sp_enabled:
+        logger.warning(
+            "training.async_selfplay=true requires algorithm in ('ppo', 'klent') and "
+            "selfplay_concurrency.enabled=true; running synchronous selfplay"
+        )
+    async_sp_pool: ThreadPoolExecutor | None = (
+        ThreadPoolExecutor(max_workers=1, thread_name_prefix="on_policy_async_sp")
+        if async_sp_enabled else None
+    )
+    async_slot_dir = models_dir / "async_slots"
+    async_slot_idx: dict[str, int] = {}
+
+    def publish_infer_model(onnx_path: str, prefix: str = "slot") -> str:
+        """Return an inference model path safe for background selfplay.
+        When async selfplay is enabled, copies into per-prefix ping-pong slots so
+        the next step's export never overwrites a file ORT is currently reading."""
+        infer_path = inference_model(onnx_path)
+        if not async_sp_enabled:
+            return infer_path
+        async_slot_dir.mkdir(parents=True, exist_ok=True)
+        idx = async_slot_idx.get(prefix, 0)
+        slot_path = async_slot_dir / f"{prefix}_{idx}.onnx"
+        async_slot_idx[prefix] = 1 - idx
+        tmp_path = slot_path.with_name(slot_path.name + ".tmp")
+        shutil.copy2(infer_path, tmp_path)
+        os.replace(tmp_path, slot_path)
+        return str(slot_path)
+
+    active_infer_model_path = publish_infer_model(current_model_path, prefix="slot")
+    active_klent_infer_model_path = (
+        publish_infer_model(str(klent_selfplay_onnx), prefix="klent_slot")
+        if klent_cfg is not None and export_klent_q_head is not None else ""
+    )
+    if async_sp_enabled:
+        logger.info(
+            f"  async_selfplay: enabled (1-step lag, train_devices={[str(d) for d in train_devices]}, "
+            f"selfplay_devices={sp_cuda_indices}, disjoint={devices_disjoint})"
+        )
 
     # Concurrent (single-process, multi-thread, shared-ONNX) eval routing. When
     # selfplay_concurrency is on, eval goes through the batched C++
@@ -2842,6 +1074,74 @@ def run_training_loop(
         for sig in (signal.SIGTERM, signal.SIGINT):
             previous_handlers[sig] = signal.signal(sig, lambda s, _f: stop_signal.append(s))
 
+    def _compute_step_schedules(target_step: int, trigger_step: int | None):
+        if guidance_until is None:
+            h_ratio = compute_schedule_ratio(
+                target_step,
+                heuristic_guidance_steps,
+                heuristic_guidance_initial,
+                hold_steps=heuristic_guidance_hold_steps,
+            )
+            new_trigger = trigger_step
+        else:
+            new_trigger = trigger_step
+            if new_trigger is None and target_step > guidance_until["max_hold_steps"]:
+                new_trigger = target_step - 1
+            h_ratio = adaptive_guidance_ratio(
+                target_step, new_trigger, heuristic_guidance_initial,
+                int(guidance_until["decay_steps"]))
+        f_ratio = compute_schedule_ratio(
+            target_step,
+            training_filter_steps,
+            training_filter_initial,
+            hold_steps=training_filter_hold_steps,
+        )
+        sim_frac = min(1.0, target_step / max(1, steps * 0.3))
+        sims = int(simulations_start + (simulations_full - simulations_start) * sim_frac)
+        return h_ratio, f_ratio, sims, new_trigger
+
+    def _build_selfplay_cfg(target_step: int, h_ratio: float, f_ratio: float, sims: int) -> tuple[dict[str, Any], bool]:
+        eff_filter = f_ratio if selfplay_profile.ai_use_action_filter else 0.0
+        cfg_d = profile_as_dict(selfplay_profile)
+        cfg_d["simulations"] = sims
+        cfg_d["max_game_plies"] = game_max_plies
+        cfg_d["heuristic_guidance_ratio"] = h_ratio
+        # Selfplay heuristic branch uses guidance temperature (high = diverse
+        # exploration during warm period). Eval vs heuristic uses the
+        # eval_vs_heuristic selector's temperature (low = strength benchmark).
+        cfg_d["heuristic_temperature"] = heuristic_guidance_temperature
+        cfg_d["heuristic_selector"] = heuristic_guidance_name
+        cfg_d["training_filter_ratio"] = eff_filter
+        cfg_d["belief_model_path"] = current_belief_model_path
+        cfg_d["safe_mode"] = safe_mode
+        if playout_cap is not None:
+            cfg_d["fast_simulations"] = pc_fast
+            cfg_d["full_search_prob"] = pc_prob
+        if opening_exploration is not None:
+            cfg_d["opening_exploration"] = opening_exploration
+        if midgame_start is not None:
+            cfg_d["midgame_start"] = midgame_start
+        is_ppo_step = ppo_trainer is not None and h_ratio == 0.0
+        is_klent_step = klent_trainer is not None and h_ratio == 0.0
+        cfg_d["search"] = ppo_search if is_ppo_step else (klent_search if is_klent_step else selfplay_search)
+        if _sc_cfg:
+            cfg_d["selfplay_concurrency"] = _sc_cfg
+        cfg_d["compact_samples"] = compact_dtype is not None
+        return cfg_d, is_ppo_step, is_klent_step
+
+    def _run_sp_timed(infer_path: str, target_step: int, sp_cfg: dict[str, Any], pool_sel):
+        t_s = time.perf_counter()
+        eps, stats = run_selfplay_batch(
+            game_id, infer_path, episodes_per_step,
+            seed + target_step * 10000, sp_cfg, max_workers,
+            pool_paths=pool_sel.paths, num_players=num_players,
+            pool_enabled=opponent_pool_enabled,
+            self_ratio=opponent_pool_self_ratio,
+            pool=worker_pool)
+        return eps, stats, time.perf_counter() - t_s
+
+    pending_sp: tuple[int, Any, Any, float, float, int, bool, bool] | None = None
+
     try:
         for step in range(start_step, steps + 1):
             t0 = time.perf_counter()
@@ -2850,85 +1150,36 @@ def run_training_loop(
             for pg in optimizer.param_groups:
                 pg["lr"] = current_lr
 
-            # Compute scheduled ratios (three-segment: hold → decay → zero)
-            if guidance_until is None:
-                heuristic_ratio = compute_schedule_ratio(
-                    step,
-                    heuristic_guidance_steps,
-                    heuristic_guidance_initial,
-                    hold_steps=heuristic_guidance_hold_steps,
-                )
+            was_async = False
+            if pending_sp is not None and pending_sp[0] == step:
+                _, fut, pool_selection, heuristic_ratio, filter_ratio, current_sims, ppo_step, klent_step = pending_sp
+                pending_sp = None
+                t_wait0 = time.perf_counter()
+                episodes, sp_stats, selfplay_elapsed = fut.result()
+                sp_wait_elapsed = time.perf_counter() - t_wait0
+                was_async = True
             else:
-                if guidance_trigger_step is None and step > guidance_until["max_hold_steps"]:
-                    guidance_trigger_step = step - 1
+                prev_trigger = guidance_trigger_step
+                heuristic_ratio, filter_ratio, current_sims, guidance_trigger_step = (
+                    _compute_step_schedules(step, guidance_trigger_step)
+                )
+                if guidance_until is not None and prev_trigger is None and guidance_trigger_step is not None:
                     logger.info(
                         f"  guidance: max_hold_steps={guidance_until['max_hold_steps']} reached "
                         f"without win_rate >= {guidance_until['threshold']}; decaying from step {step}")
-                heuristic_ratio = adaptive_guidance_ratio(
-                    step, guidance_trigger_step, heuristic_guidance_initial,
-                    int(guidance_until["decay_steps"]))
-            filter_ratio = compute_schedule_ratio(
-                step,
-                training_filter_steps,
-                training_filter_initial,
-                hold_steps=training_filter_hold_steps,
-            )
+                selfplay_cfg, ppo_step, klent_step = _build_selfplay_cfg(
+                    step, heuristic_ratio, filter_ratio, current_sims)
+                # Recompute the pool every step — newly saved checkpoints automatically
+                # enrol the step after they land. Empty pool ⇒ all episodes mirror.
+                # Disabled via train.json `opponent_pool_enabled: false` ⇒ same.
+                pool_selection = opponent_pool.select(
+                    _collect_pool_paths(models_dir), step,
+                    np.random.default_rng([seed, step, 0x9001]))
+                sp_infer_path = active_klent_infer_model_path if klent_step else active_infer_model_path
+                episodes, sp_stats, selfplay_elapsed = _run_sp_timed(
+                    sp_infer_path, step, selfplay_cfg, pool_selection)
+                sp_wait_elapsed = selfplay_elapsed
 
-            # Ramp simulations
-            sim_frac = min(1.0, step / max(1, steps * 0.3))
-            current_sims = int(simulations_start + (simulations_full - simulations_start) * sim_frac)
-
-            # Action filter is bool-gated by profile; the schedule's effective
-            # ratio is zeroed when ai_use_action_filter=false (allows ablation
-            # without deleting the schedule config).
-            effective_filter_ratio = (
-                filter_ratio if selfplay_profile.ai_use_action_filter else 0.0
-            )
-
-            selfplay_cfg = profile_as_dict(selfplay_profile)
-            selfplay_cfg["simulations"] = current_sims
-            selfplay_cfg["max_game_plies"] = game_max_plies
-            selfplay_cfg["heuristic_guidance_ratio"] = heuristic_ratio
-            # Selfplay heuristic branch uses guidance temperature (high = diverse
-            # exploration during warm period). Eval vs heuristic uses the
-            # eval_vs_heuristic selector's temperature (low = strength benchmark).
-            selfplay_cfg["heuristic_temperature"] = heuristic_guidance_temperature
-            selfplay_cfg["heuristic_selector"] = heuristic_guidance_name
-            selfplay_cfg["training_filter_ratio"] = effective_filter_ratio
-            selfplay_cfg["belief_model_path"] = current_belief_model_path
-            selfplay_cfg["safe_mode"] = safe_mode
-            if playout_cap is not None:
-                selfplay_cfg["fast_simulations"] = pc_fast
-                selfplay_cfg["full_search_prob"] = pc_prob
-            if opening_exploration is not None:
-                selfplay_cfg["opening_exploration"] = opening_exploration
-            if midgame_start is not None:
-                selfplay_cfg["midgame_start"] = midgame_start
-            ppo_step = ppo_trainer is not None and heuristic_ratio == 0.0
-            selfplay_cfg["search"] = ppo_search if ppo_step else selfplay_search
-            # Phase 1 batched/threaded path opt-in: forward the
-            # selfplay_concurrency block from train.json so run_selfplay_batch
-            # can short-circuit to the C++ batched runner when enabled=true.
-            sc_block = train_cfg.get("selfplay_concurrency")
-            if sc_block is not None:
-                selfplay_cfg["selfplay_concurrency"] = sc_block
-            selfplay_cfg["compact_samples"] = compact_dtype is not None
-
-            # Recompute the pool every step — newly saved checkpoints automatically
-            # enrol the step after they land. Empty pool ⇒ all episodes mirror.
-            # Disabled via train.json `opponent_pool_enabled: false` ⇒ same.
-            pool_selection = opponent_pool.select(
-                _collect_pool_paths(models_dir), step,
-                np.random.default_rng([seed, step, 0x9001]))
-            t_selfplay_start = time.perf_counter()
-            episodes, sp_stats = run_selfplay_batch(
-                game_id, inference_model(current_model_path), episodes_per_step,
-                seed + step * 10000, selfplay_cfg, max_workers,
-                pool_paths=pool_selection.paths, num_players=num_players,
-                pool_enabled=opponent_pool_enabled,
-                self_ratio=opponent_pool_self_ratio,
-                pool=worker_pool)
-            selfplay_elapsed = time.perf_counter() - t_selfplay_start
             # Guided plies are the heuristic's play, not the latest model's.
             pool_results = opponent_pool.update(
                 pool_selection, episodes, weight=1.0 - heuristic_ratio)
@@ -2946,12 +1197,45 @@ def run_training_loop(
                 + (f", vs {format_pool_step(pool_selection, pool_results)}" if pool_results else "")
             )
 
+            # In async 1-step lag PPO mode, immediately launch step+1 selfplay
+            # on the dedicated selfplay GPUs using the latest published slot
+            # BEFORE running step's PyTorch update on train_devices. Skip
+            # overlap on eval_every steps so eval runs cleanly with no GPU
+            # contention and reflects the just-trained weights.
+            if (
+                async_sp_enabled
+                and async_sp_pool is not None
+                and (ppo_step or klent_step)
+                and step < steps
+                and not stop_signal
+                and not (eval_every > 0 and step % eval_every == 0)
+            ):
+                next_step = step + 1
+                next_h, next_f, next_sims, _ = _compute_step_schedules(next_step, guidance_trigger_step)
+                if next_h == 0.0:
+                    next_sp_cfg, next_is_ppo, next_is_klent = _build_selfplay_cfg(
+                        next_step, next_h, next_f, next_sims)
+                    next_pool_sel = opponent_pool.select(
+                        _collect_pool_paths(models_dir), next_step,
+                        np.random.default_rng([seed, next_step, 0x9001]))
+                    next_infer_path = (
+                        active_klent_infer_model_path if next_is_klent else active_infer_model_path
+                    )
+                    fut = async_sp_pool.submit(
+                        _run_sp_timed, next_infer_path, next_step,
+                        next_sp_cfg, next_pool_sel)
+                    pending_sp = (
+                        next_step, fut, next_pool_sel,
+                        next_h, next_f, next_sims, next_is_ppo, next_is_klent,
+                    )
+
             # `step_samples` counts what actually entered the replay buffer
             # (after pool-mode filtering), not the raw episode-output count.
             step_samples = 0
             belief_step_samples = 0
+            on_policy_step = ppo_step or klent_step
             trained_samples: list[dict[str, Any]] = []  # sample dicts that entered the replay buffer
-            if not ppo_step:
+            if not on_policy_step:
                 for ep in episodes:
                     latest_seat = ep["latest_seat"]  # int for pool, None for mirror
                     # Belief samples (Plan §2.2). One per ply per observer; pool-mode
@@ -3049,12 +1333,13 @@ def run_training_loop(
             ts_completed = sum(ep["tail_solve_completed"] for ep in episodes)
             ts_successes = sum(ep["tail_solve_successes"] for ep in episodes)
 
-            if not ppo_step and not replay_buffer:
+            if not on_policy_step and not replay_buffer:
                 logger.warning(f"Step {step}: no training samples, skipping")
                 continue
 
             ppo_metrics = None
-            if not ppo_step:
+            klent_metrics = None
+            if not on_policy_step:
                 # Sample-then-tensorize: convert ONLY the sampled minibatch to
                 # tensors each step, not the whole replay buffer. Tensorizing all
                 # ~replay_buffer_size rows per step — when only train_batches×
@@ -3143,7 +1428,7 @@ def run_training_loop(
                 avg_policy_loss = total_policy_loss / max(1, train_batches)
                 avg_value_loss = total_value_loss / max(1, train_batches)
                 avg_score_loss = total_score_loss / max(1, train_batches)
-            else:
+            elif ppo_step:
                 grad_clip = train_cfg.get("grad_clip_norm", 1.0)
                 t_train_start = time.perf_counter()
                 ppo_metrics = ppo_trainer.update(net, optimizer, episodes, step, steps, grad_clip)
@@ -3153,9 +1438,32 @@ def run_training_loop(
                 avg_score_loss = ppo_metrics["score_loss"] if score_head is not None else 0.0
                 avg_breakdown_loss = 0.0
                 avg_loss = avg_policy_loss + avg_value_loss
+            else:
+                grad_clip = train_cfg.get("grad_clip_norm", 1.0)
+                t_train_start = time.perf_counter()
+                def _ema_klent_step():
+                    if ema_net is not None:
+                        ema_update(ema_net, net, ema_decay)
+                    if ema_klent_q_head is not None and klent_q_head is not None:
+                        ema_update(ema_klent_q_head, klent_q_head, ema_decay)
+                klent_metrics = klent_trainer.update(
+                    net, klent_q_head, optimizer, episodes, step, grad_clip,
+                    ema_update_fn=_ema_klent_step if ema_net is not None else None)
+                n = step_samples = int(klent_metrics["samples"])
+                avg_policy_loss = klent_metrics["policy_loss"]
+                avg_value_loss = klent_metrics["value_loss"]
+                avg_score_loss = klent_metrics["score_loss"] if score_head is not None else 0.0
+                avg_breakdown_loss = 0.0
+                avg_loss = avg_policy_loss + klent_metrics["q_loss"]
             latest_onnx = models_dir / "model_latest.onnx"
             export_onnx(export_net, latest_onnx, feature_dim)
             current_model_path = str(latest_onnx)
+            active_infer_model_path = publish_infer_model(current_model_path)
+            if klent_cfg is not None and export_klent_q_head is not None:
+                export_onnx(
+                    KlentSelfplayWrapper(export_net, export_klent_q_head, klent_cfg.alpha, klent_cfg.beta),
+                    klent_selfplay_onnx, feature_dim)
+                active_klent_infer_model_path = publish_infer_model(str(klent_selfplay_onnx), prefix="klent_slot")
 
             if step % save_every == 0:
                 # Atomic: a truncated model_step_*.onnx would be enrolled in
@@ -3204,7 +1512,7 @@ def run_training_loop(
                     with atomic_write(models_dir / f"belief_step_{step:05d}.onnx") as tmp:
                         export_belief_onnx(belief_net, tmp, belief_in)
 
-            if device.type == "cuda":
+            if device.type == "cuda" and not devices_disjoint:
                 # The search's ONNX sessions share this GPU and their arenas only grow: hand back
                 # what training cached before the next selfplay asks for more.
                 torch.cuda.empty_cache()
@@ -3260,6 +1568,11 @@ def run_training_loop(
                     f"clip={ppo_metrics['clip_frac']:.3f}, magnet_kl={ppo_metrics['magnet_kl']:.3f} "
                     f"(coef={ppo_metrics['magnet_coef']:.4f}), ev={ppo_metrics['explained_var']:.3f}, "
                     f"mb={ppo_metrics['minibatches']:.0f}")
+            if klent_metrics is not None:
+                log_parts.append(
+                    f"klent: q_loss={klent_metrics['q_loss']:.4f}, ent0={klent_metrics['ent0']:.3f}, "
+                    f"ent1={klent_metrics['ent1']:.3f}, kl={klent_metrics['kl']:.4f}, "
+                    f"q_ev={klent_metrics['q_ev']:.3f}, mb={klent_metrics['minibatches']:.0f}")
             if opening_exploration is not None:
                 # Episodes that opened with a random prefix, and its mean length.
                 avg_prefix = sum(explored_plies) / max(1, len(explored_plies))
@@ -3301,7 +1614,9 @@ def run_training_loop(
                 log_parts.append(f"{k}={avg:{fmt}}")
             log_parts.append(
                 f"time={elapsed:.1f}s (selfplay={selfplay_elapsed:.1f}s, "
-                f"train={train_elapsed:.1f}s)"
+                f"train={train_elapsed:.1f}s"
+                + (f", sp_wait={sp_wait_elapsed:.1f}s, async_lag=1" if was_async else "")
+                + ")"
             )
             logger.info(", ".join(log_parts))
 
@@ -3334,7 +1649,8 @@ def run_training_loop(
                             safe_mode=safe_mode,
                             top_k=eval_profile.top_k,
                             fpu_reduction=eval_profile.fpu_reduction,
-                            uct2_arrival_visits=eval_profile.uct2_arrival_visits)
+                            uct2_arrival_visits=eval_profile.uct2_arrival_visits,
+                            **({"search": eval_profile.search} if eval_profile.search else {}))
                         eval_win_rates[bench] = r["win_rate"]
                         logger.info(
                             f"  eval vs heuristic (constrained): {format_match_result(r)}")
@@ -3358,7 +1674,8 @@ def run_training_loop(
                             safe_mode=safe_mode,
                             top_k=eval_profile.top_k,
                             fpu_reduction=eval_profile.fpu_reduction,
-                            uct2_arrival_visits=eval_profile.uct2_arrival_visits)
+                            uct2_arrival_visits=eval_profile.uct2_arrival_visits,
+                            **({"search": eval_profile.search} if eval_profile.search else {}))
                         eval_win_rates[bench] = r["win_rate"]
                         logger.info(
                             f"  eval vs heuristic (free): {format_match_result(r)}")
@@ -3384,6 +1701,7 @@ def run_training_loop(
                             top_k=eval_profile.top_k,
                             fpu_reduction=eval_profile.fpu_reduction,
                             uct2_arrival_visits=eval_profile.uct2_arrival_visits,
+                            **({"search": eval_profile.search} if eval_profile.search else {}),
                         )
                         eval_win_rates[bench] = bench_result["win_rate"]
                         logger.info(
@@ -3413,6 +1731,10 @@ def run_training_loop(
                 checkpoint["ema_state_dict"] = ema_net.state_dict()
             if ppo_trainer is not None:
                 checkpoint["ppo_state"] = ppo_trainer.state_dict()
+            if klent_q_head is not None:
+                checkpoint["klent_q_head_state_dict"] = klent_q_head.state_dict()
+            if ema_klent_q_head is not None:
+                checkpoint["ema_klent_q_head_state_dict"] = ema_klent_q_head.state_dict()
             # Rewritten every step and required by --resume: never write in place.
             with atomic_write(output_dir / "checkpoint.pt") as tmp:
                 torch.save(checkpoint, tmp)
@@ -3429,6 +1751,12 @@ def run_training_loop(
                             f"(checkpoint saved; --resume continues at step {step + 1})")
                 break
     finally:
+        if async_sp_pool is not None:
+            async_sp_pool.shutdown(wait=True)
+        if ppo_trainer is not None:
+            ppo_trainer.close()
+        if klent_trainer is not None:
+            klent_trainer.close()
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)
         worker_pool.close()

@@ -6,6 +6,7 @@ description: "Tune training hyperparameters, prevent policy/value overconfidence
 
 Read the sub-document matching your current task:
 
+- **Choose & configure training algorithms** (`alphazero` PUCT/Gumbel, `ppo`, `klent`, Muon optimizer, recommended configs): read `docs/TRAINING_ALGORITHMS.md`
 - **Launch / resume / stop a run** (GPU env setup, `gpu_env.sh`, nohup launch, monitoring, clean stop): read [launch.md](launch.md)
 - **Hyperparameter selection** (c_puct, network depth/width, lr, KataGo exponential `temperature_schedule`, Dirichlet, opponent pool by game type): read [hyperparams.md](hyperparams.md)
 - **Prevent overconfidence** (policy prior collapse vs value outcome memorization, triage table, sample reuse `< 1.0`, layered prevention & rollback checklist): read [overconfidence.md](overconfidence.md)

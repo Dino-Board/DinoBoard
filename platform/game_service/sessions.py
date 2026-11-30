@@ -171,6 +171,7 @@ def create_session(
         t_final = live_profile.temperature_final
         t_halflife = live_profile.temperature_halflife_plies
         top_k = live_profile.top_k
+        effective_search = dict(live_profile.search)
         # Only `simulations` and `world_cap` are consumed from the analysis
         # profile. The analysis pipeline (pipeline.py) hard-codes
         # temperature=0.0, cover_root_edges=True, opponent_selection="puct" —
@@ -198,6 +199,7 @@ def create_session(
         t_final = 0.0
         t_halflife = 0.0
         top_k = 0
+        effective_search = {}
 
     # Live web session uses no filter (filter is for training only); analysis
     # / precompute paths construct their own isolated sessions in pipeline.py.
@@ -240,6 +242,7 @@ def create_session(
         "world_cap": effective_world_cap,
         "c_puct": effective_c_puct,
         "fpu_reduction": effective_fpu,
+        "search": effective_search,
         "temperature": effective_temp,
         "opponent_selection": effective_opp_sel,
         "analysis_simulations": analysis_sims,
