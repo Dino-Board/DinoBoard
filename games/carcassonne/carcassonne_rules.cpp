@@ -838,20 +838,17 @@ void CarcassonneRules::award_to_owner_majority(
 }
 
 void CarcassonneRules::set_winner(CarcassonneState& s) {
-  int best = *std::max_element(s.scores.begin(), s.scores.end());
-  int winner = -1;
-  bool tied = false;
-  for (int p = 0; p < kPlayers; ++p) {
-    if (s.scores[static_cast<size_t>(p)] == best) {
-      if (winner < 0) {
-        winner = p;
-      } else {
-        tied = true;
-      }
+  // Tied final score goes to the second player (higher seat index).
+  int best = s.scores[0];
+  int winner = 0;
+  for (int p = 1; p < kPlayers; ++p) {
+    if (s.scores[static_cast<size_t>(p)] >= best) {
+      best = s.scores[static_cast<size_t>(p)];
+      winner = p;
     }
   }
-  s.winner_ = tied ? -1 : winner;
-  s.shared_victory = tied;
+  s.winner_ = winner;
+  s.shared_victory = false;
 }
 
 void CarcassonneRules::apply_tile_action(CarcassonneState& s, ActionId action) {

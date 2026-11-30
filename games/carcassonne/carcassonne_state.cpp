@@ -413,20 +413,24 @@ void CarcassonneState::mask_field_slot(
 
 std::vector<int> CarcassonneState::winners() const {
   if (!terminal) return {};
-  int best = *std::max_element(scores.begin(), scores.end());
-  std::vector<int> out;
-  for (int p = 0; p < kPlayers; ++p) {
-    if (scores[static_cast<size_t>(p)] == best) out.push_back(p);
+  // Tied final score goes to the second player (higher seat index).
+  int best = scores[0];
+  int w = 0;
+  for (int p = 1; p < kPlayers; ++p) {
+    if (scores[static_cast<size_t>(p)] >= best) {
+      best = scores[static_cast<size_t>(p)];
+      w = p;
+    }
   }
-  return out;
+  return {w};
 }
 
 std::vector<int> CarcassonneState::losers() const {
   if (!terminal) return {};
-  int best = *std::max_element(scores.begin(), scores.end());
+  const int w = winners().front();
   std::vector<int> out;
   for (int p = 0; p < kPlayers; ++p) {
-    if (scores[static_cast<size_t>(p)] != best) out.push_back(p);
+    if (p != w) out.push_back(p);
   }
   return out;
 }
