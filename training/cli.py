@@ -377,6 +377,27 @@ def main() -> int:
                              "num_inference_threads must be a multiple of n. Overrides "
                              "selfplay_concurrency.evaluator.devices at runtime. Omitted = "
                              "use the json value (default: device 0).")
+    parser.add_argument("--train-devices", type=str, default=None,
+                        help="Comma-separated CUDA GPU ids dedicated to PyTorch training "
+                             "(e.g. '0,1,2' while --devices '3' runs selfplay). Overrides "
+                             "training.train_devices at runtime so train.json stays "
+                             "machine-agnostic. Omitted = share --devices (or auto-split "
+                             "N-1 train / 1 selfplay when --ppo-async-selfplay is set).")
+    parser.add_argument("--ppo-async-selfplay", action="store_true", default=None,
+                        help="Enable 1-step-lag asynchronous selfplay pipelining for PPO "
+                             "(overlaps step+1 selfplay with step's PyTorch update; auto-splits "
+                             "multi-GPU --devices into N-1 train + 1 selfplay unless "
+                             "--train-devices is specified).")
+    parser.add_argument("--ppo-amp", type=str, choices=("auto", "bf16", "fp32"), default=None,
+                        help="Override PPO autocast precision ('auto' uses bf16 when CUDA "
+                             "supports it, else fp32).")
+    parser.add_argument("--ppo-microbatch-size", type=int, default=None,
+                        help="Override per-GPU microbatch cap for PPO (default: 512). Lower "
+                             "this on smaller-VRAM GPUs or very long token sequences.")
+    parser.add_argument("--ppo-epochs", type=int, default=None,
+                        help="Override training.ppo.epochs at runtime.")
+    parser.add_argument("--ppo-minibatch-size", type=int, default=None,
+                        help="Override training.ppo.minibatch_size at runtime.")
     parser.add_argument("--seed", type=int, default=None, help="Random seed (override config)")
     parser.add_argument("--eval-every", type=int, default=None, help="Evaluate every N steps (0 = disable; override config)")
     parser.add_argument("--save-every", type=int, default=None, help="Save model checkpoint every N steps (0 = same as eval-every; override config)")
@@ -542,6 +563,32 @@ def main() -> int:
         ev["devices"] = devices
         logging.getLogger().info(
             f"selfplay_concurrency.evaluator.devices <- CLI --devices {devices}")
+    if args.train_devices is not None:
+        t_devices = [int(d) for d in args.train_devices.split(",") if d.strip()]
+        train_cfg["train_devices"] = t_devices
+        logging.getLogger().info(f"training.train_devices <- CLI --train-devices {t_devices}")
+    if args.ppo_async_selfplay is not None:
+        train_cfg["ppo_async_selfplay"] = bool(args.ppo_async_selfplay)
+        logging.getLogger().info(
+            f"training.ppo_async_selfplay <- CLI --ppo-async-selfplay={args.ppo_async_selfplay}")
+    if args.ppo_amp is not None:
+        train_cfg["ppo_amp"] = args.ppo_amp
+        logging.getLogger().info(f"training.ppo_amp <- CLI --ppo-amp={args.ppo_amp}")
+    if args.ppo_microbatch_size is not None:
+        train_cfg["ppo_microbatch_size"] = int(args.ppo_microbatch_size)
+        logging.getLogger().info(
+            f"training.ppo_microbatch_size <- CLI --ppo-microbatch-size={args.ppo_microbatch_size}")
+    if args.ppo_epochs is not None or args.ppo_minibatch_size is not None:
+        ppo_block = train_cfg.get("ppo")
+        if not isinstance(ppo_block, dict):
+            raise SystemExit("--ppo-epochs / --ppo-minibatch-size require training.ppo in config")
+        if args.ppo_epochs is not None:
+            ppo_block["epochs"] = int(args.ppo_epochs)
+            logging.getLogger().info(f"training.ppo.epochs <- CLI --ppo-epochs={args.ppo_epochs}")
+        if args.ppo_minibatch_size is not None:
+            ppo_block["minibatch_size"] = int(args.ppo_minibatch_size)
+            logging.getLogger().info(
+                f"training.ppo.minibatch_size <- CLI --ppo-minibatch-size={args.ppo_minibatch_size}")
 
     steps = args.steps if args.steps > 0 else train_cfg["steps"]
     episodes = args.episodes if args.episodes > 0 else train_cfg["episodes_per_step"]

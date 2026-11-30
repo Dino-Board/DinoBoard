@@ -69,6 +69,8 @@
 
 全流程 C++（selfplay / 搜索 / eval），Python 只做训练循环和 SGD。配置驱动，不改代码调参。
 
+支持三种训练算法（`training.algorithm`）：`alphazero`（MCTS 自弈 PUCT/Gumbel + 回放池，默认）、`ppo`（无搜索策略采样 + GAE 裁剪策略梯度，支持多卡/AMP/异步自弈）与 `klent`（无搜索改进策略采样 + 解析逆向 KL/熵正则 + 显式 Q 头，ICML 2026）；优化器可选 `adamw` 或 `muon`。完整配置与调参指南见 [docs/TRAINING_ALGORITHMS.md](docs/TRAINING_ALGORITHMS.md)。
+
 Value head N 维 perspective-relative（`values[0]`=当前玩家）。网络可选 MLP 或实体 token 的 set transformer；KataGo 式可选项（playout cap、FPU、分差/分项得分辅助头、EMA）、防策略锁死的 selfplay 探索选项（随机开局、根先验温度、按合法动作数缩放的 Dirichlet 噪声、训练日志里的策略多样性指标）和吞吐调优见 `/training` 技能。Selfplay 用叶子批处理 + 多线程批量推理，可跨多张 GPU（`--devices`）；启发式引导可按步数衰减或按胜率提前退出。
 
 ---

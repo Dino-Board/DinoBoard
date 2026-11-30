@@ -86,6 +86,9 @@ def _load_game_sources() -> list[str]:
 
 sources = [
     "bindings/py_engine.cpp",
+    "bindings/py_selfplay.cpp",
+    "bindings/py_arena_eval.cpp",
+    "bindings/py_session.cpp",
     "engine/core/action_constraint.cpp",
     "engine/core/mask_state_impl.cpp",
     "engine/core/heuristic_registry.cpp",

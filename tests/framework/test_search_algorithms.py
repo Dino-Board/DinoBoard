@@ -392,3 +392,154 @@ def test_pipeline_ppo_with_midgame_start(tmp_path, caplog):
     ckpt = _run(cfg, tmp_path, 3)
     assert ckpt["step"] == 3 and caplog.text.count("ppo: ent=") == 2
     assert "mid_eps=4" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# KLENT (ICML 2026: reverse-KL + entropy regularized policy optimization)
+# ---------------------------------------------------------------------------
+
+KLENT_CFG = {
+    "alpha": 0.03,
+    "beta": 0.1,
+    "tau": 8.0,
+    "epochs": 1,
+    "minibatch_size": 64,
+    "q_loss_weight": 1.0,
+    "value_loss_weight": 0.5,
+    "zero_init_q": True,
+}
+
+
+def test_klent_lambda_targets_exact():
+    from training.klent import klent_lambda_targets
+
+    # Alternating 2-player game: players [0, 1, 0], terminal_z = [+1, -1].
+    players = [0, 1, 0]
+    values = [0.2, -0.4, 0.5]
+    z = [1.0, -1.0]
+
+    # tau -> inf (lam -> 1): pure Monte Carlo returns [+1, -1, +1]
+    mc = klent_lambda_targets(players, values, z, tau=1e9, num_players=2)
+    assert np.allclose(mc, [1.0, -1.0, 1.0], atol=1e-5)
+
+    # tau -> 0 (lam -> 0): 1-step Expected SARSA with alternating sign
+    td0 = klent_lambda_targets(players, values, z, tau=1e-6, num_players=2)
+    assert np.allclose(td0, [0.4, -0.5, 1.0], atol=1e-5)
+
+    # Intermediate tau = 8.0
+    lam = math.exp(-1.0 / 8.0)
+    g2 = 1.0
+    g1 = -((1.0 - lam) * 0.5 + lam * g2)
+    g0 = -((1.0 - lam) * (-0.4) + lam * g1)
+    got = klent_lambda_targets(players, values, z, tau=8.0, num_players=2)
+    assert np.allclose(got, [g0, g1, g2], atol=1e-6)
+
+    # Consecutive same-player turn uses sign = +1
+    same = klent_lambda_targets([0, 0, 1], [0.1, 0.6, -0.2], [1.0, -1.0], tau=1e-6, num_players=2)
+    assert np.allclose(same, [0.6, 0.2, -1.0], atol=1e-5)
+
+
+@pytest.mark.parametrize("cfg, match", [
+    ({"algorithm": "klent"}, "klent"),
+    ({"algorithm": "alphazero", "klent": KLENT_CFG}, "algorithm"),
+    ({"algorithm": "klent", "klent": {**KLENT_CFG, "alpha": 0.0, "beta": 0.0}}, r"alpha \+ beta"),
+    ({"algorithm": "klent", "klent": {**KLENT_CFG, "tau": 0.0}}, "tau"),
+    ({"algorithm": "klent", "klent": {**KLENT_CFG, "q_loss_weight": 0.0}}, "q_loss_weight"),
+])
+def test_klent_config_rejects_invalid(cfg, match):
+    from training.klent import parse_klent_config
+    with pytest.raises(ValueError, match=match):
+        parse_klent_config(cfg)
+
+
+@pytest.mark.parametrize("game_id, net_cfg", [
+    ("tictactoe", {"hidden_layers": [32, 32], "activation": "relu", "residual": False}),
+    ("splendor_tok", {"type": "token_transformer", "d_model": 32, "num_layers": 1, "num_heads": 2, "ffn_dim": 64}),
+])
+def test_klent_q_head_and_selfplay_onnx_wrapper(tmp_path, game_id, net_cfg):
+    import onnxruntime as ort
+    from training.klent import KlentQHead, KlentSelfplayWrapper
+    from training.model import create_model_from_config, export_onnx
+
+    meta = dinoboard_engine.game_metadata(game_id)
+    net = create_model_from_config(
+        net_cfg, input_dim=meta["feature_dim"], policy_dim=meta["action_space"],
+        num_players=meta["num_players"], token_layout=meta["token_layout"])
+    q_head = KlentQHead(net, meta["action_space"], zero_init=False)
+    net.eval()
+    q_head.eval()
+
+    x = torch.zeros((2, meta["feature_dim"]), dtype=torch.float32)
+    with torch.no_grad():
+        logits, val, _, q_vals = q_head.forward_all(net, x)
+        expected_imp = (0.1 * logits + q_vals) / (0.03 + 0.1 + 1e-12)
+    assert q_vals.shape == (2, meta["action_space"])
+    assert torch.all(q_vals.abs() <= 1.0)
+
+    onnx_path = tmp_path / f"{game_id}_klent_sp.onnx"
+    export_onnx(KlentSelfplayWrapper(net, q_head, alpha=0.03, beta=0.1), onnx_path, meta["feature_dim"])
+    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    out_p, out_v = sess.run(None, {"features": x.numpy()})
+    assert np.allclose(out_p, expected_imp.numpy(), atol=1e-4)
+    assert np.allclose(out_v, val.numpy(), atol=1e-4)
+
+
+def test_pipeline_klent_after_warm_start_and_resume(tmp_path, caplog):
+    caplog.set_level("INFO", logger="training.pipeline")
+    cfg = _train_cfg(
+        1, algorithm="klent", klent=KLENT_CFG,
+        opening_exploration={"episode_ratio": 0.5, "min_plies": 1, "max_plies": 2,
+                             "temperature": 1.2, "uniform_mix": 0.1},
+    )
+    ckpt = _run(cfg, tmp_path, 3)
+    assert ckpt["step"] == 3
+    assert caplog.text.count("klent: q_loss=") == 2
+    assert (tmp_path / "models" / "model_klent_selfplay.onnx").exists()
+    assert (tmp_path / "models" / "model_latest.onnx").exists()
+    assert "klent_q_head_state_dict" in ckpt
+    q_before = {k: v.clone() for k, v in ckpt["klent_q_head_state_dict"].items()}
+
+    caplog.clear()
+    ckpt = _run(cfg, tmp_path, 4, resume=True)
+    assert ckpt["step"] == 4
+    assert "Resume: KLENT Q-head restored" in caplog.text
+    assert "klent: q_loss=" in caplog.text
+    assert any(not torch.equal(q_before[k], ckpt["klent_q_head_state_dict"][k]) for k in q_before)
+
+
+def test_pipeline_klent_splendor_token_transformer_muon(tmp_path, caplog):
+    caplog.set_level("INFO", logger="training.pipeline")
+    cfg = _transformer(_train_cfg(
+        0, algorithm="klent", klent=KLENT_CFG, optimizer=MUON,
+        score_head={"loss_weight": 0.4, "scale": 8.0},
+    ))
+    run_training_loop(
+        game_id="splendor_tok", game_config=find_game_config("splendor_tok"), train_config=cfg,
+        output_dir=tmp_path, steps=2, episodes_per_step=4, eval_every=0, eval_games=2,
+        max_workers=2, batch_size=32, learning_rate=0.001, seed=7)
+    assert caplog.text.count("klent: q_loss=") == 2
+    assert (tmp_path / "models" / "model_klent_selfplay.onnx").exists()
+    latest = tmp_path / "models" / "model_latest.onnx"
+    assert latest.exists()
+    # Standard model_latest.onnx must remain directly usable by test-time search (PUCT/Gumbel/Rollout).
+    tasks = [{"seed": 11, "model_is_player": 0}, {"seed": 12, "model_is_player": 1}]
+    for search_cfg in (
+        {"algorithm": "gumbel", "gumbel_num_considered": 4},
+        {"algorithm": "rollout", "rollout_max_candidates": 4, "rollout_depth": 2},
+    ):
+        ev = dinoboard_engine.run_concurrent_eval_vs_heuristic_batch(
+            "splendor_tok", str(latest), "rule_v1", tasks, num_threads=2,
+            simulations=4, max_game_plies=40, search=search_cfg,
+        )
+        assert len(ev["results"]) == 2
+
+
+def test_pipeline_klent_with_midgame_start(tmp_path, caplog):
+    caplog.set_level("INFO", logger="training.pipeline")
+    cfg = _train_cfg(1, algorithm="klent", klent=dict(KLENT_CFG), midgame_start={
+        "episode_ratio": 1.0, "min_plies": 2, "max_plies": 4,
+        "temperature": 0.7, "fork_min_choices": 2, "fork_max_choices": 3})
+    ckpt = _run(cfg, tmp_path, 3)
+    assert ckpt["step"] == 3 and "klent_q_head_state_dict" in ckpt
+    assert caplog.text.count("klent: q_loss=") == 2
+    assert "mid_eps=4" in caplog.text

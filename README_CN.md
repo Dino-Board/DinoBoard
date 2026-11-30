@@ -134,6 +134,7 @@ python scripts/arknova_board.py --ref ~/ark-nova-fork   # [--model m.onnx] [--pr
 ## 文档
 
 - [FEATURES_OVERVIEW.md](FEATURES_OVERVIEW.md) — 功能概览
-- [ALGORITHM_OVERVIEW.md](ALGORITHM_OVERVIEW.md) — 算法介绍
+- [ALGORITHM_OVERVIEW.md](ALGORITHM_OVERVIEW.md) — 搜索与可见性算法介绍
+- [docs/TRAINING_ALGORITHMS.md](docs/TRAINING_ALGORITHMS.md) — 三种训练算法配置指南（AlphaZero / PPO / KLENT）
 - [docs/FRAMEWORK_DESIGN_RATIONALE.md](docs/FRAMEWORK_DESIGN_RATIONALE.md) — 设计动机
 - `docs/games/<game>_api.md` — 各游戏 API 集成文档
