@@ -74,6 +74,7 @@ void register_sponsor_effect_frames();
 int push(State& s, FrameKind kind, int player);  // returns the frame index
 void pop(State& s, int fi);                       // removes frame fi (need not be the top)
 inline Frame& frame(State& s, int fi) { return s.stack[fi]; }
+inline const Frame& frame(const State& s, int fi) { return s.stack[fi]; }
 int find_frame(const State& s, std::uint16_t uid);  // stack index, or -1 when no longer on the stack
 
 // Frame data layouts (Frame::d offsets) by kind. Lists store their length first.
@@ -150,7 +151,7 @@ void hunter(State& s, int p, int value, Chance& ch);
 
 // ---- sponsors (actions/sponsors.py) ----------------------------------------------------
 
-constexpr int sponsors_strength = 0, sponsors_budget = 1, sponsors_played = 2;
+constexpr int sponsors_strength = 0, sponsors_budget = 1, sponsors_played = 2, sponsors_upgraded = 3;
 constexpr int sponsor_building_card = 0;
 constexpr int move_animals_building = 0;
 // Legal positions for the card's unique building; `has_building` is false for cards without one.
@@ -158,6 +159,12 @@ std::vector<CellMask> building_spots(const State& s, int p, CardIdx c, bool* has
 bool can_play_sponsor(const State& s, int p, CardIdx c);
 // Puts a sponsor into play (the caller has paid and removed it from where it came from).
 void play_sponsor(State& s, int p, CardIdx c, Chance& ch);
+// Liveness checks for choice frames that auto-pop in settle() once nothing remains to choose.
+bool build_action_open(const State& s, int fi);
+bool sponsors_action_open(const State& s, int fi);
+bool association_action_open(const State& s, int fi);
+bool okapi_stable_open(const State& s, int p);
+bool person_sponsor_open(const State& s, int p);
 
 // ---- options -------------------------------------------------------------------------
 
@@ -310,6 +317,7 @@ constexpr int kWazaSmall = 1, kWazaLarge = 2;
 // ---- sponsor rules (sponsor_rules.py) and card conditions (cards.unmet_requirements) ------
 
 int unmet_requirements(const Player& pl, CardIdx c);
+int unmet_requirements(const State& s, int p, CardIdx c);
 namespace sr {
 bool has(const Player& pl, int printed_id);
 int task_value(const Player& pl, int task);

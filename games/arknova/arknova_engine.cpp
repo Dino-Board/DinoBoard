@@ -369,7 +369,8 @@ void turn_apply(State& s, int fi, const Option& o, Chance&) {
   bool xtoken = o.head == Head::xtoken;
   pl.last_action = xtoken ? kLastActionXtoken : static_cast<std::int8_t>(action);
   if (has_venom(s, p) && !has_token(s, p, action, TokenKind::kVenom)) pl.money -= std::min<int>(pl.money, kVenomCost);
-  int strength = use_card(s, p, action) + hand_boost_strength(pl);
+  int base = use_card(s, p, action);
+  int boost = xtoken ? 0 : hand_boost_strength(pl);
   spend_hand_boost(pl);
   s.turn_depth = 1;
   s.turns[0] = TurnCtx{};
@@ -381,8 +382,9 @@ void turn_apply(State& s, int fi, const Option& o, Chance&) {
     gain(s, p, EffectKind::kEffXtoken, 1);
     return;
   }
-  s.turns[0].base_strength = static_cast<std::int8_t>(strength);
-  strength += o.a[1];
+  // Tournament 1's once-per-turn hand boost strengthens only one execution, not a Multiplier repeat.
+  s.turns[0].base_strength = static_cast<std::int8_t>(base);
+  int strength = base + boost + o.a[1];
   pl.xtokens -= o.a[1];
   s.turns[0].strength = static_cast<std::int8_t>(strength);
   s.turns[0].has_strength = true;
@@ -394,28 +396,36 @@ void turn_apply(State& s, int fi, const Option& o, Chance&) {
 void repeat_options(State& s, int fi, std::vector<Option>& out) {
   int p = frame(s, fi).player;
   const TurnCtx& t = s.turn();
+  const int boost = hand_boost_strength(s.players[p]);
+  std::size_t n0 = out.size();
   if (t.xtoken) {
-    if (s.players[p].xtokens < kMaxXtokens) out.push_back(opt(Head::repeat));
+    if (s.players[p].xtokens < kMaxXtokens && !boost) out.push_back(opt(Head::repeat));
   } else {
     for (int x = 0; x <= s.players[p].xtokens; ++x) {
-      if (t.base_strength + x >= 1 && registry().feasible[t.action](s, p, t.base_strength + x)) {
+      if (t.base_strength + boost + x >= 1 && registry().feasible[t.action](s, p, t.base_strength + boost + x)) {
         out.push_back(opt(Head::repeat, t.action, x));
       }
     }
   }
-  out.push_back(opt_skip());
+  if (!boost || out.size() == n0) out.push_back(opt_skip());
 }
 
 void repeat_apply(State& s, int fi, const Option& o, Chance&) {
   int p = frame(s, fi).player;
   pop(s, fi);
-  if (o.head != Head::repeat) return;
+  if (o.head != Head::repeat) {
+    spend_hand_boost(s.players[p]);
+    return;
+  }
   TurnCtx& t = s.turn();
   if (t.xtoken) {
     gain(s, p, EffectKind::kEffXtoken, 1);
   } else {
-    s.players[p].xtokens -= o.a[1];
-    t.strength = static_cast<std::int8_t>(t.base_strength + o.a[1]);
+    Player& pl = s.players[p];
+    int boost = hand_boost_strength(pl);
+    spend_hand_boost(pl);
+    pl.xtokens -= o.a[1];
+    t.strength = static_cast<std::int8_t>(t.base_strength + boost + o.a[1]);
     registry().start[t.action](s, p, t.strength);
   }
 }
@@ -479,24 +489,31 @@ bool xtoken_allowed(const State& s, const Frame& f) {
 void extra_options(State& s, int fi, std::vector<Option>& out) {
   const Frame f = frame(s, fi);
   int p = f.player, owner = f.d[fd::extra_owner];
+  Player& pl = s.players[p];
   const Registry& r = registry();
   std::size_t n0 = out.size();
-  const int boost = hand_boost_strength(s.players[p]);
+  const int boost = hand_boost_strength(pl);
+  const bool poisoned = owner == p && has_venom(s, p);
   if (xtoken_allowed(s, f) && !boost) {
     for (int action = 0; action < kNumActions; ++action) out.push_back(opt(Head::xtoken, action));
   }
   for (int action = 0; action < kNumActions; ++action) {
     if (!(f.d[fd::extra_actions] >> action & 1)) continue;
     int base = card_strength(s, owner, action) + boost;
+    int paid = !g_upstream_rules && poisoned && !has_token(s, p, action, TokenKind::kVenom)
+                   ? std::min<int>(pl.money, kVenomCost)
+                   : 0;
+    pl.money -= paid;
     if (owner != p) {
       s.borrowed_action = static_cast<std::int8_t>(action);
       s.borrowed_upgraded = s.players[owner].is_upgraded(action);
     } else {
       s.borrowed_action = -1;
     }
-    for (int x = 0; x <= s.players[p].xtokens; ++x) {
+    for (int x = 0; x <= pl.xtokens; ++x) {
       if (base + x >= 1 && r.feasible[action](s, p, base + x)) out.push_back(opt(Head::act, action, x));
     }
+    pl.money += paid;
     s.borrowed_action = -1;
     s.borrowed_upgraded = false;
   }
@@ -515,16 +532,16 @@ void extra_apply(State& s, int fi, const Option& o, Chance&) {
   if (owner == p && has_venom(s, p) && !has_token(s, p, action, TokenKind::kVenom)) {
     pl.money -= std::min<int>(pl.money, kVenomCost);
   }
-  int strength = use_card(s, owner, action) + x;
-  if (!xtoken) {
-    strength += hand_boost_strength(pl);
-    spend_hand_boost(pl);
-  }
+  int base = use_card(s, owner, action);
+  int boost = xtoken ? 0 : hand_boost_strength(pl);
+  if (!xtoken) spend_hand_boost(pl);
+  int strength = base + boost + x;
   pl.xtokens -= x;
   if (s.turn_depth >= kMaxTurnDepth) engine_error("turn context overflow");
   TurnCtx& t = s.turns[s.turn_depth++];
   t = TurnCtx{};
   t.action = static_cast<std::int8_t>(action);
+  t.base_strength = static_cast<std::int8_t>(base);
   if (xtoken) {
     t.xtoken = true;
     int ee = push(s, FrameKind::extra_end, p);
@@ -547,9 +564,19 @@ void extra_apply(State& s, int fi, const Option& o, Chance&) {
 
 void extra_end(State& s, int fi, Chance&) {
   Frame& f = frame(s, fi);
+  const int p = f.player;
+  const int owner = f.d[fd::extra_end_owner];
   if (f.d[fd::phase] == 0) {
+    const int action = s.turn().action;
+    // Official FAQ: a Multiplier token on your own action card works on extra actions
+    // (Determination, Action: X), but not on a hypnotized opponent's card (owner != p).
+    if (!g_upstream_rules && owner == p && has_token(s, p, action, TokenKind::kMultiplier)) {
+      remove_action_token(s, p, action, TokenKind::kMultiplier);
+      push(s, FrameKind::multiplier_repeat, p);
+      return;
+    }
     f.d[fd::phase] = 1;
-    move_to_slot_one(s.players[f.d[fd::extra_end_owner]], s.turn().action);
+    move_to_slot_one(s.players[owner], action);
     s.borrowed_action = -1;
     s.borrowed_upgraded = false;
     push_after_frames(s);
@@ -735,6 +762,27 @@ std::vector<Option> legal_options(State& s) {
 
 namespace {
 
+bool should_auto_pop(const State& s, int fi) {
+  const Frame& f = s.stack[fi];
+  switch (f.kind) {
+    case FrameKind::act_build:
+      return f.d[fd::build_built_n] > 0 && !build_action_open(s, fi);
+    case FrameKind::act_sponsors:
+      return f.d[sponsors_played] > 0 && !sponsors_action_open(s, fi);
+    case FrameKind::act_association:
+      return f.d[fd::assoc_used] != 0 && !association_action_open(s, fi);
+    case FrameKind::ab_pouch:
+    case FrameKind::ab_sun:
+      return s.players[f.player].hand_size == 0;
+    case FrameKind::okapi_stable:
+      return !okapi_stable_open(s, f.player);
+    case FrameKind::person_sponsor:
+      return !person_sponsor_open(s, f.player);
+    default:
+      return false;
+  }
+}
+
 void settle(State& s, Chance& ch) {
   const Registry& r = registry();
   while (!s.over) {
@@ -743,6 +791,10 @@ void settle(State& s, Chance& ch) {
     int k = static_cast<int>(s.stack[fi].kind);
     if (r.autos[k]) {
       r.autos[k](s, fi, ch);
+      continue;
+    }
+    if (!g_upstream_rules && should_auto_pop(s, fi)) {
+      pop(s, fi);
       continue;
     }
     if (frame_options(s).empty()) engine_error(std::string("choice frame has no options: ") + frame_kind_name(s.stack[fi].kind));

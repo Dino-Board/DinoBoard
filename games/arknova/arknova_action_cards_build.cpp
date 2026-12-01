@@ -93,7 +93,7 @@ bool built_contains(const Frame* f, BuildingKind kind, int size) {
 template <class Fn>
 void build_candidates(const State& s, int p, int budget, const Frame* built, Fn&& fn) {
   const Player& pl = s.players[p];
-  bool upgraded = is_upgraded(s, p, kBuild);
+  bool upgraded = built ? (built->d[fd::build_upgraded] != 0) : is_upgraded(s, p, kBuild);
   auto visit = [&](const KindSize& ks) {
     if (ks.size > budget || built_contains(built, ks.kind, ks.size)) return true;
     if (kBuildCostPerSpace * ks.size > pl.money) return true;
@@ -215,15 +215,24 @@ void build_apply(State& s, int fi, const Option& o, Chance& ch) {
   if (finished) return;
   int cur = find_frame(s, uid);
   if (cur < 0) engine_error("act_build: frame vanished");
-  bool engineer_any = false;
-  engineer_candidates(s, p, frame(s, cur), [&](BuildingKind, int, const std::vector<CellMask>&) {
-    engineer_any = true;
-    return false;
-  });
-  if (!normal_open(s, p, frame(s, cur)) && !engineer_any) pop(s, cur);
+  // When place_building pushed sub-frames (e.g. a conservation tile or Archaeologist that may pay
+  // money), wait until they finish and settle() re-checks build_action_open at the top of the stack.
+  if ((g_upstream_rules || cur == s.stack_n - 1) && !build_action_open(s, cur)) pop(s, cur);
 }
 
 }  // namespace
+
+bool build_action_open(const State& s, int fi) {
+  const Frame& f = frame(s, fi);
+  const int p = f.player;
+  if (normal_open(s, p, f)) return true;
+  bool engineer_any = false;
+  engineer_candidates(s, p, f, [&](BuildingKind, int, const std::vector<CellMask>&) {
+    engineer_any = true;
+    return false;
+  });
+  return engineer_any;
+}
 
 std::vector<KindSize> placeable_buildings(const State& s, int p) {
   const Player& pl = s.players[p];

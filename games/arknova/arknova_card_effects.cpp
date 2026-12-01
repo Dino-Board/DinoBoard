@@ -42,32 +42,43 @@ int card_tokens_setdefault(Player& pl, CardIdx c, int value) {
 
 // ---- conditions ---------------------------------------------------------------------------
 
-int unmet_requirements(const Player& pl, CardIdx c) {
+namespace {
+
+int unmet_requirements_impl(const Player& pl, CardIdx c, bool animals_ii, bool sponsors_ii) {
   const CardDef& d = card(c);
   IconCounts have = icons(pl);
   int unmet = 0;
   for (int r = 0; r < kNumReqs; ++r) {
     int n = d.req[r];
     if (!n) continue;
-    bool ok;
     if (r == kReqAnimalsII) {
-      ok = pl.is_upgraded(kAnimals);
+      unmet += !animals_ii;
     } else if (r == kReqSponsorsII) {
-      ok = pl.is_upgraded(kSponsors);
+      unmet += !sponsors_ii;
     } else if (r == kReqPartnerZoo) {
       int owned = 0;
       for (int i = 0; i < pl.n_partner_zoos; ++i) owned += !d.continents || (d.continents >> pl.partner_zoos[i] & 1);
-      ok = owned >= (d.continents ? 1 : n);
+      int need = d.continents ? 1 : n;
+      if (owned < need) unmet += g_upstream_rules ? 1 : (need - owned);
     } else if (r == kReqReputation) {
-      ok = pl.reputation >= d.min_reputation;
+      unmet += pl.reputation < d.min_reputation;
     } else if (r == kReqAppeal) {
-      ok = pl.appeal <= d.max_appeal;
+      unmet += pl.appeal > d.max_appeal;
     } else {
-      ok = have[r] >= n;
+      if (have[r] < n) unmet += g_upstream_rules ? 1 : (n - have[r]);
     }
-    unmet += !ok;
   }
   return unmet;
+}
+
+}  // namespace
+
+int unmet_requirements(const Player& pl, CardIdx c) {
+  return unmet_requirements_impl(pl, c, pl.is_upgraded(kAnimals), pl.is_upgraded(kSponsors));
+}
+
+int unmet_requirements(const State& s, int p, CardIdx c) {
+  return unmet_requirements_impl(s.players[p], c, is_upgraded(s, p, kAnimals), is_upgraded(s, p, kSponsors));
 }
 
 // ---- sponsor rules ------------------------------------------------------------------------
@@ -150,7 +161,7 @@ int animal_cost_reduction(const Player& pl, CardIdx c) {
 
 bool requirements_ok(const State& s, int p, CardIdx c) {
   const Player& pl = s.players[p];
-  int unmet = unmet_requirements(pl, c);
+  int unmet = unmet_requirements(s, p, c);
   if (unmet == 0) return true;
   int allowance = has(pl, 263) && is_large(c) ? 1 : 0;
   allowance += map_condition_allowance(pl);
@@ -819,7 +830,7 @@ void waza_apply(State& s, int fi, const Option& o, Chance& ch) {
 
 void okapi_options(State& s, int fi, std::vector<Option>& out) {
   int p = frame(s, fi).player;
-  if (card_tokens_get(s.players[p], card_by_id(253)) > 0 && okapi_playable(s, p)) out.push_back(opt(Head::yes));
+  if (okapi_stable_open(s, p)) out.push_back(opt(Head::yes));
   out.push_back(opt(Head::no));
 }
 
@@ -848,6 +859,10 @@ void archaeologist_apply(State& s, int fi, const Option& o, Chance&) {
 }
 
 }  // namespace
+
+bool okapi_stable_open(const State& s, int p) {
+  return card_tokens_get(s.players[p], card_by_id(253)) > 0 && okapi_playable(s, p);
+}
 
 void register_sponsor_effect_frames() {
   register_choice(FrameKind::ab_archaeologist, archaeologist_options, archaeologist_apply);

@@ -338,7 +338,8 @@ const std::vector<Field>& frame_fields(FrameKind k) {
        {{"draw", 'I', fd::cards_draw, 0}, {"discard", 'I', fd::cards_discard, 0}, {"may_snap", 'B', fd::cards_may_snap, 0},
         {"upgraded", 'B', fd::cards_upgraded, 0}, {"drawn", 'I', fd::cards_drawn, 0}}},
       {FrameKind::act_sponsors,
-       {{"strength", 'I', sponsors_strength, 0}, {"budget", 'I', sponsors_budget, 0}, {"played", 'I', sponsors_played, 0}}},
+       {{"strength", 'I', sponsors_strength, 0}, {"budget", 'I', sponsors_budget, 0},
+        {"played", 'I', sponsors_played, 0}, {"upgraded", 'B', sponsors_upgraded, 0}}},
       {FrameKind::break_, {{"phase", 'I', fd::phase, 0}, {"order", 'P', fd::break_order_n, fd::break_order}}},
       {FrameKind::conservation_tile, {{"space", 'I', fd::tile_space, 0}}},
       {FrameKind::discard_hand, {{"count", 'I', fd::discard_count, 0}, {"limit", 'I', fd::discard_limit, 0}}},
@@ -1340,7 +1341,8 @@ std::string option_label(const State& s, const Option& o) {
     case Head::repeat:
       if (o.n) {
         return std::string("Use the x2 token: ") + kActionNames[o.a[0]] + " again at strength " +
-               num(s.turn().base_strength + o.a[1]) + (o.a[1] ? " (" + num(o.a[1]) + " X-token)" : "");
+               num(s.turn().base_strength + hand_boost_strength(s.players[p]) + o.a[1]) +
+               (o.a[1] ? " (" + num(o.a[1]) + " X-token)" : "");
       }
       return std::string("Use the x2 token: ") + kActionNames[s.turn().action] + " again";
     case Head::skip: return "Skip";

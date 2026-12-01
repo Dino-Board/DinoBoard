@@ -134,14 +134,16 @@ def test_strength_of_the_action_cards():
         if key[0] != "act" or before["stack"][-1]["kind"] != "turn" or not after["turn"]:
             return
         pl = before["players"][before["current"]]
-        expected = slot_strength(pl, key[1], before["map"]) - 2 * ("constriction" in pl["action_tokens"].get(key[1], []))
+        expected_base = slot_strength(pl, key[1], before["map"]) - 2 * ("constriction" in pl["action_tokens"].get(key[1], []))
+        boost = 0
         if pl["map_pack"]["hand_boost"] == "pending":
-            expected += 1
+            boost = 1
             assert after["players"][before["current"]]["map_pack"]["hand_boost"] == "used"
         turn = after["turn"]
         while turn.get("outer"):
             turn = turn["outer"]
-        assert turn["base_strength"] == expected, (before["map"], key, pl["slots"], pl["map_pack"])
+        assert turn["base_strength"] == expected_base, (before["map"], key, pl["slots"], pl["map_pack"])
+        assert turn["strength"] == expected_base + boost + key[2], (before["map"], key, pl["slots"], pl["map_pack"])
         seen["ai"] += pl["map_pack"]["concealed"] > 0
 
     for key, n in (("plan12", 4), ("plant1", 4)):
