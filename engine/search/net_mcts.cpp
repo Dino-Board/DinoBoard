@@ -8,6 +8,7 @@
 #include <random>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "../core/rng_salt.h"
 #include "../core/schema_hash.h"
@@ -244,6 +245,37 @@ static float safe_log(float p) {
   return std::log(std::max(p, std::numeric_limits<float>::min()));
 }
 
+struct GumbelParams {
+  int num_considered = 16;
+  float c_visit = 50.0f;
+  float c_scale = 0.1f;
+  bool rescale_values = false;
+  bool noise = false;
+};
+
+static const std::unordered_set<std::string>& gumbel_allowed_keys() {
+  static const std::unordered_set<std::string> k = {
+      "gumbel_num_considered",
+      "gumbel_c_visit",
+      "gumbel_c_scale",
+      "gumbel_rescale_values",
+      "gumbel_noise",
+  };
+  return k;
+}
+
+static GumbelParams parse_gumbel_params(const SearchAlgorithmSpec& spec) {
+  const SearchParamMap params = spec.resolved_params();
+  validate_allowed_search_keys(params, gumbel_allowed_keys(), "gumbel");
+  GumbelParams g;
+  g.num_considered = get_search_int(params, "gumbel_num_considered", g.num_considered);
+  g.c_visit = get_search_float(params, "gumbel_c_visit", g.c_visit);
+  g.c_scale = get_search_float(params, "gumbel_c_scale", g.c_scale);
+  g.rescale_values = get_search_bool(params, "gumbel_rescale_values", g.rescale_values);
+  g.noise = spec.explore_noise || get_search_bool(params, "gumbel_noise", g.noise);
+  return g;
+}
+
 // sigma(completedQ) for every edge of `node` (mctx
 // qtransform_completed_by_mix_value): visited edges keep their mean value,
 // unvisited ones take the mixed value
@@ -252,7 +284,7 @@ static float safe_log(float p) {
 // (c_visit + max N) * c_scale. Q reads backed-up visits only; `count_inflight`
 // adds in-flight descents to the max-N scale, matching the counts the caller
 // selects with.
-static void gumbel_sigma_q(const Node& node, const GumbelConfig& g,
+static void gumbel_sigma_q(const Node& node, const GumbelParams& g,
                            double value_clip, bool count_inflight,
                            std::vector<float>* out) {
   const size_t n = node.edges.size();
@@ -294,7 +326,7 @@ static void gumbel_sigma_q(const Node& node, const GumbelConfig& g,
 
 // Gumbel interior selection: argmax pi'(a) - N(a) / (1 + sum N),
 // pi' = softmax(logits + sigma(completedQ)).
-static int gumbel_interior_edge(const Node& node, const GumbelConfig& g,
+static int gumbel_interior_edge(const Node& node, const GumbelParams& g,
                                 double value_clip, std::vector<float>& scratch) {
   gumbel_sigma_q(node, g, value_clip, true, &scratch);
   const size_t n = node.edges.size();
@@ -324,246 +356,6 @@ static int gumbel_interior_edge(const Node& node, const GumbelConfig& g,
     }
   }
   return best;
-}
-
-static double softmax_into(const std::vector<double>& z, std::vector<float>* out) {
-  double max_z = -std::numeric_limits<double>::infinity();
-  for (double v : z) max_z = std::max(max_z, v);
-  double sum = 0.0;
-  out->assign(z.size(), 0.0f);
-  for (size_t i = 0; i < z.size(); ++i) {
-    if (!std::isfinite(z[i])) continue;
-    const double w = std::exp(z[i] - max_z);
-    (*out)[i] = static_cast<float>(w);
-    sum += w;
-  }
-  for (float& v : *out) v = static_cast<float>(v / sum);
-  return sum;
-}
-
-// kRollout. `root_node` is the expanded root (raw network priors on its
-// edges); the caller has already handled the forced move and the tail solver.
-static ActionId run_rollout_search(
-    const IGameState& root,
-    const IGameRules& rules,
-    const IStateValueModel& value_model,
-    const IPolicyValueEvaluator& evaluator,
-    const NetMctsConfig& cfg,
-    const Node& root_node,
-    std::uint64_t parent_seed,
-    std::chrono::steady_clock::time_point t0,
-    NetMctsStats* stats) {
-  const RolloutConfig& rc = cfg.rollout;
-  const int root_player = root.current_player();
-  const int np = root.num_players();
-  const size_t n_edges = root_node.edges.size();
-
-  std::vector<size_t> candidates(n_edges);
-  for (size_t i = 0; i < n_edges; ++i) candidates[i] = i;
-  if (rc.max_candidates > 0 && static_cast<size_t>(rc.max_candidates) < n_edges) {
-    std::stable_sort(candidates.begin(), candidates.end(), [&](size_t a, size_t b) {
-      return root_node.edges[a].prior > root_node.edges[b].prior;
-    });
-    candidates.resize(static_cast<size_t>(rc.max_candidates));
-  }
-  const size_t n_cand = candidates.size();
-
-  const bool timed = cfg.time_limit_ms > 0.0;
-  const auto deadline = t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-      std::chrono::duration<double, std::milli>(cfg.time_limit_ms));
-  const size_t chunk = static_cast<size_t>(std::max(1, cfg.leaf_batch_size));
-  const int worlds_per_wave = std::max(1, static_cast<int>(chunk / n_cand));
-  const double inv_temp = 1.0 / static_cast<double>(rc.policy_temperature);
-
-  struct Rollout {
-    size_t cand = 0;
-    std::unique_ptr<IGameState> state;
-    std::unique_ptr<IBeliefTracker> tracker;
-    std::mt19937_64 rng;
-    int plies_left = 0;
-    bool done = false;
-    std::vector<float> value;
-    std::unique_ptr<IGameState> masked;
-    std::vector<ActionId> legal;
-    std::vector<float> priors;
-  };
-
-  auto step = [&](Rollout& ro, ActionId action) {
-    const int actor = ro.state->current_player();
-    std::unique_ptr<IGameState> before;
-    if (ro.tracker && cfg.events_only_extractor) before = ro.state->clone_state();
-    rules.do_action_fast(*ro.state, action, ro.rng);
-    if (before) {
-      std::vector<PublicEvent> events = cfg.events_only_extractor(
-          *before, action, *ro.state, root_player);
-      ro.tracker->observe_public_event(
-          actor, rules.public_action(*before, action), events);
-    }
-  };
-
-  std::vector<std::vector<double>> value_sums(n_edges, std::vector<double>(static_cast<size_t>(np), 0.0));
-  std::vector<int> counts(n_edges, 0);
-  std::int64_t evaluations = 0;
-  int rollouts_done = 0;
-  int max_plies = 0;
-
-  // Timed: a wave starts only if one more wave as long as the last one still
-  // ends before the deadline.
-  std::chrono::steady_clock::duration last_wave{};
-  for (int r0 = 0; r0 < rc.rollouts_per_action; r0 += worlds_per_wave) {
-    const auto wave_t0 = std::chrono::steady_clock::now();
-    if (timed && r0 > 0 && wave_t0 + last_wave > deadline) break;
-    const int r1 = std::min(rc.rollouts_per_action, r0 + worlds_per_wave);
-    std::vector<Rollout> wave;
-    wave.reserve(static_cast<size_t>(r1 - r0) * n_cand);
-    for (int r = r0; r < r1; ++r) {
-      // One sampled world per rollout index, shared by every candidate
-      // (common random numbers: candidates differ only by their action).
-      std::mt19937_64 world_rng(board_ai::rng::derive_subseed(
-          parent_seed, "rollout.world", static_cast<std::uint64_t>(r)));
-      std::unique_ptr<IGameState> world = root.clone_state();
-      std::unique_ptr<IBeliefTracker> world_tracker;
-      if (cfg.root_belief_tracker) {
-        world_tracker = cfg.root_belief_tracker->clone();
-        world_tracker->randomize_unseen(*world, root_player, world_rng);
-      }
-      for (size_t c : candidates) {
-        Rollout ro;
-        ro.cand = c;
-        ro.state = world->clone_state();
-        if (world_tracker) ro.tracker = world_tracker->clone();
-        ro.rng = world_rng;
-        ro.plies_left = rc.depth;
-        step(ro, root_node.edges[c].action);
-        wave.push_back(std::move(ro));
-      }
-    }
-
-    int plies = 0;
-    while (true) {
-      std::vector<Rollout*> need_eval;
-      for (Rollout& ro : wave) {
-        if (ro.done) continue;
-        if (ro.state->is_terminal()) {
-          ro.value = value_model.terminal_values(*ro.state);
-          ro.done = true;
-          continue;
-        }
-        ro.legal = rules.legal_actions(*ro.state);
-        if (ro.legal.empty()) {
-          throw std::runtime_error(
-              "rollout search: legal_actions returned empty for non-terminal state");
-        }
-        ro.masked = make_masked_state(*ro.state, ro.state->schema_ref(),
-                                      ro.state->current_player());
-        need_eval.push_back(&ro);
-      }
-      if (need_eval.empty()) break;
-      for (size_t b0 = 0; b0 < need_eval.size(); b0 += chunk) {
-        const size_t b1 = std::min(need_eval.size(), b0 + chunk);
-        std::vector<IPolicyValueEvaluator::BatchItem> items;
-        items.reserve(b1 - b0);
-        for (size_t b = b0; b < b1; ++b) {
-          Rollout& ro = *need_eval[b];
-          IPolicyValueEvaluator::BatchItem item;
-          item.masked_state = ro.masked.get();
-          item.perspective_player = ro.state->current_player();
-          item.tracker = ro.tracker ? ro.tracker.get() : cfg.root_belief_tracker;
-          item.legal_actions = &ro.legal;
-          item.priors = &ro.priors;
-          item.values = &ro.value;
-          items.push_back(item);
-        }
-        evaluator.evaluate_batch(items);
-        evaluations += static_cast<std::int64_t>(items.size());
-      }
-      for (Rollout* rp : need_eval) {
-        Rollout& ro = *rp;
-        validate_leaf_values(ro.value, np, "rollout evaluation");
-        ro.masked.reset();
-        if (ro.plies_left <= 0) {
-          ro.done = true;
-          continue;
-        }
-        if (ro.priors.size() != ro.legal.size()) {
-          throw std::runtime_error(
-              "rollout search: evaluator returned " + std::to_string(ro.priors.size()) +
-              " priors for " + std::to_string(ro.legal.size()) + " actions");
-        }
-        std::vector<double> w(ro.priors.size());
-        for (size_t i = 0; i < w.size(); ++i) {
-          const double p = std::max(0.0, static_cast<double>(ro.priors[i]));
-          w[i] = inv_temp == 1.0 ? p : std::pow(p, inv_temp);
-        }
-        std::discrete_distribution<size_t> pick(w.begin(), w.end());
-        const ActionId a = ro.legal[pick(ro.rng)];
-        ro.value.clear();
-        step(ro, a);
-        ro.plies_left -= 1;
-      }
-      ++plies;
-    }
-    max_plies = std::max(max_plies, plies);
-
-    for (Rollout& ro : wave) {
-      auto& sum = value_sums[ro.cand];
-      for (int p = 0; p < np; ++p) {
-        sum[static_cast<size_t>(p)] += clip_value(ro.value[static_cast<size_t>(p)], cfg.value_clip);
-      }
-      counts[ro.cand] += 1;
-      ++rollouts_done;
-    }
-    last_wave = std::chrono::steady_clock::now() - wave_t0;
-  }
-
-  // One tabular MMD step over the candidates; non-candidates keep pi' = 0.
-  std::vector<double> z(n_edges, -std::numeric_limits<double>::infinity());
-  const double denom = 1.0 + static_cast<double>(rc.mmd_alpha) * rc.mmd_eta;
-  for (size_t c : candidates) {
-    const double q = value_sums[c][static_cast<size_t>(root_player)] / counts[c];
-    z[c] = (safe_log(root_node.edges[c].prior) + rc.mmd_eta * q) / denom;
-  }
-  std::vector<float> target;
-  softmax_into(z, &target);
-
-  size_t chosen = candidates.front();
-  if (rc.sample_action) {
-    std::mt19937_64 pick_rng(board_ai::rng::derive_subseed(parent_seed, "rollout.pick"));
-    std::discrete_distribution<size_t> pick(target.begin(), target.end());
-    chosen = pick(pick_rng);
-  } else {
-    for (size_t c : candidates) {
-      if (target[c] > target[chosen]) chosen = c;
-    }
-  }
-
-  if (stats) {
-    const double sec = std::max(1e-9, std::chrono::duration<double>(
-        std::chrono::steady_clock::now() - t0).count());
-    stats->simulations_done = rollouts_done;
-    stats->expanded_nodes = 1;
-    stats->nodes_per_sec = static_cast<double>(evaluations) / sec;
-    stats->max_depth_reached = max_plies;
-    stats->network_evaluations = evaluations + 1;
-    stats->root_actions.clear();
-    stats->root_action_visits.clear();
-    stats->root_edge_values.assign(n_edges, std::vector<double>(static_cast<size_t>(np), 0.0));
-    for (size_t i = 0; i < n_edges; ++i) {
-      stats->root_actions.push_back(root_node.edges[i].action);
-      stats->root_action_visits.push_back(counts[i]);
-      if (counts[i] > 0) {
-        for (int p = 0; p < np; ++p) {
-          stats->root_edge_values[i][static_cast<size_t>(p)] =
-              value_sums[i][static_cast<size_t>(p)] / counts[i];
-        }
-      }
-    }
-    stats->root_values = stats->root_edge_values[chosen];
-    stats->best_action_value = stats->root_values[static_cast<size_t>(root_player)];
-    stats->root_policy_target = std::move(target);
-    stats->selected_action = root_node.edges[chosen].action;
-  }
-  return root_node.edges[chosen].action;
 }
 
 }  // namespace
@@ -631,49 +423,8 @@ NetMcts::NetMcts(NetMctsConfig cfg) : cfg_(cfg) {
     throw std::invalid_argument(
         "NetMctsConfig: root_dirichlet_shaped requires root_dirichlet_total_alpha > 0");
   }
-  if (cfg_.algorithm != SearchAlgorithm::kPuct) {
-    const char* name = cfg_.algorithm == SearchAlgorithm::kGumbel ? "gumbel" : "rollout";
-    if (cfg_.root_dirichlet_alpha > 0.0f || cfg_.root_dirichlet_total_alpha > 0.0f ||
-        cfg_.root_dirichlet_shaped || cfg_.root_dirichlet_epsilon > 0.0f ||
-        cfg_.root_policy_temperature != 1.0f) {
-      throw std::invalid_argument(
-          std::string("NetMctsConfig: root Dirichlet noise and root policy temperature are "
-                      "PUCT exploration knobs; algorithm=") + name + " does not use them");
-    }
-    if (cfg_.cover_root_edges) {
-      throw std::invalid_argument(
-          std::string("NetMctsConfig: cover_root_edges is PUCT-only (algorithm=") + name + ")");
-    }
-  }
-  if (cfg_.algorithm == SearchAlgorithm::kGumbel) {
-    const GumbelConfig& g = cfg_.gumbel;
-    if (cfg_.time_limit_ms > 0.0) {
-      throw std::invalid_argument(
-          "NetMctsConfig: algorithm=gumbel needs a fixed simulation budget "
-          "(Sequential Halving schedules it up front); time_limit_ms must be 0");
-    }
-    if (cfg_.opponent_selection != OpponentSelection::kPuct) {
-      throw std::invalid_argument(
-          "NetMctsConfig: algorithm=gumbel selects interior edges itself; "
-          "opponent_selection must be puct");
-    }
-    if (g.num_considered < 1 || !(std::isfinite(g.c_visit) && g.c_visit >= 0.0f) ||
-        !(std::isfinite(g.c_scale) && g.c_scale > 0.0f)) {
-      throw std::invalid_argument(
-          "NetMctsConfig.gumbel: need num_considered >= 1, c_visit >= 0, c_scale > 0");
-    }
-  }
-  if (cfg_.algorithm == SearchAlgorithm::kRollout) {
-    const RolloutConfig& r = cfg_.rollout;
-    if (r.depth < 0 || r.rollouts_per_action < 1 || r.max_candidates < 0 ||
-        !(std::isfinite(r.mmd_eta) && r.mmd_eta > 0.0f) ||
-        !(std::isfinite(r.mmd_alpha) && r.mmd_alpha >= 0.0f) ||
-        !(std::isfinite(r.policy_temperature) && r.policy_temperature > 0.0f)) {
-      throw std::invalid_argument(
-          "NetMctsConfig.rollout: need depth >= 0, rollouts_per_action >= 1, "
-          "max_candidates >= 0, mmd_eta > 0, mmd_alpha >= 0, policy_temperature > 0");
-    }
-  }
+  const ISearchAlgorithm& algo = get_search_algorithm(cfg_.search_spec.algorithm);
+  algo.validate(cfg_, cfg_.search_spec);
 }
 
 ActionId select_action_from_visits(
@@ -923,52 +674,15 @@ ActionId NetMcts::search_root(
   }
 
   const auto t0 = std::chrono::steady_clock::now();
-  const bool timed = cfg_.time_limit_ms > 0.0;
-  const auto deadline = t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-      std::chrono::duration<double, std::milli>(timed ? cfg_.time_limit_ms : 0.0));
-  // A timed search's `simulations` is only a ceiling and may be huge.
-  const size_t reserve_hint = static_cast<size_t>(std::max(512, 2 * (timed
-      ? std::min(cfg_.simulations, 1 << 16) : std::min(cfg_.simulations, 1 << 29))));
 
-  std::vector<Node> nodes;
-  nodes.reserve(reserve_hint);
-
-  // Global hash → node_index table: the DAG's canonical lookup. Cleared per
-  // search_root call (cross-call sharing is not attempted; the step_count in
-  // hash would separate states from different sessions anyway).
-  std::unordered_map<StateHash64, int> node_index;
-  node_index.reserve(reserve_hint);
-
-  // Per-step masked-state clone: overwrite every hidden slot with
-  // kPlaceholder for the acting perspective. ALGORITHM_OVERVIEW §5.2
-  // contract — sim descent every step masks once, then both the DAG
-  // hash lookup and (if the resulting node is unexpanded) the encoder
-  // read from the SAME clone.
-  //
-  // The schema walker visits the FULL slot set: viz=1 slots route to
-  // game's `hash_field_slot` (truth value), viz=0 slots emit
-  // `kHiddenHashSentinel`. Hashing the live state and hashing the
-  // masked clone produce the same digest — viz=0 slots in the clone
-  // hold kPlaceholder, but the walker's visible-flag check fires
-  // sentinel mode for them either way (BUG-037 postmortem).
   auto materialize_masked = [](const IGameState& s) -> std::unique_ptr<IGameState> {
     return make_masked_state(s, s.schema_ref(), s.current_player());
   };
 
-  auto hash_masked = [](const IGameState& m) -> StateHash64 {
-    return m.state_hash_for_perspective(m.current_player());
-  };
-
   auto root_masked = materialize_masked(root);
-  const StateHash64 root_hash = hash_masked(*root_masked);
-  nodes.push_back(Node{root_player, false, 0, 0.0f, {}});
-  node_index[root_hash] = 0;
+  Node root_node{root_player, false, 0, 0.0f, {}};
 
-  // Leaf expansion. Caller passes the live `state` (for legal_actions
-  // and terminal_values, which need ground truth), a masked clone
-  // already built for the acting player (for the encoder), and the
-  // tracker for the same perspective (or null when no tracker is
-  // registered for the game).
+  // Leaf expansion for the root node.
   auto install_priors = [&](Node& node, const std::vector<ActionId>& legal,
                             std::vector<float>& priors) {
     if (priors.size() != legal.size()) {
@@ -1036,20 +750,19 @@ ActionId NetMcts::search_root(
   // Root expansion uses the session-shared tracker directly — no sim is
   // active yet, so there's nothing to clone.
   const std::vector<float> root_net_values =
-      expand_node(nodes[0], root, *root_masked, cfg_.root_belief_tracker);
-  if (!nodes[0].edges.empty()) {
+      expand_node(root_node, root, *root_masked, cfg_.root_belief_tracker);
+  if (!root_node.edges.empty()) {
     validate_leaf_values(root_net_values, root.num_players(), "root evaluation");
-    nodes[0].raw_value = clip_value(
+    root_node.raw_value = clip_value(
         root_net_values[static_cast<size_t>(root_player)], cfg_.value_clip);
   }
-  std::int64_t network_evaluations = 1;
 
-  // The evaluator's own prior, kept for NetMctsStats::root_priors before the
-  // root temperature and noise below reshape the edges.
+  // The evaluator's own prior, kept for NetMctsStats::root_priors before any
+  // search algorithm reshapes the edges.
   std::vector<float> raw_root_priors;
   if (stats) {
-    raw_root_priors.reserve(nodes[0].edges.size());
-    for (const Edge& e : nodes[0].edges) raw_root_priors.push_back(e.prior);
+    raw_root_priors.reserve(root_node.edges.size());
+    for (const Edge& e : root_node.edges) raw_root_priors.push_back(e.prior);
   }
 
   // Forced move: with exactly one legal action every simulation would pass
@@ -1059,7 +772,7 @@ ActionId NetMcts::search_root(
   // read-out is the network's evaluation of the root, the only estimate
   // available without search. Analysis mode (cover_root_edges) keeps
   // searching: its purpose is the searched value, not the action.
-  if (nodes[0].edges.size() == 1 && !cfg_.cover_root_edges) {
+  if (root_node.edges.size() == 1 && !cfg_.cover_root_edges) {
     const int n_players = root.num_players();
     validate_leaf_values(root_net_values, n_players, "root evaluation");
     if (stats) {
@@ -1070,7 +783,7 @@ ActionId NetMcts::search_root(
       }
       stats->simulations_done = 0;
       stats->expanded_nodes = 1;
-      stats->root_actions = {nodes[0].edges[0].action};
+      stats->root_actions = {root_node.edges[0].action};
       stats->root_action_visits = {1};
       stats->root_priors = raw_root_priors;
       stats->best_action_value = rv[static_cast<size_t>(root_player)];
@@ -1078,14 +791,130 @@ ActionId NetMcts::search_root(
       stats->root_edge_values = {rv};
       stats->network_evaluations = 1;
     }
-    return nodes[0].edges[0].action;
+    return root_node.edges[0].action;
   }
 
-  if (cfg_.algorithm == SearchAlgorithm::kRollout) {
-    if (stats) stats->root_priors = raw_root_priors;
-    return run_rollout_search(root, rules, value_model, evaluator, cfg_, nodes[0],
-                              parent_seed, t0, stats);
+  RootNodeView root_view;
+  root_view.to_play = root_node.to_play;
+  root_view.raw_value = root_node.raw_value;
+  root_view.edges.reserve(root_node.edges.size());
+  for (const Edge& e : root_node.edges) {
+    root_view.edges.push_back(RootEdgeView{e.action, e.prior});
   }
+  if (stats) stats->root_priors = std::move(raw_root_priors);
+  SearchContext ctx{root, rules, value_model, evaluator, cfg_, root_view, parent_seed, t0, stats};
+  return get_search_algorithm(cfg_.search_spec.algorithm).search(ctx);
+}
+
+namespace {
+
+static ActionId run_tree_search(
+    const SearchContext& ctx,
+    bool gumbel,
+    const GumbelParams& gumbel_cfg) {
+  const IGameState& root = ctx.root;
+  const IGameRules& rules = ctx.rules;
+  const IStateValueModel& value_model = ctx.value_model;
+  const IPolicyValueEvaluator& evaluator = ctx.evaluator;
+  const NetMctsConfig& cfg_ = ctx.cfg;
+  const std::uint64_t parent_seed = ctx.parent_seed;
+  const auto t0 = ctx.t0;
+  NetMctsStats* stats = ctx.stats;
+
+  const int root_player = root.current_player();
+  const bool timed = cfg_.time_limit_ms > 0.0;
+  const auto deadline = t0 + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+      std::chrono::duration<double, std::milli>(timed ? cfg_.time_limit_ms : 0.0));
+  const size_t reserve_hint = static_cast<size_t>(std::max(512, 2 * (timed
+      ? std::min(cfg_.simulations, 1 << 16) : std::min(cfg_.simulations, 1 << 29))));
+
+  std::vector<Node> nodes;
+  nodes.reserve(reserve_hint);
+  std::unordered_map<StateHash64, int> node_index;
+  node_index.reserve(reserve_hint);
+
+  auto materialize_masked = [](const IGameState& s) -> std::unique_ptr<IGameState> {
+    return make_masked_state(s, s.schema_ref(), s.current_player());
+  };
+  auto hash_masked = [](const IGameState& m) -> StateHash64 {
+    return m.state_hash_for_perspective(m.current_player());
+  };
+
+  auto root_masked = materialize_masked(root);
+  const StateHash64 root_hash = hash_masked(*root_masked);
+  Node init_root{ctx.root_node.to_play, true, 0, ctx.root_node.raw_value, {}};
+  init_root.edges.reserve(ctx.root_node.edges.size());
+  std::vector<float> raw_root_priors;
+  if (stats) raw_root_priors.reserve(ctx.root_node.edges.size());
+  for (const RootEdgeView& re : ctx.root_node.edges) {
+    Edge edge{};
+    edge.action = re.action;
+    edge.prior = re.prior;
+    init_root.edges.push_back(std::move(edge));
+    if (stats) raw_root_priors.push_back(re.prior);
+  }
+  nodes.push_back(std::move(init_root));
+  node_index[root_hash] = 0;
+
+  auto install_priors = [&](Node& node, const std::vector<ActionId>& legal,
+                            std::vector<float>& priors) {
+    if (priors.size() != legal.size()) {
+      throw std::runtime_error("MCTS: evaluator returned " + std::to_string(priors.size()) +
+          " priors but " + std::to_string(legal.size()) + " actions");
+    }
+    float sum = 0.0f;
+    for (size_t i = 0; i < priors.size(); ++i) {
+      const float p = priors[i];
+      if (!std::isfinite(p)) {
+        throw std::runtime_error(
+            "MCTS: evaluator returned non-finite prior for action " +
+            std::to_string(legal[i]));
+      }
+      if (p < 0.0f) {
+        throw std::runtime_error(
+            "MCTS: evaluator returned negative prior for action " +
+            std::to_string(legal[i]));
+      }
+      sum += p;
+    }
+    if (!std::isfinite(sum) || sum <= 1e-8f) {
+      throw std::runtime_error("MCTS: evaluator returned zero prior mass over legal actions");
+    }
+    for (float& p : priors) p /= sum;
+    node.edges.clear();
+    node.edges.reserve(legal.size());
+    for (size_t i = 0; i < legal.size(); ++i) {
+      Edge edge{};
+      edge.action = legal[i];
+      edge.prior = priors[i];
+      node.edges.push_back(std::move(edge));
+    }
+    node.expanded = true;
+  };
+
+  auto expand_node = [&](Node& node, const IGameState& state,
+                         const IGameState& masked,
+                         const IBeliefTracker* tracker) -> std::vector<float> {
+    const auto legal = rules.legal_actions(state);
+    if (legal.empty()) {
+      if (!state.is_terminal()) {
+        throw std::runtime_error(
+            "MCTS: legal_actions returned empty for non-terminal state");
+      }
+      node.expanded = true;
+      node.edges.clear();
+      return value_model.terminal_values(state);
+    }
+    std::vector<float> priors;
+    std::vector<float> values;
+    const bool ok = evaluator.evaluate(masked, node.to_play, tracker, legal, &priors, &values);
+    if (!ok) {
+      throw std::runtime_error("MCTS: evaluator.evaluate() failed — model not loaded or inference error");
+    }
+    install_priors(node, legal, priors);
+    return values;
+  };
+  std::int64_t network_evaluations = 1;
 
   const std::uint64_t dirichlet_seed = board_ai::rng::derive_subseed(
       parent_seed, "mcts.dirichlet",
@@ -1107,7 +936,6 @@ ActionId NetMcts::search_root(
 
   // Gumbel root state: logits of the raw prior, the Gumbel draw per root
   // action, and the Sequential Halving schedule (one entry per simulation).
-  const bool gumbel = cfg_.algorithm == SearchAlgorithm::kGumbel;
   std::vector<double> gumbel_logits;
   std::vector<double> gumbel_noise;
   std::vector<int> gumbel_schedule;
@@ -1119,7 +947,7 @@ ActionId NetMcts::search_root(
     for (size_t i = 0; i < n_root; ++i) {
       gumbel_logits[i] = safe_log(nodes[0].edges[i].prior);
     }
-    if (cfg_.gumbel.noise) {
+    if (gumbel_cfg.noise) {
       SplitMix64Engine grng(board_ai::rng::derive_subseed(parent_seed, "mcts.gumbel"));
       std::uniform_real_distribution<double> u01(0.0, 1.0);
       for (size_t i = 0; i < n_root; ++i) {
@@ -1127,7 +955,7 @@ ActionId NetMcts::search_root(
         gumbel_noise[i] = -std::log(-std::log(u));
       }
     }
-    const int m = std::min(cfg_.gumbel.num_considered, static_cast<int>(n_root));
+    const int m = std::min(gumbel_cfg.num_considered, static_cast<int>(n_root));
     gumbel_schedule = gumbel_considered_visit_sequence(m, simulations);
   }
   // Root action of simulation `sim_index`: among the root edges whose visit
@@ -1136,7 +964,7 @@ ActionId NetMcts::search_root(
   // Gumbel-Top-m; later entries implicitly halve that set.
   auto gumbel_root_edge = [&](int sim_index) -> int {
     const int target = gumbel_schedule[static_cast<size_t>(sim_index)];
-    gumbel_sigma_q(nodes[0], cfg_.gumbel, cfg_.value_clip, true, &gumbel_scratch);
+    gumbel_sigma_q(nodes[0], gumbel_cfg, cfg_.value_clip, true, &gumbel_scratch);
     int best = -1;
     double best_score = -std::numeric_limits<double>::infinity();
     for (size_t i = 0; i < nodes[0].edges.size(); ++i) {
@@ -1280,28 +1108,23 @@ ActionId NetMcts::search_root(
     inflight_sims = 0;
   };
 
-  // Gumbel: a Sequential Halving phase (constant number of surviving actions,
-  // i.e. runs of equal schedule entries of one length) visits every survivor
-  // equally whatever the order, so its leaves can be evaluated in batches of
-  // up to leaf_batch_size; the halving at its end must see all of them backed up.
-  std::vector<char> gumbel_phase_end;
+  // Gumbel: each Sequential Halving visit-count slice (a run of equal schedule
+  // entries of length m_active) visits every surviving root action at most
+  // once. Flushing at every slice boundary yields the maximum collision-free
+  // batch size min(leaf_batch_size, m_active) — e.g. 16 -> 8 -> 4 -> 2 —
+  // avoiding virtual-loss corruption inside surviving subtrees while still
+  // amortizing GPU launches and guaranteeing every halving sees all backups.
+  std::vector<char> gumbel_slice_end;
   if (gumbel) {
     const size_t n = gumbel_schedule.size();
-    std::vector<int> run_len(n, 0);
-    for (size_t i = 0; i < n;) {
-      size_t j = i;
-      while (j < n && gumbel_schedule[j] == gumbel_schedule[i]) ++j;
-      for (size_t k = i; k < j; ++k) run_len[k] = static_cast<int>(j - i);
-      i = j;
-    }
-    gumbel_phase_end.assign(n, 0);
+    gumbel_slice_end.assign(n, 0);
     for (size_t i = 0; i < n; ++i) {
-      gumbel_phase_end[i] = i + 1 == n ||
-          (gumbel_schedule[i + 1] != gumbel_schedule[i] && run_len[i + 1] != run_len[i]);
+      gumbel_slice_end[i] =
+          (i + 1 == n || gumbel_schedule[i + 1] != gumbel_schedule[i]);
     }
   }
   auto gumbel_round_ends = [&](int sim_index) {
-    return gumbel && gumbel_phase_end[static_cast<size_t>(sim_index)] != 0;
+    return gumbel && gumbel_slice_end[static_cast<size_t>(sim_index)] != 0;
   };
 
   int sim = 0;
@@ -1489,7 +1312,7 @@ ActionId NetMcts::search_root(
       if (gumbel) {
         best_edge = cur_idx == 0
             ? gumbel_root_edge(sim)
-            : gumbel_interior_edge(nodes[cur_idx], cfg_.gumbel, cfg_.value_clip, gumbel_scratch);
+            : gumbel_interior_edge(nodes[cur_idx], gumbel_cfg, cfg_.value_clip, gumbel_scratch);
       }
 
       if (best_edge < 0) {
@@ -1723,7 +1546,7 @@ ActionId NetMcts::search_root(
   // training target is softmax(logit + sigma(completedQ)) over every root action.
   std::vector<float> gumbel_target;
   if (gumbel) {
-    gumbel_sigma_q(root_node, cfg_.gumbel, cfg_.value_clip, false, &gumbel_scratch);
+    gumbel_sigma_q(root_node, gumbel_cfg, cfg_.value_clip, false, &gumbel_scratch);
     double best_score = -std::numeric_limits<double>::infinity();
     std::vector<double> z(root_node.edges.size());
     for (size_t i = 0; i < root_node.edges.size(); ++i) {
@@ -1735,7 +1558,7 @@ ActionId NetMcts::search_root(
         best_edge = static_cast<int>(i);
       }
     }
-    softmax_into(z, &gumbel_target);
+    detail::softmax_into(z, &gumbel_target);
   }
 
   if (stats) {
@@ -1787,5 +1610,73 @@ ActionId NetMcts::search_root(
   }
   return root_node.edges[best_edge].action;
 }
+
+class PuctSearchAlgorithm final : public ISearchAlgorithm {
+ public:
+  std::string name() const override { return "puct"; }
+  bool supports_selfplay() const override { return true; }
+
+  void validate(const NetMctsConfig& /*cfg*/, const SearchAlgorithmSpec& spec) const override {
+    static const std::unordered_set<std::string> kEmpty;
+    const SearchParamMap params = spec.resolved_params();
+    validate_allowed_search_keys(params, kEmpty, "puct");
+  }
+
+  ActionId search(const SearchContext& ctx) const override {
+    return run_tree_search(ctx, false, GumbelParams{});
+  }
+};
+
+class GumbelSearchAlgorithm final : public ISearchAlgorithm {
+ public:
+  std::string name() const override { return "gumbel"; }
+  bool supports_selfplay() const override { return true; }
+
+  void validate(const NetMctsConfig& cfg, const SearchAlgorithmSpec& spec) const override {
+    if (cfg.root_dirichlet_alpha > 0.0f || cfg.root_dirichlet_total_alpha > 0.0f ||
+        cfg.root_dirichlet_shaped || cfg.root_dirichlet_epsilon > 0.0f ||
+        cfg.root_policy_temperature != 1.0f) {
+      throw std::invalid_argument(
+          "NetMctsConfig: root Dirichlet noise and root policy temperature are "
+          "PUCT exploration knobs; algorithm=gumbel does not use them");
+    }
+    if (cfg.cover_root_edges) {
+      throw std::invalid_argument(
+          "NetMctsConfig: cover_root_edges is PUCT-only (algorithm=gumbel)");
+    }
+    if (cfg.time_limit_ms > 0.0) {
+      throw std::invalid_argument(
+          "NetMctsConfig: algorithm=gumbel needs a fixed simulation budget "
+          "(Sequential Halving schedules it up front); time_limit_ms must be 0");
+    }
+    if (cfg.opponent_selection != OpponentSelection::kPuct) {
+      throw std::invalid_argument(
+          "NetMctsConfig: algorithm=gumbel selects interior edges itself; "
+          "opponent_selection must be puct");
+    }
+    const GumbelParams g = parse_gumbel_params(spec);
+    if (g.num_considered < 1 || !(std::isfinite(g.c_visit) && g.c_visit >= 0.0f) ||
+        !(std::isfinite(g.c_scale) && g.c_scale > 0.0f)) {
+      throw std::invalid_argument(
+          "NetMctsConfig.gumbel: need num_considered >= 1, c_visit >= 0, c_scale > 0");
+    }
+  }
+
+  ActionId search(const SearchContext& ctx) const override {
+    const GumbelParams g = parse_gumbel_params(ctx.cfg.search_spec);
+    return run_tree_search(ctx, true, g);
+  }
+};
+
+}  // namespace
+
+namespace detail {
+
+void register_builtin_tree_searches() {
+  register_search_algorithm(std::make_shared<PuctSearchAlgorithm>());
+  register_search_algorithm(std::make_shared<GumbelSearchAlgorithm>());
+}
+
+}  // namespace detail
 
 }  // namespace board_ai::search

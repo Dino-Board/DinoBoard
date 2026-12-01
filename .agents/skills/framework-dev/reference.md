@@ -41,11 +41,12 @@ The rationale: BUG-011 — a silent `return false` in evaluate() caused weeks of
 - Undo is ONLY for `do_action_deterministic_impl` (tail solver path)
 - If you find yourself adding undo preparation to fast path, stop — that's the bug
 
-### ABSOLUTE: Value head is N-dimensional
+### ABSOLUTE: Value head is N-dimensional & trained on pure terminal `z` (NO TD(λ))
 
 - Output `[batch, num_players]`, never scalar
 - `values[0]` = acting player, perspective-relative
 - `value_len < num_players` throws — no scalar-2p fallback
+- **NEVER introduce `TD(λ)` (`value_target_td_lambda`) or bootstrapped `V_search` value targets in selfplay.** In 60–150+ ply episodic board games, `TD(λ) < 1` gives opening plies `<0.1%` terminal weight and causes severe bootstrap value collapse (training `v_loss` drops artificially while held-out terminal `v_MSE` & correlation degrade). Always supervise pure terminal game outcomes `z` (use `score_head` / `score_breakdown_head` for variance reduction instead). See `docs/EXTENDING_NETWORK_AND_SEARCH.md`.
 
 ### CRITICAL: GIL release
 
@@ -74,7 +75,12 @@ When you add a knob (config field, profile field, function parameter, kwarg), ev
 
 | Directory | Contents | Hot path? |
 |-----------|----------|-----------|
-| `engine/search/net_mcts.cpp` | MCTS search — PUCT, DAG, UCT2, root determinization | **Hottest** — millions of calls per training step |
+| `engine/search/search_algorithm.h/.cpp` | `SearchAlgorithmSpec`, `ISearchAlgorithm` registry, flat JSON param parser, shared batch helpers | Hot — unified dispatch for training & inference |
+| `engine/search/net_mcts.cpp` | Shared root pipeline (belief / tail solver / root eval / forced move) + built-in `puct` & `gumbel` | **Hottest** — millions of calls per training step |
+| `engine/search/exact_bag_search.cpp` | Built-in `exact_bag` search (exact chance enumeration Expectimax) | Hot when enabled |
+| `engine/search/rollout_search.cpp` | Built-in `rollout` test-time search (Ataraxos-style MMD rollouts) | Hot when enabled |
+| `training/search_schema.py` | Single source of truth for Python search param validation (`register_search_schema`) | Config / profile load |
+| `training/model.py` | Modular `MaskBuilder`/`BiasBuilder`/`ReadoutHead` + external `register_network()` registry | Training & ONNX export |
 | `engine/search/tail_solver.cpp` | Alpha-beta endgame solver | Hot when enabled |
 | `engine/core/game_interfaces.h` | IGameState, IGameRules base classes | Interfaces only |
 | `engine/core/game_registry.h` | GameBundle, type aliases, install_event_protocol | Registration |

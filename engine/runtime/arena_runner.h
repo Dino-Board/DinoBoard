@@ -46,11 +46,9 @@ struct ArenaPlayerConfig {
   int leaf_batch_size = 1;
 
   // Forwarded to NetMctsConfig: wall-clock budget per move (0 = fixed
-  // budget) and the search algorithm with its parameters.
+  // budget) and the unified opaque search algorithm specification.
   double time_limit_ms = 0.0;
-  search::SearchAlgorithm algorithm = search::SearchAlgorithm::kPuct;
-  search::GumbelConfig gumbel{};
-  search::RolloutConfig rollout{};
+  search::SearchAlgorithmSpec search_spec{};
 };
 
 struct ArenaPlyStats {

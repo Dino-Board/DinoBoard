@@ -216,11 +216,11 @@ AnyMap describe_carcassonne(ActionId action) {
   return m;
 }
 
-enum class EncoderKind { kFlat, kTokens, kRegionTokens };
+enum class EncoderKind { kFlat, kTokens, kRegionTokens, kSparseRegionsV2 };
 
 // kTokens selects CarcassonneTokenEncoder (transformer) over the flat history
-// encoder (MLP); kRegionTokens the same with tokens for the scoring regions.
-// Only tok_v2_mcts reads an encoder (its own).
+// encoder (MLP); kRegionTokens adds scoring-region tokens; kSparseRegionsV2
+// drops placed-tile tokens and enables the graph-sparse + star-global mask.
 board_ai::GameBundle make_carcassonne(const std::string& game_id, std::uint64_t seed,
                                       EncoderKind encoder) {
   board_ai::GameBundle b;
@@ -230,8 +230,12 @@ board_ai::GameBundle make_carcassonne(const std::string& game_id, std::uint64_t 
   b.state = std::move(s);
   b.rules = std::make_unique<CarcassonneRules>();
   b.value_model = std::make_unique<board_ai::DefaultStateValueModel>();
-  if (encoder == EncoderKind::kTokens || encoder == EncoderKind::kRegionTokens) {
-    b.encoder = std::make_unique<CarcassonneTokenEncoder>(encoder == EncoderKind::kRegionTokens);
+  if (encoder == EncoderKind::kTokens) {
+    b.encoder = std::make_unique<CarcassonneTokenEncoder>(CarcassonneTokenMode::kBasic);
+  } else if (encoder == EncoderKind::kRegionTokens) {
+    b.encoder = std::make_unique<CarcassonneTokenEncoder>(CarcassonneTokenMode::kRegions);
+  } else if (encoder == EncoderKind::kSparseRegionsV2) {
+    b.encoder = std::make_unique<CarcassonneTokenEncoder>(CarcassonneTokenMode::kSparseRegionsV2);
   } else {
     b.encoder = std::make_unique<CarcassonneFeatureEncoder>();
   }
@@ -291,16 +295,26 @@ board_ai::GameBundle make_carcassonne(const std::string& game_id, std::uint64_t 
   // tok_v2_mcts: the carcassonne_tok network (carc_tok_v2) with MCTS, the guidance teacher and
   // eval opponent of the token variants. It reads its own (carcassonne_tok) encoding of the
   // state. Needs the model file.
-  if (encoder == EncoderKind::kTokens || encoder == EncoderKind::kRegionTokens) {
+  if (encoder != EncoderKind::kFlat) {
     const auto hc_net = board_ai::heuristic::load_mcts_pv_heuristic_config(
         "carcassonne", "tok_v2_mcts", /*require_model_path=*/true);
     if (std::ifstream(hc_net.model_path).good()) {
-      static const CarcassonneTokenEncoder tok_encoder(/*regions=*/false);
+      static const CarcassonneTokenEncoder tok_encoder(CarcassonneTokenMode::kBasic);
       b.heuristics.register_named(
           "tok_v2_mcts",
           board_ai::heuristic::MctsPVHeuristic::make_from_onnx(
               "tok_v2_mcts", hc_net.model_path, &tok_encoder, b.value_model.get(),
               hc_net.simulations, hc_net.c_puct, hc_net.world_cap, hc_net.leaf_batch_size));
+    }
+    const auto hc_rtok = board_ai::heuristic::load_mcts_pv_heuristic_config(
+        "carcassonne", "rtok_teacher_mcts", /*require_model_path=*/true);
+    if (std::ifstream(hc_rtok.model_path).good()) {
+      static const CarcassonneTokenEncoder rtok_encoder(CarcassonneTokenMode::kRegions);
+      b.heuristics.register_named(
+          "rtok_teacher_mcts",
+          board_ai::heuristic::MctsPVHeuristic::make_from_onnx(
+              "rtok_teacher_mcts", hc_rtok.model_path, &rtok_encoder, b.value_model.get(),
+              hc_rtok.simulations, hc_rtok.c_puct, hc_rtok.world_cap, hc_rtok.leaf_batch_size));
     }
   }
   b.install_event_protocol(
@@ -318,6 +332,19 @@ board_ai::GameBundle make_carcassonne(const std::string& game_id, std::uint64_t 
     const auto& cs = board_ai::checked_cast<CarcassonneState>(state);
     return {static_cast<float>(cs.scores[0]), static_cast<float>(cs.scores[1])};
   };
+  // Per seat: city, road, farm, cloister points (sum == scores[p]).
+  b.score_breakdown_categories = 4;
+  b.final_score_breakdown_extractor = [](const board_ai::IGameState& state) -> std::vector<float> {
+    const auto& cs = board_ai::checked_cast<CarcassonneState>(state);
+    std::vector<float> out;
+    out.reserve(static_cast<size_t>(kPlayers * 4));
+    for (int p = 0; p < kPlayers; ++p) {
+      for (int c = 0; c < 4; ++c) {
+        out.push_back(static_cast<float>(cs.score_breakdown[static_cast<size_t>(p)][static_cast<size_t>(c)]));
+      }
+    }
+    return out;
+  };
   return b;
 }
 
@@ -329,6 +356,9 @@ board_ai::GameRegistrar reg_tok("carcassonne_tok", [](std::uint64_t seed) {
 });
 board_ai::GameRegistrar reg_rtok("carcassonne_rtok", [](std::uint64_t seed) {
   return make_carcassonne("carcassonne_rtok", seed, EncoderKind::kRegionTokens);
+});
+board_ai::GameRegistrar reg_rtok_v2("carcassonne_rtok_v2", [](std::uint64_t seed) {
+  return make_carcassonne("carcassonne_rtok_v2", seed, EncoderKind::kSparseRegionsV2);
 });
 
 }  // namespace

@@ -36,6 +36,14 @@
       "c_puct": 1.4,
       "world_cap": 150,
       "leaf_batch_size": 32
+    },
+    "tok_v4_mcts": {
+      "type": "mcts_pv",
+      "model_path": "games/harmonies/model/harmonies_tok_v4_teacher.onnx",
+      "simulations": 640,
+      "c_puct": 1.4,
+      "world_cap": 32,
+      "leaf_batch_size": 32
     }
   },
   "selectors": {

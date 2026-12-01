@@ -46,9 +46,15 @@ class CarcassonneFeatureEncoder final : public IFeatureEncoder {
 // kRelationColumns columns are token relations (TokenLayout::relation_*):
 // a region's id, and the regions a frontier cell is open to / the
 // incomplete cities a farm touches.
+enum class CarcassonneTokenMode { kBasic = 0, kRegions = 1, kSparseRegionsV2 = 2 };
+
 class CarcassonneTokenEncoder final : public IFeatureEncoder {
  public:
   enum TokenType { kGlobalToken = 0, kCurrentToken, kTileToken, kFrontierToken, kRegionToken };
+  // Compact token types for kSparseRegionsV2 (no placed-tile tokens):
+  //   0=Global, 1=Current, 2=Frontier, 3=City, 4=Road, 5=Farm, 6=Cloister.
+  static constexpr int kV2FrontierToken = 2;
+  static constexpr int kV2RegionToken = 3;
   static constexpr int kRegionKinds = 4;  // region token type = kRegionToken + kind
   // Heads [0, 4): place at rotation r. Heads [4, 17): meeple position p.
   static constexpr int kMeepleHeadBase = 4;
@@ -77,8 +83,11 @@ class CarcassonneTokenEncoder final : public IFeatureEncoder {
 
   static constexpr int kGlobalExtra = 12;
   static constexpr int kFrontierExtra = 17;
+  static constexpr int kFrontierExtraV2 = 18;
   static constexpr int kRegionFeatures = 30;
+  static constexpr int kRegionFeaturesV2 = 32;
   static constexpr int kRegionTokenFeatures = kFrontierFeatures + kFrontierExtra;
+  static constexpr int kRegionTokenFeaturesV2 = kFrontierFeatures + kFrontierExtraV2;
   // Region ids run 1..kRelationMaxId (regions past it get none); a token
   // lists at most kRelationLinks of them.
   static constexpr int kRelationMaxId = 128;
@@ -86,6 +95,7 @@ class CarcassonneTokenEncoder final : public IFeatureEncoder {
   static constexpr int kRelationColumns = 1 + kRelationLinks;
 
   explicit CarcassonneTokenEncoder(bool regions = false);
+  explicit CarcassonneTokenEncoder(CarcassonneTokenMode mode);
 
   int action_space() const override { return kActionSpace; }
   int feature_dim() const override { return 0; }
@@ -110,7 +120,11 @@ class CarcassonneTokenEncoder final : public IFeatureEncoder {
   void encode_slots(const IGameState& masked_state, int perspective_player, std::vector<float>* out) const;
   void compact(const IGameState& masked_state, const float* slots, std::vector<float>* out) const;
 
+  int frontier_token_type() const { return sparse_v2_ ? kV2FrontierToken : kFrontierToken; }
+  int region_token_base() const { return sparse_v2_ ? kV2RegionToken : kRegionToken; }
+
   bool regions_;
+  bool sparse_v2_;
   int var_dim_;  // kVarHeader + the widest token's features
   TokenLayout layout_;
 };

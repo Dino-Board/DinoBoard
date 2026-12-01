@@ -590,86 +590,119 @@ inline void apply_selfplay_exploration(runtime::SelfplayConfig& cfg,
   cfg.midgame_start = a.midgame;
 }
 
-// Search algorithm keys shared by selfplay's `search` dict and arena seat
-// configs (see NetMctsConfig::algorithm).
+// Unified opaque search algorithm arguments shared by selfplay's `search`
+// dict, arena seat configs, eval_vs_heuristic, and GameSession.get_ai_action.
+// Algorithm-specific parameters are packed opaquely into `spec.params` (and/or
+// `spec.params_json`) and validated directly by the registered ISearchAlgorithm.
 struct SearchAlgorithmArgs {
-  search::SearchAlgorithm algorithm = search::SearchAlgorithm::kPuct;
-  search::GumbelConfig gumbel{};
-  search::RolloutConfig rollout{};
+  search::SearchAlgorithmSpec spec{};
   double time_limit_ms = 0.0;
   bool policy_sampling = false;
   double policy_sampling_temperature = 1.0;
 };
 
-inline search::SearchAlgorithm parse_search_algorithm(const std::string& s) {
-  if (s == "puct") return search::SearchAlgorithm::kPuct;
-  if (s == "gumbel") return search::SearchAlgorithm::kGumbel;
-  if (s == "rollout") return search::SearchAlgorithm::kRollout;
+inline search::SearchParamValue pack_search_param_value(
+    const std::string& key, const py::handle& val) {
+  // Check bool BEFORE int because Python bool inherits from int.
+  if (py::isinstance<py::bool_>(val)) {
+    return val.cast<bool>();
+  }
+  if (py::isinstance<py::int_>(val)) {
+    return val.cast<int>();
+  }
+  if (py::isinstance<py::float_>(val)) {
+    return val.cast<double>();
+  }
+  if (py::isinstance<py::str>(val)) {
+    return val.cast<std::string>();
+  }
   throw std::invalid_argument(
-      "algorithm: unknown value '" + s + "' (expected puct, gumbel or rollout)");
+      "search parameter '" + key + "' must be bool, int, float, or str");
 }
 
-inline const std::unordered_set<std::string>& search_algorithm_keys() {
+// Seat-level keys consumed by run_arena_match / run_concurrent_arena_batch
+// that should not be forwarded into SearchAlgorithmSpec.params.
+inline const std::unordered_set<std::string>& arena_seat_reserved_keys() {
   static const std::unordered_set<std::string> k = {
-      "algorithm", "time_limit_ms",
-      "gumbel_num_considered", "gumbel_c_visit", "gumbel_c_scale", "gumbel_rescale_values",
-      "rollout_depth", "rollout_rollouts_per_action", "rollout_max_candidates",
-      "rollout_mmd_eta", "rollout_mmd_alpha", "rollout_policy_temperature",
-      "rollout_sample_action"};
+      "model_path", "simulations", "world_cap", "c_puct", "fpu_reduction",
+      "uct2_arrival_visits", "temperature", "opponent_selection",
+      "tail_solve_enabled", "tail_solve_depth_limit", "tail_solve_node_budget",
+      "tail_solve_auxiliary_weight", "safe_mode", "top_k", "leaf_batch_size",
+      "belief_model_path",
+  };
   return k;
 }
 
-// Reads the search_algorithm_keys() present in `d`; other keys are the
-// caller's to validate.
-inline SearchAlgorithmArgs parse_search_algorithm_args(const py::dict& d) {
+// Parses `algorithm`, `time_limit_ms`, `params_json`, optional nested `params`
+// dict, and any flat algorithm-specific keys (excluding `ignore_keys`) into an
+// opaque SearchAlgorithmSpec, then validates immediately against the registered
+// ISearchAlgorithm.
+inline SearchAlgorithmArgs parse_search_algorithm_args(
+    const py::dict& d,
+    const std::unordered_set<std::string>& ignore_keys = {}) {
   SearchAlgorithmArgs a;
-  if (d.contains("algorithm")) a.algorithm = parse_search_algorithm(d["algorithm"].cast<std::string>());
-  if (d.contains("time_limit_ms")) a.time_limit_ms = d["time_limit_ms"].cast<double>();
-  if (d.contains("gumbel_num_considered")) a.gumbel.num_considered = d["gumbel_num_considered"].cast<int>();
-  if (d.contains("gumbel_c_visit")) a.gumbel.c_visit = d["gumbel_c_visit"].cast<float>();
-  if (d.contains("gumbel_c_scale")) a.gumbel.c_scale = d["gumbel_c_scale"].cast<float>();
-  if (d.contains("gumbel_rescale_values")) {
-    a.gumbel.rescale_values = require_bool(d["gumbel_rescale_values"], "gumbel_rescale_values");
+  for (const auto& item : d) {
+    const std::string key = py::str(item.first);
+    if (ignore_keys.count(key)) continue;
+    if (key == "value_target_td_lambda") {
+      throw std::invalid_argument(
+          "value_target_td_lambda has been removed: episodic board games in "
+          "DinoBoard must always train on pure terminal outcomes z (TD(lambda) "
+          "causes bootstrap value collapse).");
+    }
+    if (key == "algorithm") {
+      a.spec.algorithm = item.second.cast<std::string>();
+    } else if (key == "time_limit_ms") {
+      a.time_limit_ms = item.second.cast<double>();
+    } else if (key == "params_json") {
+      a.spec.params_json = item.second.cast<std::string>();
+    } else if (key == "params") {
+      if (!py::isinstance<py::dict>(item.second)) {
+        throw std::invalid_argument("search 'params' must be a dict");
+      }
+      for (const auto& pi : item.second.cast<py::dict>()) {
+        const std::string pkey = py::str(pi.first);
+        a.spec.params[pkey] = pack_search_param_value(pkey, pi.second);
+      }
+    } else {
+      a.spec.params[key] = pack_search_param_value(key, item.second);
+    }
   }
-  if (d.contains("rollout_depth")) a.rollout.depth = d["rollout_depth"].cast<int>();
-  if (d.contains("rollout_rollouts_per_action")) {
-    a.rollout.rollouts_per_action = d["rollout_rollouts_per_action"].cast<int>();
-  }
-  if (d.contains("rollout_max_candidates")) a.rollout.max_candidates = d["rollout_max_candidates"].cast<int>();
-  if (d.contains("rollout_mmd_eta")) a.rollout.mmd_eta = d["rollout_mmd_eta"].cast<float>();
-  if (d.contains("rollout_mmd_alpha")) a.rollout.mmd_alpha = d["rollout_mmd_alpha"].cast<float>();
-  if (d.contains("rollout_policy_temperature")) {
-    a.rollout.policy_temperature = d["rollout_policy_temperature"].cast<float>();
-  }
-  if (d.contains("rollout_sample_action")) {
-    a.rollout.sample_action = require_bool(d["rollout_sample_action"], "rollout_sample_action");
-  }
+  const auto& algo = search::get_search_algorithm(a.spec.algorithm);
+  algo.validate(search::NetMctsConfig{}, a.spec);
   return a;
 }
 
-// Selfplay `search` dict: algorithm + gumbel_* (rollout and time limits are
-// test-time only) and the policy_sampling switch for on-policy RL.
+// Selfplay `search` dict: any registered training-capable ISearchAlgorithm
+// plus `policy_sampling` / `policy_sampling_temperature` for PPO.
 inline SearchAlgorithmArgs parse_selfplay_search(const py::dict& d) {
-  static const std::unordered_set<std::string> kKeys = {
-      "algorithm", "gumbel_num_considered", "gumbel_c_visit", "gumbel_c_scale", "gumbel_rescale_values",
-      "policy_sampling", "policy_sampling_temperature"};
-  for (const auto& item : d) {
-    const std::string key = py::str(item.first);
-    if (!kKeys.count(key)) {
-      throw std::invalid_argument("selfplay search: unknown key '" + key + "'");
-    }
+  if (d.contains("time_limit_ms")) {
+    throw std::invalid_argument(
+        "selfplay search: unknown key 'time_limit_ms' (wall-clock limits are test-time only)");
   }
-  SearchAlgorithmArgs a = parse_search_algorithm_args(d);
-  if (d.contains("policy_sampling")) a.policy_sampling = require_bool(d["policy_sampling"], "policy_sampling");
+  static const std::unordered_set<std::string> kSelfplayOnlyKeys = {
+      "policy_sampling", "policy_sampling_temperature",
+  };
+  SearchAlgorithmArgs a = parse_search_algorithm_args(d, kSelfplayOnlyKeys);
+  if (d.contains("policy_sampling")) {
+    a.policy_sampling = require_bool(d["policy_sampling"], "policy_sampling");
+  }
   if (d.contains("policy_sampling_temperature")) {
     a.policy_sampling_temperature = d["policy_sampling_temperature"].cast<double>();
+  }
+  if (!a.policy_sampling) {
+    const auto& algo = search::get_search_algorithm(a.spec.algorithm);
+    if (!algo.supports_selfplay()) {
+      throw std::invalid_argument(
+          "selfplay search: algorithm='" + a.spec.algorithm +
+          "' is test-time only and does not support selfplay");
+    }
   }
   return a;
 }
 
 inline void apply_selfplay_search(runtime::SelfplayConfig& cfg, const SearchAlgorithmArgs& a) {
-  cfg.algorithm = a.algorithm;
-  cfg.gumbel = a.gumbel;
+  cfg.search_spec = a.spec;
   cfg.policy_sampling = a.policy_sampling;
   cfg.policy_sampling_temperature = a.policy_sampling_temperature;
 }

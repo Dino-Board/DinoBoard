@@ -676,9 +676,15 @@ void BatchedPolicyValueEvaluator::run_batch(
     feat_dim = static_cast<std::size_t>(padded_token_count(static_cast<int>(longest))) * token_dim;
   }
   std::vector<float>& input_buf = impl_->input_bufs[static_cast<std::size_t>(session_index)];
-  input_buf.assign(batch_n * feat_dim, 0.0f);
+  const std::size_t total_floats = batch_n * feat_dim;
+  if (input_buf.size() < total_floats) input_buf.resize(total_floats);
   for (std::size_t i = 0; i < batch_n; ++i) {
-    std::memcpy(input_buf.data() + i * feat_dim, batch[i].features, batch[i].num_features * sizeof(float));
+    float* dst = input_buf.data() + i * feat_dim;
+    const std::size_t nf = batch[i].num_features;
+    std::memcpy(dst, batch[i].features, nf * sizeof(float));
+    if (nf < feat_dim) {
+      std::memset(dst + nf, 0, (feat_dim - nf) * sizeof(float));
+    }
   }
 
   std::array<int64_t, 2> shape = {
@@ -687,7 +693,7 @@ void BatchedPolicyValueEvaluator::run_batch(
   throw_on_ort_error_v2(ort_api_v2().CreateTensorWithDataAsOrtValue(
       impl_->cpu_meminfo.get(),
       input_buf.data(),
-      input_buf.size() * sizeof(float),
+      total_floats * sizeof(float),
       shape.data(),
       shape.size(),
       ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT,

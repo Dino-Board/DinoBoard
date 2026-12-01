@@ -1,0 +1,123 @@
+{
+  "network": {
+    "type": "token_transformer",
+    "d_model": 192,
+    "num_layers": 6,
+    "num_heads": 6,
+    "ffn_dim": 384,
+    "attention": "fused",
+    "relative_position_radius": 6,
+    "anchor_embedding": false,
+    "value_pool": "type_pool"
+  },
+  "training": {
+    "steps": 12000,
+    "episodes_per_step": 400,
+    "batch_size": 1024,
+    "learning_rate": 0.0002,
+    "lr_schedule": {
+      "type": "cosine",
+      "lr_min": 5e-06
+    },
+    "grad_clip_norm": 1.0,
+    "weight_decay": 0.0001,
+    "train_batches_per_step": 12,
+    "replay_buffer_size": 2000000,
+    "symmetry_augmentation": true,
+    "compact_replay": {
+      "features_dtype": "float16"
+    },
+    "opening_exploration": {
+      "episode_ratio": 0.25,
+      "min_plies": 2,
+      "max_plies": 14,
+      "temperature": 1.25,
+      "uniform_mix": 0.15
+    },
+    "midgame_start": {
+      "episode_ratio": 0.15,
+      "min_plies": 28,
+      "max_plies": 70,
+      "temperature": 0.7,
+      "fork_min_choices": 3,
+      "fork_max_choices": 10
+    },
+    "mcts_selfplay_overrides": {
+      "world_cap": 16,
+      "dirichlet_alpha": 0.0,
+      "dirichlet_total_alpha": 0.0,
+      "dirichlet_shaped": false,
+      "dirichlet_epsilon": 0.0,
+      "dirichlet_on_first_n_plies": 0,
+      "root_policy_temperature": {
+        "initial": 1.0,
+        "final": 1.0,
+        "halflife_plies": 11
+      }
+    },
+    "playout_cap": {
+      "full_simulations": 256,
+      "fast_simulations": 64,
+      "full_search_prob": 0.25
+    },
+    "selfplay_search": {
+      "algorithm": "gumbel",
+      "gumbel_num_considered": 16,
+      "gumbel_c_visit": 50.0,
+      "gumbel_c_scale": 1.0,
+      "gumbel_rescale_values": false
+    },
+    "score_head": {
+      "loss_weight": 0.5,
+      "scale": 30.0
+    },
+    "score_breakdown_head": {
+      "loss_weight": 0.5,
+      "scale": 20.0
+    },
+    "ema": {
+      "decay": 0.99
+    },
+    "inference_precision": "fp16",
+    "eval_benchmarks": [
+      "heuristic_free"
+    ],
+    "eval_heuristic": "rtok_teacher_mcts",
+    "opponent_pool_enabled": true,
+    "opponent_pool_self_ratio": 0.75,
+    "selfplay_concurrency": {
+      "enabled": true,
+      "leaf_batch_size": 16,
+      "evaluator": {
+        "batch_size": 128,
+        "batch_timeout_us": 30,
+        "max_queue_size": 65536,
+        "intra_op_num_threads": 1,
+        "num_inference_threads": 16,
+        "providers": [
+          "cuda"
+        ],
+        "devices": [
+          0,
+          1,
+          2,
+          3
+        ]
+      }
+    }
+  },
+  "heuristic_guidance": {
+    "name": "rtok_teacher_mcts",
+    "initial_ratio": 1.0,
+    "hold_steps": 125,
+    "steps": 250,
+    "temperature": 0.0
+  },
+  "runtime": {
+    "workers": 200,
+    "eval_every": 100,
+    "eval_games": 100,
+    "save_every": 50,
+    "seed": 20261201
+  }
+}

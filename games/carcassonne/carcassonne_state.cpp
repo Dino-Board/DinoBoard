@@ -115,6 +115,7 @@ void CarcassonneState::reset_with_seed(std::uint64_t seed) {
   last_rotation = 0;
   last_score_delta = 0;
   scores = {0, 0};
+  score_breakdown = {{{0, 0, 0, 0}, {0, 0, 0, 0}}};
   meeples_remaining.fill(static_cast<std::int8_t>(kMeeplesPerPlayer));
   board_tile.fill(static_cast<std::int8_t>(kNoTile));
   board_rotation.fill(0);

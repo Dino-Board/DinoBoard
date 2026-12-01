@@ -409,9 +409,13 @@ SelfplayEpisodeResult run_selfplay_episode(
   std::mt19937_64 playout_cap_rng(
       board_ai::rng::derive_subseed(episode_seed, "selfplay.playout_cap"));
 
-  if (config.algorithm == search::SearchAlgorithm::kRollout) {
-    throw std::invalid_argument(
-        "selfplay: algorithm=rollout is a test-time search; selfplay supports puct and gumbel");
+  if (!config.policy_sampling) {
+    const auto& algo = search::get_search_algorithm(config.search_spec.algorithm);
+    if (!algo.supports_selfplay()) {
+      throw std::invalid_argument(
+          "selfplay: algorithm='" + config.search_spec.algorithm +
+          "' is a test-time-only search and does not support selfplay");
+    }
   }
   if (config.policy_sampling) {
     if (playout_cap || config.tail_solve_enabled) {
@@ -774,6 +778,7 @@ SelfplayEpisodeResult run_selfplay_episode(
       }
       sample.policy_action_visits = std::move(target_visits);
       sample.heuristic_simulations = hr.simulations;
+      sample.heuristic_guided = true;
       result.samples.push_back(std::move(sample));
 
       commit_action(effective_rules, chosen, player);
@@ -869,9 +874,9 @@ SelfplayEpisodeResult run_selfplay_episode(
     mcts_cfg.opponent_selection = config.opponent_selection;
     mcts_cfg.safe_mode = config.safe_mode;
     mcts_cfg.leaf_batch_size = config.leaf_batch_size;
-    mcts_cfg.algorithm = config.algorithm;
-    mcts_cfg.gumbel = config.gumbel;
-    mcts_cfg.gumbel.noise = full_search;
+    mcts_cfg.search_spec = config.search_spec;
+    mcts_cfg.search_spec.explore_noise = full_search;
+    mcts_cfg.search_spec.allow_deep = full_search;
     // ISMCTS: root-sampling hidden info + DAG per-acting-player keying.
     // MCTS uses the per-sim sampled world's rules.legal_actions at each node.
     if (mcts_tracker) {
@@ -1004,6 +1009,13 @@ SelfplayEpisodeResult run_selfplay_episode(
     const auto terminal_vals = value_model.terminal_values(*state);
     assert(std::abs(std::accumulate(terminal_vals.begin(), terminal_vals.end(), 0.0f)) < 1e-4f);
     result.terminal_z_values = terminal_vals;
+    // DO NOT introduce TD(lambda) or bootstrapped V_search value targets here!
+    // Every episodic board game in DinoBoard (60-150+ plies) MUST train its
+    // value head on pure terminal outcomes `z`. Bootstrapping with TD(lambda) < 1
+    // starves opening/midgame plies of terminal signal (e.g. lambda=0.85 over
+    // 140 plies gives <1e-10 terminal weight at ply 0) and causes severe
+    // bootstrap value collapse (training v_loss drops while real held-out
+    // value MSE & correlation degrade).
     for (auto& s : result.samples) {
       s.z_values = terminal_vals;
       if (result.draw) {

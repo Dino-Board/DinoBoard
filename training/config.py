@@ -124,42 +124,31 @@ def parse_midgame_start(train_cfg: dict, game_max_plies: int) -> dict | None:
     }
 
 
-_SELFPLAY_SEARCH_KEYS = {
-    "algorithm", "gumbel_num_considered", "gumbel_c_visit",
-    "gumbel_c_scale", "gumbel_rescale_values",
-}
+from .search_schema import (
+    selfplay_search_allowed_keys,
+    validate_search_dict,
+)
+
+_SELFPLAY_SEARCH_KEYS = selfplay_search_allowed_keys()
 
 
 def parse_selfplay_search(train_cfg: dict) -> dict:
     """training.selfplay_search: the search selfplay runs, forwarded to the
-    engine as the `search` dict. Absent = PUCT. Gumbel AlphaZero:
-    {"algorithm": "gumbel", "gumbel_num_considered": m, "gumbel_c_visit": c,
-    "gumbel_c_scale": s}, the budget n being mcts.selfplay.simulations (or
-    playout_cap.full_simulations); the search then picks the move and the
-    policy target is its improved policy, so root Dirichlet noise / root policy
-    temperature must stay off."""
+    engine as the `search` dict. Absent = PUCT. Schema is shared with
+    `training/mcts_profile.py` via `training/search_schema.py`."""
     block = train_cfg.get("selfplay_search")
     if block is None:
         return {}
-    if not isinstance(block, dict) or "algorithm" not in block or not set(block) <= _SELFPLAY_SEARCH_KEYS:
-        raise ValueError(
-            f"training.selfplay_search must be an object with 'algorithm' and keys from "
-            f"{sorted(_SELFPLAY_SEARCH_KEYS)}, got {block!r}")
-    if block["algorithm"] == "puct":
-        if set(block) != {"algorithm"}:
-            raise ValueError(f"training.selfplay_search: gumbel_* keys need algorithm 'gumbel', got {block!r}")
-    elif block["algorithm"] == "gumbel":
-        required = {"algorithm", "gumbel_num_considered", "gumbel_c_visit", "gumbel_c_scale"}
-        missing = required - set(block)
-        if missing:
-            raise ValueError(f"training.selfplay_search: algorithm 'gumbel' needs {sorted(missing)}")
-    else:
-        raise ValueError(
-            f"training.selfplay_search.algorithm must be 'puct' or 'gumbel', got {block['algorithm']!r}")
+    out = validate_search_dict(
+        block,
+        where="training.selfplay_search",
+        require_algorithm=True,
+        for_selfplay=True,
+    )
     sc_block = train_cfg.get("selfplay_concurrency")
     if not (sc_block and sc_block.get("enabled")):
         raise ValueError("training.selfplay_search requires training.selfplay_concurrency.enabled=true")
-    return dict(block)
+    return out
 
 
 def selfplay_exploration_args(cfg: dict) -> dict:

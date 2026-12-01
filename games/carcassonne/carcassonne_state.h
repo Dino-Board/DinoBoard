@@ -48,6 +48,9 @@ struct CarcassonneState final : public CloneableState<CarcassonneState> {
   std::int8_t last_rotation = 0;
   int last_score_delta = 0;
   std::array<int, kPlayers> scores{0, 0};
+  // Per-player cumulative score breakdown by category: 0=city, 1=road, 2=farm, 3=cloister.
+  // Auxiliary training label only (not part of the state hash / visibility schema).
+  std::array<std::array<int, 4>, kPlayers> score_breakdown{{{0, 0, 0, 0}, {0, 0, 0, 0}}};
   std::array<std::int8_t, kPlayers> meeples_remaining{};
   std::array<std::int8_t, kBoardCells> board_tile{};
   std::array<std::int8_t, kBoardCells> board_rotation{};

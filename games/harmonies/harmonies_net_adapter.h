@@ -150,6 +150,12 @@ HARMONIES_FOR_EACH_VARIANT(HARMONIES_EXTERN_HarmoniesBeliefTracker)
 #define HARMONIES_CUBE_FEATURES(X)                                                        \
   X(rank, 4) X(points, 1) X(completes, 1) X(cubes_left, 1) X(blocks, 1)
 
+#define HARMONIES_V2_PLAYER_FEATURES(X)                                                   \
+  HARMONIES_PLAYER_FEATURES(X) X(color_need, 6) X(best_color_delta, 6)
+
+#define HARMONIES_V2_SLOT_FEATURES(X)                                                     \
+  HARMONIES_SLOT_FEATURES(X) X(opp_best_landscape, 1) X(opp_advancing, 1) X(opp_completing, 1)
+
 #define HARMONIES_FEATURE_ENUM(name, width) name, name##_last = name + (width)-1,
 namespace hgf { enum : int { HARMONIES_GLOBAL_FEATURES(HARMONIES_FEATURE_ENUM) kCount }; }
 namespace hpf { enum : int { HARMONIES_PLAYER_FEATURES(HARMONIES_FEATURE_ENUM) kCount }; }
@@ -158,6 +164,8 @@ namespace hkf { enum : int { HARMONIES_CARD_FEATURES(HARMONIES_FEATURE_ENUM) kCo
 namespace hcf { enum : int { HARMONIES_CELL_FEATURES(HARMONIES_FEATURE_ENUM) kCount }; }
 namespace hof { enum : int { HARMONIES_OPP_CELL_FEATURES(HARMONIES_FEATURE_ENUM) kCount }; }
 namespace hqf { enum : int { HARMONIES_CUBE_FEATURES(HARMONIES_FEATURE_ENUM) kCount }; }
+namespace hpf2 { enum : int { HARMONIES_V2_PLAYER_FEATURES(HARMONIES_FEATURE_ENUM) kCount }; }
+namespace hsf2 { enum : int { HARMONIES_V2_SLOT_FEATURES(HARMONIES_FEATURE_ENUM) kCount }; }
 #undef HARMONIES_FEATURE_ENUM
 
 template <int NPlayers, int Side>
@@ -205,5 +213,70 @@ class HarmoniesTokenEncoder final : public IFeatureEncoder {
 #define HARMONIES_EXTERN_HarmoniesTokenEncoder(N, S) extern template class HarmoniesTokenEncoder<N, S>;
 HARMONIES_FOR_EACH_VARIANT(HARMONIES_EXTERN_HarmoniesTokenEncoder)
 #undef HARMONIES_EXTERN_HarmoniesTokenEncoder
+
+// ---- Compact sparse-graph token encoder (`harmonies_tok_v2`) ----
+//
+// Drops the 25 OppCell tokens (reducing sequence length ~75 -> ~45), enriches
+// Player (color_need[6], best_color_delta[6]) and Slot (opponent contention:
+// opp_best_landscape, opp_advancing, opp_completing), and activates
+// graph_sparse_mask with:
+//   - Star-Global Hubs (global_token_types = 3): Global(0), Player(1), Slot(2), plus CLS
+//   - Axial hex spatial neighbourhood radius = 2 on Cell(4) and Cube(5)
+//   - Explicit relation edges:
+//       * Cell(h): rel_key = 1 + h
+//       * Card(c): rel_key = kHexes + 1 + seq; rel_links -> matching Cell(h) ids
+//         (selected in whole symmetry-invariant tiers: ready_at, missing_here, part)
+//       * Cube(h, c): rel_links = [1 + h, card_rel_key]
+template <int NPlayers, int Side>
+class HarmoniesTokenEncoderV2 final : public IFeatureEncoder {
+ public:
+  using Geo = Board<Side>;
+  static constexpr int kHexes = Geo::kHexes;
+
+  enum TokenType {
+    kGlobalToken = 0,
+    kPlayerToken = 1,
+    kSlotToken = 2,
+    kCardToken = 3,
+    kCellToken = 4,
+    kCubeToken = 5,
+    kTokenTypeCount = 6,
+  };
+
+  static constexpr int kHeader = 7;
+  static constexpr int kFeatures = hcf::kCount;  // 74 (Cell is widest)
+  static constexpr int kRelKeyCol = kHeader + kFeatures;
+  static constexpr int kRelLinkCol = kRelKeyCol + 1;
+  static constexpr int kRelLinkCount = 8;
+  static constexpr int kRelMaxId = 64;
+  static constexpr int kTokenDim = kHeader + kFeatures + 1 + kRelLinkCount;  // 90
+  static constexpr int kNumHeads = kColors;
+  static constexpr int kNumEntities = 1 + kAnimalCards;
+
+  static constexpr int kAnchorCell = 0;
+  static constexpr int kAnchorSlot = kAnchorCell + kHexes;
+  static constexpr int kAnchorCard = kAnchorSlot + kSlots;
+  static constexpr int kAnchorCube = kAnchorCard + kAnimalCards;
+  static constexpr int kNumAnchors = kAnchorCube + kHexes * kAnimalCards;
+
+  HarmoniesTokenEncoderV2();
+
+  int action_space() const override { return Geo::kActionSpace; }
+  int feature_dim() const override { return 0; }
+  const TokenLayout* token_layout() const override { return &layout_; }
+  std::vector<EncoderSymmetry> symmetries() const override;
+
+  void encode_features(const IGameState& masked_state, int perspective_player,
+                       const IBeliefTracker* tracker, std::vector<float>* out) const override;
+
+  static std::string layout_json();
+
+ private:
+  TokenLayout layout_;
+};
+
+#define HARMONIES_EXTERN_HarmoniesTokenEncoderV2(N, S) extern template class HarmoniesTokenEncoderV2<N, S>;
+HARMONIES_FOR_EACH_VARIANT(HARMONIES_EXTERN_HarmoniesTokenEncoderV2)
+#undef HARMONIES_EXTERN_HarmoniesTokenEncoderV2
 
 }  // namespace board_ai::harmonies
