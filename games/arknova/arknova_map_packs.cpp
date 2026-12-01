@@ -256,12 +256,20 @@ void rescue(State& s, int p, CardIdx c, Chance& ch) {
   const IconCounts before = icons(pl);
   pl.rescued[pl.n_rescued++] = c;
   add_zoo_card(pl, c);
+  sr::on_animal_played(s, p, c);
   IconCounts added = icons(pl);
   for (int k = 0; k < kNumIcons; ++k) added[k] = static_cast<std::int16_t>(added[k] - before[k]);
   icons_played(s, p, added, before, ch);
 }
 
 }  // namespace
+
+bool person_sponsor_open(const State& s, int p) {
+  for (CardIdx c : s.players[p].hand_cards()) {
+    if (card(c).type == CardType::kSponsor && card(c).human && can_play_sponsor(s, p, c)) return true;
+  }
+  return false;
+}
 
 bool is_rescued(const Player& pl, CardIdx c) {
   return std::find(pl.rescued, pl.rescued + pl.n_rescued, c) != pl.rescued + pl.n_rescued;
@@ -416,7 +424,9 @@ void map_pack_turn_options(State& s, std::vector<Option>& out) {
   const int p = top.player;
   if (p != s.current) return;
   const Player& pl = s.players[p];
-  if ((top.kind == FrameKind::turn || top.kind == FrameKind::extra_action) && hand_boost_open(s, p)) {
+  if ((top.kind == FrameKind::turn || top.kind == FrameKind::extra_action ||
+       (top.kind == FrameKind::multiplier_repeat && !s.turn().xtoken)) &&
+      hand_boost_open(s, p)) {
     for (CardIdx c : pl.hand_cards()) out.push_back(opt(Head::hand_boost, c));
   }
   if (top.kind == FrameKind::turn && rule_is(pl, MapRule::kCaves)) {

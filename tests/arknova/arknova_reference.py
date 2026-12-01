@@ -300,18 +300,20 @@ def unmet_requirements(pl, c) -> int:
     unmet = 0
     for req, n in c["req"].items():
         if req == "kReqAnimalsII":
-            ok = "animals" in pl["upgraded"]
+            unmet += "animals" not in pl["upgraded"]
         elif req == "kReqSponsorsII":
-            ok = "sponsors" in pl["upgraded"]
+            unmet += "sponsors" not in pl["upgraded"]
         elif req == "kReqPartnerZoo":
-            ok = any(z in c["continents"] for z in pl["partner_zoos"]) if c["continents"] else len(pl["partner_zoos"]) >= n
+            if c["continents"]:
+                unmet += not any(z in c["continents"] for z in pl["partner_zoos"])
+            else:
+                unmet += max(0, n - len(pl["partner_zoos"]))
         elif req == "kReqReputation":
-            ok = pl["reputation"] >= c["min_reputation"]
+            unmet += pl["reputation"] < c["min_reputation"]
         elif req == "kReqAppeal":
-            ok = pl["appeal"] <= c["max_appeal"]
+            unmet += pl["appeal"] > c["max_appeal"]
         else:
-            ok = icons[req] >= n
-        unmet += not ok
+            unmet += max(0, n - icons[req])
     return unmet
 
 

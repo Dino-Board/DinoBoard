@@ -96,10 +96,10 @@ def test_no_atom_means_both_taking_and_giving():
 
     names = atom_names()
     seen, harbor = set(), set()
-    # 106: a unique building placed with the "place" atom; 477: a partner zoo gain that may be skipped;
+    # 106: a unique building placed with the "place" atom; 477/1774: a partner zoo gain that may be skipped;
     # 92: Archaeologist's free placement bonus; 96: a replenish between snaps; 210: Cut Down; 975: a
     # partner zoo gain that may be skipped; 823: Tournament 1's discard before an extra action
-    for seed in [*range(75), 77, 81, 92, 96, 106, 123, 210, 477, 823, 975]:
+    for seed in [*range(75), 77, 81, 92, 96, 106, 123, 210, 477, 823, 975, 1774]:
         gs = engine.GameSession(GAME, seed=seed)
         rng = random.Random(seed)
         while not gs.is_terminal:
@@ -506,3 +506,328 @@ def test_waza_small_program_hand_only_bonus_and_any_folder_snap():
     assert '["play","525",0]' in bonus_opts
     assert '["done"]' in bonus_opts
     assert not any(json.loads(k)[0] == "play_display" for k in bonus_opts), bonus_opts
+
+
+def _apply_option_key(g, key: str):
+    for opt_key, atoms in g.external_options():
+        if opt_key == key:
+            for a in atoms:
+                if a in g.get_legal_actions():
+                    g.apply_action(a)
+            return
+    raise AssertionError(f"missing option {key} in {[k for k, _ in g.external_options()]}")
+
+
+def test_multi_icon_unmet_requirements_with_condition_ignore():
+    """Each printed condition icon counts separately for Map 6 / Card 263 ignore-1-condition."""
+    g = engine.GameSession(GAME, seed=7)
+    st = json.loads(g.get_state_dict()["core_json"])
+    p0 = st["players"][0]
+    p0["money"] = 60
+    p0["slots"] = ["build", "cards", "sponsors", "association", "animals"]
+    p0["buildings"] = [
+        {"id": 0, "kind": "enclosure", "size": 5, "cells": [[6, 0], [7, 0], [8, 0], [6, 1], [7, 1]], "occupied": False, "used": 0, "name": None, "extra_size": 0},
+    ]
+    # 402 Lion: large animal (size 5) requiring 3 predator icons; 263 ignores 1 condition.
+    # 403 (Leopard) and 404 (Caracal) each provide 1 predator icon.
+    p0["hand"] = ["402"]
+    st["stack"] = [{"kind": "turn", "player": 0, "data": {}}]
+    st["current"] = 0
+
+    # 0 predators + Card 263 -> 3 unmet > 1 allowance -> Lion NOT playable.
+    p0["zoo_cards"] = ["263"]
+    g.load_external_state(json.dumps(st))
+    assert '["act","animals",0]' not in {k for k, _ in g.external_options()}
+
+    # 1 predator + Card 263 -> 2 unmet > 1 allowance -> Lion still NOT playable.
+    p0["zoo_cards"] = ["263", "403"]
+    g.load_external_state(json.dumps(st))
+    assert '["act","animals",0]' not in {k for k, _ in g.external_options()}
+
+    # 2 predators + Card 263 -> 1 unmet <= 1 allowance -> Lion IS playable.
+    p0["zoo_cards"] = ["263", "403", "404"]
+    g.load_external_state(json.dumps(st))
+    assert '["act","animals",0]' in {k for k, _ in g.external_options()}
+
+
+def test_extra_action_uses_own_multiplier_not_hypnotized():
+    """Official FAQ: Multiplier works on your own extra action, never on a hypnotized opponent's card."""
+    g = engine.GameSession(GAME, seed=7)
+    st = json.loads(g.get_state_dict()["core_json"])
+    st["current"] = 0
+    st["players"][0]["slots"] = ["animals", "cards", "build", "association", "sponsors"]
+    st["players"][0]["action_tokens"] = {"cards": ["multiplier"]}
+    st["players"][1]["slots"] = ["animals", "cards", "build", "association", "sponsors"]
+    st["players"][1]["action_tokens"] = {"cards": ["multiplier"]}
+
+    # Own extra action (owner=0) triggers multiplier_repeat (forced ["deck"] auto-advances into it).
+    st["stack"] = [
+        {"kind": "turn_end", "player": 0, "data": {"phase": 1}},
+        {"kind": "extra_action", "player": 0, "data": {"actions": ["cards"], "optional": True, "owner": 0}},
+    ]
+    st["turn"] = {"action": "animals", "xtoken": False, "strength": 1, "base_strength": 1, "after": [], "outer": None}
+    g.load_external_state(json.dumps(st))
+    _apply_option_key(g, '["act","cards",0]')
+    after = json.loads(g.get_state_dict()["core_json"])
+    assert after["stack"][-1]["kind"] == "multiplier_repeat"
+
+    # Hypnotized opponent card (owner=1) does NOT trigger multiplier_repeat.
+    st["stack"] = [
+        {"kind": "turn_end", "player": 0, "data": {"phase": 1}},
+        {"kind": "extra_action", "player": 0, "data": {"actions": ["cards"], "optional": True, "owner": 1}},
+    ]
+    g.load_external_state(json.dumps(st))
+    _apply_option_key(g, '["act","cards",0]')
+    after = json.loads(g.get_state_dict()["core_json"])
+    assert after["stack"][-1]["kind"] == "turn"
+    assert after["current"] == 1
+
+
+def test_hypnosis_uses_opponent_upgrade_for_card_reqs_and_third_partner_zoo():
+    """Glossary Hypnosis Examples 2 & 3: card II requirements and 3rd partner zoo use the hypnotized card's side."""
+    g = engine.GameSession(GAME, seed=7)
+    st = json.loads(g.get_state_dict()["core_json"])
+    p0, p1 = st["players"][0], st["players"][1]
+    p0["money"] = 60
+    p0["zoo_cards"] = ["401", "403"]  # 2 predator icons
+    p0["hand"] = ["411"]  # Grizzly Bear: requires 2 predators + Animals II, size 4
+    p0["buildings"] = [
+        {"id": 0, "kind": "enclosure", "size": 5, "cells": [[6, 0], [7, 0], [8, 0], [6, 1], [7, 1]], "occupied": False, "used": 0, "name": None, "extra_size": 0},
+    ]
+    p1["slots"] = ["build", "cards", "sponsors", "association", "animals"]
+    st["current"] = 0
+    st["turn"] = {"action": "animals", "xtoken": False, "strength": 1, "base_strength": 1, "after": [], "outer": None}
+    st["stack"] = [
+        {"kind": "turn_end", "player": 0, "data": {"phase": 1}},
+        {"kind": "extra_action", "player": 0, "data": {"actions": ["animals"], "optional": True, "owner": 1}},
+    ]
+
+    # P0 has Animals I, P1 has Animals II -> P0 CAN play Grizzly Bear via P1's Animals II.
+    p0["upgraded"] = []
+    p1["upgraded"] = ["animals"]
+    g.load_external_state(json.dumps(st))
+    assert '["act","animals",0]' in {k for k, _ in g.external_options()}
+
+    # P0 has Animals II, P1 has Animals I -> P0 CANNOT play Grizzly Bear via P1's Animals I.
+    p0["upgraded"] = ["animals"]
+    p1["upgraded"] = []
+    g.load_external_state(json.dumps(st))
+    assert '["act","animals",0]' not in {k for k, _ in g.external_options()}
+
+    # Example 3: P0 has Association II + 2 partner zoos, P1 has Association I -> cannot take 3rd partner zoo.
+    p0["upgraded"] = ["association"]
+    p0["partner_zoos"] = ["africa", "europe"]
+    p0["workers"] = 2
+    p0["workers_out"] = {}
+    p1["upgraded"] = []
+    p1["slots"] = ["build", "cards", "sponsors", "animals", "association"]
+    st["stack"] = [
+        {"kind": "turn_end", "player": 0, "data": {"phase": 1}},
+        {"kind": "extra_action", "player": 0, "data": {"actions": ["association"], "optional": True, "owner": 1}},
+    ]
+    g.load_external_state(json.dumps(st))
+    _apply_option_key(g, '["act","association",0]')
+    assoc_opts = {k for k, _ in g.external_options()}
+    assert not any(json.loads(k)[0] == "partner_zoo" for k in assoc_opts), assoc_opts
+
+
+def test_extra_action_venom_deducts_fee_for_feasibility():
+    """extra_options reserves the 2-money Venom fee before checking action feasibility."""
+    g = engine.GameSession(GAME, seed=7)
+    st = json.loads(g.get_state_dict()["core_json"])
+    p0 = st["players"][0]
+    p0["slots"] = ["build", "cards", "sponsors", "association", "animals"]
+    p0["action_tokens"] = {"cards": ["venom"]}
+    st["current"] = 0
+    st["turn"] = {"action": "animals", "xtoken": False, "strength": 1, "base_strength": 1, "after": [], "outer": None}
+    st["stack"] = [
+        {"kind": "turn_end", "player": 0, "data": {"phase": 1}},
+        {"kind": "extra_action", "player": 0, "data": {"actions": ["build"], "optional": True, "owner": 0}},
+    ]
+
+    # With 2 money, paying 2 Venom leaves 0 -> size-1 build (costs 2) is NOT feasible.
+    p0["money"] = 2
+    g.load_external_state(json.dumps(st))
+    assert {k for k, _ in g.external_options()} == {'["skip"]'}
+
+    # With 4 money, paying 2 Venom leaves 2 -> size-1 build IS feasible.
+    p0["money"] = 4
+    g.load_external_state(json.dumps(st))
+    assert '["act","build",0]' in {k for k, _ in g.external_options()}
+
+
+def test_auto_pop_person_sponsor_sponsors_ii_association_ii_and_empty_hand():
+    """Dead optional frames auto-pop in settle() instead of lingering with only done/skip."""
+    g = engine.GameSession(GAME, seed=7)
+    st = json.loads(g.get_state_dict()["core_json"])
+    p0 = st["players"][0]
+    st["current"] = 0
+
+    # 1. Sponsors II: playing a sponsor that spends all remaining budget auto-pops act_sponsors.
+    p0["upgraded"] = ["sponsors"]
+    p0["reputation"] = 6
+    p0["money"] = 20
+    p0["slots"] = ["animals", "build", "cards", "association", "sponsors"]  # strength 5 -> budget 6
+    p0["hand"] = ["226"]  # Foreign Institute: level 6, no building
+    st["display"] = ["401", "401", "401", "401", "401", "401"]
+    st["stack"] = [{"kind": "turn", "player": 0, "data": {}}]
+    g.load_external_state(json.dumps(st))
+    _apply_option_key(g, '["act","sponsors",0]')
+    _apply_option_key(g, '["play","226"]')
+    after = json.loads(g.get_state_dict()["core_json"])
+    assert after["stack"][-1]["kind"] == "turn" and after["current"] == 1
+
+    # 2. Association II: after sub-frame (upgrade from rep 5), auto-pops when no workers/money remain.
+    st2 = json.loads(engine.GameSession(GAME, seed=7).get_state_dict()["core_json"])
+    q0 = st2["players"][0]
+    q0["upgraded"] = ["association"]
+    q0["reputation"] = 4
+    q0["money"] = 0
+    q0["workers"] = 1
+    q0["workers_out"] = {}
+    q0["slots"] = ["animals", "association", "build", "cards", "sponsors"]
+    st2["current"] = 0
+    st2["stack"] = [{"kind": "turn", "player": 0, "data": {}}]
+    g.load_external_state(json.dumps(st2))
+    _apply_option_key(g, '["act","association",0]')  # auto-applies sole ["reputation"], crossing rep 5 -> upgrade
+    mid = json.loads(g.get_state_dict()["core_json"])
+    assert mid["stack"][-1]["kind"] == "upgrade"
+    _apply_option_key(g, '["upgrade","animals"]')
+    end = json.loads(g.get_state_dict()["core_json"])
+    assert end["stack"][-1]["kind"] == "turn" and end["current"] == 1
+
+    # 3. Stacked ab_sun + ab_pouch with 1 hand card: selling it empties hand and auto-pops ab_pouch.
+    st3 = json.loads(engine.GameSession(GAME, seed=7).get_state_dict()["core_json"])
+    st3["current"] = 0
+    st3["players"][0]["hand"] = ["401"]
+    st3["stack"] = [
+        {"kind": "turn_end", "player": 0, "data": {"phase": 0}},
+        {"kind": "ab_pouch", "player": 0, "data": {"left": 1}},
+        {"kind": "ab_sun", "player": 0, "data": {"left": 1}},
+    ]
+    st3["turn"] = {"action": "animals", "xtoken": False, "strength": 2, "base_strength": 2, "after": [], "outer": None}
+    g.load_external_state(json.dumps(st3))
+    _apply_option_key(g, '["sell","401"]')
+    end3 = json.loads(g.get_state_dict()["core_json"])
+    assert end3["stack"][-1]["kind"] == "turn" and end3["current"] == 1
+
+    # 4. person_sponsor auto-pops when hand has no playable human sponsor.
+    st4 = json.loads(engine.GameSession(GAME, seed=7).get_state_dict()["core_json"])
+    st4["current"] = 0
+    st4["players"][0]["hand"] = ["401"]
+    st4["stack"] = [
+        {"kind": "turn_end", "player": 0, "data": {"phase": 0}},
+        {"kind": "person_sponsor", "player": 0, "data": {}},
+        {"kind": "ab_sun", "player": 0, "data": {"left": 1}},
+    ]
+    st4["turn"] = {"action": "animals", "xtoken": False, "strength": 2, "base_strength": 2, "after": [], "outer": None}
+    g.load_external_state(json.dumps(st4))
+    _apply_option_key(g, '["done"]')
+    end4 = json.loads(g.get_state_dict()["core_json"])
+    assert end4["stack"][-1]["kind"] == "turn" and end4["current"] == 1
+
+
+def test_build_ii_waits_for_subframe_money_before_closing():
+    """Build II keeps act_build open while a sub-frame resolves (e.g. Archaeologist/conservation tile +5 money)."""
+    g = engine.GameSession(GAME, seed=7)
+    st = json.loads(g.get_state_dict()["core_json"])
+    p0 = st["players"][0]
+    p0["upgraded"] = ["build"]
+    p0["money"] = 2
+    p0["conservation"] = 4
+    p0["slots"] = ["animals", "cards", "build", "association", "sponsors"]  # Build strength 3
+    p0["zoo_cards"] = ["221"]  # Archaeologist: border placement bonus triggers ab_archaeologist
+    st["current"] = 0
+    st["stack"] = [{"kind": "turn", "player": 0, "data": {}}]
+    g.load_external_state(json.dumps(st))
+    _apply_option_key(g, '["act","build",0]')
+    # Find a kiosk placement that triggers ab_archaeologist (border placement bonus).
+    triggered = False
+    for opt_key, _ in g.external_options():
+        parsed = json.loads(opt_key)
+        if parsed[0] == "build" and parsed[1] == "kiosk":
+            g.load_external_state(json.dumps(st))
+            _apply_option_key(g, '["act","build",0]')
+            _apply_option_key(g, opt_key)
+            mid = json.loads(g.get_state_dict()["core_json"])
+            if mid["stack"][-1]["kind"] == "ab_archaeologist":
+                # act_build must still be on the stack underneath ab_archaeologist even though money == 0.
+                assert any(fr["kind"] == "act_build" for fr in mid["stack"]), mid["stack"]
+                # Picking a +5 money bonus lets Build II continue with its remaining budget of 2.
+                for bkey, _ in g.external_options():
+                    if json.loads(bkey)[0] == "bonus":
+                        g2 = engine.GameSession(GAME, seed=7)
+                        g2.load_external_state(json.dumps(mid))
+                        _apply_option_key(g2, bkey)
+                        after = json.loads(g2.get_state_dict()["core_json"])
+                        if after["players"][0]["money"] >= 5:
+                            assert after["stack"][-1]["kind"] == "act_build", after["stack"]
+                            triggered = True
+                            break
+                if triggered:
+                    break
+    assert triggered
+
+
+def test_rescue_station_triggers_waza_special_assignment_appeal():
+    """Map 10 Rescue Station: rescued small/large animal triggers Card 227 WAZA Special Assignment appeal."""
+    g = engine.GameSession(GAME, seed=7)
+    st = json.loads(g.get_state_dict()["core_json"])
+    st["map"] = "plan10"
+    p0 = st["players"][0]
+    p0["appeal"] = 10
+    p0["zoo_cards"] = ["227"]
+    p0["card_tokens"] = {"227": 1}  # small animals (+2 appeal)
+    p0["hand"] = ["465"]  # Golden Lion Tamarin (small, non-petting-zoo animal)
+    st["current"] = 0
+    st["stack"] = [
+        {"kind": "turn_end", "player": 0, "data": {"phase": 0}},
+        {"kind": "ab_dig", "player": 0, "data": {"left": 1, "rescue": True}},
+    ]
+    st["turn"] = {"action": "build", "xtoken": False, "strength": 1, "base_strength": 1, "after": [], "outer": None}
+    g.load_external_state(json.dumps(st))
+    _apply_option_key(g, '["discard_hand","465",true]')
+    after = json.loads(g.get_state_dict()["core_json"])
+    assert after["players"][0]["appeal"] == 12
+
+
+def test_tournament_hand_boost_applies_only_to_one_multiplier_execution():
+    """Tournament 1's once-per-turn +1 hand boost strengthens only one execution of a Multiplier action."""
+    g = engine.GameSession(GAME, seed=7)
+    st = json.loads(g.get_state_dict()["core_json"])
+    st["map"] = "plant1"
+    p0 = st["players"][0]
+    p0["tokens"] = [False, True, True, True, True, True, True]  # unlock Tournament 1 hand boost
+    p0["map_pack"] = {"continent_markers": [], "rescued": [], "stored": [], "concealed": 0, "quarters": [], "hand_boost": "free"}
+    p0["slots"] = ["animals", "cards", "build", "association", "sponsors"]  # cards in slot 2
+    p0["action_tokens"] = {"cards": ["multiplier"]}
+    p0["hand"] = ["401", "402"]
+    st["current"] = 0
+    st["stack"] = [{"kind": "turn", "player": 0, "data": {}}]
+    g.load_external_state(json.dumps(st))
+
+    # Boost before 1st execution -> 1st execution has strength 3 (Cards I draws 2, no discard),
+    # while repeat base_strength stays 2 (not 3).
+    _apply_option_key(g, '["hand_boost","401"]')
+    _apply_option_key(g, '["act","cards",0]')  # auto-applies forced ["deck"] -> multiplier_repeat
+    rep = json.loads(g.get_state_dict()["core_json"])
+    assert rep["turn"]["strength"] == 3
+    assert rep["turn"]["base_strength"] == 2
+    assert rep["stack"][-1]["kind"] == "multiplier_repeat"
+    assert not any(json.loads(k)[0] == "hand_boost" for k, _ in g.external_options())
+
+    # Conversely, skip boost on 1st execution -> can boost the 2nd execution during multiplier_repeat.
+    st["players"][0]["xtokens"] = 1  # keep repeat_cards(0)/repeat_cards(1) non-forced after arming boost
+    g.load_external_state(json.dumps(st))
+    deck_before = len(json.loads(g.get_state_dict()["core_json"])["deck"])
+    _apply_option_key(g, '["act","cards",0]')  # strength 2: draws 1 card -> multiplier_repeat
+    rep2 = json.loads(g.get_state_dict()["core_json"])
+    assert rep2["stack"][-1]["kind"] == "multiplier_repeat"
+    assert len(rep2["deck"]) == deck_before - 1
+    assert any(json.loads(k)[0] == "hand_boost" for k, _ in g.external_options())
+    _apply_option_key(g, '["hand_boost","401"]')
+    _apply_option_key(g, '["repeat","cards",0]')  # strength 2 + 1 = 3: draws 2 cards
+    after2 = json.loads(g.get_state_dict()["core_json"])
+    assert len(after2["deck"]) == deck_before - 3
+    assert after2["players"][0]["map_pack"]["hand_boost"] == "used"
+

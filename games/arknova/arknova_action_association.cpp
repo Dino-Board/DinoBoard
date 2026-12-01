@@ -383,6 +383,11 @@ std::array<int, 3> support_appeal_lost(const State& s, int p, CardIdx project) {
   return lost;
 }
 
+bool association_action_open(const State& s, int fi) {
+  const Frame& f = frame(s, fi);
+  return anything_possible(s, f.player, f);
+}
+
 void register_association_action() {
   register_action(kAssociation, association_feasible, association_start);
   register_choice(FrameKind::act_association, association_options, association_apply);

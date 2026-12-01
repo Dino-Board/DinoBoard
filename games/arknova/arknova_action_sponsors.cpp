@@ -32,7 +32,7 @@ std::vector<CellMask> building_spots(const State& s, int p, CardIdx c, bool* has
 }
 
 bool can_play_sponsor(const State& s, int p, CardIdx c) {
-  if (!is_sponsor(c) || unmet_requirements(s.players[p], c) != 0) return false;
+  if (!is_sponsor(c) || unmet_requirements(s, p, c) != 0) return false;
   bool has_building = false;
   std::vector<CellMask> spots = building_spots(s, p, c, &has_building);
   return !has_building || !spots.empty();
@@ -84,7 +84,14 @@ struct Playable {
   CardIdx card;
 };
 
-std::vector<Playable> playable(const State& s, int p, int budget) {
+// Side II (playing from the display, multiple sponsors, double break money) is fixed at start:
+// an upgrade during the action counts from the next action on (official FAQ).
+bool sponsors_side2(const State& s, const Frame& f) {
+  const std::int16_t at_start = f.d[sponsors_upgraded];
+  return at_start == kNull ? is_upgraded(s, f.player, kSponsors) : at_start != 0;
+}
+
+std::vector<Playable> playable(const State& s, int p, int budget, bool side2) {
   const Player& pl = s.players[p];
   std::vector<Playable> out;
   auto consider = [&](Option key, CardIdx c, int extra) {
@@ -93,7 +100,7 @@ std::vector<Playable> playable(const State& s, int p, int budget) {
     }
   };
   for (CardIdx c : pl.hand_cards()) consider(opt(Head::play, c), c, 0);
-  if (is_upgraded(s, p, kSponsors)) {
+  if (side2) {
     for (int i : cards_in_range(s, p)) consider(opt(Head::play_display, i), s.display[i], i + 1);
   }
   return out;
@@ -107,12 +114,13 @@ void sponsors_start(State& s, int p, int strength) {
   f.d[sponsors_strength] = static_cast<std::int16_t>(strength);
   f.d[sponsors_budget] = static_cast<std::int16_t>(sponsor_budget(s, p, strength));
   f.d[sponsors_played] = 0;
+  if (!g_upstream_rules) f.d[sponsors_upgraded] = is_upgraded(s, p, kSponsors);
 }
 
 void sponsors_options(State& s, int fi, std::vector<Option>& out) {
   const Frame& f = frame(s, fi);
   if (f.d[sponsors_played] == 0) out.push_back(opt(Head::break_));
-  for (const Playable& pl : playable(s, f.player, f.d[sponsors_budget])) out.push_back(pl.key);
+  for (const Playable& pl : playable(s, f.player, f.d[sponsors_budget], sponsors_side2(s, f))) out.push_back(pl.key);
   if (f.d[sponsors_played]) out.push_back(opt(Head::done));
 }
 
@@ -120,12 +128,12 @@ void sponsors_apply(State& s, int fi, const Option& o, Chance& ch) {
   Frame& f = frame(s, fi);
   int p = f.player;
   Player& pl = s.players[p];
+  bool side2 = sponsors_side2(s, f);
   if (o.head == Head::break_ || o.head == Head::done) {
     int strength = f.d[sponsors_strength];
     pop(s, fi);
     if (o.head == Head::break_) {
-      bool upgraded = is_upgraded(s, p, kSponsors);
-      gain(s, p, EffectKind::kEffMoney, strength * (upgraded ? 2 : 1));
+      gain(s, p, EffectKind::kEffMoney, strength * (side2 ? 2 : 1));
       advance_break(s, p, strength);
     }
     return;
@@ -140,7 +148,7 @@ void sponsors_apply(State& s, int fi, const Option& o, Chance& ch) {
   }
   f.d[sponsors_budget] -= sr::sponsor_level(s, p, c);
   ++f.d[sponsors_played];
-  if (!is_upgraded(s, p, kSponsors)) pop(s, fi);
+  if (!side2) pop(s, fi);
   play_sponsor(s, p, c, ch);
 }
 
@@ -247,6 +255,11 @@ void after_special_built(State& s, int p, int building) {
     int fi = push(s, FrameKind::move_animals, p);
     frame(s, fi).d[move_animals_building] = static_cast<std::int16_t>(building);
   }
+}
+
+bool sponsors_action_open(const State& s, int fi) {
+  const Frame& f = frame(s, fi);
+  return !playable(s, f.player, f.d[sponsors_budget], sponsors_side2(s, f)).empty();
 }
 
 void register_sponsors_action() {

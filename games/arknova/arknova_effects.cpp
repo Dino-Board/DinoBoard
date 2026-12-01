@@ -292,7 +292,7 @@ void gain_reputation(State& s, int p, int amount) {
       pl.appeal = on_track(pl.appeal + 1, kAppealMax);
       continue;
     }
-    if (pl.reputation >= kReputationCapWithoutCardsII && !pl.is_upgraded(kCards)) break;
+    if (pl.reputation >= kReputationCapWithoutCardsII && !is_upgraded(s, p, kCards)) break;
     ++pl.reputation;
     bool present = false;
     Effect bonus = reputation_bonus(pl.reputation, &present);
@@ -413,7 +413,7 @@ bool can_take_partner_zoo(const State& s, int p, int continent) {
   const Player& pl = s.players[p];
   int slot = pl.n_partner_zoos;
   return (s.partner_zoos_available >> continent & 1) && !pl.has_partner_zoo(continent) && slot < kMaxPartnerZoos &&
-         (slot < 2 || pl.is_upgraded(kAssociation));
+         (slot < 2 || is_upgraded(s, p, kAssociation));
 }
 
 namespace {
