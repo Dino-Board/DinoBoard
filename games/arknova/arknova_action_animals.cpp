@@ -210,12 +210,25 @@ void animals_start(State& s, int p, int strength) {
   if (is_upgraded(s, p, kAnimals) && strength >= kAnimalsIIReputationStrength) gain(s, p, EffectKind::kEffReputation, 1);
 }
 
+// Card 228 (WAZA Small Animals Program) snaps any small animal from the display regardless of
+// reputation range (upstream ark-nova-ai limited this to reputation range).
 std::vector<int> small_in_display(const State& s, int p) {
   std::vector<int> out;
-  for (int i : cards_in_range(s, p)) {
-    if (is_animal(s.display[i]) && is_small(s.display[i])) out.push_back(i);
+  if (g_upstream_rules) {
+    for (int i : cards_in_range(s, p)) {
+      if (is_animal(s.display[i]) && is_small(s.display[i])) out.push_back(i);
+    }
+    return out;
+  }
+  for (int i = 0; i < kDisplaySize; ++i) {
+    if (s.display[i] != kNoCard && is_animal(s.display[i]) && is_small(s.display[i])) out.push_back(i);
   }
   return out;
+}
+
+// Card 228's extra small animal is played from hand only, even with Animals II.
+bool allow_display_play(const State& s, const Frame& f) {
+  return side2(s, f) && (g_upstream_rules || f.d[fd::animals_phase] != fd::kAnimalsBonus);
 }
 
 void advance(State& s, int fi) {
@@ -227,7 +240,7 @@ void advance(State& s, int fi) {
       return;
     }
     f.d[fd::animals_phase] = fd::kAnimalsBonus;
-    if (!plays(s, p, side2(s, f), true).empty()) return;
+    if (!plays(s, p, allow_display_play(s, f), true).empty()) return;
   }
   if (f.d[fd::animals_phase] == fd::kAnimalsBonus) {
     f.d[fd::animals_phase] = fd::kAnimalsTake;
@@ -245,7 +258,7 @@ void animals_options(State& s, int fi, std::vector<Option>& out) {
     if (small.empty()) out.push_back(opt(Head::done));
     return;
   }
-  std::vector<Play> ps = plays(s, p, side2(s, f), f.d[fd::animals_phase] == fd::kAnimalsBonus);
+  std::vector<Play> ps = plays(s, p, allow_display_play(s, f), f.d[fd::animals_phase] == fd::kAnimalsBonus);
   for (const Play& pl : ps) out.push_back(pl.key);
   if (f.d[fd::animals_played] || ps.empty() || f.d[fd::animals_phase] == fd::kAnimalsBonus) out.push_back(opt(Head::done));
 }
@@ -267,7 +280,7 @@ void animals_apply(State& s, int fi, const Option& o, Chance& ch) {
     to_hand(s, p, take_from_display(s, o.a[0]), true);
     return;
   }
-  std::vector<Play> ps = plays(s, p, side2(s, f), f.d[fd::animals_phase] == fd::kAnimalsBonus);
+  std::vector<Play> ps = plays(s, p, allow_display_play(s, f), f.d[fd::animals_phase] == fd::kAnimalsBonus);
   auto match = std::find_if(ps.begin(), ps.end(), [&](const Play& m) { return m.key == o; });
   if (match == ps.end()) engine_error("act_animals: play not found");
   Play m = *match;

@@ -453,3 +453,56 @@ def test_belief_posterior_is_not_reused_for_a_later_position(tmp_path):
         searched.apply_action(action)
         plain.apply_action(action)
     assert compared > 200
+
+
+def test_waza_small_program_hand_only_bonus_and_any_folder_snap():
+    """Card 228 (WAZA Small Animals Program):
+    - The bonus extra small animal can only be played from hand, even with Animals II.
+    - The display snap (take_small) can take a small animal from any display folder regardless of
+      reputation range."""
+    g = engine.GameSession(GAME, seed=7)
+    st = json.loads(g.get_state_dict()["core_json"])
+    p0 = st["players"][0]
+    p0["upgraded"] = ["animals"]
+    p0["reputation"] = 1
+    p0["money"] = 60
+    p0["zoo_cards"] = ["228"]
+    p0["slots"] = ["build", "cards", "sponsors", "association", "animals"]
+    p0["hand"] = ["519", "520"]
+    p0["buildings"] = [
+        {"id": 0, "kind": "petting_zoo", "size": 3, "cells": [[6, 0], [7, 0], [8, -1]], "occupied": False, "used": 0, "name": None, "extra_size": 0},
+    ]
+    st["display"] = ["521", "406", "406", "406", "406", "523"]
+    st["stack"] = [{"kind": "turn", "player": 0, "data": {}}]
+    st["current"] = 0
+    g.load_external_state(json.dumps(st))
+
+    def _apply_key(key: str):
+        for opt_key, atoms in g.external_options():
+            if opt_key == key:
+                for a in atoms:
+                    if a in g.get_legal_actions():
+                        g.apply_action(a)
+                return
+        raise AssertionError(f"missing option {key}")
+
+    _apply_key('["act","animals",0]')
+    first_opts = {k for k, _ in g.external_options()}
+    assert '["play_display",0,0]' in first_opts, first_opts
+    _apply_key('["play","519",0]')
+    _apply_key('["play","520",0]')
+    opts = {k for k, _ in g.external_options()}
+    assert not any(json.loads(k)[0] == "play_display" for k in opts), opts
+    assert '["take_small",0]' in opts
+    assert '["take_small",5]' in opts
+
+    # Hand small animal is still offered in kAnimalsBonus, while display small animal is not.
+    p0["hand"] = ["519", "520", "525"]
+    g.load_external_state(json.dumps(st))
+    _apply_key('["act","animals",0]')
+    _apply_key('["play","519",0]')
+    _apply_key('["play","520",0]')
+    bonus_opts = {k for k, _ in g.external_options()}
+    assert '["play","525",0]' in bonus_opts
+    assert '["done"]' in bonus_opts
+    assert not any(json.loads(k)[0] == "play_display" for k in bonus_opts), bonus_opts
