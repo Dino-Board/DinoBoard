@@ -43,6 +43,8 @@ class CarcassonneRules final : public IGameRules {
  public:
   bool validate_action(const IGameState& state, ActionId action) const override;
   std::vector<ActionId> legal_actions(const IGameState& state) const override;
+  std::vector<ChanceOutcome> enumerate_after_action(
+      const IGameState& state, ActionId action) const override;
 
   static ActionId encode_place_action(int row, int col, int rotation);
   static ActionId encode_meeple_pass_action();

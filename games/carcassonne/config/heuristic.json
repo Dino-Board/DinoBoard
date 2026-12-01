@@ -77,6 +77,14 @@
       "c_puct": 1.6,
       "world_cap": 200,
       "leaf_batch_size": 32
+    },
+    "rtok_teacher_mcts": {
+      "type": "mcts_pv",
+      "model_path": "games/carcassonne/model/carcassonne_rtok_teacher.onnx",
+      "simulations": 400,
+      "c_puct": 1.6,
+      "world_cap": 100,
+      "leaf_batch_size": 32
     }
   },
   "selectors": {

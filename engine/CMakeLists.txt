@@ -19,6 +19,9 @@ target_include_directories(dinoboard_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 # Search library
 add_library(dinoboard_search STATIC
     search/net_mcts.cpp
+    search/search_algorithm.cpp
+    search/exact_bag_search.cpp
+    search/rollout_search.cpp
     search/tail_solver.cpp
 )
 target_link_libraries(dinoboard_search PUBLIC dinoboard_core)

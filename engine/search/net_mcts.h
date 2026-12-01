@@ -11,6 +11,7 @@
 #include "../core/belief_tracker.h"
 #include "../core/game_interfaces.h"
 #include "../core/masked_state.h"
+#include "search_algorithm.h"
 #include "tail_solver.h"
 
 namespace board_ai::search {
@@ -37,68 +38,11 @@ enum class OpponentSelection {
   kFrozenPrior = 1,
 };
 
-// Which search search_root runs. All three share the belief hook, the tail
-// solver, root expansion and the forced-move shortcut; they differ in how the
-// budget is spent and how the root action is chosen.
-//
-// kPuct (default): ISMCTS with UCT2/PUCT everywhere; the caller picks the
-//   action from the root visit counts.
-// kGumbel: Gumbel AlphaZero (Danihelka et al. 2022). Root: Gumbel-Top-k picks
-//   `gumbel.num_considered` actions, Sequential Halving spends the budget on
-//   them. Interior nodes: deterministic selection of
-//   argmax(pi'(a) - N(a) / (1 + sum N)), pi' = softmax(logits + sigma(completedQ)).
-//   The search chooses the action itself (NetMctsStats::selected_action) and
-//   returns the improved policy softmax(logits + sigma(completedQ)) over all
-//   root actions as NetMctsStats::root_policy_target.
-// kRollout: Ataraxos-style test-time search (arXiv 2511.07312). Each
-//   candidate root action is played out `rollout.rollouts_per_action` times,
-//   every rollout in a world sampled through the tracker, for `rollout.depth`
-//   plies with both sides sampling from the policy head; the candidate's Q is
-//   the mean value of the positions reached (terminal outcome when the game
-//   ends first). The root policy then takes one tabular magnetic-mirror-descent
-//   step, pi'(a) ∝ exp((log pi(a) + eta * Q(a)) / (1 + alpha * eta)) with a
-//   uniform magnet, and the action is argmax pi' (or a sample of it).
-enum class SearchAlgorithm {
-  kPuct = 0,
-  kGumbel = 1,
-  kRollout = 2,
-};
-
-struct GumbelConfig {
-  // m: actions kept by Gumbel-Top-k at the root (clamped to the legal count).
-  int num_considered = 16;
-  // sigma(q) = (c_visit + max_b N(b)) * c_scale * q. With rescale_values=false
-  // (default, matching mctx on bounded board-game values [-1, 1]), Q is mapped
-  // linearly by 1 / (2 * value_clip) so tiny noise cannot be blown up to [0, 1]
-  // at large simulation counts; rescale_values=true divides by per-node hi-lo.
-  float c_visit = 50.0f;
-  float c_scale = 0.1f;
-  bool rescale_values = false;
-  // Root Gumbel noise. Selfplay full searches turn it on (it is the
-  // exploration); evaluation leaves it off and plays the best considered
-  // action deterministically.
-  bool noise = false;
-};
-
-struct RolloutConfig {
-  // Plies played after the candidate action (0 = evaluate the position right
-  // after it). A rollout stops early at a terminal state.
-  int depth = 8;
-  // Rollouts (= sampled worlds) per candidate. With time_limit_ms > 0 this is
-  // a ceiling and rollouts run in waves while one more wave (as long as the
-  // previous one) still fits before the deadline.
-  int rollouts_per_action = 16;
-  // 0: every legal root action is a candidate; k > 0: the k highest priors.
-  int max_candidates = 0;
-  // MMD step size and magnet weight; see SearchAlgorithm::kRollout.
-  float mmd_eta = 10.0f;
-  float mmd_alpha = 0.0f;
-  // Policy temperature both sides sample with inside rollouts (1 = the
-  // policy as trained).
-  float policy_temperature = 1.0f;
-  // false: play argmax pi'; true: sample pi'.
-  bool sample_action = false;
-};
+// Search algorithms are registered behind ISearchAlgorithm (search_algorithm.h)
+// and selected via NetMctsConfig::search_spec.algorithm ("puct", "gumbel",
+// "rollout", "exact_bag", or any custom registered algorithm). All algorithms
+// share the belief hook, tail solver, root expansion, and forced-move shortcut,
+// and work uniformly across training (selfplay) and inference (eval/arena/web).
 
 // ISMCTS MCTS config. The hidden-info machinery is driven entirely by
 // root_belief_tracker:
@@ -312,11 +256,11 @@ struct NetMctsConfig {
   // advance in lockstep, so a wave holds up to this many rollouts).
   int leaf_batch_size = 1;
 
-  // See SearchAlgorithm. `simulations` is the Gumbel budget n; kRollout
-  // ignores it (its budget is rollout.rollouts_per_action per candidate).
-  SearchAlgorithm algorithm = SearchAlgorithm::kPuct;
-  GumbelConfig gumbel{};
-  RolloutConfig rollout{};
+  // Unified opaque search algorithm specification (see search_algorithm.h).
+  // Default algorithm = "puct". Algorithm-specific parameters live in
+  // search_spec.params / search_spec.params_json and are parsed by the
+  // registered ISearchAlgorithm itself.
+  SearchAlgorithmSpec search_spec{};
 };
 
 struct NetMctsStats {

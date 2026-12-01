@@ -271,11 +271,24 @@ ConcreteState& checked_cast(IGameState& state) {
   return *p;
 }
 
+struct ChanceOutcome {
+  std::unique_ptr<IGameState> state;
+  float prob = 1.0f;
+};
+
 class IGameRules {
  public:
   virtual ~IGameRules() = default;
   virtual bool validate_action(const IGameState& state, ActionId action) const = 0;
   virtual std::vector<ActionId> legal_actions(const IGameState& state) const = 0;
+
+  // Exact chance enumeration after applying `action` to `state`.
+  // Returns all distinct post-action outcomes with probabilities summing to 1.
+  // Empty return means the game does not implement exact chance enumeration.
+  virtual std::vector<ChanceOutcome> enumerate_after_action(
+      const IGameState& /*state*/, ActionId /*action*/) const {
+    return {};
+  }
 
   // The id every player observes when `action` is taken in `state_before`.
   // Action ids are public: belief trackers, observation traces and AI
@@ -364,6 +377,9 @@ class IGameRules {
                                                        IGameState& s,
                                                        ActionId a) {
     return r.do_action_deterministic_impl(s, a);
+  }
+  static void bump_step_count(IGameState& s) {
+    s.step_count_ += 1;
   }
 };
 

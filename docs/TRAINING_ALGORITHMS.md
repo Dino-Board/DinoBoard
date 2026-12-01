@@ -6,7 +6,9 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 - **`"ppo"`**：无搜索纯策略采样自弈 + On-Policy GAE 裁剪策略梯度（支持多卡、bf16 AMP、异步 1-step lag 自弈）
 - **`"klent"`**：无搜索改进策略采样自弈 + On-Policy 解析逆向 KL/熵正则 + 显式动作价值头 \(Q(s, a)\)（ICML 2026，[arXiv:2602.10894](https://arxiv.org/abs/2602.10894)）
 
-三种算法共享同一套网络结构（MLP / `token_transformer`）、对手池（`opponent_pool`）、优化器（`adamw` / `muon`）、分差辅助头（`score_head`）以及推理导出格式 `models/model_latest.onnx`，训练产物均可在测试/上线时无缝配合 **PUCT / Gumbel / Rollout** 搜索使用。
+三种算法共享同一套网络结构（MLP / `token_transformer` / 通过 `register_network()` 注册的自定义网络）、对手池（`opponent_pool`）、优化器（`adamw` / `muon`）、分差辅助头（`score_head`）以及推理导出格式 `models/model_latest.onnx`，训练产物均可在测试/上线时无缝配合 **PUCT / Gumbel / ExactBag / Rollout** 或任意已注册的 `ISearchAlgorithm` 搜索使用（扩展方式见 `docs/EXTENDING_NETWORK_AND_SEARCH.md`）。
+
+> **严禁自举价值目标（TD(λ) 禁令）**：在 AlphaZero 自弈训练中，价值头**必须始终监督纯终局真实胜负 `z`**。`value_target_td_lambda` 已在框架中被彻底删除并显式拦截——在 60–150+ ply 的长局桌游中，任何 `TD(λ) < 1` 都会导致开局终局权重衰减至 `<0.1%`，引发严重的**自举价值塌缩**（训练 `v_loss` 假跌、独立终局 `v_MSE` 与相关性恶化）。详见 `docs/EXTENDING_NETWORK_AND_SEARCH.md`。
 
 ---
 

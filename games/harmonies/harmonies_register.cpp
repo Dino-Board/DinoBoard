@@ -144,7 +144,7 @@ AnyMap describe_harmonies(ActionId a) {
   return m;
 }
 
-enum class EncoderKind { kFlat, kTokens };
+enum class EncoderKind { kFlat, kTokens, kTokensV2 };
 
 template <int NPlayers, int Side>
 board_ai::GameBundle make_harmonies(const std::string& game_id, std::uint64_t seed,
@@ -158,7 +158,15 @@ board_ai::GameBundle make_harmonies(const std::string& game_id, std::uint64_t se
   b.rules = std::make_unique<HarmoniesRules<NPlayers, Side>>();
   b.value_model = std::make_unique<board_ai::DefaultStateValueModel>();
   b.state_serializer = serialize_harmonies<NPlayers, Side>;
-  if (encoder == EncoderKind::kTokens) {
+  if (encoder == EncoderKind::kTokensV2) {
+    b.encoder = std::make_unique<HarmoniesTokenEncoderV2<NPlayers, Side>>();
+    b.state_serializer = [](const IGameState& state) {
+      static const std::string layout = HarmoniesTokenEncoderV2<NPlayers, Side>::layout_json();
+      AnyMap m = serialize_harmonies<NPlayers, Side>(state);
+      m["encoder_layout"] = std::any(layout);
+      return m;
+    };
+  } else if (encoder == EncoderKind::kTokens) {
     b.encoder = std::make_unique<HarmoniesTokenEncoder<NPlayers, Side>>();
     // Static: the token encoder's feature layout, for tests and documentation.
     b.state_serializer = [](const IGameState& state) {
@@ -229,19 +237,28 @@ board_ai::GameBundle make_harmonies(const std::string& game_id, std::uint64_t se
       }
     }
   }
-  // tok_v2_mcts: the harmonies_tok_v2 network with MCTS (guidance teacher and eval opponent of
-  // the token variant). Its first layer ignores the token features added after it was trained
-  // (games/harmonies/tools/zero_new_features.py), so it plays as it did. Needs the model file.
+  // tok_v2_mcts / tok_v4_mcts: v1-token networks with MCTS (guidance teacher and eval opponent
+  // for both harmonies_tok and harmonies_tok_v2). Always use the v1 HarmoniesTokenEncoder.
   if constexpr (Side == kSideB && NPlayers == 2) {
-    if (encoder == EncoderKind::kTokens) {
+    if (encoder == EncoderKind::kTokens || encoder == EncoderKind::kTokensV2) {
+      static const HarmoniesTokenEncoder<2, kSideB> v1_tok_encoder;
       const auto hc_net = board_ai::heuristic::load_mcts_pv_heuristic_config(
           "harmonies", "tok_v2_mcts", /*require_model_path=*/true);
       if (std::ifstream(hc_net.model_path).good()) {
         b.heuristics.register_named(
             "tok_v2_mcts",
             board_ai::heuristic::MctsPVHeuristic::make_from_onnx(
-                "tok_v2_mcts", hc_net.model_path, b.encoder.get(), b.value_model.get(),
+                "tok_v2_mcts", hc_net.model_path, &v1_tok_encoder, b.value_model.get(),
                 hc_net.simulations, hc_net.c_puct, hc_net.world_cap, hc_net.leaf_batch_size));
+      }
+      const auto hc_v4 = board_ai::heuristic::load_mcts_pv_heuristic_config(
+          "harmonies", "tok_v4_mcts", /*require_model_path=*/true);
+      if (std::ifstream(hc_v4.model_path).good()) {
+        b.heuristics.register_named(
+            "tok_v4_mcts",
+            board_ai::heuristic::MctsPVHeuristic::make_from_onnx(
+                "tok_v4_mcts", hc_v4.model_path, &v1_tok_encoder, b.value_model.get(),
+                hc_v4.simulations, hc_v4.c_puct, hc_v4.world_cap, hc_v4.leaf_batch_size));
       }
     }
   }
@@ -305,6 +322,9 @@ board_ai::GameRegistrar reg_harmonies_tok("harmonies_tok", [](std::uint64_t seed
 });
 board_ai::GameRegistrar reg_harmonies_a_tok("harmonies_a_tok", [](std::uint64_t seed) {
   return make_harmonies<2, kSideA>("harmonies_a_tok", seed, EncoderKind::kTokens);
+});
+board_ai::GameRegistrar reg_harmonies_tok_v2("harmonies_tok_v2", [](std::uint64_t seed) {
+  return make_harmonies<2, kSideB>("harmonies_tok_v2", seed, EncoderKind::kTokensV2);
 });
 
 }  // namespace

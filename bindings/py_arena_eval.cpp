@@ -51,6 +51,7 @@ py::dict run_arena_match_py(
   // Per-seat belief model paths: extracted from seat_configs before GIL
   // release. Falls back to the top-level belief_model_path.
   std::vector<std::string> sc_belief_paths(n_seats, belief_model_path);
+  std::vector<SearchAlgorithmArgs> sc_search(n_seats);
 
   if (use_seat_configs) {
     for (size_t i = 0; i < n_seats; ++i) {
@@ -75,6 +76,7 @@ py::dict run_arena_match_py(
       if (d.contains("safe_mode")) sc_safe_mode[i] = d["safe_mode"].cast<bool>();
       if (d.contains("top_k")) sc_top_k[i] = d["top_k"].cast<int>();
       if (d.contains("belief_model_path")) sc_belief_paths[i] = d["belief_model_path"].cast<std::string>();
+      sc_search[i] = parse_search_algorithm_args(d, arena_seat_reserved_keys());
     }
   } else {
     if (!opponent_selection_list.empty() &&
@@ -138,6 +140,8 @@ py::dict run_arena_match_py(
     cfg.opponent_selection = opp_sel_per_player[i];
     cfg.safe_mode = sc_safe_mode[i];
     cfg.top_k = sc_top_k[i];
+    cfg.time_limit_ms = sc_search[i].time_limit_ms;
+    cfg.search_spec = sc_search[i].spec;
     if (sc_tail_solve[i]) {
       if (!bundle.tail_solver) {
         py::gil_scoped_acquire acquire;
@@ -384,7 +388,7 @@ py::dict run_concurrent_arena_batch_py(
             std::to_string(ti) + " seat " + std::to_string(i));
       }
       if (d.contains("belief_model_path")) td.seat_belief_paths[i] = d["belief_model_path"].cast<std::string>();
-      td.seat_search[i] = parse_search_algorithm_args(d);
+      td.seat_search[i] = parse_search_algorithm_args(d, arena_seat_reserved_keys());
     }
     // Collect all distinct belief paths for pool warm-up.
     for (const auto& bp : td.seat_belief_paths) {
@@ -493,9 +497,7 @@ py::dict run_concurrent_arena_batch_py(
           cfg.top_k = td.seat_top_k[i];
           cfg.leaf_batch_size = td.seat_leaf_batch[i];
           cfg.time_limit_ms = td.seat_search[i].time_limit_ms;
-          cfg.algorithm = td.seat_search[i].algorithm;
-          cfg.gumbel = td.seat_search[i].gumbel;
-          cfg.rollout = td.seat_search[i].rollout;
+          cfg.search_spec = td.seat_search[i].spec;
           if (td.seat_tail_solve[i]) {
             cfg.tail_solve_enabled = true;
             cfg.tail_solve_config.depth_limit = td.seat_ts_depth[i];
@@ -825,13 +827,6 @@ py::dict run_concurrent_eval_vs_heuristic_batch_py(
     throw std::invalid_argument(
         "run_concurrent_eval_vs_heuristic_batch: tasks must not be empty");
   }
-  for (const auto& item : search_options) {
-    const std::string key = py::str(item.first);
-    if (!search_algorithm_keys().count(key)) {
-      throw std::invalid_argument(
-          "run_concurrent_eval_vs_heuristic_batch: unknown search key '" + key + "'");
-    }
-  }
   const SearchAlgorithmArgs search_args = parse_search_algorithm_args(search_options);
   if (num_threads <= 0) {
     throw std::invalid_argument(
@@ -1035,9 +1030,7 @@ py::dict run_concurrent_eval_vs_heuristic_batch_py(
             mcts_cfg.top_k = top_k;
             mcts_cfg.leaf_batch_size = leaf_batch_size;
             mcts_cfg.time_limit_ms = search_args.time_limit_ms;
-            mcts_cfg.algorithm = search_args.algorithm;
-            mcts_cfg.gumbel = search_args.gumbel;
-            mcts_cfg.rollout = search_args.rollout;
+            mcts_cfg.search_spec = search_args.spec;
             if (trackers.active()) mcts_cfg.root_belief_tracker = trackers.get(cp);
             if (bundle.belief_feature_extractor && belief_evaluator_ptr) {
               mcts_cfg.belief_extractor = bundle.belief_feature_extractor.get();

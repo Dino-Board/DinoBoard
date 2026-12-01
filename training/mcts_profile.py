@@ -47,6 +47,7 @@ from typing import Any
 import dinoboard_engine
 
 from .game_ids import base_game_id as _base_game_id
+from .search_schema import validate_search_dict as _validate_search_dict
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -99,15 +100,6 @@ _SELFPLAY_PROFILE_ONLY_FIELDS = {
 _TEMPERATURE_SCHEDULE_FIELDS = {"enabled", "initial", "final", "halflife_plies"}
 
 _ROOT_POLICY_TEMPERATURE_FIELDS = {"initial", "final", "halflife_plies"}
-
-_VALID_SEARCH_ALGORITHMS = {"puct", "gumbel", "rollout"}
-_SEARCH_INT_KEYS = {"gumbel_num_considered", "rollout_depth", "rollout_rollouts_per_action", "rollout_opponent_topk"}
-_SEARCH_FLOAT_KEYS = {
-    "gumbel_c_visit", "gumbel_c_scale",
-    "rollout_temperature", "rollout_mmd_eta", "rollout_mmd_alpha", "rollout_opponent_temperature",
-}
-_SEARCH_BOOL_KEYS = {"gumbel_rescale_values"}
-_SEARCH_ALLOWED_KEYS = {"algorithm"} | _SEARCH_INT_KEYS | _SEARCH_FLOAT_KEYS | _SEARCH_BOOL_KEYS
 
 
 @dataclass(frozen=True)
@@ -442,52 +434,12 @@ def _flatten_layer(layer: dict[str, Any]) -> dict[str, Any]:
 
 
 def _validate_search_block(name: str, game_id: str, search: Any) -> dict[str, Any]:
-    if search is None:
-        return {}
-    if not isinstance(search, dict):
-        raise ValueError(
-            f"profile {name!r} for game {game_id!r}: 'search' must be a JSON object, "
-            f"got {type(search).__name__}."
-        )
-    if not search:
-        return {}
-    extra = set(search.keys()) - _SEARCH_ALLOWED_KEYS
-    if extra:
-        raise ValueError(
-            f"profile {name!r} for game {game_id!r}: 'search' has unknown key(s) "
-            f"{sorted(extra)}. Allowed: {sorted(_SEARCH_ALLOWED_KEYS)}."
-        )
-    out: dict[str, Any] = {}
-    if "algorithm" in search:
-        algo = search["algorithm"]
-        if not isinstance(algo, str) or algo not in _VALID_SEARCH_ALGORITHMS:
-            raise ValueError(
-                f"profile {name!r} for game {game_id!r}: search.algorithm must be "
-                f"one of {sorted(_VALID_SEARCH_ALGORITHMS)}, got {algo!r}."
-            )
-        out["algorithm"] = algo
-    for k, v in search.items():
-        if k == "algorithm":
-            continue
-        if k in _SEARCH_BOOL_KEYS:
-            if not isinstance(v, bool):
-                raise ValueError(
-                    f"profile {name!r} for game {game_id!r}: search.{k} must be bool, got {v!r}."
-                )
-            out[k] = v
-        elif k in _SEARCH_INT_KEYS:
-            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
-                raise ValueError(
-                    f"profile {name!r} for game {game_id!r}: search.{k} must be int >= 0, got {v!r}."
-                )
-            out[k] = int(v)
-        elif k in _SEARCH_FLOAT_KEYS:
-            if not _is_number(v):
-                raise ValueError(
-                    f"profile {name!r} for game {game_id!r}: search.{k} must be a finite number, got {v!r}."
-                )
-            out[k] = float(v)
-    return out
+    return _validate_search_dict(
+        search,
+        where=f"profile {name!r} for game {game_id!r}: 'search'",
+        require_algorithm=False,
+        for_selfplay=False,
+    )
 
 
 def _validate_resolved(name: str, game_id: str, merged: dict[str, Any]) -> None:

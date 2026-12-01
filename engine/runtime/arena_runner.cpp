@@ -133,9 +133,7 @@ ArenaMatchResult run_arena_match(
     mcts_cfg.safe_mode = pcfg.safe_mode;
     mcts_cfg.leaf_batch_size = pcfg.leaf_batch_size;
     mcts_cfg.time_limit_ms = pcfg.time_limit_ms;
-    mcts_cfg.algorithm = pcfg.algorithm;
-    mcts_cfg.gumbel = pcfg.gumbel;
-    mcts_cfg.rollout = pcfg.rollout;
+    mcts_cfg.search_spec = pcfg.search_spec;
     if (mcts_tracker) {
       mcts_cfg.root_belief_tracker = mcts_tracker;
     }

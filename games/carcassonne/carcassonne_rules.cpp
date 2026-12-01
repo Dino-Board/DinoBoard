@@ -16,6 +16,88 @@ namespace {
 constexpr std::array<int, kSides> kDr{{-1, 0, 1, 0}};
 constexpr std::array<int, kSides> kDc{{0, 1, 0, -1}};
 
+struct RulesFitTable {
+  // opp_edge_p1[tile][rot][side] = edge_terrain_at(tile, rot, opposite_side(side)) + 1 (1..3)
+  std::uint8_t opp_edge_p1[kTileTypes][4][kSides]{};
+  // fit_rot_mask[need_code][tile]: bit r set iff 0 <= r < rotation_period(tile) and (tile, r) fits need_code
+  std::uint8_t fit_rot_mask[256][kTileTypes]{};
+  // fit_mask[need_code]: bit t set iff fit_rot_mask[need_code][t] != 0
+  std::uint32_t fit_mask[256]{};
+};
+
+const RulesFitTable& rules_fit_table() {
+  static const RulesFitTable tbl = [] {
+    RulesFitTable ft{};
+    for (int t = 0; t < kTileTypes; ++t) {
+      for (int r = 0; r < 4; ++r) {
+        for (int s = 0; s < kSides; ++s) {
+          ft.opp_edge_p1[t][r][s] = static_cast<std::uint8_t>(
+              static_cast<int>(edge_terrain_at(t, r, opposite_side(s))) + 1);
+        }
+      }
+    }
+    for (int code = 1; code < 256; ++code) {
+      std::uint32_t tmask = 0;
+      for (int t = 0; t < kTileTypes; ++t) {
+        const int period = rotation_period(t);
+        std::uint8_t rmask = 0;
+        for (int r = 0; r < period; ++r) {
+          bool ok = true;
+          for (int s = 0; s < kSides; ++s) {
+            const int req = ((code >> (2 * s)) & 3) - 1;
+            if (req >= 0 && static_cast<int>(edge_terrain_at(t, r, s)) != req) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) rmask |= static_cast<std::uint8_t>(1u << r);
+        }
+        ft.fit_rot_mask[code][t] = rmask;
+        if (rmask != 0) tmask |= (1u << static_cast<unsigned>(t));
+      }
+      ft.fit_mask[code] = tmask;
+    }
+    return ft;
+  }();
+  return tbl;
+}
+
+inline unsigned cell_need_code(const CarcassonneState& s, const RulesFitTable& ft,
+                               int row, int col, int cell) {
+  unsigned code = 0;
+  if (row > 0) {
+    const int n = s.board_tile[static_cast<size_t>(cell - kBoardCols)];
+    if (n != kNoTile) {
+      code |= ft.opp_edge_p1[n][s.board_rotation[static_cast<size_t>(cell - kBoardCols)]][0];
+    }
+  }
+  if (col + 1 < kBoardCols) {
+    const int n = s.board_tile[static_cast<size_t>(cell + 1)];
+    if (n != kNoTile) {
+      code |= static_cast<unsigned>(
+                  ft.opp_edge_p1[n][s.board_rotation[static_cast<size_t>(cell + 1)]][1])
+              << 2;
+    }
+  }
+  if (row + 1 < kBoardRows) {
+    const int n = s.board_tile[static_cast<size_t>(cell + kBoardCols)];
+    if (n != kNoTile) {
+      code |= static_cast<unsigned>(
+                  ft.opp_edge_p1[n][s.board_rotation[static_cast<size_t>(cell + kBoardCols)]][2])
+              << 4;
+    }
+  }
+  if (col > 0) {
+    const int n = s.board_tile[static_cast<size_t>(cell - 1)];
+    if (n != kNoTile) {
+      code |= static_cast<unsigned>(
+                  ft.opp_edge_p1[n][s.board_rotation[static_cast<size_t>(cell - 1)]][3])
+              << 6;
+    }
+  }
+  return code;
+}
+
 struct FeatureCollect {
   FeatureScoreInfo info{};
   std::vector<std::pair<int, int>> nodes{};
@@ -268,15 +350,26 @@ FarmCollect collect_farm_impl(const CarcassonneState& s, int start_cell,
   return out;
 }
 
+// Category indices for CarcassonneState::score_breakdown:
+// 0 = city, 1 = road, 2 = farm, 3 = cloister.
+constexpr int kCatCity = 0;
+constexpr int kCatRoad = 1;
+constexpr int kCatFarm = 2;
+constexpr int kCatCloister = 3;
+
 void award_to_majority(CarcassonneState& s,
                        const std::array<int, kPlayers>& owners,
-                       int points) {
+                       int points,
+                       int category = -1) {
   int best = 0;
   for (int count : owners) best = std::max(best, count);
   if (best <= 0 || points <= 0) return;
   for (int p = 0; p < kPlayers; ++p) {
     if (owners[static_cast<size_t>(p)] == best) {
       s.scores[static_cast<size_t>(p)] += points;
+      if (category >= 0 && category < 4) {
+        s.score_breakdown[static_cast<size_t>(p)][static_cast<size_t>(category)] += points;
+      }
       if (p == s.current_player_) s.last_score_delta += points;
     }
   }
@@ -634,15 +727,25 @@ std::vector<ActionId> CarcassonneRules::legal_actions(
   std::vector<ActionId> out;
   if (s.terminal) return out;
   if (s.stage == kStagePlaceTile) {
-    if (s.current_tile == kNoTile) return out;
+    if (s.current_tile == kNoTile || s.current_tile < 0 ||
+        s.current_tile >= kTileTypes) {
+      return out;
+    }
     out.reserve(96);
+    const auto& ft = rules_fit_table();
+    const int tile = s.current_tile;
     for (int row = 0; row < kBoardRows; ++row) {
+      const int row_base = row * kBoardCols;
       for (int col = 0; col < kBoardCols; ++col) {
-        for (int rot = 0; rot < 4; ++rot) {
-          const ActionId action = encode_place_action(row, col, rot);
-          if (can_place_tile_at(s, s.current_tile, row, col, rot)) {
-            out.push_back(action);
-          }
+        const int cell = row_base + col;
+        if (s.board_tile[static_cast<size_t>(cell)] != kNoTile) continue;
+        const unsigned code = cell_need_code(s, ft, row, col, cell);
+        if (code == 0) continue;
+        unsigned rmask = ft.fit_rot_mask[code][tile];
+        while (rmask != 0) {
+          const int rot = __builtin_ctz(rmask);
+          rmask &= rmask - 1;
+          out.push_back(encode_place_action(row, col, rot));
         }
       }
     }
@@ -670,11 +773,16 @@ std::vector<ActionId> CarcassonneRules::legal_actions(
 
 bool CarcassonneRules::any_legal_tile_placement(const CarcassonneState& s,
                                                 int tile_type) {
+  if (tile_type < 0 || tile_type >= kTileTypes) return false;
+  const auto& ft = rules_fit_table();
+  const std::uint32_t bit = 1u << static_cast<unsigned>(tile_type);
   for (int row = 0; row < kBoardRows; ++row) {
+    const int row_base = row * kBoardCols;
     for (int col = 0; col < kBoardCols; ++col) {
-      for (int rot = 0; rot < 4; ++rot) {
-        if (can_place_tile_at(s, tile_type, row, col, rot)) return true;
-      }
+      const int cell = row_base + col;
+      if (s.board_tile[static_cast<size_t>(cell)] != kNoTile) continue;
+      const unsigned code = cell_need_code(s, ft, row, col, cell);
+      if (code != 0 && (ft.fit_mask[code] & bit) != 0) return true;
     }
   }
   return false;
@@ -724,9 +832,9 @@ void CarcassonneRules::resolve_completed_features(CarcassonneState& s,
     if (!fc.info.complete) continue;
     if (terrain == kCity) {
       award_to_majority(s, fc.info.owners,
-                        2 * (fc.info.tiles + fc.info.shields));
+                        2 * (fc.info.tiles + fc.info.shields), kCatCity);
     } else {
-      award_to_majority(s, fc.info.owners, fc.info.tiles);
+      award_to_majority(s, fc.info.owners, fc.info.tiles, kCatRoad);
     }
     return_feature_meeples(s, fc.nodes, terrain);
   }
@@ -748,6 +856,7 @@ void CarcassonneRules::resolve_completed_features(CarcassonneState& s,
       }
       if (cloister_occupancy(s, cell) == 9) {
         s.scores[static_cast<size_t>(owner)] += 9;
+        s.score_breakdown[static_cast<size_t>(owner)][kCatCloister] += 9;
         if (owner == s.current_player_) s.last_score_delta += 9;
         return_cloister_meeple(s, cell);
       }
@@ -781,10 +890,10 @@ void CarcassonneRules::apply_final_scoring(CarcassonneState& s) {
       if (terrain == kCity) {
         const int points = fc.info.tiles + fc.info.shields;
         record_feature_final_meeple_scores(s, fc, terrain, points);
-        award_to_majority(s, fc.info.owners, points);
+        award_to_majority(s, fc.info.owners, points, kCatCity);
       } else {
         record_feature_final_meeple_scores(s, fc, terrain, fc.info.tiles);
-        award_to_majority(s, fc.info.owners, fc.info.tiles);
+        award_to_majority(s, fc.info.owners, fc.info.tiles, kCatRoad);
       }
     }
   }
@@ -801,6 +910,7 @@ void CarcassonneRules::apply_final_scoring(CarcassonneState& s) {
     if (points == 9) continue;
     s.final_meeple_scores[static_cast<size_t>(cell)] += points;
     s.scores[static_cast<size_t>(owner)] += points;
+    s.score_breakdown[static_cast<size_t>(owner)][kCatCloister] += points;
     if (owner == s.current_player_) s.last_score_delta += points;
   }
 
@@ -822,7 +932,7 @@ void CarcassonneRules::apply_final_scoring(CarcassonneState& s) {
     }
     const int points = fc.info.completed_cities * 3;
     record_farm_final_meeple_scores(s, fc, points);
-    award_to_majority(s, fc.info.owners, points);
+    award_to_majority(s, fc.info.owners, points, kCatFarm);
   }
 
   for (int p = 0; p < kPlayers; ++p) {
@@ -1033,6 +1143,114 @@ void CarcassonneRules::do_action_fast_impl(IGameState& state, ActionId action,
   auto& s = checked_cast<CarcassonneState>(state);
   apply_action(s, action, &rng);
   center_board(s);
+}
+
+std::vector<ChanceOutcome> CarcassonneRules::enumerate_after_action(
+    const IGameState& state, ActionId action) const {
+  const auto& src = checked_cast<CarcassonneState>(state);
+  if (src.terminal || !validate_action_impl(src, action)) {
+    throw std::invalid_argument(
+        "CarcassonneRules::enumerate_after_action: illegal action " +
+        std::to_string(action));
+  }
+  std::vector<ChanceOutcome> outcomes;
+  if (src.stage == kStagePlaceTile) {
+    auto next = std::make_unique<CarcassonneState>(src);
+    apply_tile_action(*next, action);
+    center_board(*next);
+    bump_step_count(*next);
+    outcomes.push_back({std::move(next), 1.0f});
+    return outcomes;
+  }
+  if (src.stage == kStageMeeple) {
+    CarcassonneState base(src);
+    if (action != kMeeplePassAction) {
+      const int pos = decode_meeple_position(action);
+      const int cell = base.index(base.last_row, base.last_col);
+      base.board_meeple_owner[static_cast<size_t>(cell)] =
+          static_cast<std::int8_t>(base.current_player_);
+      base.board_meeple_pos[static_cast<size_t>(cell)] =
+          static_cast<std::int8_t>(pos);
+      base.meeples_remaining[static_cast<size_t>(base.current_player_)] =
+          static_cast<std::int8_t>(
+              base.meeples_remaining[static_cast<size_t>(base.current_player_)] - 1);
+    }
+    const int placed_cell = base.index(base.last_row, base.last_col);
+    resolve_completed_features(base, placed_cell);
+    base.plies += 1;
+    center_board(base);
+    bump_step_count(base);
+
+    const auto& ft = rules_fit_table();
+    std::uint32_t bag_mask = 0;
+    for (int t = 0; t < kTileTypes; ++t) {
+      if (base.bag_counts[static_cast<size_t>(t)] > 0) {
+        bag_mask |= (1u << static_cast<unsigned>(t));
+      }
+    }
+    std::uint32_t any_fit = 0;
+    if (bag_mask != 0) {
+      for (int row = 0; row < kBoardRows && (any_fit & bag_mask) != bag_mask; ++row) {
+        const int row_base = row * kBoardCols;
+        for (int col = 0; col < kBoardCols; ++col) {
+          const int cell = row_base + col;
+          if (base.board_tile[static_cast<size_t>(cell)] != kNoTile) continue;
+          const unsigned code = cell_need_code(base, ft, row, col, cell);
+          if (code != 0) {
+            any_fit |= ft.fit_mask[code];
+            if ((any_fit & bag_mask) == bag_mask) break;
+          }
+        }
+      }
+    }
+    int placeable_total = 0;
+    std::array<int, kTileTypes> placeable_counts{};
+    std::uint32_t placeable_mask = any_fit & bag_mask;
+    while (placeable_mask != 0) {
+      const int t = __builtin_ctz(placeable_mask);
+      placeable_mask &= placeable_mask - 1;
+      const int cnt = base.bag_counts[static_cast<size_t>(t)];
+      placeable_counts[static_cast<size_t>(t)] = cnt;
+      placeable_total += cnt;
+    }
+    if (placeable_total <= 0) {
+      // No remaining bag tile can be placed: discard remainder and finish game.
+      for (int t = 0; t < kTileTypes; ++t) {
+        const int cnt = base.bag_counts[static_cast<size_t>(t)];
+        if (cnt > 0) {
+          base.discarded_tile_counts[static_cast<size_t>(t)] =
+              static_cast<std::int8_t>(
+                  base.discarded_tile_counts[static_cast<size_t>(t)] + cnt);
+          base.bag_counts[static_cast<size_t>(t)] = 0;
+        }
+      }
+      base.deck_count = 0;
+      apply_final_scoring(base);
+      set_winner(base);
+      base.current_tile = static_cast<std::int8_t>(kNoTile);
+      base.terminal = true;
+      base.stage = static_cast<std::int8_t>(kStagePlaceTile);
+      outcomes.push_back({std::make_unique<CarcassonneState>(std::move(base)), 1.0f});
+      return outcomes;
+    }
+
+    const int next_player = (base.current_player_ + 1) % kPlayers;
+    const float inv_total = 1.0f / static_cast<float>(placeable_total);
+    outcomes.reserve(kTileTypes);
+    for (int t = 0; t < kTileTypes; ++t) {
+      const int cnt = placeable_counts[static_cast<size_t>(t)];
+      if (cnt <= 0) continue;
+      auto next = std::make_unique<CarcassonneState>(base);
+      next->bag_counts[static_cast<size_t>(t)] -= 1;
+      next->deck_count = static_cast<std::int8_t>(next->deck_count - 1);
+      next->current_tile = static_cast<std::int8_t>(t);
+      next->current_player_ = next_player;
+      next->stage = static_cast<std::int8_t>(kStagePlaceTile);
+      outcomes.push_back({std::move(next), static_cast<float>(cnt) * inv_total});
+    }
+    return outcomes;
+  }
+  throw std::runtime_error("CarcassonneRules::enumerate_after_action: unknown stage");
 }
 
 UndoToken CarcassonneRules::do_action_deterministic_impl(

@@ -360,6 +360,9 @@ PYBIND11_MODULE(dinoboard_engine, m) {
       layout["relation_link_column"] = tl->relation_link_column;
       layout["relation_link_count"] = tl->relation_link_count;
       layout["relation_max_id"] = tl->relation_max_id;
+      layout["graph_sparse_mask"] = tl->graph_sparse_mask;
+      layout["global_token_types"] = tl->global_token_types;
+      layout["graph_sparse_hex_radius"] = tl->graph_sparse_hex_radius;
       out["token_layout"] = layout;
     } else {
       out["token_layout"] = py::none();
@@ -505,6 +508,10 @@ PYBIND11_MODULE(dinoboard_engine, m) {
 
   m.def("gumbel_considered_visit_sequence", &search::gumbel_considered_visit_sequence,
         py::arg("num_considered"), py::arg("num_simulations"));
+
+  m.def("list_search_algorithms", []() -> std::vector<std::string> {
+    return search::list_search_algorithms();
+  });
 
   m.def("available_games", []() -> std::vector<std::string> {
     py::gil_scoped_release release;

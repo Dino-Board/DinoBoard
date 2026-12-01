@@ -3,12 +3,61 @@ from __future__ import annotations
 
 import warnings
 
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
+from typing import Callable, Sequence
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+
+@dataclass(frozen=True)
+class NetworkSpec:
+    """Registered PV network builder + optional config validator."""
+    name: str
+    builder: Callable[..., nn.Module]
+    validator: Callable[[dict], None] | None = None
+
+
+_NETWORK_REGISTRY: dict[str, NetworkSpec] = {}
+
+
+def register_network(
+    name: str,
+    builder: Callable[..., nn.Module] | None = None,
+    *,
+    validator: Callable[[dict], None] | None = None,
+    overwrite: bool = False,
+):
+    """Register a custom PV network under `network.type == name`.
+
+    May be called directly (`register_network("foo", build_foo, validator=val)`)
+    or used as a decorator (`@register_network("foo", validator=val)`).
+    Builder signature:
+        builder(network_cfg: dict, *, input_dim: int, policy_dim: int,
+                num_players: int, token_layout: dict | None) -> nn.Module
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"register_network: name must be a non-empty string, got {name!r}")
+
+    def _register(fn: Callable[..., nn.Module]) -> Callable[..., nn.Module]:
+        if name in _NETWORK_REGISTRY and not overwrite:
+            raise ValueError(f"register_network: network type {name!r} is already registered")
+        _NETWORK_REGISTRY[name] = NetworkSpec(name=name, builder=fn, validator=validator)
+        return fn
+
+    return _register(builder) if builder is not None else _register
+
+
+def unregister_network(name: str) -> None:
+    """Remove a registered PV network type (primarily for tests)."""
+    _NETWORK_REGISTRY.pop(name, None)
+
+
+def registered_networks() -> tuple[str, ...]:
+    """Return sorted registered `network.type` names."""
+    return tuple(sorted(_NETWORK_REGISTRY))
 
 
 def _validate_residual_layers(hidden_layers: Sequence[int], block_size: int,
@@ -33,45 +82,56 @@ def _validate_residual_layers(hidden_layers: Sequence[int], block_size: int,
 
 
 _TOKEN_TRANSFORMER_KEYS = ("type", "d_model", "num_layers", "num_heads", "ffn_dim")
-_TOKEN_TRANSFORMER_OPTIONAL = ("attention", "relative_position_radius", "anchor_embedding")
+_TOKEN_TRANSFORMER_OPTIONAL = ("attention", "relative_position_radius", "anchor_embedding", "value_pool")
+_VALUE_POOL_MODES = ("cls", "type_pool")
 _ATTENTION_EXPORTS = ("matmul", "fused")
 
 
-def _validate_pv_network_config(network_cfg: dict) -> None:
-    net_type = network_cfg.get("type", "mlp")
-    if net_type == "token_transformer":
-        missing = [k for k in _TOKEN_TRANSFORMER_KEYS if k not in network_cfg]
-        unknown = sorted(set(network_cfg) - set(_TOKEN_TRANSFORMER_KEYS) - set(_TOKEN_TRANSFORMER_OPTIONAL))
-        if missing or unknown:
-            raise ValueError(
-                f"PV network.type='token_transformer' needs {list(_TOKEN_TRANSFORMER_KEYS)} "
-                f"(optional {list(_TOKEN_TRANSFORMER_OPTIONAL)}); missing={missing}, unknown={unknown}")
-        attention = network_cfg.get("attention", "matmul")
-        if attention not in _ATTENTION_EXPORTS:
-            raise ValueError(f"PV network.attention must be one of {list(_ATTENTION_EXPORTS)}, got {attention!r}")
-        radius = network_cfg.get("relative_position_radius")
-        if radius is not None and (isinstance(radius, bool) or not isinstance(radius, int) or radius < 1):
-            raise ValueError(f"PV network.relative_position_radius must be a positive int, got {radius!r}")
-        if not isinstance(network_cfg.get("anchor_embedding", True), bool):
-            raise ValueError(f"PV network.anchor_embedding must be a bool, got {network_cfg['anchor_embedding']!r}")
-        for k in _TOKEN_TRANSFORMER_KEYS[1:]:
-            v = network_cfg[k]
-            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
-                raise ValueError(f"PV network.{k} must be a positive int, got {v!r}")
-        if network_cfg["d_model"] % network_cfg["num_heads"] != 0:
-            raise ValueError(
-                f"PV network.d_model={network_cfg['d_model']} must be divisible by "
-                f"num_heads={network_cfg['num_heads']}")
-        return
-    if net_type != "mlp":
-        raise ValueError(
-            f"PV network.type={net_type!r} is not supported; expected 'mlp' or "
-            f"'token_transformer'.")
+def _validate_mlp_network_config(network_cfg: dict) -> None:
     activation = network_cfg.get("activation", "relu")
     if activation != "relu":
         raise ValueError(
             f"PV network.activation={activation!r} is not supported; only "
             f"'relu' is implemented today.")
+
+
+def _validate_token_transformer_config(network_cfg: dict) -> None:
+    missing = [k for k in _TOKEN_TRANSFORMER_KEYS if k not in network_cfg]
+    unknown = sorted(set(network_cfg) - set(_TOKEN_TRANSFORMER_KEYS) - set(_TOKEN_TRANSFORMER_OPTIONAL))
+    if missing or unknown:
+        raise ValueError(
+            f"PV network.type='token_transformer' needs {list(_TOKEN_TRANSFORMER_KEYS)} "
+            f"(optional {list(_TOKEN_TRANSFORMER_OPTIONAL)}); missing={missing}, unknown={unknown}")
+    attention = network_cfg.get("attention", "matmul")
+    if attention not in _ATTENTION_EXPORTS:
+        raise ValueError(f"PV network.attention must be one of {list(_ATTENTION_EXPORTS)}, got {attention!r}")
+    radius = network_cfg.get("relative_position_radius")
+    if radius is not None and (isinstance(radius, bool) or not isinstance(radius, int) or radius < 1):
+        raise ValueError(f"PV network.relative_position_radius must be a positive int, got {radius!r}")
+    if not isinstance(network_cfg.get("anchor_embedding", True), bool):
+        raise ValueError(f"PV network.anchor_embedding must be a bool, got {network_cfg['anchor_embedding']!r}")
+    value_pool = network_cfg.get("value_pool", "cls")
+    if value_pool not in _VALUE_POOL_MODES:
+        raise ValueError(f"PV network.value_pool must be one of {list(_VALUE_POOL_MODES)}, got {value_pool!r}")
+    for k in _TOKEN_TRANSFORMER_KEYS[1:]:
+        v = network_cfg[k]
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            raise ValueError(f"PV network.{k} must be a positive int, got {v!r}")
+    if network_cfg["d_model"] % network_cfg["num_heads"] != 0:
+        raise ValueError(
+            f"PV network.d_model={network_cfg['d_model']} must be divisible by "
+            f"num_heads={network_cfg['num_heads']}")
+
+
+def _validate_pv_network_config(network_cfg: dict) -> None:
+    net_type = network_cfg.get("type", "mlp")
+    spec = _NETWORK_REGISTRY.get(net_type)
+    if spec is None:
+        raise ValueError(
+            f"PV network.type={net_type!r} is not supported; expected one of "
+            f"{sorted(_NETWORK_REGISTRY)}.")
+    if spec.validator is not None:
+        spec.validator(network_cfg)
 
 
 def validate_belief_config(belief_config: dict, *, where: str = "belief.json") -> None:
@@ -249,12 +309,336 @@ class _BucketGather(torch.autograd.Function):
         return None, table_grad.to(grad.dtype)
 
 
+class MaskBuilder(nn.Module):
+    """Base interface for attention mask builders returning an additive mask
+    compatible with SDPA / fused MHA (`[B, 1, 1 or S, S]`)."""
+
+    def forward(
+        self,
+        tok: torch.Tensor,
+        kinds: torch.Tensor | None,
+        key_valid: torch.Tensor,
+        *,
+        rel_count: torch.Tensor | None = None,
+        attn_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
+
+class DenseValidMaskBuilder(MaskBuilder):
+    """Standard full self-attention mask that only blocks padded invalid keys."""
+
+    def forward(
+        self,
+        tok: torch.Tensor,
+        kinds: torch.Tensor | None,
+        key_valid: torch.Tensor,
+        *,
+        rel_count: torch.Tensor | None = None,
+        attn_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        mask = ((1.0 - key_valid) * -1e4)[:, None, None, :]
+        return mask.to(attn_dtype) if attn_dtype is not None else mask
+
+
+class GraphSparseMaskBuilder(MaskBuilder):
+    """Star-global + relation-edge + spatial-neighborhood (Manhattan or axial hex)
+    additive sparse attention mask, ONNX fp16 safe."""
+
+    def __init__(
+        self,
+        *,
+        global_token_types: int = 0,
+        token_positions: bool = False,
+        graph_sparse_hex_radius: int = 0,
+        max_tokens: int = 512,
+    ):
+        super().__init__()
+        self.global_token_types = int(global_token_types)
+        self.token_positions = bool(token_positions)
+        self.graph_sparse_hex_radius = int(graph_sparse_hex_radius)
+        # Pure-float identity slice buffer (avoids bool/int ops in ONNX fp16 export).
+        self.register_buffer("_eye_buf", torch.eye(max_tokens), persistent=False)
+
+    def forward(
+        self,
+        tok: torch.Tensor,
+        kinds: torch.Tensor | None,
+        key_valid: torch.Tensor,
+        *,
+        rel_count: torch.Tensor | None = None,
+        attn_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        n = tok.shape[1]
+        base_mask = ((1.0 - key_valid) * -1e4)[:, None, None, :]
+        if attn_dtype is not None:
+            base_mask = base_mask.to(attn_dtype)
+        eye = self._eye_buf[:n, :n].unsqueeze(0)
+        allowed_tok = eye.to(attn_dtype) if attn_dtype is not None else eye
+        if self.global_token_types > 0 and kinds is not None:
+            is_glob = kinds[:, :, :self.global_token_types].sum(dim=-1)
+            if attn_dtype is not None:
+                is_glob = is_glob.to(attn_dtype)
+            allowed_tok = allowed_tok + is_glob.unsqueeze(2) + is_glob.unsqueeze(1)
+        if rel_count is not None:
+            allowed_tok = allowed_tok + (rel_count.to(attn_dtype) if attn_dtype is not None else rel_count)
+        if self.token_positions:
+            has = tok[:, :, 4]
+            px = tok[:, :, 5]
+            py = tok[:, :, 6]
+            dx = px.unsqueeze(2) - px.unsqueeze(1)
+            dy = py.unsqueeze(2) - py.unsqueeze(1)
+            both = has.unsqueeze(2) * has.unsqueeze(1)
+            if self.graph_sparse_hex_radius > 0:
+                # Axial hex distance: (|dq| + |dr| + |dq + dr|) / 2 (pure float, fp16 ONNX safe).
+                dist = (dx.abs() + dy.abs() + (dx + dy).abs()) * 0.5
+                adj = (float(self.graph_sparse_hex_radius + 1) - dist).clamp(0.0, 1.0) * both
+            else:
+                dist = dx.abs() + dy.abs()
+                adj = (2.0 - dist).clamp(0.0, 1.0) * both
+            if attn_dtype is not None:
+                adj = adj.to(attn_dtype)
+            allowed_tok = allowed_tok + adj
+        allowed_tok = allowed_tok.clamp(0.0, 1.0)
+        allowed = F.pad(allowed_tok, (1, 0, 1, 0), value=1.0)
+        # Only mask valid keys so additive mask never double-adds past -1e4 in fp16.
+        kv = (key_valid.to(attn_dtype) if attn_dtype is not None else key_valid)[:, None, :]
+        sparse_mask = (((1.0 - allowed) * kv) * -1e4).unsqueeze(1)
+        return base_mask + sparse_mask
+
+
+class BiasBuilder(nn.Module):
+    """Base interface for pairwise attention bias builders returning
+    `(attn_bias [B, H, S, S], aux_dict)`."""
+
+    def forward(
+        self,
+        tok: torch.Tensor,
+        kinds: torch.Tensor | None,
+        *,
+        attn_dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        raise NotImplementedError
+
+
+class RelativePositionBias(BiasBuilder):
+    """T5-style shared per-head relative 2D offset bias over CLS + tokens."""
+
+    def __init__(self, rel_radius: int, num_heads: int):
+        super().__init__()
+        self.rel_radius = int(rel_radius)
+        self.rel_bias = nn.Parameter(torch.zeros((2 * self.rel_radius + 1) ** 2 + 1, num_heads))
+
+    def relative_index(self, tok: torch.Tensor) -> torch.Tensor:
+        """[B, S, S] bucket per (query, key) pair over CLS + tokens: 0 when
+        either side has no position, else 1 + the clipped (dx, dy) cell.
+        Arithmetic stays in float (exact for small integers, also in fp16)
+        so the exported graph has no bool or integer ops besides the final cast."""
+        r = float(self.rel_radius)
+        pos = torch.cat([tok.new_zeros(tok.shape[0], 1, 3), tok[:, :, 4:7]], dim=1)
+        has, px, py = pos[:, :, 0], pos[:, :, 1], pos[:, :, 2]
+        dx = torch.clamp(px[:, :, None] - px[:, None, :], -r, r) + r
+        dy = torch.clamp(py[:, :, None] - py[:, None, :], -r, r) + r
+        both = has[:, :, None] * has[:, None, :]
+        return ((dx * (2.0 * r + 1.0) + dy + 1.0) * both).long()
+
+    def forward(
+        self,
+        tok: torch.Tensor,
+        kinds: torch.Tensor | None,
+        *,
+        attn_dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        if torch.onnx.is_in_onnx_export():
+            rel_idx = self.relative_index(tok)
+            rel_b = F.embedding(rel_idx, self.rel_bias)
+        else:
+            with torch.no_grad():
+                rel_idx = self.relative_index(tok)
+            rel_table = self.rel_bias.to(attn_dtype) if attn_dtype is not None else self.rel_bias
+            rel_b = _BucketGather.apply(rel_idx, rel_table)
+        return rel_b.permute(0, 3, 1, 2), {}
+
+
+class RelationBias(BiasBuilder):
+    """Per-(query_type, key_type, head) bias weighted by token relation links."""
+
+    def __init__(
+        self,
+        *,
+        relation_key: int,
+        link_column: int,
+        link_count: int,
+        max_id: int,
+        num_types: int,
+        num_heads: int,
+        feat_offset: int,
+        token_dim: int,
+    ):
+        super().__init__()
+        cols = [relation_key, *range(link_column, link_column + link_count)]
+        if link_count < 1 or max_id < 1 or len(set(cols)) != len(cols) or \
+                not all(feat_offset <= c < token_dim for c in cols):
+            raise ValueError(
+                f"bad relation columns: key {relation_key}, links {link_column}..{link_column + link_count - 1}, "
+                f"max id {max_id}, features [{feat_offset}, {token_dim})")
+        self.relation_key = int(relation_key)
+        self.relation_links = list(range(link_column, link_column + link_count))
+        self.num_heads = int(num_heads)
+        feat_dim = token_dim - feat_offset
+        mask = torch.ones(feat_dim)
+        mask[[c - feat_offset for c in cols]] = 0.0
+        self.register_buffer("relation_feature_mask", mask, persistent=False)
+        onehot = torch.eye(max_id + 1)
+        onehot[0, 0] = 0.0  # id 0 = none
+        self.register_buffer("relation_onehot", onehot, persistent=False)
+        self.relation_bias = nn.Parameter(torch.zeros(num_types, num_types * num_heads))
+
+    def mask_features(self, feats: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        return feats * self.relation_feature_mask.to(dtype)
+
+    def compute_bias_and_count(
+        self, tok: torch.Tensor, kinds: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return ([B, H, S+1, S+1] bias over CLS+tokens, [B, S, S] link count)."""
+        if torch.onnx.is_in_onnx_export():
+            table = self.relation_onehot.to(tok.dtype)
+            key = table[tok[:, :, self.relation_key].long()]
+            links = table[tok[:, :, self.relation_links[0]].long()]
+            for c in self.relation_links[1:]:
+                links = links + table[tok[:, :, c].long()]
+            count = torch.matmul(links, key.transpose(1, 2))
+            count = count + count.transpose(1, 2)
+            b, s, t = kinds.shape
+            weight = torch.matmul(kinds, self.relation_bias.to(tok.dtype)).reshape(b, s, t, self.num_heads)
+            pair = torch.matmul(weight.permute(0, 3, 1, 2), kinds.transpose(1, 2).unsqueeze(1))
+            return F.pad(pair * count.unsqueeze(1), (1, 0, 1, 0)), count
+
+        compute_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if (tok.is_cuda and torch.is_autocast_enabled("cuda"))
+            else tok.dtype
+        )
+        with torch.no_grad():
+            key_ids = tok[:, :, self.relation_key].long()
+            first_link = self.relation_links[0]
+            last_link = self.relation_links[-1] + 1
+            link_ids = tok[:, :, first_link:last_link].long()
+            b, s = key_ids.shape
+            max_id = self.relation_onehot.shape[0]
+            links = torch.zeros(b, s, max_id, device=tok.device, dtype=compute_dtype)
+            links.scatter_add_(2, link_ids, torch.ones_like(link_ids, dtype=compute_dtype))
+            links[:, :, 0] = 0
+            key = self.relation_onehot.to(compute_dtype)[key_ids]
+            count = torch.matmul(links, key.transpose(1, 2))
+            count = count + count.transpose(1, 2)
+        b, s, t = kinds.shape
+        kinds_c = kinds.to(compute_dtype)
+        weight = torch.matmul(kinds_c, self.relation_bias.to(compute_dtype)).reshape(b, s, t, self.num_heads)
+        pair = torch.matmul(weight.permute(0, 3, 1, 2), kinds_c.transpose(1, 2).unsqueeze(1))
+        return F.pad(pair * count.unsqueeze(1), (1, 0, 1, 0)), count
+
+    def forward(
+        self,
+        tok: torch.Tensor,
+        kinds: torch.Tensor | None,
+        *,
+        attn_dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+        assert kinds is not None
+        bias, count = self.compute_bias_and_count(tok, kinds)
+        return bias, {"rel_count": count}
+
+
+class CompositeBiasBuilder(nn.Module):
+    """Accumulates any number of orthogonal `BiasBuilder` components additively."""
+
+    def __init__(self, builders: dict[str, BiasBuilder] | None = None):
+        super().__init__()
+        self.builders = nn.ModuleDict(builders or {})
+
+    def __bool__(self) -> bool:
+        return len(self.builders) > 0
+
+    def forward(
+        self,
+        tok: torch.Tensor,
+        kinds: torch.Tensor | None,
+        *,
+        attn_dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor | None, dict[str, torch.Tensor]]:
+        total_bias: torch.Tensor | None = None
+        aux: dict[str, torch.Tensor] = {}
+        for builder in self.builders.values():
+            b, b_aux = builder(tok, kinds, attn_dtype=attn_dtype)
+            total_bias = b if total_bias is None else (total_bias + b)
+            aux.update(b_aux)
+        return total_bias, aux
+
+
+class ReadoutHead(nn.Module):
+    """Base interface for global embedding readout from post-norm tokens."""
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        *,
+        kinds: torch.Tensor | None = None,
+        valid: torch.Tensor | None = None,
+        n: int = 0,
+    ) -> torch.Tensor:
+        raise NotImplementedError
+
+
+class ClsReadout(ReadoutHead):
+    """Reads the learned CLS token at index 0."""
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        *,
+        kinds: torch.Tensor | None = None,
+        valid: torch.Tensor | None = None,
+        n: int = 0,
+    ) -> torch.Tensor:
+        return h[:, 0]
+
+
+class TypePoolReadout(ReadoutHead):
+    """Per-token-type valid sum pooling concatenated with CLS and projected."""
+
+    def __init__(self, num_types: int, d_model: int):
+        super().__init__()
+        pool_in = (1 + num_types) * d_model
+        self.pool_proj = nn.Sequential(
+            nn.LayerNorm(pool_in),
+            nn.Linear(pool_in, 2 * d_model), nn.ReLU(),
+            nn.Linear(2 * d_model, d_model), nn.ReLU(),
+        )
+
+    def forward(
+        self,
+        h: torch.Tensor,
+        *,
+        kinds: torch.Tensor | None = None,
+        valid: torch.Tensor | None = None,
+        n: int = 0,
+    ) -> torch.Tensor:
+        assert kinds is not None and valid is not None
+        tok_h = h[:, 1:1 + n]
+        valid_kinds = kinds * valid.unsqueeze(-1)
+        if not torch.onnx.is_in_onnx_export() and valid_kinds.dtype != tok_h.dtype:
+            valid_kinds = valid_kinds.to(tok_h.dtype)
+        pooled = torch.matmul(valid_kinds.transpose(1, 2), tok_h) * 0.125
+        return self.pool_proj(torch.cat([h[:, 0], pooled.flatten(1)], dim=-1))
+
+
 class _TransformerBlock(nn.Module):
     """Pre-LN self-attention block over a token set of `num_tokens` tokens, or
-    of any length when `num_tokens` is None. Trains with
-    scaled_dot_product_attention; `attention` picks the exported graph:
-    "matmul" (plain ONNX ops) or "fused" (onnxruntime contrib op, needs a
-    [B, 1 or H, S, S] bias)."""
+    of any length when `num_tokens` is None. Consumes the unified interface
+    `(x, attn_mask, attn_bias)`. Trains with scaled_dot_product_attention;
+    `attention` picks the exported graph: "matmul" (plain ONNX ops) or "fused"
+    (onnxruntime contrib op, needs a [B, 1 or H, S, S] additive bias)."""
 
     def __init__(self, num_tokens: int | None, d_model: int, num_heads: int, ffn_dim: int,
                  attention: str = "matmul"):
@@ -273,64 +657,56 @@ class _TransformerBlock(nn.Module):
         self.ff2 = nn.Linear(ffn_dim, d_model)
         self.act = nn.GELU()
 
-    def forward(self, x: torch.Tensor, attn_bias: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        x: torch.Tensor,
+        attn_mask: torch.Tensor | None = None,
+        attn_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         n = x.shape[1] if self.num_tokens is None else self.num_tokens
         h, dh = self.num_heads, self.head_dim
+        if attn_mask is None:
+            combined_bias = attn_bias
+        elif attn_bias is None:
+            combined_bias = attn_mask
+        else:
+            combined_bias = attn_mask + attn_bias
         qkv = self.qkv(self.ln1(x))
         if torch.onnx.is_in_onnx_export() and self.attention == "fused":
+            assert combined_bias is not None
             q, k, v = qkv.split(h * dh, dim=-1)
-            out = _OrtMultiHeadAttention.apply(q, k, v, attn_bias.expand(-1, -1, n, -1), h)
+            out = _OrtMultiHeadAttention.apply(q, k, v, combined_bias.expand(-1, -1, n, -1), h)
         else:
             qkv = qkv.reshape(-1, n, 3, h, dh).permute(2, 0, 3, 1, 4)
             q, k, v = qkv[0], qkv[1], qkv[2]
             if torch.onnx.is_in_onnx_export():
-                scores = torch.matmul(q, k.transpose(-1, -2)) * (dh ** -0.5) + attn_bias
+                scores = torch.matmul(q, k.transpose(-1, -2)) * (dh ** -0.5)
+                if combined_bias is not None:
+                    scores = scores + combined_bias
                 out = torch.matmul(torch.softmax(scores, dim=-1), v)
             else:
-                out = F.scaled_dot_product_attention(q, k, v, attn_mask=attn_bias.to(q.dtype))
+                sdpa_mask = combined_bias.to(q.dtype) if combined_bias is not None else None
+                out = F.scaled_dot_product_attention(q, k, v, attn_mask=sdpa_mask)
             out = out.permute(0, 2, 1, 3).reshape(-1, n, h * dh)
         x = x + self.proj(out)
         return x + self.ff2(self.act(self.ff1(self.ln2(x))))
 
 
 class TokenTransformerPVNet(nn.Module):
-    """Set transformer over the encoder's TokenLayout (engine/core/feature_encoder.h).
-
-    Input stays the flat `[B, num_tokens * token_dim]` feature vector, so the
-    C++ inference path is unchanged. Each slot gets a per-type projection plus
-    an entity-id embedding and no positional embedding, which keeps outputs
-    equivariant to interchangeable slots. A learned CLS token feeds the value
-    head and the global policy head; entity-bound actions are scored by a
-    pointer head on their token and scattered back into the flat action space.
-    With anchors, a token's pointer heads score the actions bound to its
-    anchor id instead of a fixed slot, and the anchor adds a learned
-    position embedding.
-
-    A variable-length layout (`variable_tokens`) takes `[B, n * token_dim]`
-    for any n: each token names its own type, every pointer action is bound
-    by anchor, and all-zero padding tokens are masked out.
-
-    With `token_positions`, attention adds a learned per-head bias for each
-    pair of positioned tokens by their offset (dx, dy) clipped to
-    `relative_position_radius`, and one bias for pairs where either token (or
-    CLS) has no position. One table serves all blocks (as in T5): the bias
-    is [B, H, S, S] per batch, so a table per block would multiply the
-    dominant memory traffic by num_layers. `anchor_embedding=False` drops the
-    absolute anchor embedding, so outputs depend on positions only through
-    offsets.
-
-    With relations (`relation_key_column` >= 0), attention also adds a learned
-    per-head bias for each pair of related tokens (a link column of one names
-    the other's key id), one per (query type, key type), times the number of
-    such links; it starts at zero. The id columns feed only this bias.
-    """
+    """Set transformer over the encoder's TokenLayout (engine/core/feature_encoder.h),
+    composed from orthogonal `MaskBuilder`, `BiasBuilder`, and `ReadoutHead`
+    components feeding uniform `_TransformerBlock(x, attn_mask, attn_bias)` layers."""
 
     def __init__(self, token_layout: dict, policy_dim: int, num_players: int, *,
                  d_model: int, num_layers: int, num_heads: int, ffn_dim: int,
                  attention: str = "matmul", relative_position_radius: int | None = None,
-                 anchor_embedding: bool = True):
+                 anchor_embedding: bool = True, value_pool: str = "cls",
+                 mask_builder: MaskBuilder | None = None,
+                 bias_builder: CompositeBiasBuilder | None = None,
+                 readout_head: ReadoutHead | None = None):
         super().__init__()
         self.num_players = num_players
+        self.num_heads = num_heads
         self.variable_tokens = bool(token_layout.get("variable_tokens", False))
         self.token_positions = bool(token_layout.get("token_positions", False))
         if self.token_positions and not self.variable_tokens:
@@ -392,9 +768,61 @@ class TokenTransformerPVNet(nn.Module):
             for pos, s in enumerate(grouped):
                 slot_order[s] = pos
             self.register_buffer("slot_order", torch.tensor(slot_order, dtype=torch.long), persistent=False)
+        self.num_types = num_types
+
+        # --- Composable BiasBuilder ---
         self.relation_key = int(token_layout.get("relation_key_column", -1))
-        if self.relation_key >= 0:
-            self._init_relations(token_layout, num_types, num_heads, feat_dim)
+        if bias_builder is not None:
+            self.bias_builder = bias_builder
+        else:
+            builders: dict[str, BiasBuilder] = {}
+            if self.token_positions:
+                builders["rel_pos"] = RelativePositionBias(self.rel_radius, num_heads)
+            if self.relation_key >= 0:
+                if not self.variable_tokens:
+                    raise ValueError("token relations need a variable_tokens layout")
+                builders["relation"] = RelationBias(
+                    relation_key=self.relation_key,
+                    link_column=int(token_layout["relation_link_column"]),
+                    link_count=int(token_layout["relation_link_count"]),
+                    max_id=int(token_layout["relation_max_id"]),
+                    num_types=num_types,
+                    num_heads=num_heads,
+                    feat_offset=self.feat_offset,
+                    token_dim=self.token_dim,
+                )
+            self.bias_builder = CompositeBiasBuilder(builders)
+
+        # --- Composable MaskBuilder ---
+        self.graph_sparse_mask = bool(token_layout.get("graph_sparse_mask", False))
+        self.global_token_types = int(token_layout.get("global_token_types", 0))
+        self.graph_sparse_hex_radius = int(token_layout.get("graph_sparse_hex_radius", 0))
+        if mask_builder is not None:
+            self.mask_builder = mask_builder
+        elif self.graph_sparse_mask:
+            if not self.variable_tokens:
+                raise ValueError("graph_sparse_mask requires a variable_tokens layout")
+            self.mask_builder = GraphSparseMaskBuilder(
+                global_token_types=self.global_token_types,
+                token_positions=self.token_positions,
+                graph_sparse_hex_radius=self.graph_sparse_hex_radius,
+            )
+        else:
+            self.mask_builder = DenseValidMaskBuilder()
+
+        # --- Composable ReadoutHead ---
+        self.value_pool = str(value_pool)
+        if readout_head is not None:
+            self.readout_head = readout_head
+        elif self.value_pool == "type_pool":
+            if not self.variable_tokens:
+                raise ValueError("TokenTransformerPVNet: value_pool='type_pool' requires variable_tokens")
+            self.readout_head = TypePoolReadout(num_types, d_model)
+        elif self.value_pool == "cls":
+            self.readout_head = ClsReadout()
+        else:
+            raise ValueError(f"TokenTransformerPVNet: unknown value_pool {self.value_pool!r}")
+
         self.type_weight = nn.Parameter(torch.randn(num_types, feat_dim, d_model) * feat_dim ** -0.5)
         self.type_bias = nn.Parameter(torch.zeros(num_types, d_model))
         self.entity_embed = nn.Embedding(num_entities, d_model, padding_idx=0)
@@ -408,8 +836,6 @@ class TokenTransformerPVNet(nn.Module):
         self.blocks = nn.ModuleList(
             _TransformerBlock(block_tokens, d_model, num_heads, ffn_dim, attention)
             for _ in range(num_layers))
-        if self.token_positions:
-            self.rel_bias = nn.Parameter(torch.zeros((2 * self.rel_radius + 1) ** 2 + 1, num_heads))
         self.final_norm = nn.LayerNorm(d_model)
         self.pointer_head = nn.Linear(d_model, num_ptr_heads)
         self.global_policy = nn.Linear(d_model, policy_dim)
@@ -446,6 +872,54 @@ class TokenTransformerPVNet(nn.Module):
             self.register_buffer("anchor_index", torch.tensor(anchor_index, dtype=torch.long), persistent=False)
             self.register_buffer("anchor_mask", torch.tensor(anchor_mask, dtype=torch.bool), persistent=False)
 
+    # --- Backward-compatible property views & legacy state_dict remapping ---
+    @property
+    def rel_bias(self) -> nn.Parameter:
+        return self.bias_builder.builders["rel_pos"].rel_bias
+
+    @property
+    def relation_bias(self) -> nn.Parameter:
+        return self.bias_builder.builders["relation"].relation_bias
+
+    @property
+    def relation_onehot(self) -> torch.Tensor:
+        return self.bias_builder.builders["relation"].relation_onehot
+
+    @property
+    def relation_links(self) -> list[int]:
+        return self.bias_builder.builders["relation"].relation_links
+
+    @property
+    def pool_proj(self) -> nn.Sequential:
+        return self.readout_head.pool_proj
+
+    def _relation_bias(self, tok: torch.Tensor, kinds: torch.Tensor) -> torch.Tensor:
+        bias, _ = self.bias_builder.builders["relation"].compute_bias_and_count(tok, kinds)
+        return bias
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        # Remap pre-refactor flat parameter names (rel_bias, relation_bias, pool_proj.*)
+        # so existing checkpoints load seamlessly into the modular component hierarchy.
+        remaps = [
+            (prefix + "rel_bias", prefix + "bias_builder.builders.rel_pos.rel_bias"),
+            (prefix + "relation_bias", prefix + "bias_builder.builders.relation.relation_bias"),
+        ]
+        for old_k, new_k in remaps:
+            if old_k in state_dict and new_k not in state_dict:
+                state_dict[new_k] = state_dict.pop(old_k)
+        old_pool_prefix = prefix + "pool_proj."
+        new_pool_prefix = prefix + "readout_head.pool_proj."
+        for k in list(state_dict.keys()):
+            if k.startswith(old_pool_prefix):
+                nk = new_pool_prefix + k[len(old_pool_prefix):]
+                if nk not in state_dict:
+                    state_dict[nk] = state_dict.pop(k)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
     def forward(self, x: torch.Tensor):
         policy, value, _ = self.forward_with_embedding(x)
         return policy, value
@@ -460,8 +934,10 @@ class TokenTransformerPVNet(nn.Module):
         valid = tok[:, :, 0]
         entity = tok[:, :, 1].long()
         feats = tok[:, :, self.feat_offset:]
-        if self.relation_key >= 0:
-            feats = feats * self.relation_feature_mask.to(tok.dtype)
+        rel_module = self.bias_builder.builders["relation"] if "relation" in self.bias_builder.builders else None
+        if rel_module is not None:
+            feats = rel_module.mask_features(feats, tok.dtype)
+        kinds: torch.Tensor | None = None
         if self.variable_tokens:
             kinds = self.type_onehot.to(tok.dtype)[tok[:, :, 3].long()]
             h = ((feats.unsqueeze(2) * kinds.unsqueeze(3)).flatten(2) @ self.type_weight.flatten(0, 1)
@@ -479,31 +955,30 @@ class TokenTransformerPVNet(nn.Module):
         if self.seq_pad:
             h = torch.cat([h, h.new_zeros(h.shape[0], self.seq_pad, h.shape[2])], dim=1)
             key_valid = torch.cat([key_valid, valid.new_zeros(valid.shape[0], self.seq_pad)], dim=1)
-        attn_bias = ((1.0 - key_valid) * -1e4)[:, None, None, :]
-        if not torch.onnx.is_in_onnx_export() and tok.is_cuda and torch.is_autocast_enabled("cuda"):
-            attn_dtype = torch.get_autocast_dtype("cuda")
-            attn_bias = attn_bias.to(attn_dtype)
+
+        attn_dtype = (
+            torch.get_autocast_dtype("cuda")
+            if (not torch.onnx.is_in_onnx_export() and tok.is_cuda and torch.is_autocast_enabled("cuda"))
+            else None
+        )
+        attn_bias, bias_aux = self.bias_builder(tok, kinds, attn_dtype=attn_dtype)
+        attn_mask = self.mask_builder(
+            tok, kinds, key_valid, rel_count=bias_aux.get("rel_count"), attn_dtype=attn_dtype
+        )
+        # Pre-combine shared mask + T5-style bias once outside the layer loop
+        # (contiguous() avoids ~10x SDPA slowdown on non-contiguous biases).
+        if attn_bias is not None:
+            block_mask: torch.Tensor | None = None
+            block_bias: torch.Tensor | None = (attn_bias + attn_mask).contiguous()
         else:
-            attn_dtype = None
-        if self.token_positions:
-            # SDPA is ~10x slower on a non-contiguous bias, hence the contiguous().
-            if torch.onnx.is_in_onnx_export():
-                rel_idx = self._relative_index(tok)
-                rel_b = F.embedding(rel_idx, self.rel_bias)
-            else:
-                with torch.no_grad():
-                    rel_idx = self._relative_index(tok)
-                rel_table = self.rel_bias.to(attn_dtype) if attn_dtype is not None else self.rel_bias
-                rel_b = _BucketGather.apply(rel_idx, rel_table)
-            attn_bias = rel_b.permute(0, 3, 1, 2) + attn_bias
-        if self.relation_key >= 0:
-            attn_bias = attn_bias + self._relation_bias(tok, kinds)
-        if self.token_positions or self.relation_key >= 0:
-            attn_bias = attn_bias.contiguous()
+            block_mask = attn_mask.contiguous()
+            block_bias = None
+
         for blk in self.blocks:
-            h = blk(h, attn_bias)
+            h = blk(h, block_mask, block_bias)
         h = self.final_norm(h)
-        return h, h[:, 0], n, anchor
+        g = self.readout_head(h, kinds=kinds, valid=valid, n=n)
+        return h, g, n, anchor
 
     def project_action_head(
         self, h: torch.Tensor, g: torch.Tensor, n: int, anchor: torch.Tensor | None,
@@ -526,81 +1001,6 @@ class TokenTransformerPVNet(nn.Module):
         policy = self.project_action_head(h, g, n, anchor, self.pointer_head, self.global_policy)
         return policy, self.value_head(g), g
 
-    def _init_relations(self, token_layout: dict, num_types: int, num_heads: int, feat_dim: int) -> None:
-        if not self.variable_tokens:
-            raise ValueError("token relations need a variable_tokens layout")
-        key = self.relation_key
-        first = int(token_layout["relation_link_column"])
-        count = int(token_layout["relation_link_count"])
-        max_id = int(token_layout["relation_max_id"])
-        cols = [key, *range(first, first + count)]
-        if count < 1 or max_id < 1 or len(set(cols)) != len(cols) or \
-                not all(self.feat_offset <= c < self.token_dim for c in cols):
-            raise ValueError(f"bad relation columns: key {key}, links {first}..{first + count - 1}, "
-                             f"max id {max_id}, features [{self.feat_offset}, {self.token_dim})")
-        self.relation_links = list(range(first, first + count))
-        self.num_heads = num_heads
-        mask = torch.ones(feat_dim)
-        mask[[c - self.feat_offset for c in cols]] = 0.0
-        self.register_buffer("relation_feature_mask", mask, persistent=False)
-        onehot = torch.eye(max_id + 1)
-        onehot[0, 0] = 0.0  # id 0 = none
-        self.register_buffer("relation_onehot", onehot, persistent=False)
-        self.relation_bias = nn.Parameter(torch.zeros(num_types, num_types * num_heads))
-
-    def _relation_bias(self, tok: torch.Tensor, kinds: torch.Tensor) -> torch.Tensor:
-        """[B, H, S+1, S+1] bias over CLS + tokens (CLS row and column zero):
-        relation_bias[type_i, type_j, h] times the links between i and j."""
-        if torch.onnx.is_in_onnx_export():
-            table = self.relation_onehot.to(tok.dtype)
-            key = table[tok[:, :, self.relation_key].long()]
-            links = table[tok[:, :, self.relation_links[0]].long()]
-            for c in self.relation_links[1:]:
-                links = links + table[tok[:, :, c].long()]
-            count = torch.matmul(links, key.transpose(1, 2))
-            count = count + count.transpose(1, 2)
-            b, s, t = kinds.shape
-            weight = torch.matmul(kinds, self.relation_bias.to(tok.dtype)).reshape(b, s, t, self.num_heads)
-            pair = torch.matmul(weight.permute(0, 3, 1, 2), kinds.transpose(1, 2).unsqueeze(1))
-            return F.pad(pair * count.unsqueeze(1), (1, 0, 1, 0))
-
-        compute_dtype = (
-            torch.get_autocast_dtype("cuda")
-            if (tok.is_cuda and torch.is_autocast_enabled("cuda"))
-            else tok.dtype
-        )
-        with torch.no_grad():
-            key_ids = tok[:, :, self.relation_key].long()
-            first_link = self.relation_links[0]
-            last_link = self.relation_links[-1] + 1
-            link_ids = tok[:, :, first_link:last_link].long()
-            b, s = key_ids.shape
-            max_id = self.relation_onehot.shape[0]
-            links = torch.zeros(b, s, max_id, device=tok.device, dtype=compute_dtype)
-            links.scatter_add_(2, link_ids, torch.ones_like(link_ids, dtype=compute_dtype))
-            links[:, :, 0] = 0
-            key = self.relation_onehot.to(compute_dtype)[key_ids]
-            count = torch.matmul(links, key.transpose(1, 2))
-            count = count + count.transpose(1, 2)
-        b, s, t = kinds.shape
-        kinds_c = kinds.to(compute_dtype)
-        weight = torch.matmul(kinds_c, self.relation_bias.to(compute_dtype)).reshape(b, s, t, self.num_heads)
-        pair = torch.matmul(weight.permute(0, 3, 1, 2), kinds_c.transpose(1, 2).unsqueeze(1))
-        return F.pad(pair * count.unsqueeze(1), (1, 0, 1, 0))
-
-    def _relative_index(self, tok: torch.Tensor) -> torch.Tensor:
-        """[B, S, S] bucket per (query, key) pair over CLS + tokens: 0 when
-        either side has no position, else 1 + the clipped (dx, dy) cell.
-        Arithmetic stays in float (exact for small integers, also in fp16)
-        so the exported graph has no bool or integer ops besides the final cast."""
-        r = float(self.rel_radius)
-        pos = torch.cat([tok.new_zeros(tok.shape[0], 1, 3), tok[:, :, 4:7]], dim=1)
-        has, px, py = pos[:, :, 0], pos[:, :, 1], pos[:, :, 2]
-        dx = torch.clamp(px[:, :, None] - px[:, None, :], -r, r) + r
-        dy = torch.clamp(py[:, :, None] - py[:, None, :], -r, r) + r
-        both = has[:, :, None] * has[:, None, :]
-        return ((dx * (2.0 * r + 1.0) + dy + 1.0) * both).long()
-
 
 class AuxHead(nn.Module):
     """Training-only auxiliary head on the PV net's shared embedding (score
@@ -617,12 +1017,62 @@ class AuxHead(nn.Module):
         return self.net(embedding)
 
 
+def _build_mlp_network(
+    network_cfg: dict,
+    *,
+    input_dim: int,
+    policy_dim: int,
+    num_players: int,
+    token_layout: dict | None = None,
+) -> nn.Module:
+    hidden_layers = network_cfg.get("hidden_layers", [256, 256])
+    residual = bool(network_cfg.get("residual", False))
+    block_size = int(network_cfg.get("block_size", 2))
+    return PVNet(input_dim, policy_dim, hidden_layers, num_players=num_players,
+                 residual=residual, block_size=block_size)
+
+
+def _build_token_transformer_network(
+    network_cfg: dict,
+    *,
+    input_dim: int,
+    policy_dim: int,
+    num_players: int,
+    token_layout: dict | None = None,
+) -> nn.Module:
+    if token_layout is None:
+        raise ValueError(
+            "network.type='token_transformer' requires an encoder with a token "
+            "layout (engine.game_metadata(game_id)['token_layout'] is None); "
+            "use a token variant such as splendor_tok.")
+    if token_layout.get("variable_tokens"):
+        if input_dim != 0:
+            raise ValueError(f"variable_tokens layout needs feature_dim 0, got input_dim {input_dim}")
+    elif token_layout["num_tokens"] * token_layout["token_dim"] != input_dim:
+        raise ValueError(
+            f"token layout {token_layout['num_tokens']}x{token_layout['token_dim']} "
+            f"!= input_dim {input_dim}")
+    return TokenTransformerPVNet(
+        token_layout, policy_dim, num_players,
+        d_model=network_cfg["d_model"], num_layers=network_cfg["num_layers"],
+        num_heads=network_cfg["num_heads"], ffn_dim=network_cfg["ffn_dim"],
+        attention=network_cfg.get("attention", "matmul"),
+        relative_position_radius=network_cfg.get("relative_position_radius"),
+        anchor_embedding=network_cfg.get("anchor_embedding", True),
+        value_pool=network_cfg.get("value_pool", "cls"))
+
+
+register_network("mlp", _build_mlp_network, validator=_validate_mlp_network_config)
+register_network("token_transformer", _build_token_transformer_network,
+                 validator=_validate_token_transformer_config)
+
+
 def create_model_from_config(cfg: dict, *,
                               input_dim: int | None = None,
                               policy_dim: int | None = None,
                               num_players: int | None = None,
                               token_layout: dict | None = None) -> nn.Module:
-    """Build a PVNet. Two calling conventions:
+    """Build a PVNet via the `register_network` registry. Two calling conventions:
 
     1. **New (preferred)** — `cfg` is the train.json `network` block; dims
        are passed as kwargs from game.json + engine metadata::
@@ -655,31 +1105,15 @@ def create_model_from_config(cfg: dict, *,
             )
         network_cfg = cfg
     _validate_pv_network_config(network_cfg)
-    if network_cfg.get("type", "mlp") == "token_transformer":
-        if token_layout is None:
-            raise ValueError(
-                "network.type='token_transformer' requires an encoder with a token "
-                "layout (engine.game_metadata(game_id)['token_layout'] is None); "
-                "use a token variant such as splendor_tok.")
-        if token_layout.get("variable_tokens"):
-            if input_dim != 0:
-                raise ValueError(f"variable_tokens layout needs feature_dim 0, got input_dim {input_dim}")
-        elif token_layout["num_tokens"] * token_layout["token_dim"] != input_dim:
-            raise ValueError(
-                f"token layout {token_layout['num_tokens']}x{token_layout['token_dim']} "
-                f"!= input_dim {input_dim}")
-        return TokenTransformerPVNet(
-            token_layout, policy_dim, num_players,
-            d_model=network_cfg["d_model"], num_layers=network_cfg["num_layers"],
-            num_heads=network_cfg["num_heads"], ffn_dim=network_cfg["ffn_dim"],
-            attention=network_cfg.get("attention", "matmul"),
-            relative_position_radius=network_cfg.get("relative_position_radius"),
-            anchor_embedding=network_cfg.get("anchor_embedding", True))
-    hidden_layers = network_cfg.get("hidden_layers", [256, 256])
-    residual = bool(network_cfg.get("residual", False))
-    block_size = int(network_cfg.get("block_size", 2))
-    return PVNet(input_dim, policy_dim, hidden_layers, num_players=num_players,
-                 residual=residual, block_size=block_size)
+    net_type = network_cfg.get("type", "mlp")
+    spec = _NETWORK_REGISTRY[net_type]
+    return spec.builder(
+        network_cfg,
+        input_dim=input_dim,
+        policy_dim=policy_dim,
+        num_players=num_players,
+        token_layout=token_layout,
+    )
 
 
 class BeliefNet(nn.Module):

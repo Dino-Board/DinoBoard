@@ -69,12 +69,11 @@ struct SelfplaySample {
   // KL(pi || P), with P floored at 1e-9: how far the search moved away from
   // the prior ("policy surprise").
   float policy_kl = 0.0f;
-  // SelfplayConfig::policy_sampling plies: the move was sampled from the
-  // network policy without search. behavior_logp = log pi(action) of the
-  // sampling distribution, behavior_value = the network value for `player`.
+  // On-policy RL (PPO): behavior_logp / behavior_value when policy_sampling=true.
   bool policy_sampled = false;
   float behavior_logp = 0.0f;
   float behavior_value = 0.0f;
+  bool heuristic_guided = false;
 };
 
 // Belief-net training sample (Coup belief net plan §2.2).
@@ -268,13 +267,16 @@ struct SelfplayConfig {
   // of in-flight episodes). Episode stats then see a null features view.
   bool encode_fast_samples = true;
 
-  // Search run on MCTS plies (NetMctsConfig::algorithm). kGumbel: the search
-  // picks the move (Gumbel noise on full searches is the exploration, so
-  // root Dirichlet noise / root policy temperature must be off) and the
-  // sample's policy target is the improved policy. kRollout is a test-time
-  // search and is rejected here.
-  search::SearchAlgorithm algorithm = search::SearchAlgorithm::kPuct;
-  search::GumbelConfig gumbel{};
+  // Unified opaque search algorithm specification (see search/search_algorithm.h).
+  // Any registered ISearchAlgorithm with supports_selfplay() == true works
+  // identically in selfplay (training) and arena/eval/web (inference).
+  // On each ply, selfplay sets explore_noise = full_search and allow_deep = full_search.
+  search::SearchAlgorithmSpec search_spec{};
+
+  // IMPORTANT: Value targets in selfplay are ALWAYS pure terminal game outcomes z
+  // (Monte Carlo, never TD(lambda) / bootstrapped V_search). See docs/TRAINING_ALGORITHMS.md:
+  // in 100+ ply episodic board games, TD(lambda) < 1 causes severe bootstrap value
+  // collapse (opening plies receive <0.1% terminal weight and fit self-consistent bias).
 
   // On-policy RL (PPO): every non-heuristic ply samples its move from the
   // network policy P^(1/policy_sampling_temperature) without search and
@@ -316,6 +318,11 @@ class FilteredRulesWrapper final : public IGameRules {
       if (!filtered.empty()) return filtered;
     }
     return legal;
+  }
+
+  std::vector<ChanceOutcome> enumerate_after_action(
+      const IGameState& state, ActionId action) const override {
+    return inner_.enumerate_after_action(state, action);
   }
 
   ActionId public_action(const IGameState& state_before, ActionId action) const override {

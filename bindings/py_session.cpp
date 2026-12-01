@@ -790,12 +790,6 @@ class GameSessionWrapper {
       throw std::invalid_argument("get_ai_action: leaf_batch_size must be in [1, " +
                                   std::to_string(kMaxSessionLeafBatch) + "]");
     }
-    for (const auto& item : search) {
-      const std::string key = py::str(item.first);
-      if (!search_algorithm_keys().count(key)) {
-        throw std::invalid_argument("get_ai_action: unknown search key '" + key + "'");
-      }
-    }
     const SearchAlgorithmArgs search_args = parse_search_algorithm_args(search);
     const auto opp_sel = parse_opponent_selection(opponent_selection);
     py::gil_scoped_release release;
@@ -858,9 +852,7 @@ class GameSessionWrapper {
     mcts_cfg.simulations = simulations;
     mcts_cfg.time_limit_ms = time_limit_ms > 0.0 ? time_limit_ms : search_args.time_limit_ms;
     mcts_cfg.leaf_batch_size = leaf_batch_size;
-    mcts_cfg.algorithm = search_args.algorithm;
-    mcts_cfg.gumbel = search_args.gumbel;
-    mcts_cfg.rollout = search_args.rollout;
+    mcts_cfg.search_spec = search_args.spec;
     mcts_cfg.world_cap = world_cap;
     mcts_cfg.c_puct = c_puct;
     mcts_cfg.fpu_reduction = fpu_reduction;
@@ -916,12 +908,8 @@ class GameSessionWrapper {
     // even at temperature=0. Derive from (seed_, ply_count_) instead so
     // the session's action sequence is fully reproducible from its seed.
     std::uint64_t action_seed = mcts_seed ^ 0xBF58476D1CE4E5B9ULL;
-    ActionId chosen = (mcts_cfg.algorithm != search::SearchAlgorithm::kPuct &&
-                       stats.simulations_done > 0)
-                          ? stats.selected_action
-                          : search::select_action_from_visits(
-                                stats.root_actions, stats.root_action_visits,
-                                effective_temperature, action_seed, top_k, legal[0]);
+    ActionId chosen = search::choose_root_action(
+        stats, effective_temperature, action_seed, top_k, legal[0]);
 
     py::gil_scoped_acquire acquire;
     py::dict out;

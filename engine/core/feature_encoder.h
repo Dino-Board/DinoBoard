@@ -70,6 +70,16 @@ struct TokenLayout {
   int relation_link_column = -1;
   int relation_link_count = 0;
   int relation_max_id = 0;
+  // When true (variable_tokens only), attention is hard-masked to a sparse
+  // graph + star-global pattern: CLS and token types < global_token_types
+  // attend to / from all valid tokens; other tokens attend only to themselves,
+  // relation_links neighbours, and positioned tokens with Manhattan dist <= 1.
+  bool graph_sparse_mask = false;
+  int global_token_types = 0;
+  // Spatial neighbourhood rule when graph_sparse_mask && token_positions:
+  //   0 (default): 4-neighbour Manhattan distance |dx| + |dy| <= 1 (square grid).
+  //   > 0: axial hex distance (|dq| + |dr| + |dq + dr|) / 2 <= radius.
+  int graph_sparse_hex_radius = 0;
 };
 
 // A board symmetry for data augmentation (train.json
