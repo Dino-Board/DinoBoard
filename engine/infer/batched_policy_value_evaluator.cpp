@@ -103,6 +103,7 @@ struct CudaRuntimeApi {
   StreamDestroyFn stream_destroy = nullptr;
   StreamSynchronizeFn stream_sync = nullptr;
   bool disabled_by_env = false;
+  bool forced_by_env = false;
 
   bool available() const noexcept {
     return !disabled_by_env && set_device && memcpy_async && host_alloc && free_host &&
@@ -116,6 +117,11 @@ struct CudaRuntimeApi {
         if (env[0] != '\0' && std::strcmp(env, "0") != 0) {
           r.disabled_by_env = true;
           return r;
+        }
+      }
+      if (const char* env = std::getenv("DINO_ENABLE_CUDA_GRAPH")) {
+        if (env[0] != '\0' && std::strcmp(env, "0") != 0) {
+          r.forced_by_env = true;
         }
       }
 #if !defined(_WIN32)
@@ -162,7 +168,14 @@ bool wants_cuda_graph(const BatchedEvaluatorConfig& cfg) {
     if (p == "tensorrt") return false;
     if (p == "cuda") has_cuda = true;
   }
-  return has_cuda && CudaRuntimeApi::get().available();
+  const auto& cuda = CudaRuntimeApi::get();
+  if (!has_cuda || !cuda.available()) return false;
+  // Multi-GPU setups run many concurrent sessions across devices; ORT's global
+  // capture mode serializes capture process-wide, which regresses throughput on
+  // 2-4x GPU servers compared to plain ORT_ENABLE_ALL. Default CUDA Graph ON
+  // for single-GPU (1.9-4.4x faster) and OFF for multi-GPU unless forced.
+  if (cfg.devices.size() > 1 && !cuda.forced_by_env) return false;
+  return true;
 }
 
 // Round batch_n up to the nearest power-of-two bucket >= 16 and <= max_batch

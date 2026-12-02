@@ -337,10 +337,14 @@ def run_training_loop(
         raise ValueError(
             f"training.inference_precision must be 'fp32' or 'fp16', got {inference_precision!r}")
 
-    def inference_model(path: str) -> str:
+    def inference_model(path: str, *, use_cache: bool = False) -> str:
         if inference_precision == "fp32":
             return path
-        return convert_onnx_fp16(Path(path), Path(path).parent / "fp16" / Path(path).name)
+        src = Path(path)
+        dst = src.parent / "fp16" / src.name
+        if use_cache and dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime:
+            return str(dst)
+        return convert_onnx_fp16(src, dst)
 
     # Pick training device(s). Apple M-series → mps; NVIDIA → cuda; otherwise
     # CPU. For on-policy algorithms (PPO / KLENT) with `async_selfplay: true`
@@ -1131,10 +1135,13 @@ def run_training_loop(
 
     def _run_sp_timed(infer_path: str, target_step: int, sp_cfg: dict[str, Any], pool_sel):
         t_s = time.perf_counter()
+        eff_pool_paths = [
+            (inference_model(pv, use_cache=True), b) for pv, b in pool_sel.paths
+        ]
         eps, stats = run_selfplay_batch(
             game_id, infer_path, episodes_per_step,
             seed + target_step * 10000, sp_cfg, max_workers,
-            pool_paths=pool_sel.paths, num_players=num_players,
+            pool_paths=eff_pool_paths, num_players=num_players,
             pool_enabled=opponent_pool_enabled,
             self_ratio=opponent_pool_self_ratio,
             pool=worker_pool)
