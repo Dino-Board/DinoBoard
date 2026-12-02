@@ -503,10 +503,20 @@ class RelationBias(BiasBuilder):
         """Return ([B, H, S+1, S+1] bias over CLS+tokens, [B, S, S] link count)."""
         if torch.onnx.is_in_onnx_export():
             table = self.relation_onehot.to(tok.dtype)
-            key = table[tok[:, :, self.relation_key].long()]
-            links = table[tok[:, :, self.relation_links[0]].long()]
-            for c in self.relation_links[1:]:
-                links = links + table[tok[:, :, c].long()]
+            c0, c1 = self.relation_links[0], self.relation_links[-1] + 1
+            if self.relation_key == c0 - 1:
+                # Single contiguous slice + Cast instead of (1 + K) separate Casts.
+                all_ids = tok[:, :, self.relation_key:c1].long()
+                key = table[all_ids[:, :, 0]]
+                links = table[all_ids[:, :, 1]]
+                for k in range(2, all_ids.shape[2]):
+                    links = links + table[all_ids[:, :, k]]
+            else:
+                key = table[tok[:, :, self.relation_key].long()]
+                link_ids = tok[:, :, c0:c1].long()
+                links = table[link_ids[:, :, 0]]
+                for k in range(1, link_ids.shape[2]):
+                    links = links + table[link_ids[:, :, k]]
             count = torch.matmul(links, key.transpose(1, 2))
             count = count + count.transpose(1, 2)
             b, s, t = kinds.shape
@@ -662,6 +672,7 @@ class _TransformerBlock(nn.Module):
         x: torch.Tensor,
         attn_mask: torch.Tensor | None = None,
         attn_bias: torch.Tensor | None = None,
+        bias_expanded: bool = False,
     ) -> torch.Tensor:
         n = x.shape[1] if self.num_tokens is None else self.num_tokens
         h, dh = self.num_heads, self.head_dim
@@ -675,7 +686,8 @@ class _TransformerBlock(nn.Module):
         if torch.onnx.is_in_onnx_export() and self.attention == "fused":
             assert combined_bias is not None
             q, k, v = qkv.split(h * dh, dim=-1)
-            out = _OrtMultiHeadAttention.apply(q, k, v, combined_bias.expand(-1, -1, n, -1), h)
+            bias_4d = combined_bias if bias_expanded else combined_bias.expand(-1, -1, n, -1)
+            out = _OrtMultiHeadAttention.apply(q, k, v, bias_4d, h)
         else:
             qkv = qkv.reshape(-1, n, 3, h, dh).permute(2, 0, 3, 1, 4)
             q, k, v = qkv[0], qkv[1], qkv[2]
@@ -831,6 +843,7 @@ class TokenTransformerPVNet(nn.Module):
         # bias only when the fp16 sequence length is a multiple of 8; the
         # padding tokens are masked keys and their outputs are never read.
         # Variable-length inputs arrive padded that way (padded_token_count).
+        self.attention = attention
         self.seq_pad = -(self.num_tokens + 1) % 8 if attention == "fused" and not self.variable_tokens else 0
         block_tokens = None if self.variable_tokens else self.num_tokens + 1 + self.seq_pad
         self.blocks = nn.ModuleList(
@@ -973,9 +986,17 @@ class TokenTransformerPVNet(nn.Module):
         else:
             block_mask = attn_mask.contiguous()
             block_bias = None
+        bias_expanded = False
+        if torch.onnx.is_in_onnx_export() and self.attention == "fused":
+            seq_len = h.shape[1]
+            if block_bias is not None:
+                block_bias = block_bias.expand(-1, -1, seq_len, -1)
+            elif block_mask is not None:
+                block_mask = block_mask.expand(-1, -1, seq_len, -1)
+            bias_expanded = True
 
         for blk in self.blocks:
-            h = blk(h, block_mask, block_bias)
+            h = blk(h, block_mask, block_bias, bias_expanded=bias_expanded)
         h = self.final_norm(h)
         g = self.readout_head(h, kinds=kinds, valid=valid, n=n)
         return h, g, n, anchor
@@ -1304,7 +1325,7 @@ def export_belief_onnx(net: nn.Module, path: Path, input_dim: int) -> str:
                 input_names=["features", "prefix"],
                 output_names=["logits"],
                 dynamic_axes={"prefix": {0: "rows"}, "logits": {0: "rows"}},
-                opset_version=13,
+                opset_version=17,
             )
             return str(path)
         dummy = torch.zeros((1, input_dim), dtype=torch.float32)
@@ -1313,7 +1334,7 @@ def export_belief_onnx(net: nn.Module, path: Path, input_dim: int) -> str:
             input_names=["features"],
             output_names=["logits"],
             dynamic_axes={"features": {0: "batch"}, "logits": {0: "batch"}},
-            opset_version=13,
+            opset_version=17,
         )
     finally:
         if saved_device.type != "cpu":
@@ -1345,6 +1366,11 @@ def import_pv_onnx_state_dict(path: Path, target_net: nn.Module) -> dict:
     onnx_tensors: dict[str, np.ndarray] = {
         init.name: numpy_helper.to_array(init) for init in model.graph.initializer
     }
+    # PyTorch's ONNX exporter deduplicates identical initializers (e.g. freshly
+    # initialized LayerNorm weights/biases) via Identity alias nodes.
+    for node in model.graph.node:
+        if node.op_type == "Identity" and node.input and node.input[0] in onnx_tensors:
+            onnx_tensors[node.output[0]] = onnx_tensors[node.input[0]]
     target_sd = target_net.state_dict()
     unnamed = [k for k in target_sd if k not in onnx_tensors]
     anonymous = _locate_anonymous_initializers(model, target_net, unnamed) if unnamed else {}
@@ -1491,7 +1517,7 @@ def export_onnx(net: nn.Module, path: Path, input_dim: int) -> str:
             input_names=["features"],
             output_names=output_names,
             dynamic_axes=dynamic_axes,
-            opset_version=13,
+            opset_version=17,
             custom_opsets={"com.microsoft": 1},
         )
         _place_mha_attention_bias(path)
