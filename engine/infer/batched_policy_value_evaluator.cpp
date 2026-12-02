@@ -7,6 +7,9 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -162,6 +165,44 @@ std::shared_mutex& cuda_graph_rw_mutex() {
   return mu;
 }
 
+
+// Optional transparent FP16 sidecar lookup: when DINO_PREFER_FP16=1 and using
+// CUDA EP (not CPU-only or TensorRT), prefer `<dir>/fp16/<name>` if it exists
+// and is at least as new as the source FP32 model. Keeps original FP32 paths
+// and external SHA256/layout checks completely untouched.
+std::string resolve_preferred_model_path(const std::string& model_path,
+                                         const std::vector<std::string>& providers) {
+#if !defined(_WIN32)
+  const char* env = std::getenv("DINO_PREFER_FP16");
+  if (!env || env[0] == '\0' || std::strcmp(env, "0") == 0) {
+    return model_path;
+  }
+  bool has_cuda = false;
+  for (const auto& prov : providers) {
+    if (prov == "tensorrt") return model_path;
+    if (prov == "cuda") has_cuda = true;
+  }
+  if (!has_cuda) return model_path;
+
+  const auto slash = model_path.find_last_of('/');
+  const std::string dir = (slash == std::string::npos) ? std::string(".") : model_path.substr(0, slash);
+  const std::string base = (slash == std::string::npos) ? model_path : model_path.substr(slash + 1);
+  if (dir.size() >= 5 && dir.compare(dir.size() - 5, 5, "/fp16") == 0) {
+    return model_path;
+  }
+  const std::string fp16_path = dir + "/fp16/" + base;
+  struct stat st_fp16 {}, st_src {};
+  if (::stat(fp16_path.c_str(), &st_fp16) == 0 && S_ISREG(st_fp16.st_mode)) {
+    if (::stat(model_path.c_str(), &st_src) != 0 || st_fp16.st_mtime >= st_src.st_mtime) {
+      return fp16_path;
+    }
+  }
+#else
+  (void)providers;
+#endif
+  return model_path;
+}
+
 bool wants_cuda_graph(const BatchedEvaluatorConfig& cfg) {
   bool has_cuda = false;
   for (const auto& p : cfg.providers) {
@@ -178,12 +219,12 @@ bool wants_cuda_graph(const BatchedEvaluatorConfig& cfg) {
   return true;
 }
 
-// Round batch_n up to the nearest power-of-two bucket >= 16 and <= max_batch
-// so zero-padding never exceeds 2x (avoids wasting GPU FLOPs on small pool
-// batches when max_batch is 256..1024).
+// Round batch_n up to the nearest power-of-two bucket in [1, max_batch]
+// so zero-padding never exceeds 2x while also covering small Gumbel /
+// interactive serving batches (1, 2, 4, 8) without falling back to plain Run.
 std::size_t cuda_graph_batch_bucket(std::size_t batch_n, std::size_t max_batch) {
-  if (max_batch <= 16) return max_batch;
-  std::size_t b = 16;
+  if (max_batch <= 4) return max_batch;
+  std::size_t b = 4;
   while (b < batch_n && b < max_batch) b *= 2;
   return std::min(b, max_batch);
 }
@@ -273,20 +314,27 @@ void append_tensorrt(OrtEnv* env, OrtSessionOptions* opts,
         "feature count (variable-length token models are not supported)");
   }
   const std::string feat = std::to_string(dims[1]);
+  const std::size_t opt_batch = std::min<std::size_t>(max_batch, 32);
   const std::string min_shape = input + ":1x" + feat;
+  const std::string opt_shape = input + ":" + std::to_string(opt_batch) + "x" + feat;
   const std::string max_shape = input + ":" + std::to_string(max_batch) + "x" + feat;
+  const char* fp16_env = std::getenv("DINO_TRT_FP16");
+  const bool trt_fp16 = !(fp16_env && std::strcmp(fp16_env, "0") == 0);
   const auto slash = model_path.find_last_of('/');
   const std::string cache_dir =
-      (slash == std::string::npos ? std::string(".") : model_path.substr(0, slash)) + "/trt_cache";
+      (slash == std::string::npos ? std::string(".") : model_path.substr(0, slash)) +
+      (trt_fp16 ? "/trt_cache_fp16" : "/trt_cache");
 
-  const std::array<const char*, 8> keys = {
+  const std::array<const char*, 10> keys = {
       "device_id", "trt_engine_cache_enable", "trt_engine_cache_path",
       "trt_timing_cache_enable", "trt_timing_cache_path",
-      "trt_profile_min_shapes", "trt_profile_opt_shapes", "trt_profile_max_shapes"};
+      "trt_profile_min_shapes", "trt_profile_opt_shapes", "trt_profile_max_shapes",
+      "trt_fp16_enable", "trt_builder_optimization_level"};
   const std::string device_id = std::to_string(device);
-  const std::array<const char*, 8> values = {
+  const std::array<const char*, 10> values = {
       device_id.c_str(), "1", cache_dir.c_str(), "1", cache_dir.c_str(),
-      min_shape.c_str(), max_shape.c_str(), max_shape.c_str()};
+      min_shape.c_str(), opt_shape.c_str(), max_shape.c_str(),
+      trt_fp16 ? "1" : "0", "3"};
   OrtTensorRTProviderOptionsV2* trt = nullptr;
   throw_on_ort_error_v2(ort_api_v2().CreateTensorRTProviderOptions(&trt));
   try {
@@ -466,7 +514,7 @@ struct GraphSlot {
 };
 
 struct SessionState {
-  static constexpr std::size_t kMaxGraphsPerSession = 20;
+  static constexpr std::size_t kMaxGraphsPerSession = 64;
   static constexpr std::uint32_t kCaptureAfterHits = 4;
 
   OrtSessionOptionsPtr2 session_opts{};
@@ -576,7 +624,7 @@ BatchedPolicyValueEvaluator::BatchedPolicyValueEvaluator(
     std::string model_path,
     const IFeatureEncoder* encoder,
     BatchedEvaluatorConfig cfg)
-    : model_path_(std::move(model_path)), encoder_(encoder), cfg_(cfg), ready_(false) {
+    : model_path_(resolve_preferred_model_path(model_path, cfg.providers)), encoder_(encoder), cfg_(std::move(cfg)), ready_(false) {
   if (!encoder_) {
     last_error_ = "encoder is null";
     throw std::runtime_error("BatchedPolicyValueEvaluator: encoder is null");
@@ -1037,9 +1085,9 @@ void BatchedPolicyValueEvaluator::run_batch(
   }
 
   // Fast path: fixed GPU IoBinding + pinned staging + cached CUDA Graph.
-  // Tiny tail batches (< 8 when max_batch >= 32) skip padding and run plain.
-  if (st.cuda_graph_enabled && st.cuda_bufs_ready &&
-      (batch_n >= 8 || cfg_.batch_size < 32)) {
+  // Small power-of-two buckets (1, 2, 4, 8, ...) let Gumbel halving and
+  // low-concurrency serving batches replay graphs without plain-Run overhead.
+  if (st.cuda_graph_enabled && st.cuda_bufs_ready) {
     const std::size_t bucket_b = cuda_graph_batch_bucket(batch_n, cfg_.batch_size);
     const std::size_t total_floats = bucket_b * feat_dim;
     const std::uint64_t key =
