@@ -145,14 +145,15 @@ struct CudaRuntimeApi {
   }
 };
 
-// Per-device reader-writer lock protecting CUDA graph capture (each GPU has
-// an independent CUDA context, so capturing on GPU 0 never stalls GPUs 1..N).
-// Steady-state replays and plain runs take a shared_lock (full concurrency);
-// one-time buffer init & graph capture take a unique_lock on that device only.
-std::shared_mutex& cuda_graph_rw_mutex(int device_id) {
-  static constexpr std::size_t kMaxDevices = 32;
-  static std::array<std::shared_mutex, kMaxDevices> mus;
-  return mus[static_cast<std::size_t>(device_id) % kMaxDevices];
+// Process-wide reader-writer lock protecting CUDA graph capture.
+// ORT uses cudaStreamCaptureModeGlobal by default, which forbids concurrent
+// CUDA/cuBLAS API calls on *any* thread/device in the process while a stream
+// is actively capturing (violating this raises CUBLAS_STATUS_INTERNAL_ERROR).
+// Steady-state replays and plain runs take a shared_lock so all GPUs and
+// per-session non-blocking streams run 100% concurrently without stalling.
+std::shared_mutex& cuda_graph_rw_mutex() {
+  static std::shared_mutex mu;
+  return mu;
 }
 
 bool wants_cuda_graph(const BatchedEvaluatorConfig& cfg) {
@@ -628,7 +629,7 @@ BatchedPolicyValueEvaluator::BatchedPolicyValueEvaluator(
       st->device_id = devices[dev_idx];
       st->cuda_graph_enabled = enable_cg;
       if (enable_cg) {
-        std::unique_lock<std::shared_mutex> dev_lk(cuda_graph_rw_mutex(st->device_id));
+        std::unique_lock<std::shared_mutex> dev_lk(cuda_graph_rw_mutex());
         if (cuda.set_device(st->device_id) != 0 ||
             cuda.stream_create(&st->stream, CudaRuntimeApi::kStreamNonBlocking) != 0) {
           throw std::runtime_error("BatchedPolicyValueEvaluator: cudaStreamCreateWithFlags failed");
@@ -958,7 +959,7 @@ void BatchedPolicyValueEvaluator::run_batch(
 
   // Lazy one-time allocation of fixed GPU + pinned host buffers when CUDA Graph is enabled.
   if (st.cuda_graph_enabled && !st.cuda_bufs_ready) {
-    std::unique_lock<std::shared_mutex> init_lk(cuda_graph_rw_mutex(st.device_id));
+    std::unique_lock<std::shared_mutex> init_lk(cuda_graph_rw_mutex());
     std::size_t vlen = impl_->static_value_len;
     if (vlen == 0 && !batch.empty()) {
       // Dynamic value output dim: will be discovered on the first plain Run().
@@ -1126,11 +1127,11 @@ void BatchedPolicyValueEvaluator::run_batch(
       };
 
       if (!slot.captured) {
-        std::unique_lock<std::shared_mutex> cap_lk(cuda_graph_rw_mutex(st.device_id));
+        std::unique_lock<std::shared_mutex> cap_lk(cuda_graph_rw_mutex());
         launch_on_stream(true);
         slot.captured = true;
       } else {
-        std::shared_lock<std::shared_mutex> rep_lk(cuda_graph_rw_mutex(st.device_id));
+        std::shared_lock<std::shared_mutex> rep_lk(cuda_graph_rw_mutex());
         launch_on_stream(false);
       }
 
@@ -1183,7 +1184,7 @@ void BatchedPolicyValueEvaluator::run_batch(
   const OrtValue* input_values[] = {input.get()};
   OrtValue* raw_outputs[2] = {nullptr, nullptr};
   {
-    std::shared_lock<std::shared_mutex> fb_lk(cuda_graph_rw_mutex(st.device_id), std::defer_lock);
+    std::shared_lock<std::shared_mutex> fb_lk(cuda_graph_rw_mutex(), std::defer_lock);
     if (st.cuda_graph_enabled) fb_lk.lock();
     throw_on_ort_error_v2(ort_api_v2().Run(
         st.session.get(), st.fallback_run_opts.get(), in_names, input_values, 1,
