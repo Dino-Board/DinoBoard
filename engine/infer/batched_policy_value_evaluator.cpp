@@ -84,21 +84,29 @@ using OrtRunOptionsPtr2 = std::unique_ptr<OrtRunOptions, OrtRunOptionsDeleter2>;
 // cleanly with zero compile-time CUDA dependency.
 struct CudaRuntimeApi {
   using SetDeviceFn = int (*)(int);
-  using MemcpyFn = int (*)(void*, const void*, size_t, int);
+  using MemcpyAsyncFn = int (*)(void*, const void*, size_t, int, void*);
   using HostAllocFn = int (*)(void**, size_t, unsigned int);
   using FreeHostFn = int (*)(void*);
+  using StreamCreateWithFlagsFn = int (*)(void**, unsigned int);
+  using StreamDestroyFn = int (*)(void*);
+  using StreamSynchronizeFn = int (*)(void*);
 
   static constexpr int kMemcpyHostToDevice = 1;
   static constexpr int kMemcpyDeviceToHost = 2;
+  static constexpr unsigned int kStreamNonBlocking = 1;
 
   SetDeviceFn set_device = nullptr;
-  MemcpyFn memcpy = nullptr;
+  MemcpyAsyncFn memcpy_async = nullptr;
   HostAllocFn host_alloc = nullptr;
   FreeHostFn free_host = nullptr;
+  StreamCreateWithFlagsFn stream_create = nullptr;
+  StreamDestroyFn stream_destroy = nullptr;
+  StreamSynchronizeFn stream_sync = nullptr;
   bool disabled_by_env = false;
 
   bool available() const noexcept {
-    return !disabled_by_env && set_device && memcpy && host_alloc && free_host;
+    return !disabled_by_env && set_device && memcpy_async && host_alloc && free_host &&
+           stream_create && stream_destroy && stream_sync;
   }
 
   static const CudaRuntimeApi& get() {
@@ -113,9 +121,12 @@ struct CudaRuntimeApi {
 #if !defined(_WIN32)
       auto resolve = [&](void* handle) {
         if (!r.set_device) r.set_device = reinterpret_cast<SetDeviceFn>(dlsym(handle, "cudaSetDevice"));
-        if (!r.memcpy) r.memcpy = reinterpret_cast<MemcpyFn>(dlsym(handle, "cudaMemcpy"));
+        if (!r.memcpy_async) r.memcpy_async = reinterpret_cast<MemcpyAsyncFn>(dlsym(handle, "cudaMemcpyAsync"));
         if (!r.host_alloc) r.host_alloc = reinterpret_cast<HostAllocFn>(dlsym(handle, "cudaHostAlloc"));
         if (!r.free_host) r.free_host = reinterpret_cast<FreeHostFn>(dlsym(handle, "cudaFreeHost"));
+        if (!r.stream_create) r.stream_create = reinterpret_cast<StreamCreateWithFlagsFn>(dlsym(handle, "cudaStreamCreateWithFlags"));
+        if (!r.stream_destroy) r.stream_destroy = reinterpret_cast<StreamDestroyFn>(dlsym(handle, "cudaStreamDestroy"));
+        if (!r.stream_sync) r.stream_sync = reinterpret_cast<StreamSynchronizeFn>(dlsym(handle, "cudaStreamSynchronize"));
       };
       resolve(RTLD_DEFAULT);
       if (!r.available()) {
@@ -134,13 +145,14 @@ struct CudaRuntimeApi {
   }
 };
 
-// Reader-writer lock protecting CUDA graph capture (cudaStreamCaptureModeGlobal
-// forbids concurrent synchronous CUDA calls/allocs on any thread while a stream
-// is capturing). Steady-state replays and plain runs take a shared_lock (full
-// concurrency); one-time buffer init & graph capture take a unique_lock.
-std::shared_mutex& cuda_graph_rw_mutex() {
-  static std::shared_mutex mu;
-  return mu;
+// Per-device reader-writer lock protecting CUDA graph capture (each GPU has
+// an independent CUDA context, so capturing on GPU 0 never stalls GPUs 1..N).
+// Steady-state replays and plain runs take a shared_lock (full concurrency);
+// one-time buffer init & graph capture take a unique_lock on that device only.
+std::shared_mutex& cuda_graph_rw_mutex(int device_id) {
+  static constexpr std::size_t kMaxDevices = 32;
+  static std::array<std::shared_mutex, kMaxDevices> mus;
+  return mus[static_cast<std::size_t>(device_id) % kMaxDevices];
 }
 
 bool wants_cuda_graph(const BatchedEvaluatorConfig& cfg) {
@@ -152,28 +164,14 @@ bool wants_cuda_graph(const BatchedEvaluatorConfig& cfg) {
   return has_cuda && CudaRuntimeApi::get().available();
 }
 
-// Round batch_n up to one of a small set of fixed buckets <= max_batch so
-// CUDA Graph capture stays bounded in VRAM while nearly every batch hits a
-// cached graph.
-std::size_t cuda_graph_batch_bucket(std::size_t batch_n, std::size_t max_batch, bool variable_tokens) {
+// Round batch_n up to the nearest power-of-two bucket >= 16 and <= max_batch
+// so zero-padding never exceeds 2x (avoids wasting GPU FLOPs on small pool
+// batches when max_batch is 256..1024).
+std::size_t cuda_graph_batch_bucket(std::size_t batch_n, std::size_t max_batch) {
   if (max_batch <= 16) return max_batch;
-  // Build descending powers-of-two fractions of max_batch:
-  //   variable_tokens (carcassonne/harmonies): 3 buckets (e.g. 32, 64, 128)
-  //   fixed-length (azul):                     5 buckets (e.g. 64, 128, 256, 512, 1024 or 16..128)
-  const std::size_t max_buckets = variable_tokens ? 3 : 5;
-  std::size_t best = max_batch;
-  std::size_t cur = max_batch;
-  for (std::size_t k = 1; k < max_buckets; ++k) {
-    const std::size_t half = cur / 2;
-    if (half < 16) break;
-    cur = half;
-    if (batch_n <= cur) {
-      best = cur;
-    } else {
-      break;
-    }
-  }
-  return best;
+  std::size_t b = 16;
+  while (b < batch_n && b < max_batch) b *= 2;
+  return std::min(b, max_batch);
 }
 
 int64_t query_static_output_dim1(OrtSession* session, size_t output_index) {
@@ -295,7 +293,8 @@ void append_tensorrt(OrtEnv* env, OrtSessionOptions* opts,
 // Unknown provider names hard-error so users catch typos instead of
 // silently falling back.
 OrtSessionOptionsPtr2 make_session_options(OrtEnv* env, const BatchedEvaluatorConfig& cfg,
-                                           const std::string& model_path, int device) {
+                                           const std::string& model_path, int device,
+                                           void* user_stream = nullptr) {
   OrtSessionOptions* raw_opts = nullptr;
   throw_on_ort_error_v2(ort_api_v2().CreateSessionOptions(&raw_opts));
   OrtSessionOptionsPtr2 opts(raw_opts);
@@ -338,6 +337,10 @@ OrtSessionOptionsPtr2 make_session_options(OrtEnv* env, const BatchedEvaluatorCo
             dev_str.c_str(), enable_cg ? "1" : "0", "1"};
         throw_on_ort_error_v2(ort_api_v2().UpdateCUDAProviderOptions(
             cuda_opts, keys.data(), vals.data(), keys.size()));
+        if (user_stream) {
+          throw_on_ort_error_v2(ort_api_v2().UpdateCUDAProviderOptionsWithValue(
+              cuda_opts, "user_compute_stream", user_stream));
+        }
         throw_on_ort_error_v2(ort_api_v2().SessionOptionsAppendExecutionProvider_CUDA_V2(
             opts.get(), cuda_opts));
       } catch (...) {
@@ -449,10 +452,13 @@ struct GraphSlot {
 };
 
 struct SessionState {
-  static constexpr std::size_t kMaxGraphsPerSession = 28;
+  static constexpr std::size_t kMaxGraphsPerSession = 20;
+  static constexpr std::uint32_t kCaptureAfterHits = 4;
 
+  OrtSessionOptionsPtr2 session_opts{};
   OrtSessionPtr2 session{};
   int device_id = 0;
+  void* stream = nullptr;
   bool cuda_graph_enabled = false;
   bool cuda_bufs_ready = false;
 
@@ -477,6 +483,7 @@ struct SessionState {
   std::size_t value_len = 0;
 
   std::unordered_map<std::uint64_t, GraphSlot> graphs;
+  std::unordered_map<std::uint64_t, std::uint32_t> shape_hits;
   int next_graph_id = 1;  // reserve "0" and "-1"
 
   SessionState() = default;
@@ -517,6 +524,13 @@ struct SessionState {
     release_cuda_resources();
     fallback_run_opts.reset();
     session.reset();
+    session_opts.reset();
+    if (stream) {
+      const auto& cuda = CudaRuntimeApi::get();
+      if (cuda.set_device) cuda.set_device(device_id);
+      if (cuda.stream_destroy) cuda.stream_destroy(stream);
+      stream = nullptr;
+    }
   }
 };
 
@@ -600,25 +614,35 @@ BatchedPolicyValueEvaluator::BatchedPolicyValueEvaluator(
         ORT_LOGGING_LEVEL_ERROR, "dino_batched_eval", &raw_env));
     impl->env.reset(raw_env);
 
-    for (const int device : devices) {
-      impl->opts.push_back(make_session_options(impl->env.get(), cfg_, model_path_, device));
-    }
     const int n_inf = cfg_.num_inference_threads;
     const bool enable_cg = wants_cuda_graph(cfg_);
-    std::unique_lock<std::shared_mutex> create_lk(cuda_graph_rw_mutex(), std::defer_lock);
-    if (enable_cg) create_lk.lock();
+    if (!enable_cg) {
+      for (const int device : devices) {
+        impl->opts.push_back(make_session_options(impl->env.get(), cfg_, model_path_, device));
+      }
+    }
+    const auto& cuda = CudaRuntimeApi::get();
     for (int i = 0; i < n_inf; ++i) {
       auto st = std::make_unique<SessionState>();
       const std::size_t dev_idx = static_cast<std::size_t>(i) % devices.size();
       st->device_id = devices[dev_idx];
       st->cuda_graph_enabled = enable_cg;
-      st->session.reset(create_session(impl->env.get(), model_path_, impl->opts[dev_idx].get()));
       if (enable_cg) {
+        std::unique_lock<std::shared_mutex> dev_lk(cuda_graph_rw_mutex(st->device_id));
+        if (cuda.set_device(st->device_id) != 0 ||
+            cuda.stream_create(&st->stream, CudaRuntimeApi::kStreamNonBlocking) != 0) {
+          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaStreamCreateWithFlags failed");
+        }
+        st->session_opts = make_session_options(
+            impl->env.get(), cfg_, model_path_, st->device_id, st->stream);
+        st->session.reset(create_session(impl->env.get(), model_path_, st->session_opts.get()));
         OrtRunOptions* raw_ro = nullptr;
         throw_on_ort_error_v2(ort_api_v2().CreateRunOptions(&raw_ro));
         st->fallback_run_opts.reset(raw_ro);
         throw_on_ort_error_v2(ort_api_v2().AddRunConfigEntry(
             st->fallback_run_opts.get(), "gpu_graph_id", "-1"));
+      } else {
+        st->session.reset(create_session(impl->env.get(), model_path_, impl->opts[dev_idx].get()));
       }
       impl->sessions.push_back(std::move(st));
     }
@@ -934,7 +958,7 @@ void BatchedPolicyValueEvaluator::run_batch(
 
   // Lazy one-time allocation of fixed GPU + pinned host buffers when CUDA Graph is enabled.
   if (st.cuda_graph_enabled && !st.cuda_bufs_ready) {
-    std::unique_lock<std::shared_mutex> init_lk(cuda_graph_rw_mutex());
+    std::unique_lock<std::shared_mutex> init_lk(cuda_graph_rw_mutex(st.device_id));
     std::size_t vlen = impl_->static_value_len;
     if (vlen == 0 && !batch.empty()) {
       // Dynamic value output dim: will be discovered on the first plain Run().
@@ -999,17 +1023,26 @@ void BatchedPolicyValueEvaluator::run_batch(
   }
 
   // Fast path: fixed GPU IoBinding + pinned staging + cached CUDA Graph.
-  if (st.cuda_graph_enabled && st.cuda_bufs_ready) {
-    const std::size_t bucket_b = cuda_graph_batch_bucket(batch_n, cfg_.batch_size, variable_tokens);
+  // Tiny tail batches (< 8 when max_batch >= 32) skip padding and run plain.
+  if (st.cuda_graph_enabled && st.cuda_bufs_ready &&
+      (batch_n >= 8 || cfg_.batch_size < 32)) {
+    const std::size_t bucket_b = cuda_graph_batch_bucket(batch_n, cfg_.batch_size);
     const std::size_t total_floats = bucket_b * feat_dim;
     const std::uint64_t key =
         (static_cast<std::uint64_t>(bucket_b) << 32) | static_cast<std::uint64_t>(feat_dim);
     auto it = st.graphs.find(key);
+    bool want_graph = (it != st.graphs.end());
+    if (!want_graph && st.graphs.size() < SessionState::kMaxGraphsPerSession) {
+      // Only pay capture cost once a shape proves hot (prevents dozens of
+      // one-off variable-length shapes from triggering capture pauses).
+      const std::uint32_t hits = ++st.shape_hits[key];
+      want_graph = (!variable_tokens || hits >= SessionState::kCaptureAfterHits);
+    }
     const bool can_use_graph =
+        want_graph &&
         total_floats <= st.cap_in_floats &&
         bucket_b * st.action_space <= st.cap_policy_floats &&
-        bucket_b * st.value_len <= st.cap_value_floats &&
-        (it != st.graphs.end() || st.graphs.size() < SessionState::kMaxGraphsPerSession);
+        bucket_b * st.value_len <= st.cap_value_floats;
 
     if (can_use_graph) {
       if (it == st.graphs.end()) {
@@ -1066,49 +1099,39 @@ void BatchedPolicyValueEvaluator::run_batch(
 
       const auto& cuda = CudaRuntimeApi::get();
       GraphSlot& slot = it->second;
+      auto launch_on_stream = [&](bool do_capture) {
+        if (cuda.set_device(st.device_id) != 0) {
+          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaSetDevice failed");
+        }
+        if (cuda.memcpy_async(st.d_in, st.h_in, total_floats * sizeof(float),
+                              CudaRuntimeApi::kMemcpyHostToDevice, st.stream) != 0) {
+          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaMemcpyAsync H2D failed");
+        }
+        if (do_capture) {
+          // 1st run warms/stabilizes BFC arena; 2nd run captures the CUDA Graph.
+          throw_on_ort_error_v2(ort_api_v2().RunWithBinding(
+              st.session.get(), slot.run_opts.get(), slot.binding.get()));
+        }
+        throw_on_ort_error_v2(ort_api_v2().RunWithBinding(
+            st.session.get(), slot.run_opts.get(), slot.binding.get()));
+        if (cuda.memcpy_async(st.h_policy, st.d_policy, batch_n * st.action_space * sizeof(float),
+                              CudaRuntimeApi::kMemcpyDeviceToHost, st.stream) != 0 ||
+            cuda.memcpy_async(st.h_value, st.d_value, batch_n * st.value_len * sizeof(float),
+                              CudaRuntimeApi::kMemcpyDeviceToHost, st.stream) != 0) {
+          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaMemcpyAsync D2H failed");
+        }
+        if (cuda.stream_sync(st.stream) != 0) {
+          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaStreamSynchronize failed");
+        }
+      };
+
       if (!slot.captured) {
-        // Exclusive lock during ORT's 2-step CUDA graph lifecycle:
-        //   1st RunWithBinding: regular run to allocate/stabilize BFC arena buffers
-        //   2nd RunWithBinding: cudaStreamBeginCapture -> EndCapture
-        // Doing both back-to-back guarantees every subsequent call is a pure replay.
-        std::unique_lock<std::shared_mutex> cap_lk(cuda_graph_rw_mutex());
-        if (cuda.set_device(st.device_id) != 0) {
-          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaSetDevice failed");
-        }
-        if (cuda.memcpy(st.d_in, st.h_in, total_floats * sizeof(float),
-                        CudaRuntimeApi::kMemcpyHostToDevice) != 0) {
-          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaMemcpy H2D failed");
-        }
-        throw_on_ort_error_v2(ort_api_v2().RunWithBinding(
-            st.session.get(), slot.run_opts.get(), slot.binding.get()));
-        throw_on_ort_error_v2(ort_api_v2().RunWithBinding(
-            st.session.get(), slot.run_opts.get(), slot.binding.get()));
-        throw_on_ort_error_v2(ort_api_v2().SynchronizeBoundOutputs(slot.binding.get()));
+        std::unique_lock<std::shared_mutex> cap_lk(cuda_graph_rw_mutex(st.device_id));
+        launch_on_stream(true);
         slot.captured = true;
-        if (cuda.memcpy(st.h_policy, st.d_policy, batch_n * st.action_space * sizeof(float),
-                        CudaRuntimeApi::kMemcpyDeviceToHost) != 0 ||
-            cuda.memcpy(st.h_value, st.d_value, batch_n * st.value_len * sizeof(float),
-                        CudaRuntimeApi::kMemcpyDeviceToHost) != 0) {
-          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaMemcpy D2H failed");
-        }
       } else {
-        std::shared_lock<std::shared_mutex> rep_lk(cuda_graph_rw_mutex());
-        if (cuda.set_device(st.device_id) != 0) {
-          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaSetDevice failed");
-        }
-        if (cuda.memcpy(st.d_in, st.h_in, total_floats * sizeof(float),
-                        CudaRuntimeApi::kMemcpyHostToDevice) != 0) {
-          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaMemcpy H2D failed");
-        }
-        throw_on_ort_error_v2(ort_api_v2().RunWithBinding(
-            st.session.get(), slot.run_opts.get(), slot.binding.get()));
-        throw_on_ort_error_v2(ort_api_v2().SynchronizeBoundOutputs(slot.binding.get()));
-        if (cuda.memcpy(st.h_policy, st.d_policy, batch_n * st.action_space * sizeof(float),
-                        CudaRuntimeApi::kMemcpyDeviceToHost) != 0 ||
-            cuda.memcpy(st.h_value, st.d_value, batch_n * st.value_len * sizeof(float),
-                        CudaRuntimeApi::kMemcpyDeviceToHost) != 0) {
-          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaMemcpy D2H failed");
-        }
+        std::shared_lock<std::shared_mutex> rep_lk(cuda_graph_rw_mutex(st.device_id));
+        launch_on_stream(false);
       }
 
       for (std::size_t i = 0; i < batch_n; ++i) {
@@ -1160,7 +1183,7 @@ void BatchedPolicyValueEvaluator::run_batch(
   const OrtValue* input_values[] = {input.get()};
   OrtValue* raw_outputs[2] = {nullptr, nullptr};
   {
-    std::shared_lock<std::shared_mutex> fb_lk(cuda_graph_rw_mutex(), std::defer_lock);
+    std::shared_lock<std::shared_mutex> fb_lk(cuda_graph_rw_mutex(st.device_id), std::defer_lock);
     if (st.cuda_graph_enabled) fb_lk.lock();
     throw_on_ort_error_v2(ort_api_v2().Run(
         st.session.get(), st.fallback_run_opts.get(), in_names, input_values, 1,
