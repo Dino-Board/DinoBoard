@@ -4,11 +4,16 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <mutex>
+#include <shared_mutex>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -55,6 +60,15 @@ struct OrtValueDeleter2 {
 struct OrtTensorShapeDeleter2 {
   void operator()(OrtTensorTypeAndShapeInfo* p) const noexcept { if (p) ort_api_v2().ReleaseTensorTypeAndShapeInfo(p); }
 };
+struct OrtAllocatorDeleter2 {
+  void operator()(OrtAllocator* p) const noexcept { if (p) ort_api_v2().ReleaseAllocator(p); }
+};
+struct OrtIoBindingDeleter2 {
+  void operator()(OrtIoBinding* p) const noexcept { if (p) ort_api_v2().ReleaseIoBinding(p); }
+};
+struct OrtRunOptionsDeleter2 {
+  void operator()(OrtRunOptions* p) const noexcept { if (p) ort_api_v2().ReleaseRunOptions(p); }
+};
 
 using OrtEnvPtr2 = std::unique_ptr<OrtEnv, OrtEnvDeleter2>;
 using OrtSessionOptionsPtr2 = std::unique_ptr<OrtSessionOptions, OrtSessionOptionsDeleter2>;
@@ -62,6 +76,132 @@ using OrtSessionPtr2 = std::unique_ptr<OrtSession, OrtSessionDeleter2>;
 using OrtMemoryInfoPtr2 = std::unique_ptr<OrtMemoryInfo, OrtMemoryInfoDeleter2>;
 using OrtValuePtr2 = std::unique_ptr<OrtValue, OrtValueDeleter2>;
 using OrtTensorShapePtr2 = std::unique_ptr<OrtTensorTypeAndShapeInfo, OrtTensorShapeDeleter2>;
+using OrtAllocatorPtr2 = std::unique_ptr<OrtAllocator, OrtAllocatorDeleter2>;
+using OrtIoBindingPtr2 = std::unique_ptr<OrtIoBinding, OrtIoBindingDeleter2>;
+using OrtRunOptionsPtr2 = std::unique_ptr<OrtRunOptions, OrtRunOptionsDeleter2>;
+
+// Dynamically resolved CUDA runtime symbols so CPU-only / macOS builds link
+// cleanly with zero compile-time CUDA dependency.
+struct CudaRuntimeApi {
+  using SetDeviceFn = int (*)(int);
+  using MemcpyFn = int (*)(void*, const void*, size_t, int);
+  using HostAllocFn = int (*)(void**, size_t, unsigned int);
+  using FreeHostFn = int (*)(void*);
+
+  static constexpr int kMemcpyHostToDevice = 1;
+  static constexpr int kMemcpyDeviceToHost = 2;
+
+  SetDeviceFn set_device = nullptr;
+  MemcpyFn memcpy = nullptr;
+  HostAllocFn host_alloc = nullptr;
+  FreeHostFn free_host = nullptr;
+  bool disabled_by_env = false;
+
+  bool available() const noexcept {
+    return !disabled_by_env && set_device && memcpy && host_alloc && free_host;
+  }
+
+  static const CudaRuntimeApi& get() {
+    static const CudaRuntimeApi api = []() {
+      CudaRuntimeApi r;
+      if (const char* env = std::getenv("DINO_DISABLE_CUDA_GRAPH")) {
+        if (env[0] != '\0' && std::strcmp(env, "0") != 0) {
+          r.disabled_by_env = true;
+          return r;
+        }
+      }
+#if !defined(_WIN32)
+      auto resolve = [&](void* handle) {
+        if (!r.set_device) r.set_device = reinterpret_cast<SetDeviceFn>(dlsym(handle, "cudaSetDevice"));
+        if (!r.memcpy) r.memcpy = reinterpret_cast<MemcpyFn>(dlsym(handle, "cudaMemcpy"));
+        if (!r.host_alloc) r.host_alloc = reinterpret_cast<HostAllocFn>(dlsym(handle, "cudaHostAlloc"));
+        if (!r.free_host) r.free_host = reinterpret_cast<FreeHostFn>(dlsym(handle, "cudaFreeHost"));
+      };
+      resolve(RTLD_DEFAULT);
+      if (!r.available()) {
+        for (const char* soname : {"libcudart.so.13", "libcudart.so.12", "libcudart.so.11", "libcudart.so"}) {
+          void* h = dlopen(soname, RTLD_LAZY | RTLD_GLOBAL);
+          if (h) {
+            resolve(h);
+            if (r.available()) break;
+          }
+        }
+      }
+#endif
+      return r;
+    }();
+    return api;
+  }
+};
+
+// Reader-writer lock protecting CUDA graph capture (cudaStreamCaptureModeGlobal
+// forbids concurrent synchronous CUDA calls/allocs on any thread while a stream
+// is capturing). Steady-state replays and plain runs take a shared_lock (full
+// concurrency); one-time buffer init & graph capture take a unique_lock.
+std::shared_mutex& cuda_graph_rw_mutex() {
+  static std::shared_mutex mu;
+  return mu;
+}
+
+bool wants_cuda_graph(const BatchedEvaluatorConfig& cfg) {
+  bool has_cuda = false;
+  for (const auto& p : cfg.providers) {
+    if (p == "tensorrt") return false;
+    if (p == "cuda") has_cuda = true;
+  }
+  return has_cuda && CudaRuntimeApi::get().available();
+}
+
+// Round batch_n up to one of a small set of fixed buckets <= max_batch so
+// CUDA Graph capture stays bounded in VRAM while nearly every batch hits a
+// cached graph.
+std::size_t cuda_graph_batch_bucket(std::size_t batch_n, std::size_t max_batch, bool variable_tokens) {
+  if (max_batch <= 16) return max_batch;
+  // Build descending powers-of-two fractions of max_batch:
+  //   variable_tokens (carcassonne/harmonies): 3 buckets (e.g. 32, 64, 128)
+  //   fixed-length (azul):                     5 buckets (e.g. 64, 128, 256, 512, 1024 or 16..128)
+  const std::size_t max_buckets = variable_tokens ? 3 : 5;
+  std::size_t best = max_batch;
+  std::size_t cur = max_batch;
+  for (std::size_t k = 1; k < max_buckets; ++k) {
+    const std::size_t half = cur / 2;
+    if (half < 16) break;
+    cur = half;
+    if (batch_n <= cur) {
+      best = cur;
+    } else {
+      break;
+    }
+  }
+  return best;
+}
+
+int64_t query_static_output_dim1(OrtSession* session, size_t output_index) {
+  OrtTypeInfo* type_info = nullptr;
+  if (OrtStatus* st = ort_api_v2().SessionGetOutputTypeInfo(session, output_index, &type_info)) {
+    ort_api_v2().ReleaseStatus(st);
+    return -1;
+  }
+  int64_t dim1 = -1;
+  const OrtTensorTypeAndShapeInfo* tensor_info = nullptr;
+  if (OrtStatus* st = ort_api_v2().CastTypeInfoToTensorInfo(type_info, &tensor_info)) {
+    ort_api_v2().ReleaseStatus(st);
+  } else {
+    size_t ndim = 0;
+    if (OrtStatus* st2 = ort_api_v2().GetDimensionsCount(tensor_info, &ndim)) {
+      ort_api_v2().ReleaseStatus(st2);
+    } else if (ndim == 2) {
+      int64_t dims[2] = {-1, -1};
+      if (OrtStatus* st3 = ort_api_v2().GetDimensions(tensor_info, dims, 2)) {
+        ort_api_v2().ReleaseStatus(st3);
+      } else {
+        dim1 = dims[1];
+      }
+    }
+  }
+  ort_api_v2().ReleaseTypeInfo(type_info);
+  return dim1;
+}
 
 std::string get_io_name(OrtSession* session, size_t index, OrtAllocator* allocator, bool input) {
   char* raw = nullptr;
@@ -164,7 +304,8 @@ OrtSessionOptionsPtr2 make_session_options(OrtEnv* env, const BatchedEvaluatorCo
   throw_on_ort_error_v2(ort_api_v2().SetInterOpNumThreads(
       opts.get(), std::max(1, cfg.inter_op_num_threads)));
   throw_on_ort_error_v2(ort_api_v2().SetSessionGraphOptimizationLevel(
-      opts.get(), GraphOptimizationLevel::ORT_ENABLE_EXTENDED));
+      opts.get(), GraphOptimizationLevel::ORT_ENABLE_ALL));
+  const bool enable_cg = wants_cuda_graph(cfg);
   for (const auto& provider : cfg.providers) {
     if (provider == "cpu") {
       // ORT's default CPU provider is always registered last; explicit
@@ -183,19 +324,27 @@ OrtSessionOptionsPtr2 make_session_options(OrtEnv* env, const BatchedEvaluatorCo
     }
 #endif
     if (provider == "cuda") {
-      // Look up CUDA EP symbol at runtime via dlsym so Apple/CPU-only
-      // onnxruntime builds (which don't export this symbol) still load
-      // and link the .so. Function exists only on GPU builds.
-      using CudaAppendFn = OrtStatus* (*)(OrtSessionOptions*, int);
-      CudaAppendFn cuda_append = reinterpret_cast<CudaAppendFn>(
-          dlsym(RTLD_DEFAULT, "OrtSessionOptionsAppendExecutionProvider_CUDA"));
-      if (!cuda_append) {
-        throw std::runtime_error(
-            "BatchedPolicyValueEvaluator: cuda provider requested but "
-            "onnxruntime build does not export CUDA EP (install the "
-            "GPU build of onnxruntime)");
+      // Use CUDA EP V2 via OrtApi function table (works on CPU-only/macOS
+      // builds at link time and fails cleanly at runtime if CUDA EP isn't
+      // present). Enables CUDA Graphs + default-stream copies when libcudart
+      // is available.
+      OrtCUDAProviderOptionsV2* cuda_opts = nullptr;
+      throw_on_ort_error_v2(ort_api_v2().CreateCUDAProviderOptions(&cuda_opts));
+      try {
+        const std::string dev_str = std::to_string(device);
+        const std::array<const char*, 3> keys = {
+            "device_id", "enable_cuda_graph", "do_copy_in_default_stream"};
+        const std::array<const char*, 3> vals = {
+            dev_str.c_str(), enable_cg ? "1" : "0", "1"};
+        throw_on_ort_error_v2(ort_api_v2().UpdateCUDAProviderOptions(
+            cuda_opts, keys.data(), vals.data(), keys.size()));
+        throw_on_ort_error_v2(ort_api_v2().SessionOptionsAppendExecutionProvider_CUDA_V2(
+            opts.get(), cuda_opts));
+      } catch (...) {
+        ort_api_v2().ReleaseCUDAProviderOptions(cuda_opts);
+        throw;
       }
-      throw_on_ort_error_v2(cuda_append(opts.get(), device));
+      ort_api_v2().ReleaseCUDAProviderOptions(cuda_opts);
       continue;
     }
     if (provider == "tensorrt") {
@@ -290,6 +439,87 @@ void finalize_leaf(
 }  // namespace
 
 #if defined(BOARD_AI_WITH_ONNX) && BOARD_AI_WITH_ONNX
+struct GraphSlot {
+  OrtValuePtr2 in_val{};
+  OrtValuePtr2 p_val{};
+  OrtValuePtr2 v_val{};
+  OrtIoBindingPtr2 binding{};
+  OrtRunOptionsPtr2 run_opts{};
+  bool captured = false;
+};
+
+struct SessionState {
+  static constexpr std::size_t kMaxGraphsPerSession = 28;
+
+  OrtSessionPtr2 session{};
+  int device_id = 0;
+  bool cuda_graph_enabled = false;
+  bool cuda_bufs_ready = false;
+
+  // Fallback pageable buffer (always available for non-CUDA / rare-shape fallback).
+  std::vector<float> input_buf;
+  OrtRunOptionsPtr2 fallback_run_opts{};
+
+  // Fixed GPU + pinned host staging buffers for CUDA Graph IoBinding.
+  // Never reallocated once created, so captured graph pointers stay valid forever.
+  OrtMemoryInfoPtr2 cuda_meminfo{};
+  OrtAllocatorPtr2 cuda_allocator{};
+  void* d_in = nullptr;
+  void* d_policy = nullptr;
+  void* d_value = nullptr;
+  float* h_in = nullptr;
+  float* h_policy = nullptr;
+  float* h_value = nullptr;
+  std::size_t cap_in_floats = 0;
+  std::size_t cap_policy_floats = 0;
+  std::size_t cap_value_floats = 0;
+  std::size_t action_space = 0;
+  std::size_t value_len = 0;
+
+  std::unordered_map<std::uint64_t, GraphSlot> graphs;
+  int next_graph_id = 1;  // reserve "0" and "-1"
+
+  SessionState() = default;
+  SessionState(const SessionState&) = delete;
+  SessionState& operator=(const SessionState&) = delete;
+  SessionState(SessionState&&) = delete;
+  SessionState& operator=(SessionState&&) = delete;
+
+  void release_cuda_resources() noexcept {
+    graphs.clear();
+    const auto& cuda = CudaRuntimeApi::get();
+    if (cuda.free_host) {
+      if (cuda.set_device) cuda.set_device(device_id);
+      if (h_in) { cuda.free_host(h_in); h_in = nullptr; }
+      if (h_policy) { cuda.free_host(h_policy); h_policy = nullptr; }
+      if (h_value) { cuda.free_host(h_value); h_value = nullptr; }
+    }
+    if (cuda_allocator) {
+      if (d_in) {
+        if (OrtStatus* st = ort_api_v2().AllocatorFree(cuda_allocator.get(), d_in)) ort_api_v2().ReleaseStatus(st);
+        d_in = nullptr;
+      }
+      if (d_policy) {
+        if (OrtStatus* st = ort_api_v2().AllocatorFree(cuda_allocator.get(), d_policy)) ort_api_v2().ReleaseStatus(st);
+        d_policy = nullptr;
+      }
+      if (d_value) {
+        if (OrtStatus* st = ort_api_v2().AllocatorFree(cuda_allocator.get(), d_value)) ort_api_v2().ReleaseStatus(st);
+        d_value = nullptr;
+      }
+    }
+    cuda_allocator.reset();
+    cuda_meminfo.reset();
+    cuda_bufs_ready = false;
+  }
+
+  ~SessionState() {
+    release_cuda_resources();
+    fallback_run_opts.reset();
+    session.reset();
+  }
+};
+
 struct BatchedPolicyValueEvaluator::Impl {
   OrtEnvPtr2 env{};
   // One per device; session i uses opts[i % opts.size()].
@@ -297,13 +527,20 @@ struct BatchedPolicyValueEvaluator::Impl {
   // One per inference thread: concurrent Run() on a shared CUDA-EP session
   // returns corrupted outputs for some graphs (seen with the token
   // transformer), so sessions are never shared across threads.
-  std::vector<OrtSessionPtr2> sessions;
-  // One packed-input buffer per inference thread, reused across batches.
-  std::vector<std::vector<float>> input_bufs;
+  std::vector<std::unique_ptr<SessionState>> sessions;
   OrtMemoryInfoPtr2 cpu_meminfo{};
   std::string input_name;
   std::string policy_output_name;
   std::string value_output_name;
+  std::size_t static_value_len = 0;
+
+  ~Impl() {
+    // Destroy sessions (and their CUDA allocators/graphs) before OrtEnv.
+    sessions.clear();
+    opts.clear();
+    cpu_meminfo.reset();
+    env.reset();
+  }
 };
 #endif
 
@@ -360,25 +597,42 @@ BatchedPolicyValueEvaluator::BatchedPolicyValueEvaluator(
     auto impl = std::make_unique<Impl>();
     OrtEnv* raw_env = nullptr;
     throw_on_ort_error_v2(ort_api_v2().CreateEnv(
-        ORT_LOGGING_LEVEL_WARNING, "dino_batched_eval", &raw_env));
+        ORT_LOGGING_LEVEL_ERROR, "dino_batched_eval", &raw_env));
     impl->env.reset(raw_env);
 
     for (const int device : devices) {
       impl->opts.push_back(make_session_options(impl->env.get(), cfg_, model_path_, device));
     }
     const int n_inf = cfg_.num_inference_threads;
+    const bool enable_cg = wants_cuda_graph(cfg_);
+    std::unique_lock<std::shared_mutex> create_lk(cuda_graph_rw_mutex(), std::defer_lock);
+    if (enable_cg) create_lk.lock();
     for (int i = 0; i < n_inf; ++i) {
-      impl->sessions.emplace_back(create_session(
-          impl->env.get(), model_path_, impl->opts[static_cast<std::size_t>(i) % impl->opts.size()].get()));
+      auto st = std::make_unique<SessionState>();
+      const std::size_t dev_idx = static_cast<std::size_t>(i) % devices.size();
+      st->device_id = devices[dev_idx];
+      st->cuda_graph_enabled = enable_cg;
+      st->session.reset(create_session(impl->env.get(), model_path_, impl->opts[dev_idx].get()));
+      if (enable_cg) {
+        OrtRunOptions* raw_ro = nullptr;
+        throw_on_ort_error_v2(ort_api_v2().CreateRunOptions(&raw_ro));
+        st->fallback_run_opts.reset(raw_ro);
+        throw_on_ort_error_v2(ort_api_v2().AddRunConfigEntry(
+            st->fallback_run_opts.get(), "gpu_graph_id", "-1"));
+      }
+      impl->sessions.push_back(std::move(st));
     }
 
     OrtAllocator* allocator = nullptr;
     throw_on_ort_error_v2(ort_api_v2().GetAllocatorWithDefaultOptions(&allocator));
-    OrtSession* first = impl->sessions.front().get();
+    OrtSession* first = impl->sessions.front()->session.get();
     impl->input_name = get_io_name(first, 0, allocator, true);
     impl->policy_output_name = get_io_name(first, 0, allocator, false);
     impl->value_output_name = get_io_name(first, 1, allocator, false);
-    impl->input_bufs.resize(static_cast<std::size_t>(n_inf));
+    const int64_t probed_v = query_static_output_dim1(first, 1);
+    if (probed_v > 0) {
+      impl->static_value_len = static_cast<std::size_t>(probed_v);
+    }
     OrtMemoryInfo* raw_meminfo = nullptr;
     throw_on_ort_error_v2(ort_api_v2().CreateCpuMemoryInfo(
         OrtArenaAllocator, OrtMemTypeDefault, &raw_meminfo));
@@ -665,17 +919,216 @@ void BatchedPolicyValueEvaluator::inference_loop(int session_index) {
 void BatchedPolicyValueEvaluator::run_batch(
     const std::vector<Request>& batch, int session_index) {
   if (batch.empty()) return;
+  SessionState& st = *impl_->sessions[static_cast<std::size_t>(session_index)];
   const std::size_t action_space = static_cast<std::size_t>(encoder_->action_space());
   const std::size_t batch_n = batch.size();
+  const bool variable_tokens = encoder_->variable_tokens();
 
   std::size_t feat_dim = static_cast<std::size_t>(encoder_->feature_dim());
-  if (encoder_->variable_tokens()) {
+  if (variable_tokens) {
     const auto token_dim = static_cast<std::size_t>(encoder_->token_layout()->token_dim);
     std::size_t longest = 0;
     for (const Request& r : batch) longest = std::max(longest, r.num_features / token_dim);
     feat_dim = static_cast<std::size_t>(padded_token_count(static_cast<int>(longest))) * token_dim;
   }
-  std::vector<float>& input_buf = impl_->input_bufs[static_cast<std::size_t>(session_index)];
+
+  // Lazy one-time allocation of fixed GPU + pinned host buffers when CUDA Graph is enabled.
+  if (st.cuda_graph_enabled && !st.cuda_bufs_ready) {
+    std::unique_lock<std::shared_mutex> init_lk(cuda_graph_rw_mutex());
+    std::size_t vlen = impl_->static_value_len;
+    if (vlen == 0 && !batch.empty()) {
+      // Dynamic value output dim: will be discovered on the first plain Run().
+      vlen = st.value_len;
+    }
+    if (vlen > 0) {
+      const auto& cuda = CudaRuntimeApi::get();
+      std::size_t max_feat_dim = feat_dim;
+      if (variable_tokens) {
+        const auto token_dim = static_cast<std::size_t>(encoder_->token_layout()->token_dim);
+        // Reserve enough space for up to 255 padded tokens (~16 MB at B=128) so
+        // device pointers never need reallocation across the session's lifetime.
+        const std::size_t cap_tokens = static_cast<std::size_t>(padded_token_count(255));
+        max_feat_dim = std::max(feat_dim, cap_tokens * token_dim);
+      }
+      const std::size_t max_b = cfg_.batch_size;
+      const std::size_t cap_in = max_b * max_feat_dim;
+      const std::size_t cap_p = max_b * action_space;
+      const std::size_t cap_v = max_b * vlen;
+
+      OrtMemoryInfo* raw_cmem = nullptr;
+      throw_on_ort_error_v2(ort_api_v2().CreateMemoryInfo(
+          "Cuda", OrtDeviceAllocator, st.device_id, OrtMemTypeDefault, &raw_cmem));
+      st.cuda_meminfo.reset(raw_cmem);
+      OrtAllocator* raw_calloc = nullptr;
+      throw_on_ort_error_v2(ort_api_v2().CreateAllocator(
+          st.session.get(), st.cuda_meminfo.get(), &raw_calloc));
+      st.cuda_allocator.reset(raw_calloc);
+
+      if (cuda.set_device(st.device_id) != 0) {
+        throw std::runtime_error("BatchedPolicyValueEvaluator: cudaSetDevice failed");
+      }
+      throw_on_ort_error_v2(ort_api_v2().AllocatorAlloc(
+          st.cuda_allocator.get(), cap_in * sizeof(float), &st.d_in));
+      throw_on_ort_error_v2(ort_api_v2().AllocatorAlloc(
+          st.cuda_allocator.get(), cap_p * sizeof(float), &st.d_policy));
+      throw_on_ort_error_v2(ort_api_v2().AllocatorAlloc(
+          st.cuda_allocator.get(), cap_v * sizeof(float), &st.d_value));
+
+      void* pin_in = nullptr;
+      void* pin_p = nullptr;
+      void* pin_v = nullptr;
+      if (cuda.host_alloc(&pin_in, cap_in * sizeof(float), 0) != 0 ||
+          cuda.host_alloc(&pin_p, cap_p * sizeof(float), 0) != 0 ||
+          cuda.host_alloc(&pin_v, cap_v * sizeof(float), 0) != 0) {
+        if (pin_in) cuda.free_host(pin_in);
+        if (pin_p) cuda.free_host(pin_p);
+        if (pin_v) cuda.free_host(pin_v);
+        st.release_cuda_resources();
+        throw std::runtime_error("BatchedPolicyValueEvaluator: cudaHostAlloc failed");
+      }
+      st.h_in = static_cast<float*>(pin_in);
+      st.h_policy = static_cast<float*>(pin_p);
+      st.h_value = static_cast<float*>(pin_v);
+      st.cap_in_floats = cap_in;
+      st.cap_policy_floats = cap_p;
+      st.cap_value_floats = cap_v;
+      st.action_space = action_space;
+      st.value_len = vlen;
+      st.cuda_bufs_ready = true;
+    }
+  }
+
+  // Fast path: fixed GPU IoBinding + pinned staging + cached CUDA Graph.
+  if (st.cuda_graph_enabled && st.cuda_bufs_ready) {
+    const std::size_t bucket_b = cuda_graph_batch_bucket(batch_n, cfg_.batch_size, variable_tokens);
+    const std::size_t total_floats = bucket_b * feat_dim;
+    const std::uint64_t key =
+        (static_cast<std::uint64_t>(bucket_b) << 32) | static_cast<std::uint64_t>(feat_dim);
+    auto it = st.graphs.find(key);
+    const bool can_use_graph =
+        total_floats <= st.cap_in_floats &&
+        bucket_b * st.action_space <= st.cap_policy_floats &&
+        bucket_b * st.value_len <= st.cap_value_floats &&
+        (it != st.graphs.end() || st.graphs.size() < SessionState::kMaxGraphsPerSession);
+
+    if (can_use_graph) {
+      if (it == st.graphs.end()) {
+        GraphSlot slot;
+        std::array<int64_t, 2> si = {static_cast<int64_t>(bucket_b), static_cast<int64_t>(feat_dim)};
+        std::array<int64_t, 2> sp = {static_cast<int64_t>(bucket_b), static_cast<int64_t>(st.action_space)};
+        std::array<int64_t, 2> sv = {static_cast<int64_t>(bucket_b), static_cast<int64_t>(st.value_len)};
+        OrtValue *raw_i = nullptr, *raw_p = nullptr, *raw_v = nullptr;
+        throw_on_ort_error_v2(ort_api_v2().CreateTensorWithDataAsOrtValue(
+            st.cuda_meminfo.get(), st.d_in, total_floats * sizeof(float),
+            si.data(), si.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &raw_i));
+        slot.in_val.reset(raw_i);
+        throw_on_ort_error_v2(ort_api_v2().CreateTensorWithDataAsOrtValue(
+            st.cuda_meminfo.get(), st.d_policy, bucket_b * st.action_space * sizeof(float),
+            sp.data(), sp.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &raw_p));
+        slot.p_val.reset(raw_p);
+        throw_on_ort_error_v2(ort_api_v2().CreateTensorWithDataAsOrtValue(
+            st.cuda_meminfo.get(), st.d_value, bucket_b * st.value_len * sizeof(float),
+            sv.data(), sv.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &raw_v));
+        slot.v_val.reset(raw_v);
+
+        OrtIoBinding* raw_bind = nullptr;
+        throw_on_ort_error_v2(ort_api_v2().CreateIoBinding(st.session.get(), &raw_bind));
+        slot.binding.reset(raw_bind);
+        throw_on_ort_error_v2(ort_api_v2().BindInput(
+            slot.binding.get(), impl_->input_name.c_str(), slot.in_val.get()));
+        throw_on_ort_error_v2(ort_api_v2().BindOutput(
+            slot.binding.get(), impl_->policy_output_name.c_str(), slot.p_val.get()));
+        throw_on_ort_error_v2(ort_api_v2().BindOutput(
+            slot.binding.get(), impl_->value_output_name.c_str(), slot.v_val.get()));
+
+        OrtRunOptions* raw_ro = nullptr;
+        throw_on_ort_error_v2(ort_api_v2().CreateRunOptions(&raw_ro));
+        slot.run_opts.reset(raw_ro);
+        const std::string gid_str = std::to_string(st.next_graph_id++);
+        throw_on_ort_error_v2(ort_api_v2().AddRunConfigEntry(
+            slot.run_opts.get(), "gpu_graph_id", gid_str.c_str()));
+
+        it = st.graphs.emplace(key, std::move(slot)).first;
+      }
+
+      // Pack directly into pinned host buffer (zero extra host memcpy).
+      for (std::size_t i = 0; i < batch_n; ++i) {
+        float* dst = st.h_in + i * feat_dim;
+        const std::size_t nf = batch[i].num_features;
+        std::memcpy(dst, batch[i].features, nf * sizeof(float));
+        if (nf < feat_dim) {
+          std::memset(dst + nf, 0, (feat_dim - nf) * sizeof(float));
+        }
+      }
+      if (batch_n < bucket_b) {
+        std::memset(st.h_in + batch_n * feat_dim, 0, (bucket_b - batch_n) * feat_dim * sizeof(float));
+      }
+
+      const auto& cuda = CudaRuntimeApi::get();
+      GraphSlot& slot = it->second;
+      if (!slot.captured) {
+        // Exclusive lock during ORT's 2-step CUDA graph lifecycle:
+        //   1st RunWithBinding: regular run to allocate/stabilize BFC arena buffers
+        //   2nd RunWithBinding: cudaStreamBeginCapture -> EndCapture
+        // Doing both back-to-back guarantees every subsequent call is a pure replay.
+        std::unique_lock<std::shared_mutex> cap_lk(cuda_graph_rw_mutex());
+        if (cuda.set_device(st.device_id) != 0) {
+          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaSetDevice failed");
+        }
+        if (cuda.memcpy(st.d_in, st.h_in, total_floats * sizeof(float),
+                        CudaRuntimeApi::kMemcpyHostToDevice) != 0) {
+          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaMemcpy H2D failed");
+        }
+        throw_on_ort_error_v2(ort_api_v2().RunWithBinding(
+            st.session.get(), slot.run_opts.get(), slot.binding.get()));
+        throw_on_ort_error_v2(ort_api_v2().RunWithBinding(
+            st.session.get(), slot.run_opts.get(), slot.binding.get()));
+        throw_on_ort_error_v2(ort_api_v2().SynchronizeBoundOutputs(slot.binding.get()));
+        slot.captured = true;
+        if (cuda.memcpy(st.h_policy, st.d_policy, batch_n * st.action_space * sizeof(float),
+                        CudaRuntimeApi::kMemcpyDeviceToHost) != 0 ||
+            cuda.memcpy(st.h_value, st.d_value, batch_n * st.value_len * sizeof(float),
+                        CudaRuntimeApi::kMemcpyDeviceToHost) != 0) {
+          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaMemcpy D2H failed");
+        }
+      } else {
+        std::shared_lock<std::shared_mutex> rep_lk(cuda_graph_rw_mutex());
+        if (cuda.set_device(st.device_id) != 0) {
+          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaSetDevice failed");
+        }
+        if (cuda.memcpy(st.d_in, st.h_in, total_floats * sizeof(float),
+                        CudaRuntimeApi::kMemcpyHostToDevice) != 0) {
+          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaMemcpy H2D failed");
+        }
+        throw_on_ort_error_v2(ort_api_v2().RunWithBinding(
+            st.session.get(), slot.run_opts.get(), slot.binding.get()));
+        throw_on_ort_error_v2(ort_api_v2().SynchronizeBoundOutputs(slot.binding.get()));
+        if (cuda.memcpy(st.h_policy, st.d_policy, batch_n * st.action_space * sizeof(float),
+                        CudaRuntimeApi::kMemcpyDeviceToHost) != 0 ||
+            cuda.memcpy(st.h_value, st.d_value, batch_n * st.value_len * sizeof(float),
+                        CudaRuntimeApi::kMemcpyDeviceToHost) != 0) {
+          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaMemcpy D2H failed");
+        }
+      }
+
+      for (std::size_t i = 0; i < batch_n; ++i) {
+        const Request& r = batch[i];
+        if (static_cast<std::size_t>(r.num_values) > st.value_len) {
+          throw std::runtime_error(
+              "BatchedPolicyValueEvaluator: value_len " + std::to_string(st.value_len) +
+              " < num_players " + std::to_string(r.num_values));
+        }
+        std::memcpy(r.logits_out, st.h_policy + i * st.action_space,
+                    st.action_space * sizeof(float));
+        std::memcpy(r.values_out, st.h_value + i * st.value_len,
+                    static_cast<std::size_t>(r.num_values) * sizeof(float));
+      }
+      return;
+    }
+  }
+
+  // Standard path (CPU / TensorRT / rare oversized shape exceeding graph cap).
+  std::vector<float>& input_buf = st.input_buf;
   const std::size_t total_floats = batch_n * feat_dim;
   if (input_buf.size() < total_floats) input_buf.resize(total_floats);
   for (std::size_t i = 0; i < batch_n; ++i) {
@@ -706,9 +1159,13 @@ void BatchedPolicyValueEvaluator::run_batch(
       impl_->value_output_name.c_str()};
   const OrtValue* input_values[] = {input.get()};
   OrtValue* raw_outputs[2] = {nullptr, nullptr};
-  throw_on_ort_error_v2(ort_api_v2().Run(
-      impl_->sessions[static_cast<std::size_t>(session_index)].get(), nullptr, in_names, input_values, 1,
-      out_names, 2, raw_outputs));
+  {
+    std::shared_lock<std::shared_mutex> fb_lk(cuda_graph_rw_mutex(), std::defer_lock);
+    if (st.cuda_graph_enabled) fb_lk.lock();
+    throw_on_ort_error_v2(ort_api_v2().Run(
+        st.session.get(), st.fallback_run_opts.get(), in_names, input_values, 1,
+        out_names, 2, raw_outputs));
+  }
   OrtValuePtr2 policy_output(raw_outputs[0]);
   OrtValuePtr2 value_output(raw_outputs[1]);
 
@@ -736,6 +1193,7 @@ void BatchedPolicyValueEvaluator::run_batch(
     throw std::runtime_error("BatchedPolicyValueEvaluator: value output shape mismatch");
   }
   const std::size_t value_len = static_cast<std::size_t>(v_dims[1]);
+  if (st.value_len == 0) st.value_len = value_len;
 
   void* policy_raw = nullptr;
   throw_on_ort_error_v2(ort_api_v2().GetTensorMutableData(policy_output.get(), &policy_raw));
