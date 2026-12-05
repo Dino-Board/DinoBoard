@@ -46,29 +46,9 @@
     },
     "symmetry_augmentation": true,
     "playout_cap": {
-      "full_simulations": 640,
-      "fast_simulations": 128,
+      "full_simulations": 800,
+      "fast_simulations": 150,
       "full_search_prob": 0.25
-    },
-    "selfplay_search": {
-      "algorithm": "gumbel",
-      "gumbel_num_considered": 16,
-      "gumbel_c_visit": 50.0,
-      "gumbel_c_scale": 0.22,
-      "gumbel_rescale_values": false
-    },
-    "mcts_selfplay_overrides": {
-      "world_cap": 16,
-      "dirichlet_alpha": 0.0,
-      "dirichlet_total_alpha": 0.0,
-      "dirichlet_shaped": false,
-      "dirichlet_epsilon": 0.0,
-      "dirichlet_on_first_n_plies": 0,
-      "root_policy_temperature": {
-        "initial": 1.0,
-        "final": 1.0,
-        "halflife_plies": 24
-      }
     },
     "score_head": {
       "loss_weight": 0.5,
@@ -108,10 +88,10 @@
     "temperature": 0.0
   },
   "runtime": {
-    "workers": 300,
+    "workers": 400,
     "eval_every": 100,
     "eval_games": 200,
     "save_every": 50,
-    "seed": 20261201
+    "seed": 20261204
   }
 }

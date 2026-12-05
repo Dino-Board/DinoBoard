@@ -383,12 +383,14 @@ class GraphSparseMaskBuilder(MaskBuilder):
         if rel_count is not None:
             allowed_tok = allowed_tok + (rel_count.to(attn_dtype) if attn_dtype is not None else rel_count)
         if self.token_positions:
-            has = tok[:, :, 4]
+            grp = tok[:, :, 4]
+            has = grp.clamp(0.0, 1.0)
             px = tok[:, :, 5]
             py = tok[:, :, 6]
             dx = px.unsqueeze(2) - px.unsqueeze(1)
             dy = py.unsqueeze(2) - py.unsqueeze(1)
-            both = has.unsqueeze(2) * has.unsqueeze(1)
+            same_grp = (1.0 - (grp.unsqueeze(2) - grp.unsqueeze(1)).abs()).clamp(0.0, 1.0)
+            both = has.unsqueeze(2) * has.unsqueeze(1) * same_grp
             if self.graph_sparse_hex_radius > 0:
                 # Axial hex distance: (|dq| + |dr| + |dq + dr|) / 2 (pure float, fp16 ONNX safe).
                 dist = (dx.abs() + dy.abs() + (dx + dy).abs()) * 0.5
@@ -431,15 +433,19 @@ class RelativePositionBias(BiasBuilder):
 
     def relative_index(self, tok: torch.Tensor) -> torch.Tensor:
         """[B, S, S] bucket per (query, key) pair over CLS + tokens: 0 when
-        either side has no position, else 1 + the clipped (dx, dy) cell.
-        Arithmetic stays in float (exact for small integers, also in fp16)
-        so the exported graph has no bool or integer ops besides the final cast."""
+        either side has no position or belongs to a different board group
+        (col 4: 0 = unpositioned, 1 = board 1, 2 = board 2, ...), else
+        1 + the clipped (dx, dy) cell. Arithmetic stays in float (exact for
+        small integers, also in fp16) so the exported graph has no bool or
+        integer ops besides the final cast."""
         r = float(self.rel_radius)
         pos = torch.cat([tok.new_zeros(tok.shape[0], 1, 3), tok[:, :, 4:7]], dim=1)
-        has, px, py = pos[:, :, 0], pos[:, :, 1], pos[:, :, 2]
+        grp, px, py = pos[:, :, 0], pos[:, :, 1], pos[:, :, 2]
+        has = grp.clamp(0.0, 1.0)
+        same_grp = (1.0 - (grp[:, :, None] - grp[:, None, :]).abs()).clamp(0.0, 1.0)
         dx = torch.clamp(px[:, :, None] - px[:, None, :], -r, r) + r
         dy = torch.clamp(py[:, :, None] - py[:, None, :], -r, r) + r
-        both = has[:, :, None] * has[:, None, :]
+        both = has[:, :, None] * has[:, None, :] * same_grp
         return ((dx * (2.0 * r + 1.0) + dy + 1.0) * both).long()
 
     def forward(
