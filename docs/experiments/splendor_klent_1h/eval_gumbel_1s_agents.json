@@ -1,6 +1,6 @@
 {
   "klent_1h_gumbel": {
-    "model_path": "experiments/splendor_klent_1h/klent_1h_final.onnx",
+    "model_path": "docs/experiments/splendor_klent_1h/klent_1h_final.onnx",
     "temperature": 0.0,
     "algorithm": "gumbel",
     "c_puct": 1.6,
@@ -12,7 +12,7 @@
     "simulations": 15940
   },
   "ppo_1h_gumbel": {
-    "model_path": "experiments/splendor_klent_1h/ppo_1h_final.onnx",
+    "model_path": "docs/experiments/splendor_klent_1h/ppo_1h_final.onnx",
     "temperature": 0.0,
     "algorithm": "gumbel",
     "c_puct": 1.6,
@@ -45,7 +45,7 @@
     "simulations": 22669
   },
   "init_warmstart_puct_400": {
-    "model_path": "experiments/splendor_klent_1h/init_warmstart.onnx",
+    "model_path": "docs/experiments/splendor_klent_1h/init_warmstart.onnx",
     "temperature": 0.0,
     "algorithm": "puct",
     "c_puct": 1.6,
@@ -54,7 +54,7 @@
     "simulations": 400
   },
   "klent_1h_puct_400": {
-    "model_path": "experiments/splendor_klent_1h/klent_1h_final.onnx",
+    "model_path": "docs/experiments/splendor_klent_1h/klent_1h_final.onnx",
     "temperature": 0.0,
     "algorithm": "puct",
     "c_puct": 1.6,

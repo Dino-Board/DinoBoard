@@ -36,8 +36,8 @@ source scripts/gpu_env.sh
 python -m training.cli \
   --game splendor_tok \
   --output runs/repro_klent_1h \
-  --train-config experiments/splendor_klent_1h/train_klent_1h.json \
-  --init-from experiments/splendor_klent_1h/init_warmstart.pt \
+  --train-config docs/experiments/splendor_klent_1h/train_klent_1h.json \
+  --init-from docs/experiments/splendor_klent_1h/init_warmstart.pt \
   --steps 323 \
   --providers cuda,cpu
 ```
@@ -48,8 +48,8 @@ python -m training.cli \
 timeout -s TERM -k 20m 1h python -m training.cli \
   --game splendor_tok \
   --output runs/repro_klent_1h \
-  --train-config experiments/splendor_klent_1h/train_klent_1h.json \
-  --init-from experiments/splendor_klent_1h/init_warmstart.pt \
+  --train-config docs/experiments/splendor_klent_1h/train_klent_1h.json \
+  --init-from docs/experiments/splendor_klent_1h/init_warmstart.pt \
   --providers cuda,cpu
 ```
 
@@ -98,8 +98,8 @@ KLENT 与 PPO/AlphaZero 的**策略熵特性不同**，评测时 Gumbel 参数�
 PYTHONPATH=. python - <<'PY'
 import dinoboard_engine
 
-MODEL = "experiments/splendor_klent_1h/klent_1h_final.onnx"   # 也可换成 runs/repro_klent_1h/models/model_latest.onnx
-WARM  = "experiments/splendor_klent_1h/init_warmstart.onnx"
+MODEL = "docs/experiments/splendor_klent_1h/klent_1h_final.onnx"   # 也可换成 runs/repro_klent_1h/models/model_latest.onnx
+WARM  = "docs/experiments/splendor_klent_1h/init_warmstart.onnx"
 QUEUE = 1 << 20
 
 def score_of(r, seat):
@@ -142,7 +142,7 @@ PY
 ```bash
 PYTHONPATH=. python scripts/search_arena.py calibrate \
   --game splendor_tok \
-  --agents experiments/splendor_klent_1h/eval_gumbel_1s_agents.json \
+  --agents docs/experiments/splendor_klent_1h/eval_gumbel_1s_agents.json \
   --names klent_1h_gumbel ppo_1h_gumbel prod_puct \
   --games 3 --max-plies 40 --batch-size 2048 --providers cuda,cpu
 ```
@@ -152,7 +152,7 @@ PYTHONPATH=. python scripts/search_arena.py calibrate \
 ```bash
 PYTHONPATH=. python scripts/search_arena.py match \
   --game splendor_tok \
-  --agents experiments/splendor_klent_1h/eval_gumbel_1s_agents.json \
+  --agents docs/experiments/splendor_klent_1h/eval_gumbel_1s_agents.json \
   --names klent_1h_gumbel ppo_1h_gumbel prod_puct \
   --games-per-pair 200 --chunk-games 100 \
   --threads 200 --batch-size 2048 --max-plies 160 \
@@ -167,7 +167,7 @@ PYTHONPATH=. python scripts/search_arena.py match \
 PYTHONPATH=. python - <<'PY'
 import dinoboard_engine
 
-MODEL = "experiments/splendor_klent_1h/klent_1h_final.onnx"
+MODEL = "docs/experiments/splendor_klent_1h/klent_1h_final.onnx"
 GUMBEL = {
     "algorithm": "gumbel",
     "gumbel_num_considered": 16,

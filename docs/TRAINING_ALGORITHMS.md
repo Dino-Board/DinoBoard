@@ -24,11 +24,15 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 | 兼容辅助能力 | 全支持（`playout_cap`、`ema`、`symmetry`、`tail_solve`、`score_breakdown_head`） | 支持 `score_head`、`midgame_start`、`opening_exploration`、多卡/AMP/异步自弈 | 支持 `score_head`、`ema`、`midgame_start`、`opening_exploration` |
 | 推荐场景 | 强战术精确计算、小步数深博弈、或作为冷启动热身 | 吞吐优先的大规模无搜索强化学习（多卡长训） | **综合首选**：无搜索高吞吐 + 高稳态熵 + 强价值估计，配 Gumbel 推理最强 |
 
-> **Splendor 1 小时同热启动对照参考**（同一 `warmstart/checkpoint.pt` + `TokenTransformerPVNet 128×4`，推理统一 1.0 秒/步 Gumbel，200 局/对）：
+> **Splendor 1 小时同热启动对照参考**（复现包见 [docs/experiments/splendor_klent_1h/](experiments/splendor_klent_1h/README.md)；同一 `warmstart/checkpoint.pt` + `TokenTransformerPVNet 128×4`，推理统一 1.0 秒/步 Gumbel，200 局/对）：
 > - `klent`（`combo + Muon`）：4 产物车轮战 **+327.2 Elo**（第一，vs `ppo` 112–88，vs 线上长训模型 `prod` 22.5%，末期熵 `1.30`）
 > - `ppo`（`nomagnet + Muon`）：**+298.1 Elo**（vs `prod` 17.2%，末期熵 `0.50`）
 > - `alphazero` PUCT（`sims400 + Muon`）：**+0.0 Elo**（基准，vs `prod` 3.5%）
 > - `alphazero` Gumbel（`n200`）：**-57.3 Elo**（vs `prod` 3.0%）
+>
+> **Splendor 12 小时耐力赛对照参考**（复现包见 [docs/experiments/splendor_klent_12h/](experiments/splendor_klent_12h/README.md)；同热启动起点，单卡 12h 训练后 5.0 秒/步 Gumbel 三方车轮战，500 局/对）：
+> - `klent_12h`（Step 3896，末期熵 `1.224`，代理 `vs_pv512 = 83.5%`）：vs 线上长训 MCTS 生产模型 `prod` 打出 **50.6%**（W252 L246 D2，追平并微超），正面 vs `ppo_12h` 打出 **55.0%**（W109 L89 D2）
+> - `ppo_12h`（Step 2914，末期熵 `0.319`，代理 `vs_pv512 = 79.8%`）：vs `prod` 为 **42.6%**（W211 L285 D4）
 
 ---
 

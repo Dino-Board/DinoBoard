@@ -95,15 +95,28 @@ cap, 400 episodes/step), selfplay seconds per step:
 
 Things that did not help there: ORT `do_copy_in_default_stream=0`; moving
 caller wake-ups to a separate completion thread (the GPU was already the
-limit); CUDA graphs (+10% single-threaded, but capture fails with concurrent
-sessions).
+limit).
+
+**Update (CUDA Graphs + IoBinding + Opset 17):** `BatchedPolicyValueEvaluator`
+now enables `ORT_ENABLE_ALL`, per-session fixed GPU `IoBinding` + pinned host
+staging + non-blocking CUDA streams, and power-of-two bucketed CUDA Graphs
+(`{4, 8, ..., max_batch}`, `kCaptureAfterHits = 4`, serialized via a
+process-wide `std::shared_mutex` during capture so concurrent replays run in
+parallel). Single-GPU runs enable CUDA Graphs by default (**1.9–4.4× faster**),
+while multi-GPU runs auto-disable it unless `DINO_ENABLE_CUDA_GRAPH=1`
+(`DINO_DISABLE_CUDA_GRAPH=1` disables it everywhere). ONNX export uses opset 17
+(native `LayerNormalization`), hoisted fused-MHA bias expand, and merged
+`RelationBias` casts. See `docs/INFERENCE_OPTIMIZATION.md`.
 
 ### 2. Inference precision (`training.inference_precision`)
 
 `"fp16"` exports an fp16 copy next to every ONNX model (`models/fp16/`, fp32
-I/O) and uses it for selfplay and eval; checkpoints and SGD stay
-fp32. Worth it whenever the GPU is a noticeable share of the cost (Splendor
-d128 transformer: about +38% simulations/s). No effect on CPU-only runs.
+I/O) and uses it for selfplay and eval (including opponent pool caching);
+checkpoints and SGD stay fp32. For serving / standalone arena runs on CUDA EP,
+set `DINO_PREFER_FP16=1` to transparently resolve `<dir>/fp16/<name>` whenever
+an up-to-date FP16 sidecar exists. Worth it whenever the GPU is a noticeable
+share of the cost (Splendor d128 transformer: about +38% simulations/s). No
+effect on CPU-only runs.
 
 Long token sets are GPU-bound instead. A fixed-slot Carcassonne encoder (221
 tokens, d128 L4, fp16, GPU shared with a Splendor run) did 9.4k sims/s versus
@@ -126,8 +139,10 @@ the late-game length.
 
 `cuda,cpu` is the default GPU choice. `tensorrt,cuda,cpu` is supported
 (needs the TensorRT libs on `LD_LIBRARY_PATH` via `scripts/gpu_env.sh`);
-engines are built per model with a 1..`batch_size` shape profile and cached
-in `<model dir>/trt_cache`, so the first step after each export pays a build.
+engines are built per model with a 1..`batch_size` shape profile (FP16 enabled
+by default via `trt_fp16_enable=1`, set `DINO_TRT_FP16=0` for FP32) and cached
+in `<model dir>/trt_cache_fp16` (or `trt_cache`), so the first step after each
+export pays a build.
 On the Splendor transformer it did **not** beat CUDA fp16 (the run was at the
 evaluator-latency ceiling) and doubled GPU power — measure before adopting.
 

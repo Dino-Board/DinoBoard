@@ -56,11 +56,12 @@ algorithm walkthrough.
 | Carcassonne | random + hidden info | 中等/✗ | — | — |
 | Maskmen | hidden info | — | 随机/✓ | 随机/✗ |
 | Ark Nova | random + hidden info | 未评估/✗ | — | — |
+| Brass: Birmingham | random + hidden info | 中等/✗ | — | — |
 
 > Cell format: **heuristic strength / network**. ✓ = trained network available, ✗ = no trained network, — = variant not supported.
 >
-> Token-transformer networks: Ark Nova by default; Splendor, Carcassonne and Harmonies via `games/<game>/config/train_transformer*.json`.
-> 2p web games of these four run the transformer variant (`web_variants` in `game.json`): trained models for Splendor and Carcassonne, randomly initialised ones for Harmonies and Ark Nova.
+> Token-transformer networks: Ark Nova and Brass: Birmingham (graph-sparse + autoregressive belief) by default; Splendor, Carcassonne and Harmonies via `games/<game>/config/train_transformer*.json` (`carcassonne_rtok_v2` / `harmonies_tok_v2`).
+> 2p web games of Splendor, Carcassonne, Harmonies and Ark Nova run the transformer variant (`web_variants` in `game.json`): trained models for Splendor and Carcassonne, randomly initialised ones for Harmonies and Ark Nova.
 
 ---
 
@@ -167,5 +168,8 @@ DinoBoard is built on AlphaZero / ISMCTS. These don't fit:
 - [FEATURES_OVERVIEW.md](FEATURES_OVERVIEW.md) — capabilities at a glance
 - [ALGORITHM_OVERVIEW.md](ALGORITHM_OVERVIEW.md) — algorithm walkthrough
 - [docs/TRAINING_ALGORITHMS.md](docs/TRAINING_ALGORITHMS.md) — Training algorithms configuration guide (AlphaZero / PPO / KLENT)
+- [docs/EXTENDING_NETWORK_AND_SEARCH.md](docs/EXTENDING_NETWORK_AND_SEARCH.md) — modular networks, plugin search registry & TD(λ) ban
+- [docs/INFERENCE_OPTIMIZATION.md](docs/INFERENCE_OPTIMIZATION.md) — ONNX opset 17, fused attention, CUDA Graphs, IoBinding & FP16 sidecar
 - [docs/FRAMEWORK_DESIGN_RATIONALE.md](docs/FRAMEWORK_DESIGN_RATIONALE.md) — design motivation
-- `docs/games/<game>_api.md` — per-game API integration docs
+- [docs/experiments/](docs/experiments/README.md) — reproducible experiment bundles (Splendor KLENT 1h & 12h)
+- `docs/games/<game>_api.md` — per-game API integration docs (including `brass_api.md`)
