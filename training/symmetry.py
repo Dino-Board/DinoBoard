@@ -105,7 +105,7 @@ class SymmetryAugmenter:
             tok = tok.copy()
         tok[:, :, 2] = self.anchor_map[g][tok[:, :, 2].astype(np.int64)]
         a, b, c, d, e, f = self.affine[g]
-        has = tok[:, :, 4] == 1
+        has = tok[:, :, 4] > 0
         qx, qy = tok[:, :, 5].astype(np.float32), tok[:, :, 6].astype(np.float32)
         tok[:, :, 5] = np.where(has, a * qx + b * qy + e, qx)
         tok[:, :, 6] = np.where(has, c * qx + d * qy + f, qy)

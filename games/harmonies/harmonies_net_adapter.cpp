@@ -663,10 +663,16 @@ HARMONIES_DESC_TABLE(kCardDesc, hkf, HARMONIES_CARD_FEATURES)
 HARMONIES_DESC_TABLE(kCellDesc, hcf, HARMONIES_CELL_FEATURES)
 #define HARMONIES_DESC_hpf2(name, width) {#name, hpf2::name, width},
 #define HARMONIES_DESC_hsf2(name, width) {#name, hsf2::name, width},
+#define HARMONIES_DESC_hkf2(name, width) {#name, hkf2::name, width},
+#define HARMONIES_DESC_hcf2(name, width) {#name, hcf2::name, width},
+#define HARMONIES_DESC_hof2(name, width) {#name, hof2::name, width},
 HARMONIES_DESC_TABLE(kOppCellDesc, hof, HARMONIES_OPP_CELL_FEATURES)
 HARMONIES_DESC_TABLE(kCubeDesc, hqf, HARMONIES_CUBE_FEATURES)
 HARMONIES_DESC_TABLE(kPlayerV2Desc, hpf2, HARMONIES_V2_PLAYER_FEATURES)
 HARMONIES_DESC_TABLE(kSlotV2Desc, hsf2, HARMONIES_V2_SLOT_FEATURES)
+HARMONIES_DESC_TABLE(kCardV2Desc, hkf2, HARMONIES_V2_CARD_FEATURES)
+HARMONIES_DESC_TABLE(kCellV2Desc, hcf2, HARMONIES_V2_CELL_FEATURES)
+HARMONIES_DESC_TABLE(kOppCellV2Desc, hof2, HARMONIES_V2_OPP_CELL_FEATURES)
 #undef HARMONIES_DESC_TABLE
 
 // Side A's names for the water columns (same offsets as side B's island columns).
@@ -1298,8 +1304,8 @@ HARMONIES_FOR_EACH_VARIANT(HARMONIES_INST_HarmoniesTokenEncoder)
 template <int NPlayers, int Side>
 HarmoniesTokenEncoderV2<NPlayers, Side>::HarmoniesTokenEncoderV2() {
   static_assert(hgf::kCount <= kFeatures && hpf2::kCount <= kFeatures && hsf2::kCount <= kFeatures &&
-                hkf::kCount <= kFeatures && hcf::kCount <= kFeatures && hqf::kCount <= kFeatures);
-  static_assert(kHexes + 1 + kSlots + NPlayers * kHandSize <= kRelMaxId);
+                hkf2::kCount <= kFeatures && hcf2::kCount <= kFeatures && hof2::kCount <= kFeatures &&
+                hqf::kCount <= kFeatures);
   layout_.variable_tokens = true;
   layout_.token_positions = true;
   layout_.token_dim = kTokenDim;
@@ -1310,13 +1316,6 @@ HarmoniesTokenEncoderV2<NPlayers, Side>::HarmoniesTokenEncoderV2() {
   layout_.action_head.assign(static_cast<std::size_t>(Geo::kActionSpace), -1);
   layout_.num_anchor_ids = kNumAnchors;
   layout_.anchor_action.assign(static_cast<std::size_t>(kNumAnchors * kNumHeads), -1);
-  layout_.relation_key_column = kRelKeyCol;
-  layout_.relation_link_column = kRelLinkCol;
-  layout_.relation_link_count = kRelLinkCount;
-  layout_.relation_max_id = kRelMaxId;
-  layout_.graph_sparse_mask = true;
-  layout_.global_token_types = 3;  // Global(0), Player(1), Slot(2) + CLS
-  layout_.graph_sparse_hex_radius = 2;
   auto bind = [&](int anchor_index, int head, int action) {
     layout_.anchor_action[static_cast<std::size_t>(anchor_index * kNumHeads + head)] = action;
   };
@@ -1349,8 +1348,8 @@ std::vector<EncoderSymmetry> HarmoniesTokenEncoderV2<NPlayers, Side>::symmetries
     for (int i = 0; i < 6; ++i) {
       sym.position_affine[static_cast<std::size_t>(i)] = Geo::kSymAxial[gi][static_cast<std::size_t>(i)];
     }
-    // No directional feature columns in V2 (OppCell removed); rel_key/rel_links
-    // match token pairs by id equality so graph adjacency is invariant without remapping.
+    // No directional feature columns in V2 (OppCell uses 2D axial coordinates
+    // transformed by position_affine rather than directional neighbour one-hots).
     sym.action_map = board_symmetry_action_map<Side>(g);
   }
   return out;
@@ -1360,12 +1359,7 @@ template <int NPlayers, int Side>
 std::string HarmoniesTokenEncoderV2<NPlayers, Side>::layout_json() {
   std::string out = "{\"token_dim\":" + std::to_string(kTokenDim) + ",\"header\":" + std::to_string(kHeader) +
                     ",\"header_fields\":[\"valid\",\"entity\",\"anchor\",\"type\",\"has_position\",\"q\",\"r\"]," +
-                    "\"num_heads\":" + std::to_string(kNumHeads) +
-                    ",\"relation_key_column\":" + std::to_string(kRelKeyCol) +
-                    ",\"relation_link_column\":" + std::to_string(kRelLinkCol) +
-                    ",\"relation_link_count\":" + std::to_string(kRelLinkCount) +
-                    ",\"relation_max_id\":" + std::to_string(kRelMaxId) +
-                    ",\"graph_sparse_mask\":true,\"global_token_types\":3,\"graph_sparse_hex_radius\":2,\"types\":[";
+                    "\"num_heads\":" + std::to_string(kNumHeads) + ",\"types\":[";
   constexpr bool river = !Geo::kIslands;
   append_type(out, "global", kGlobalDesc, river);
   out += ',';
@@ -1373,9 +1367,11 @@ std::string HarmoniesTokenEncoderV2<NPlayers, Side>::layout_json() {
   out += ',';
   append_type(out, "slot", kSlotV2Desc, river);
   out += ',';
-  append_type(out, "card", kCardDesc, river);
+  append_type(out, "card", kCardV2Desc, river);
   out += ',';
-  append_type(out, "cell", kCellDesc, river);
+  append_type(out, "cell", kCellV2Desc, river);
+  out += ',';
+  append_type(out, "opp_cell", kOppCellV2Desc, river);
   out += ',';
   append_type(out, "cube", kCubeDesc, river);
   out += "],\"entities\":[";
@@ -1406,7 +1402,7 @@ void HarmoniesTokenEncoderV2<NPlayers, Side>::encode_features(const IGameState& 
   const bool my_move = s.current_player_ == me && !s.terminal;
   const bool placing = my_move && s.turn_started;
   out->clear();
-  out->reserve(static_cast<std::size_t>(56 * kTokenDim));
+  out->reserve(static_cast<std::size_t>(84 * kTokenDim));
 
   auto token = [&](int type, int entity, int anchor_id) {
     const std::size_t base = out->size();
@@ -1419,10 +1415,9 @@ void HarmoniesTokenEncoderV2<NPlayers, Side>::encode_features(const IGameState& 
     return base;
   };
   auto at = [&](std::size_t base) { return out->data() + base + kHeader; };
-  auto raw = [&](std::size_t base) { return out->data() + base; };
-  auto position = [&](std::size_t base, int hex) {
+  auto position = [&](std::size_t base, int hex, int board_group) {
     float* t = out->data() + base;
-    t[4] = 1.0f;
+    t[4] = static_cast<float>(board_group);
     t[5] = static_cast<float>(Geo::kAxialQ[static_cast<std::size_t>(hex)]);
     t[6] = static_cast<float>(Geo::kAxialR[static_cast<std::size_t>(hex)]);
   };
@@ -1648,77 +1643,62 @@ void HarmoniesTokenEncoderV2<NPlayers, Side>::encode_features(const IGameState& 
     f[hsf2::opp_completing] = static_cast<float>(opp_comp) / 3.0f;
   }
 
-  // ---- cards (Graph Node, type 3; rel_key = kHexes + 1 + seq; rel_links -> matching Cell ids) ----
-  // Whole-tier selection guarantees 100% exact board-symmetry invariance: a tier is added
-  // iff all hexes in that tier fit in the remaining link slots (so never breaks ties by hex id).
-  auto write_card_cell_links = [&](std::size_t base, const CardFit<Side>& fit) {
-    if (fit.missing >= kInf) return;
-    float* t = raw(base);
-    int n_links = 0;
-    std::array<bool, kHexes> added{};
-    auto try_add_tier = [&](const std::array<std::uint8_t, kHexes>& mask) {
-      int cnt = 0;
-      for (int h = 0; h < kHexes; ++h) {
-        if (mask[static_cast<std::size_t>(h)] && !added[static_cast<std::size_t>(h)]) ++cnt;
-      }
-      if (cnt == 0 || n_links + cnt > kRelLinkCount) return;
-      for (int h = 0; h < kHexes; ++h) {
-        if (mask[static_cast<std::size_t>(h)] && !added[static_cast<std::size_t>(h)]) {
-          added[static_cast<std::size_t>(h)] = true;
-          t[kRelLinkCol + n_links++] = static_cast<float>(1 + h);
-        }
-      }
-    };
-    try_add_tier(fit.ready_at);
-    try_add_tier(fit.missing_here);
-    try_add_tier(fit.part);
-  };
+  // ---- cards (market sorted by card id + players' held hands) ----
   auto write_card = [&](float* f, int cid) {
     const auto& card = kCards[cid - 1];
-    f[hkf::pattern_size] = static_cast<float>(card.pattern_size) / 4.0f;
+    f[hkf2::pattern_size] = static_cast<float>(card.pattern_size) / 4.0f;
     for (int i = 0; i < card.pattern_size; ++i) {
       const int tower = target_tower(card.pieces[i]);
-      for (int lv = 0; lv < 3 && kTowerStack[tower][lv] > 0; ++lv) f[hkf::need + kTowerStack[tower][lv] - 1] += 0.25f;
-      if (i == card.anchor_index) f[hkf::habitat + kTowerTopColor[tower] - 1] = 1.0f;
+      for (int lv = 0; lv < 3 && kTowerStack[tower][lv] > 0; ++lv) f[hkf2::need + kTowerStack[tower][lv] - 1] += 0.25f;
+      if (i == card.anchor_index) f[hkf2::habitat + kTowerTopColor[tower] - 1] = 1.0f;
     }
-    f[hkf::cubes_total] = static_cast<float>(card.num_cubes) / 5.0f;
-    f[hkf::full_points] = static_cast<float>(card.scores[card.num_cubes - 1]) / 20.0f;
+    f[hkf2::cubes_total] = static_cast<float>(card.num_cubes) / 5.0f;
+    f[hkf2::full_points] = static_cast<float>(card.scores[card.num_cubes - 1]) / 20.0f;
   };
   auto write_progress = [&](float* f, int cid, int placed, int remaining) {
     const auto& card = kCards[cid - 1];
-    f[hkf::cubes_left] = static_cast<float>(remaining) / 5.0f;
-    f[hkf::points_now] = static_cast<float>(placed > 0 ? card.scores[placed - 1] : 0) / 20.0f;
+    f[hkf2::cubes_left] = static_cast<float>(remaining) / 5.0f;
+    f[hkf2::points_now] = static_cast<float>(placed > 0 ? card.scores[placed - 1] : 0) / 20.0f;
     if (placed < card.num_cubes) {
-      f[hkf::next_points] = static_cast<float>(card.scores[placed] - (placed > 0 ? card.scores[placed - 1] : 0)) / 10.0f;
+      f[hkf2::next_points] = static_cast<float>(card.scores[placed] - (placed > 0 ? card.scores[placed - 1] : 0)) / 10.0f;
     }
   };
   auto write_fit = [&](float* f, const CardFit<Side>& fit) {
-    f[hkf::missing] = clip_missing(fit.missing);
-    f[hkf::no_fit] = fit.missing >= kInf ? 1.0f : 0.0f;
-    f[hkf::ready] = static_cast<float>(fit.ready) / static_cast<float>(kHexes);
+    f[hkf2::missing] = clip_missing(fit.missing);
+    f[hkf2::no_fit] = fit.missing >= kInf ? 1.0f : 0.0f;
+    f[hkf2::ready] = static_cast<float>(fit.ready) / static_cast<float>(kHexes);
   };
 
-  int next_card_key = kHexes + 1;
+  // Market cards sorted by card id so mkt_rank[0..4] aligns with Cell's mkt_part/missing/ready[0..4].
+  std::array<int, kSlots> mkt_cids{};
+  int mkt_n = 0;
   for (int sl = 0; sl < kSlots; ++sl) {
     const int cid = s.animal_market[static_cast<std::size_t>(sl)];
-    if (cid <= 0) continue;
+    if (cid > 0) mkt_cids[static_cast<std::size_t>(mkt_n++)] = cid;
+  }
+  std::sort(mkt_cids.begin(), mkt_cids.begin() + mkt_n);
+  std::array<const CardFit<Side>*, kSlots> mkt_fit{};
+  for (int m = 0; m < mkt_n; ++m) {
+    const int cid = mkt_cids[static_cast<std::size_t>(m)];
+    mkt_fit[static_cast<std::size_t>(m)] = &Cache::get_fit(my_cache, cid);
     const std::size_t base = token(kCardToken, cid, 1 + kAnchorCard + cid - 1);
-    raw(base)[kRelKeyCol] = static_cast<float>(next_card_key++);
     float* f = at(base);
-    f[hkf::market] = 1.0f;
+    f[hkf2::market] = 1.0f;
+    f[hkf2::mkt_rank + m] = 1.0f;
     write_card(f, cid);
     write_progress(f, cid, 0, kCards[cid - 1].num_cubes);
-    const auto& my_mkt_fit = Cache::get_fit(my_cache, cid);
-    write_fit(f, my_mkt_fit);
-    write_card_cell_links(base, my_mkt_fit);
-    int opp_best = kInf;
+    write_fit(f, *mkt_fit[static_cast<std::size_t>(m)]);
+    int opp_best_missing = kInf;
+    int opp_max_ready = 0;
     for (int o = 0; o < NPlayers; ++o) {
       if (o == me) continue;
-      opp_best = std::min(opp_best, Cache::get_fit(cached[static_cast<std::size_t>(o)], cid).missing);
+      const auto& ofit = Cache::get_fit(cached[static_cast<std::size_t>(o)], cid);
+      opp_best_missing = std::min(opp_best_missing, ofit.missing);
+      opp_max_ready = std::max(opp_max_ready, ofit.ready);
     }
-    f[hkf::opp_missing] = clip_missing(opp_best);
+    f[hkf2::opp_missing] = clip_missing(opp_best_missing);
+    f[hkf2::opp_ready] = static_cast<float>(opp_max_ready) / static_cast<float>(kHexes);
   }
-  std::array<int, kHandSize> my_card_rel_key{};
   for (int k = 0; k < NPlayers; ++k) {
     const int p = (me + k) % NPlayers;
     const auto pi = static_cast<std::size_t>(p);
@@ -1726,77 +1706,105 @@ void HarmoniesTokenEncoderV2<NPlayers, Side>::encode_features(const IGameState& 
       const int cid = s.held_cards[pi][static_cast<std::size_t>(i)];
       if (cid <= 0) continue;
       const std::size_t base = token(kCardToken, cid, 0);
-      const int ckey = next_card_key++;
-      raw(base)[kRelKeyCol] = static_cast<float>(ckey);
       float* f = at(base);
-      f[k == 0 ? hkf::my_hand : hkf::opp_hand] = 1.0f;
-      f[hkf::holder_seat + k] = 1.0f;
+      f[k == 0 ? hkf2::my_hand : hkf2::opp_hand] = 1.0f;
+      f[hkf2::holder_seat + k] = 1.0f;
       write_card(f, cid);
       const int remaining = s.cube_remaining[pi][static_cast<std::size_t>(i)];
       write_progress(f, cid, s.cube_initial[pi][static_cast<std::size_t>(i)] - remaining, remaining);
-      f[hkf::placeable] = static_cast<float>(ready[pi].per_slot[static_cast<std::size_t>(i)]) / 5.0f;
+      f[hkf2::placeable] = static_cast<float>(ready[pi].per_slot[static_cast<std::size_t>(i)]) / 5.0f;
       if (k == 0) {
         const auto rank = static_cast<std::size_t>(std::find(my_slots.begin(), my_slots.begin() + my_slots_n, i) - my_slots.begin());
-        f[hkf::rank + static_cast<int>(rank)] = 1.0f;
+        f[hkf2::rank + static_cast<int>(rank)] = 1.0f;
         write_fit(f, *my_fit[rank]);
-        write_card_cell_links(base, *my_fit[rank]);
-        my_card_rel_key[rank] = ckey;
       } else {
         write_fit(f, Cache::get_fit(cached[pi], cid));
       }
     }
   }
 
-  // ---- my cells (Graph Node, type 4; positioned (q, r); rel_key = 1 + h) ----
+  auto write_landscape = [&](float* f, const BoardFacts<Side>& b, const Hexes& tt, const Hexes& ha, int h,
+                             int off_tower) {
+    const auto hi = static_cast<std::size_t>(h);
+    const int t = tt[hi];
+    f[off_tower + t] = 1.0f;
+    f[off_tower + 13] = static_cast<float>(State::tower_height(t)) / 3.0f;
+    f[off_tower + 14] = ha[hi] ? 1.0f : 0.0f;
+    f[off_tower + 15] = static_cast<float>(b.points[hi]) / 7.0f;
+    f[off_tower + 16] = static_cast<float>(std::min(b.field_group[hi], 5)) / 5.0f;
+    if constexpr (Geo::kIslands) {
+      f[off_tower + 17] = b.island[hi] >= 0
+          ? static_cast<float>(b.island_size[static_cast<std::size_t>(b.island[hi])]) / static_cast<float>(kHexes)
+          : 0.0f;
+      f[off_tower + 18] = static_cast<float>(b.island_split[hi]) / 3.0f;
+    } else {
+      f[off_tower + 17] = static_cast<float>(b.river_reach[hi]) / 8.0f;
+      f[off_tower + 18] = static_cast<float>(b.river_join[hi]) / 3.0f;
+    }
+    f[off_tower + 19] = static_cast<float>(b.nb_colours[hi]) / 6.0f;
+    f[off_tower + 20] = static_cast<float>(b.nb_empty[hi]) / 6.0f;
+    f[off_tower + 21] = static_cast<float>(b.edge[hi]) / 6.0f;
+  };
+  static_assert(hcf2::height == hcf2::tower + 13 && hcf2::edge == hcf2::tower + 21);
+  static_assert(hof2::height == hof2::tower + 13 && hof2::edge == hof2::tower + 21);
+
+  // ---- my cells (board group 1, positioned at axial (q, r)) ----
   const auto& mf = my_cache->facts;
   for (int h = 0; h < kHexes; ++h) {
     const auto hi = static_cast<std::size_t>(h);
     const std::size_t base = token(kCellToken, 0, 1 + kAnchorCell + h);
-    position(base, h);
-    raw(base)[kRelKeyCol] = static_cast<float>(1 + h);
+    position(base, h, 1);
     float* f = at(base);
-    const int t = my_tt[hi];
-    f[hcf::tower + t] = 1.0f;
-    f[hcf::height] = static_cast<float>(State::tower_height(t)) / 3.0f;
-    f[hcf::animal] = my_ha[hi] ? 1.0f : 0.0f;
-    f[hcf::points] = static_cast<float>(mf.points[hi]) / 7.0f;
-    f[hcf::field_group] = static_cast<float>(std::min(mf.field_group[hi], 5)) / 5.0f;
-    if constexpr (Geo::kIslands) {
-      f[hcf::island] = mf.island[hi] >= 0
-          ? static_cast<float>(mf.island_size[static_cast<std::size_t>(mf.island[hi])]) / static_cast<float>(kHexes)
-          : 0.0f;
-      f[hcf::island_split] = static_cast<float>(mf.island_split[hi]) / 3.0f;
-    } else {
-      f[hcf::island] = static_cast<float>(mf.river_reach[hi]) / 8.0f;
-      f[hcf::island_split] = static_cast<float>(mf.river_join[hi]) / 3.0f;
-    }
-    f[hcf::nb_colours] = static_cast<float>(mf.nb_colours[hi]) / 6.0f;
-    f[hcf::nb_empty] = static_cast<float>(mf.nb_empty[hi]) / 6.0f;
-    f[hcf::edge] = static_cast<float>(mf.edge[hi]) / 6.0f;
+    write_landscape(f, mf, my_tt, my_ha, h, hcf2::tower);
     for (int c = 0; c < kColors; ++c) {
       if (my_ha[hi] || kTowerTransition[my_tt[hi]][c] < 0) continue;
-      f[hcf::can_place + c] = 1.0f;
-      f[hcf::legal + c] = placing && s.selected_tokens[static_cast<std::size_t>(c)] > 0 ? 1.0f : 0.0f;
-      f[hcf::delta + c] = static_cast<float>(my_cache->deltas[hi * kColors + static_cast<std::size_t>(c)]) / 10.0f;
+      f[hcf2::can_place + c] = 1.0f;
+      f[hcf2::legal + c] = placing && s.selected_tokens[static_cast<std::size_t>(c)] > 0 ? 1.0f : 0.0f;
+      f[hcf2::delta + c] = static_cast<float>(my_cache->deltas[hi * kColors + static_cast<std::size_t>(c)]) / 10.0f;
     }
     for (int ki = 0; ki < my_slots_n; ++ki) {
       const auto& fit = *my_fit[static_cast<std::size_t>(ki)];
-      f[hcf::card_part + ki] = fit.part[hi];
-      f[hcf::card_missing + ki] = fit.missing_here[hi];
-      f[hcf::card_ready + ki] = fit.ready_at[hi];
+      f[hcf2::card_part + ki] = fit.part[hi];
+      f[hcf2::card_missing + ki] = fit.missing_here[hi];
+      f[hcf2::card_ready + ki] = fit.ready_at[hi];
       if (fit.missing >= kInf) continue;
       const auto& aft = *my_after[static_cast<std::size_t>(ki)];
       for (int c = 0; c < kColors; ++c) {
         int m = aft[hi * kColors + static_cast<std::size_t>(c)];
         if (m < 0) continue;
         if (m >= kInf) m = fit.missing + 3;
-        f[hcf::card_advance + ki * kColors + c] =
+        f[hcf2::card_advance + ki * kColors + c] =
             static_cast<float>(std::clamp(fit.missing - m, -3, 3)) / 3.0f;
+      }
+    }
+    for (int m = 0; m < mkt_n; ++m) {
+      const auto& fit = *mkt_fit[static_cast<std::size_t>(m)];
+      f[hcf2::mkt_part + m] = fit.part[hi];
+      f[hcf2::mkt_missing + m] = fit.missing_here[hi];
+      f[hcf2::mkt_ready + m] = fit.ready_at[hi];
+    }
+  }
+
+  // ---- opponent cells (board group 1 + k, positioned at axial (q, r)) ----
+  for (int k = 1; k < NPlayers; ++k) {
+    const int p = (me + k) % NPlayers;
+    const auto pi = static_cast<std::size_t>(p);
+    const Hexes& tt = s.tower_type[pi];
+    const Hexes& ha = s.has_animal[pi];
+    for (int h = 0; h < kHexes; ++h) {
+      const auto hi = static_cast<std::size_t>(h);
+      const std::size_t base = token(kOppCellToken, 0, 0);
+      position(base, h, 1 + k);
+      float* f = at(base);
+      f[hof2::owner_seat + k - 1] = 1.0f;
+      write_landscape(f, cached[pi]->facts, tt, ha, h, hof2::tower);
+      for (int c = 0; c < kColors; ++c) {
+        f[hof2::delta + c] = static_cast<float>(cached[pi]->deltas[hi * kColors + static_cast<std::size_t>(c)]) / 10.0f;
       }
     }
   }
 
-  // ---- legal cube placements (Graph Node, type 5; positioned (q, r); rel_links = [1+h, card_key]) ----
+  // ---- legal cube placements (board group 1, positioned at axial (q, r)) ----
   if (placing) {
     for (int k = 0; k < my_slots_n; ++k) {
       const auto slot = static_cast<std::size_t>(my_slots[static_cast<std::size_t>(k)]);
@@ -1808,9 +1816,7 @@ void HarmoniesTokenEncoderV2<NPlayers, Side>::encode_features(const IGameState& 
       for (int h = 0; h < kHexes; ++h) {
         if (!my_fit[static_cast<std::size_t>(k)]->ready_at[static_cast<std::size_t>(h)]) continue;
         const std::size_t base = token(kCubeToken, cid, 1 + kAnchorCube + h * kAnimalCards + cid - 1);
-        position(base, h);
-        raw(base)[kRelLinkCol + 0] = static_cast<float>(1 + h);
-        raw(base)[kRelLinkCol + 1] = static_cast<float>(my_card_rel_key[static_cast<std::size_t>(k)]);
+        position(base, h, 1);
         float* f = at(base);
         f[hqf::rank + k] = 1.0f;
         f[hqf::points] = static_cast<float>(card.scores[placed] - (placed > 0 ? card.scores[placed - 1] : 0)) / 10.0f;

@@ -156,6 +156,19 @@ HARMONIES_FOR_EACH_VARIANT(HARMONIES_EXTERN_HarmoniesBeliefTracker)
 #define HARMONIES_V2_SLOT_FEATURES(X)                                                     \
   HARMONIES_SLOT_FEATURES(X) X(opp_best_landscape, 1) X(opp_advancing, 1) X(opp_completing, 1)
 
+#define HARMONIES_V2_CARD_FEATURES(X)                                                     \
+  HARMONIES_CARD_FEATURES(X) X(mkt_rank, 5) X(opp_ready, 1)
+
+#define HARMONIES_V2_CELL_FEATURES(X)                                                     \
+  HARMONIES_CELL_FEATURES(X) X(mkt_part, 5) X(mkt_missing, 5) X(mkt_ready, 5)
+
+// OppCell V2 drops the 48-dim directional neighbour one-hot in favour of
+// true 2D axial (q, r) coordinates in board group `1 + k` (isolated from my
+// board's group 1 inside RelativePositionBias).
+#define HARMONIES_V2_OPP_CELL_FEATURES(X)                                                 \
+  X(owner_seat, 3) X(tower, 13) X(height, 1) X(animal, 1) X(points, 1) X(field_group, 1)  \
+  X(island, 1) X(island_split, 1) X(nb_colours, 1) X(nb_empty, 1) X(edge, 1) X(delta, 6)
+
 #define HARMONIES_FEATURE_ENUM(name, width) name, name##_last = name + (width)-1,
 namespace hgf { enum : int { HARMONIES_GLOBAL_FEATURES(HARMONIES_FEATURE_ENUM) kCount }; }
 namespace hpf { enum : int { HARMONIES_PLAYER_FEATURES(HARMONIES_FEATURE_ENUM) kCount }; }
@@ -166,6 +179,9 @@ namespace hof { enum : int { HARMONIES_OPP_CELL_FEATURES(HARMONIES_FEATURE_ENUM)
 namespace hqf { enum : int { HARMONIES_CUBE_FEATURES(HARMONIES_FEATURE_ENUM) kCount }; }
 namespace hpf2 { enum : int { HARMONIES_V2_PLAYER_FEATURES(HARMONIES_FEATURE_ENUM) kCount }; }
 namespace hsf2 { enum : int { HARMONIES_V2_SLOT_FEATURES(HARMONIES_FEATURE_ENUM) kCount }; }
+namespace hkf2 { enum : int { HARMONIES_V2_CARD_FEATURES(HARMONIES_FEATURE_ENUM) kCount }; }
+namespace hcf2 { enum : int { HARMONIES_V2_CELL_FEATURES(HARMONIES_FEATURE_ENUM) kCount }; }
+namespace hof2 { enum : int { HARMONIES_V2_OPP_CELL_FEATURES(HARMONIES_FEATURE_ENUM) kCount }; }
 #undef HARMONIES_FEATURE_ENUM
 
 template <int NPlayers, int Side>
@@ -214,19 +230,22 @@ class HarmoniesTokenEncoder final : public IFeatureEncoder {
 HARMONIES_FOR_EACH_VARIANT(HARMONIES_EXTERN_HarmoniesTokenEncoder)
 #undef HARMONIES_EXTERN_HarmoniesTokenEncoder
 
-// ---- Compact sparse-graph token encoder (`harmonies_tok_v2`) ----
+// ---- Multi-board 2D dense token encoder (`harmonies_tok_v2`) ----
 //
-// Drops the 25 OppCell tokens (reducing sequence length ~75 -> ~45), enriches
-// Player (color_need[6], best_color_delta[6]) and Slot (opponent contention:
-// opp_best_landscape, opp_advancing, opp_completing), and activates
-// graph_sparse_mask with:
-//   - Star-Global Hubs (global_token_types = 3): Global(0), Player(1), Slot(2), plus CLS
-//   - Axial hex spatial neighbourhood radius = 2 on Cell(4) and Cube(5)
-//   - Explicit relation edges:
-//       * Cell(h): rel_key = 1 + h
-//       * Card(c): rel_key = kHexes + 1 + seq; rel_links -> matching Cell(h) ids
-//         (selected in whole symmetry-invariant tiers: ready_at, missing_here, part)
-//       * Cube(h, c): rel_links = [1 + h, card_rel_key]
+// Full dense attention with two structural upgrades over v1 (`harmonies_tok`):
+//   1. Multi-board 2D axial relative positions: my Cell/Cube tokens carry
+//      board group 1 (`has_position = 1`) and each opponent's 25 OppCell tokens
+//      carry board group `1 + k` (`has_position = 2` in 2p). RelativePositionBias
+//      isolates pairs across different board groups (bucket 0) while sharing the
+//      2D hex offset table within each board, replacing the 48-dim directional
+//      neighbour one-hot with exact multi-hop 2D hex geometry.
+//   2. Per-cell spatial fits for all 5 market animal cards (`mkt_part[5]`,
+//      `mkt_missing[5]`, `mkt_ready[5]` on Cell aligned with `mkt_rank[5]` on
+//      market Card, sorted by card id), so take_card sees exact board placement
+//      synergy and conflicts against held cards.
+//   3. Enriched Player (`color_need[6]`, `best_color_delta[6]`), Slot
+//      (`opp_best_landscape`, `opp_advancing`, `opp_completing`), and market
+//      Card (`opp_ready`), paired with `value_pool = "type_pool"`.
 template <int NPlayers, int Side>
 class HarmoniesTokenEncoderV2 final : public IFeatureEncoder {
  public:
@@ -239,17 +258,14 @@ class HarmoniesTokenEncoderV2 final : public IFeatureEncoder {
     kSlotToken = 2,
     kCardToken = 3,
     kCellToken = 4,
-    kCubeToken = 5,
-    kTokenTypeCount = 6,
+    kOppCellToken = 5,
+    kCubeToken = 6,
+    kTokenTypeCount = 7,
   };
 
   static constexpr int kHeader = 7;
-  static constexpr int kFeatures = hcf::kCount;  // 74 (Cell is widest)
-  static constexpr int kRelKeyCol = kHeader + kFeatures;
-  static constexpr int kRelLinkCol = kRelKeyCol + 1;
-  static constexpr int kRelLinkCount = 8;
-  static constexpr int kRelMaxId = 64;
-  static constexpr int kTokenDim = kHeader + kFeatures + 1 + kRelLinkCount;  // 90
+  static constexpr int kFeatures = hcf2::kCount;  // CellV2 is widest (76 + 15 = 91)
+  static constexpr int kTokenDim = kHeader + kFeatures;
   static constexpr int kNumHeads = kColors;
   static constexpr int kNumEntities = 1 + kAnimalCards;
 
