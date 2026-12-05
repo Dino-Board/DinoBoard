@@ -1,0 +1,62 @@
+{
+  "prod_gumbel": {
+    "model_path": "games/splendor/model/splendor_tok_2p.onnx",
+    "temperature": 0.0,
+    "algorithm": "gumbel",
+    "c_puct": 1.6,
+    "gumbel_num_considered": 16,
+    "gumbel_c_visit": 50.0,
+    "gumbel_c_scale": 0.1,
+    "gumbel_rescale_values": false,
+    "leaf_batch_size": 256,
+    "simulations": 117029
+  },
+  "ppo_12h_gumbel": {
+    "model_path": "docs/experiments/splendor_klent_12h/ppo_12h_final.onnx",
+    "temperature": 0.0,
+    "algorithm": "gumbel",
+    "c_puct": 1.6,
+    "gumbel_num_considered": 16,
+    "gumbel_c_visit": 50.0,
+    "gumbel_c_scale": 0.1,
+    "gumbel_rescale_values": false,
+    "leaf_batch_size": 256,
+    "simulations": 83669
+  },
+  "klent_12h_gumbel": {
+    "model_path": "docs/experiments/splendor_klent_12h/klent_12h_final.onnx",
+    "temperature": 0.0,
+    "algorithm": "gumbel",
+    "c_puct": 1.6,
+    "gumbel_num_considered": 16,
+    "gumbel_c_visit": 50.0,
+    "gumbel_c_scale": 0.1,
+    "gumbel_rescale_values": false,
+    "leaf_batch_size": 256,
+    "simulations": 102120
+  },
+  "klent_12h_gumbel_cs1_1s": {
+    "model_path": "docs/experiments/splendor_klent_12h/klent_12h_final.onnx",
+    "temperature": 0.0,
+    "algorithm": "gumbel",
+    "c_puct": 1.6,
+    "gumbel_num_considered": 16,
+    "gumbel_c_visit": 50.0,
+    "gumbel_c_scale": 1.0,
+    "gumbel_rescale_values": false,
+    "leaf_batch_size": 64,
+    "simulations": 16000
+  },
+  "klent_12h_gumbel_cs01_1s": {
+    "model_path": "docs/experiments/splendor_klent_12h/klent_12h_final.onnx",
+    "temperature": 0.0,
+    "algorithm": "gumbel",
+    "c_puct": 1.6,
+    "gumbel_num_considered": 16,
+    "gumbel_c_visit": 50.0,
+    "gumbel_c_scale": 0.1,
+    "gumbel_rescale_values": false,
+    "leaf_batch_size": 256,
+    "simulations": 21128
+  }
+}

@@ -42,11 +42,12 @@
 | Carcassonne | 随机 + 隐藏信息 | 中等/✗ | — | — |
 | Maskmen | 隐藏信息 | — | 随机/✓ | 随机/✗ |
 | Ark Nova | 随机 + 隐藏信息 | 未评估/✗ | — | — |
+| Brass: Birmingham（工业革命：伯明翰） | 随机 + 隐藏信息 | 中等/✗ | — | — |
 
 > 格式：**启发式强度/网络**。✓ = 已训练网络，✗ = 无训练网络，— = 不支持该变体。
 >
-> Token transformer 网络：Ark Nova 默认使用；Splendor、Carcassonne、Harmonies 通过 `games/<game>/config/train_transformer*.json` 启用。
-> 这四个游戏的 2 人网页对局使用 transformer 变体（`game.json` 的 `web_variants`）：Splendor 和 Carcassonne 是训练好的模型，Harmonies 和 Ark Nova 是随机初始化的模型。
+> Token transformer 网络：Ark Nova 与 Brass: Birmingham（图稀疏编码 + 自回归信念网络）默认使用；Splendor、Carcassonne、Harmonies 通过 `games/<game>/config/train_transformer*.json`（及 `carcassonne_rtok_v2` / `harmonies_tok_v2`）启用。
+> Splendor、Carcassonne、Harmonies、Ark Nova 四个游戏的 2 人网页对局使用 transformer 变体（`game.json` 的 `web_variants`）：Splendor 和 Carcassonne 是训练好的模型，Harmonies 和 Ark Nova 是随机初始化的模型。
 
 ---
 
@@ -136,5 +137,8 @@ python scripts/arknova_board.py --ref ~/ark-nova-fork   # [--model m.onnx] [--pr
 - [FEATURES_OVERVIEW.md](FEATURES_OVERVIEW.md) — 功能概览
 - [ALGORITHM_OVERVIEW.md](ALGORITHM_OVERVIEW.md) — 搜索与可见性算法介绍
 - [docs/TRAINING_ALGORITHMS.md](docs/TRAINING_ALGORITHMS.md) — 三种训练算法配置指南（AlphaZero / PPO / KLENT）
+- [docs/EXTENDING_NETWORK_AND_SEARCH.md](docs/EXTENDING_NETWORK_AND_SEARCH.md) — 网络模块化扩展、可插拔搜索框架与 TD(λ) 禁令
+- [docs/INFERENCE_OPTIMIZATION.md](docs/INFERENCE_OPTIMIZATION.md) — 推理与算子优化（ONNX opset 17 / 融合注意力 / CUDA Graphs / IoBinding / FP16）
 - [docs/FRAMEWORK_DESIGN_RATIONALE.md](docs/FRAMEWORK_DESIGN_RATIONALE.md) — 设计动机
-- `docs/games/<game>_api.md` — 各游戏 API 集成文档
+- [docs/experiments/](docs/experiments/README.md) — 算法对照实验复现包（Splendor KLENT 1h / 12h）
+- `docs/games/<game>_api.md` — 各游戏 API 集成文档（含 `brass_api.md`）
