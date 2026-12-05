@@ -1,0 +1,142 @@
+{
+  "network": {
+    "type": "token_transformer",
+    "d_model": 192,
+    "num_layers": 6,
+    "num_heads": 6,
+    "ffn_dim": 384,
+    "attention": "fused",
+    "value_pool": "type_pool",
+    "anchor_embedding": false,
+    "relative_position_radius": 6
+  },
+  "training": {
+    "steps": 2000,
+    "episodes_per_step": 64,
+    "batch_size": 512,
+    "learning_rate": 0.00025,
+    "lr_schedule": {
+      "type": "cosine",
+      "lr_min": 1e-05
+    },
+    "grad_clip_norm": 1.0,
+    "weight_decay": 0.0001,
+    "train_batches_per_step": 4,
+    "replay_buffer_size": 300000,
+    "compact_replay": {
+      "features_dtype": "float16"
+    },
+    "opening_exploration": {
+      "episode_ratio": 0.25,
+      "min_plies": 4,
+      "max_plies": 18,
+      "temperature": 1.25,
+      "uniform_mix": 0.15
+    },
+    "midgame_start": {
+      "episode_ratio": 0.15,
+      "min_plies": 30,
+      "max_plies": 95,
+      "temperature": 0.7,
+      "fork_min_choices": 3,
+      "fork_max_choices": 10
+    },
+    "playout_cap": {
+      "full_simulations": 192,
+      "fast_simulations": 48,
+      "full_search_prob": 0.25
+    },
+    "selfplay_search": {
+      "algorithm": "gumbel",
+      "gumbel_num_considered": 16,
+      "gumbel_c_visit": 50.0,
+      "gumbel_c_scale": 0.25,
+      "gumbel_rescale_values": false
+    },
+    "mcts_selfplay_overrides": {
+      "world_cap": 1,
+      "dirichlet_alpha": 0.0,
+      "dirichlet_total_alpha": 0.0,
+      "dirichlet_shaped": false,
+      "dirichlet_epsilon": 0.0,
+      "dirichlet_on_first_n_plies": 0,
+      "root_policy_temperature": {
+        "initial": 1.0,
+        "final": 1.0,
+        "halflife_plies": 16
+      }
+    },
+    "score_head": {
+      "loss_weight": 0.5,
+      "scale": 50.0
+    },
+    "score_breakdown_head": {
+      "loss_weight": 0.25,
+      "scale": 25.0
+    },
+    "ema": {
+      "decay": 0.99
+    },
+    "opponent_pool_enabled": true,
+    "opponent_pool_self_ratio": 0.75,
+    "opponent_pool_size": 20,
+    "inference_precision": "fp16",
+    "eval_benchmarks": [
+      "heuristic_free"
+    ],
+    "selfplay_concurrency": {
+      "enabled": true,
+      "leaf_batch_size": 8,
+      "opponent_pool_max_distinct": 2,
+      "evaluator": {
+        "batch_size": 256,
+        "batch_timeout_us": 35,
+        "max_queue_size": 2048,
+        "intra_op_num_threads": 1,
+        "num_inference_threads": 2,
+        "providers": []
+      }
+    },
+    "eval_heuristic": "v1_teacher_mcts"
+  },
+  "mcts": {
+    "selfplay": {
+      "dirichlet_alpha": 0.0,
+      "dirichlet_total_alpha": 10.83,
+      "dirichlet_shaped": true,
+      "dirichlet_epsilon": 0.25,
+      "root_policy_temperature": {
+        "initial": 1.25,
+        "final": 1.05,
+        "halflife_plies": 16
+      },
+      "simulations": 192,
+      "world_cap": 1,
+      "temperature": 1.0,
+      "temperature_schedule": {
+        "enabled": true,
+        "initial": 0.85,
+        "final": 0.1,
+        "halflife_plies": 12
+      }
+    },
+    "eval": {
+      "simulations": 192,
+      "world_cap": 1
+    }
+  },
+  "heuristic_guidance": {
+    "name": "v1_teacher_mcts",
+    "initial_ratio": 0.65,
+    "hold_steps": 10,
+    "steps": 40,
+    "temperature": 0.0
+  },
+  "runtime": {
+    "workers": 64,
+    "eval_every": 25,
+    "eval_games": 40,
+    "save_every": 25,
+    "seed": 20261206
+  }
+}

@@ -253,6 +253,21 @@
         "brass_register.cpp",
         "heuristic/brass_rule_heuristic.cpp"
       ]
+    },
+    {
+      "id": "burgundy",
+      "enabled": true,
+      "framework_whitelist": true,
+      "capabilities": [
+        "snapshot"
+      ],
+      "sources": [
+        "burgundy_state.cpp",
+        "burgundy_rules.cpp",
+        "burgundy_encoder.cpp",
+        "burgundy_register.cpp",
+        "heuristic/burgundy_rule_heuristic.cpp"
+      ]
     }
   ]
 }

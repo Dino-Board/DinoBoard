@@ -1,0 +1,28 @@
+{
+  "named": {
+    "rule_v1": {
+      "type": "rule"
+    },
+    "random": {
+      "type": "rule"
+    },
+    "v1_teacher_mcts": {
+      "type": "mcts_pv",
+      "model_path": "games/burgundy/model/burgundy_v1_teacher.onnx",
+      "simulations": 192,
+      "c_puct": 1.5,
+      "world_cap": 1,
+      "leaf_batch_size": 8
+    }
+  },
+  "selectors": {
+    "eval_vs_heuristic": {
+      "name": "rule_v1",
+      "temperature": 0.0
+    },
+    "web": {
+      "name": "rule_v1",
+      "temperature": 0.0
+    }
+  }
+}

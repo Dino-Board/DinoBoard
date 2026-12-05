@@ -1,0 +1,18 @@
+{
+  "game_id": "burgundy",
+  "display_name": "勃艮第城堡",
+  "display_name_en": "The Castles of Burgundy",
+  "victory_mode": "winner_takes_all",
+  "players": {
+    "min": 2,
+    "max": 2
+  },
+  "max_game_plies": 450,
+  "variants": {
+    "burgundy": {
+      "feature_dim": 0,
+      "action_space": 135,
+      "num_players": 2
+    }
+  }
+}
