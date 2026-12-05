@@ -1,0 +1,20 @@
+{
+  "game_id": "brass",
+  "display_name": "工业革命：伯明翰",
+  "display_name_en": "Brass: Birmingham",
+  "victory_mode": "winner_takes_all",
+  "players": {
+    "min": 2,
+    "max": 2
+  },
+  "max_game_plies": 500,
+  "variants": {
+    "brass": {
+      "feature_dim": 0,
+      "action_space": 128,
+      "num_players": 2,
+      "belief_feature_dim": 530,
+      "belief_logit_count": 40
+    }
+  }
+}
