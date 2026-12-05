@@ -1,0 +1,103 @@
+---
+description: Detailed reference for DinoBoard new-game engineering & V2 playbook (differential testing, Token Transformer/sparse attention/RelationBias, belief net, light guidance, anti-overfit, FP16 CUDA Graph throughput, V1 search tuning via scripts/search_arena.py)
+globs:
+  - "games/**/*_encoder.*"
+  - "games/**/*_belief*.*"
+  - "games/**/config/train*.json"
+  - "games/**/config/belief.json"
+  - "games/**/config/heuristic.json"
+alwaysApply: false
+---
+
+# New Game & V2 Iteration Playbook Reference
+
+End-to-end engineering checklist for adding a new game or upgrading a game to V2 in DinoBoard. Complements `/onboarding`, `/game-rules`, `/game-ai`, `/game-test`, `/training`, `/value-overfit`, and `/eval-model`.
+
+## 1. Official Rulebook & Open-Source Differential Testing
+
+- Download the official rulebook PDF (plus FAQ/errata; if targeting BGA, check BGA edition rules, board variants, and exact tie-breakers) before implementing `IGameRules`.
+- Search GitHub for open-source rule engines (BGA PHP/JS, Python/C++/Rust) to serve as an independent oracle.
+- Run `>= 1,000` random and heuristic differential-test games with matched RNG/deals comparing legal action sets, turn order, VP/resource deltas, phase transitions, end triggers, and tie-breakers until zero mismatches remain.
+- Pass DinoBoard framework contracts (`pytest tests/framework/ -k <game>`) covering hidden-info masking, schema/hash alignment (`BUG-037`), perspective rotation, and deterministic replay.
+
+## 2. Strategy-Driven Token Transformer Encoder
+
+### Research first
+- Study BGG / forum / high-level strategy guides to identify decisive tactical signals (tempo, turn-order value, opponent blocking/denial threats, immediate-vs-endgame VP, region/set completion races, resource conversion efficiency).
+- Inspect peer DinoBoard `token_transformer` implementations:
+  - Dense board + supply (`<= ~120` tokens): `games/harmonies/` (`tok_v2`), `games/burgundy/` (V2).
+  - Large/graph-structured board with sparse attention: `games/carcassonne/` (`rtok_v2`), `games/brass/`.
+  - Card / tableau / market games: `games/arknova/`, `games/6nimmit/`, `games/splendor/`, `games/jaipur/`.
+
+### Encoding design rules
+- **Dense vs Sparse Attention (`graph_sparse_mask`)**:
+  - Prefer **Full Dense Attention** (`graph_sparse_mask = false`) when `N_tokens <= ~120` so supply/market/storage tokens attend directly to all board cells.
+  - Enable `graph_sparse_mask = true` when token count is large or graph-local (`carcassonne`, `brass`). Verify `global_token_types` and relation edges preserve 1-hop paths between supply/hand/player and board tokens.
+- **`RelationBias` (`rel_key_col` + `rel_link_col`)**:
+  - `training/model.py` constructs edges via `links @ key^T + (links @ key^T)^T`. Writing only `rel_links` without matching `rel_key` on target tokens silently yields **0 edges**.
+  - Keep own-vs-opponent region/group IDs strictly disjoint. Always run a verification script checking active edge counts `> 0` for intended pairs and `== 0` for isolated pairs.
+- **2D Spatial Geometry & Board-Agnostic Generalization**:
+  - Enable `token_positions = true` with `relative_position_radius` covering board diameter (e.g., `6` for hex boards).
+  - For multi-board/random-board games, set `anchor_embedding = false` and `entity_id = 0` on board cells so the model generalizes across layouts instead of memorizing static cell IDs.
+- **FP16 Tensor Core Alignment**: Pad `token_dim` to a multiple of `8` (`64`, `80`, `96`).
+- **Lossless Identity & Previews**: Use exact one-hot IDs for distinct cards/techs instead of lossy summary buckets; attach cheap legal-move, cost, immediate-VP, completion, and 2p opponent denial features onto target tokens; audit all pending/interrupt sub-phases so the network is never blind to pending tiles/cards.
+
+## 3. Strategy-Driven Belief Network
+
+See `/game-ai` → `belief-net.md`, `belief-sampling.md`, and `history-chain-encoding.md`.
+
+- **When to build one**: Build a learned belief net when hidden player state (hands, roles, objectives) depends strongly on public play history (bluffing, drafting, bidding, suit exhaustion). Skip when unseen randomness is strictly independent of player choices (uniform bag/deck draw handled by `IBeliefTracker::randomize_unseen`).
+- **Feature design**: Derive features from forum deduction guides — reverse+pad public action/claim/pass history chains, revealed card counts, color/suit shortages, public tempo signals.
+- **Reference games**:
+  - Categorical / joint bluff posteriors: `games/coup/`, `games/liarsdice/`, `games/maskmen/`.
+  - Autoregressive card-hand posteriors: `games/6nimmit/`, `games/arknova/`, `games/brass/` (`config/belief.json` with `"type": "autoregressive"`, `"loss": "sequence_nll"`).
+- **Barrier invariant**: `IBeliefFeatureExtractor` reads only perspective-masked state and public tracker summaries; `IBeliefLabelExtractor` is GT-side training-only.
+
+## 4. Light Guidance Teacher (Never Over-Guide)
+
+- **Teacher priority**: (1) frozen previous-version model (`MctsPVHeuristic::make_from_onnx`, keeping the V1 encoder registered separately + FP16 sidecar), (2) verified strong open-source AI, (3) fast C++ rule heuristic distilled from forum strategy guides.
+- **Keep guidance short & light**: Use only enough guidance to clear early random noise without imprinting teacher blind spots or causing policy lock-in:
+  - Strong V1 teacher: `initial_ratio: 0.50–0.65`, `hold_steps: 5–10`, `steps: 30–50` (`< 3%` of total training).
+  - Rule heuristic: `initial_ratio: 0.8–1.0`, `hold_steps: 5–15`, `steps: 40–80`.
+- Wire the teacher as `eval_heuristic` in `train.json` to track exact crossover and margin over time.
+
+## 5. Anti-Overfitting Parameters
+
+Cross-check `/training` → `overconfidence.md` and `/value-overfit`:
+
+- **Sample reuse `< 1.0`**: `(batch_size * train_batches_per_step) / new_samples_per_step < 1.0`.
+- **Replay buffer `>= 100` steps**: size `>= 100 * new_samples_per_step` with `"compact_replay": {"features_dtype": "float16"}`.
+- **Pure terminal `z` targets only**: never `TD(λ)` / bootstrapped `V_search`.
+- **Layered exploration & auxiliary heads**: fast exponential `temperature_schedule`, `opening_exploration` + KataGo `midgame_start`, `playout_cap` randomization (`full_search_prob: 0.25`), `opponent_pool_enabled: true` (`self_ratio: 0.75`, `opponent_pool_max_distinct: 2`), plus `score_head`, `score_breakdown_head`, and board symmetries when invariant.
+- Monitor `prior_ent`, `policy_kl`, and fixed-benchmark eval win rate — never treat falling `v_loss` alone as progress.
+
+## 6. Throughput Tuning
+
+Cross-check `/training` → `performance.md`:
+
+- Run CUDA FP16 inference (`"inference_precision": "fp16"`, `DINO_PREFER_FP16=1`, NVIDIA libs in `LD_LIBRARY_PATH`, `--providers cuda --devices ...`).
+- **Power-of-2 CUDA Graph buckets**: Set `evaluator.batch_size` to a power of 2 (`128`, `256`, `512`) — never non-power-of-2 values like `384` (which pads to `512` and wastes 25% compute).
+- Sweep `(episodes_per_step, workers, leaf_batch_size, evaluator.batch_size, num_inference_threads)` for 2–3 minutes before a long run. Keep `workers == episodes_per_step`; prefer smaller `leaf_batch_size` (`8` or `16`) on throughput ties to reduce virtual-loss noise; target `~95–100%` GPU utilization.
+- Keep `network` identical between local warmup `train.json` and multi-GPU cluster config (`train_cheng.json`) for seamless `--resume`.
+
+## 7. V2 Iteration: Tune Search Algorithm with V1
+
+Before launching V2 training, benchmark search algorithms empirically using the trained V1 ONNX model via `scripts/search_arena.py`:
+
+```bash
+# 1. Calibrate equal per-move wall-clock budgets on target GPU
+python scripts/search_arena.py calibrate --agents agents.json --names puct_a gumbel_a --games 3
+
+# 2. Paired-seed swapped-seat round-robin with Bradley-Terry Elo + 95% CI
+python scripts/search_arena.py match --agents agents.json --names puct_a gumbel_a puct_fpu \
+  --games-per-pair 200 --threads 64 --out runs/<id>_search_tune.json
+```
+
+- Test `puct` vs `gumbel` (`gumbel_num_considered`, `gumbel_c_visit`, `gumbel_c_scale`, `gumbel_rescale_values`) vs `rollout`, `c_puct`, `fpu_reduction`, `uct2_arrival_visits`, `world_cap` (hidden-info games), `leaf_batch_size`, and `tail_solve`.
+- Carry the winning search recipe into V2 `train.json`, freeze V1 as a light guidance teacher (`v1_teacher_mcts`) + `eval_heuristic`, and start V2 training.
+
+## Known Issues
+
+- **Sparse mask isolating supply/hand from board**: Enabling `graph_sparse_mask = true` without routing market/storage tokens through `global_token_types` or `rel_links` blinds the network to placement interactions; prefer Full Dense when `N_tokens <= ~120`.
+- **Silent zero-edge `RelationBias`**: Populating `rel_links` without setting matching `rel_key` on target tokens compiles and runs cleanly with zero relation edges; always assert non-zero edge counts per token-type pair before training.
+- **CUDA Graph bucket padding**: Non-power-of-2 `evaluator.batch_size` (e.g., `384`) silently rounds up to `512` and drops throughput by ~20–25%.
