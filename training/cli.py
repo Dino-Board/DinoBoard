@@ -423,6 +423,12 @@ def main() -> int:
                              "appends to train.log, and re-uses the existing models/ "
                              "directory as the opponent pool. Mutually exclusive with "
                              "--init-from.")
+    parser.add_argument("--resume-buffer", action=argparse.BooleanOptionalAction, default=True,
+                        help="When --resume is set, reload replay_buffer.npz / "
+                             "belief_buffer.npz saved during graceful stop (default: "
+                             "--resume-buffer). Pass --no-resume-buffer to discard "
+                             "saved buffers and start empty (e.g. after fixing a rule "
+                             "or search bug).")
     parser.add_argument("--train-config", type=str, default=None,
                         help="Path to a train.json that overrides games/<base>/config/train.json. "
                              "Use this to launch a run with a different network architecture / "
@@ -620,6 +626,7 @@ def main() -> int:
         save_every=save_every,
         init_from=args.init_from,
         resume_from=args.resume,
+        resume_buffer=args.resume_buffer,
         safe_mode=args.safe_mode,
     )
     return 0

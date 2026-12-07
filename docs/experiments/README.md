@@ -6,5 +6,7 @@
 | --- | --- | --- | --- |
 | [splendor_klent_1h](splendor_klent_1h/README.md) | `splendor_tok` (`d128×4`) | 1h 短训：`klent` vs `ppo` vs `puct` vs `gumbel` | KLENT 1h 车轮战 **+327.2 Elo** 排名第一，1s Gumbel 正面 **56.0%** 胜 PPO，vs `pv_512x4` 达 **69.0%** |
 | [splendor_klent_12h](splendor_klent_12h/README.md) | `splendor_tok` (`d128×4`) | 12h 耐力赛：`klent_12h` vs `ppo_12h` vs 线上长训 MCTS `prod` | KLENT 12h 代理 `vs_pv512` 升至 **83.5%**；5s Gumbel 下对线上长训模型 `prod` 打出 **50.6%**（252–246–2），对 `ppo_12h` 打出 **55.0%** |
+| [gumbel_worldcap_q_fluctuation](gumbel_worldcap_q_fluctuation/README.md) | `burgundy` & `harmonies_tok` | 价值头校准、多步同回合地平线跳变、Gumbel/PUCT × `world_cap` × `c_scale` 方差 | 两款模型价值头均偏保守（`-4% ~ -8%`）并不过度自信；同回合跳水源于多步地平线断层，且 `world_cap=16` 与 untimed Gumbel 叠加导致决胜阶段仅看 4 个骰子世界（1024 sims 方差放大 **42.5×**） |
+| [crn_gumbel_4games_tuning](crn_gumbel_4games_tuning/README.md) | `splendor_tok` / `carcassonne_rtok_v2` / `harmonies_tok` / `burgundy` | 新版片内对齐 CRN Gumbel vs PUCT 四游戏等模拟数调优 + 璀璨宝石/卡卡颂 3.0s 等时间专项 | 等模拟数下新版 CRN Gumbel 在四游戏全部胜过 PUCT（`+13 ~ +46 Elo`）；单桌吞吐因切片边界 flush 慢 `2.2×–3.1×`；3.0s 等时间下璀璨宝石 `g_m16_cs0.1_w100 (19.3k)` 较 `w=0` 再涨 `+34.9 Elo` 并领先满速 3s PUCT（61.6k），卡卡颂 3s Gumbel（8.35k）与 PUCT（16.65k）战平 |
 
 算法原理与完整配置指南参见 [docs/TRAINING_ALGORITHMS.md](../TRAINING_ALGORITHMS.md)。

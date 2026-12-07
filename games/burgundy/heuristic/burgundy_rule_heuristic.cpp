@@ -21,7 +21,7 @@ inline size_t at(int i) { return static_cast<size_t>(i); }
 //   - adjacent mines (5-phase income), ships (turn order), castles (tempo), and large pastures
 //   - synergy with visible Phase A regular/black depot tiles
 float eval_start_castle_hex(const BurgundyData& d, int seat, int hex) {
-  const auto& topo = board_topology(d.board_id);
+  const auto& topo = board_topology(d.board_for(seat));
   const int ncnt = topo.neighbor_count[at(hex)];
   float score = 0.75f * static_cast<float>(ncnt);
 
@@ -85,7 +85,7 @@ float eval_start_castle_hex(const BurgundyData& d, int seat, int hex) {
 float eval_stored_tile_value(const BurgundyData& d, int seat, int tid) {
   if (tid < 0) return 0.0f;
   const auto& ps = d.players[at(seat)];
-  const auto& topo = board_topology(d.board_id);
+  const auto& topo = board_topology(d.board_for(seat));
   const int col = tile_color(tid);
   const float rem_phases = static_cast<float>(kNumPhases - d.phase);  // 5..1
   const float rem_rounds = static_cast<float>((kNumPhases - d.phase) * kNumRounds - d.round);
@@ -110,7 +110,7 @@ float eval_stored_tile_value(const BurgundyData& d, int seat, int tid) {
     }
     if (dup) continue;
     any_valid_ever = true;
-    if (BurgundyRules::can_place_tile_on_hex(ps, d.board_id, tid, h)) {
+    if (BurgundyRules::can_place_tile_on_hex(ps, d.board_for(seat), tid, h)) {
       on_frontier = true;
       int reg = topo.hexes[at(h)].region;
       int filled = __builtin_popcountll(ps.filled_mask & topo.region_mask[at(reg)]);
@@ -200,7 +200,7 @@ float eval_stored_tile_value(const BurgundyData& d, int seat, int tid) {
 float evaluate_single_player(const BurgundyData& d, int seat) {
   const auto& ps = d.players[at(seat)];
   const auto& opp = d.players[at(1 - seat)];
-  const auto& topo = board_topology(d.board_id);
+  const auto& topo = board_topology(d.board_for(seat));
 
   if (d.terminal) {
     float v = static_cast<float>(ps.vp);

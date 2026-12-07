@@ -69,24 +69,27 @@ struct NetMctsConfig {
   //        every sampled world instead of exhausting the first few.
   // stats.simulations_done reports how many sims actually ran.
   double time_limit_ms = 0.0;
-  // Outer/inner split for ISMCTS root determinization (K worlds × M sims
-  // per world). At world entry, randomize_unseen runs once to produce a
-  // world_state/world_tracker template; every inner sim clones that template.
-  // Descent's do_action_fast draws then fan out deterministically through the
-  // bandit-selected paths. The K worlds' sub-trees still merge in the global
-  // hash→node DAG, so visits amortize across worlds; bumping M per world
-  // deepens search inside a single fixed determinization.
+  // Bound on distinct ISMCTS root determinizations (cached worlds) per search.
+  // At each world's first use, randomize_unseen runs once to build a
+  // world_state/world_tracker template; subsequent sims assigned to that world
+  // clone the template so descent's do_action_fast draws fan out consistently
+  // inside the shared determinization and deepen subtrees in the hash→node DAG.
   //
-  // world_cap == 0 (default): legacy behavior, K = simulations, M = 1
-  // (one fresh world per sim — cap 0 means "uncapped sampler", every
-  // sim is its own world). Backwards-compatible for existing games.
-  //
-  // world_cap > 0: K = clamp(world_cap, 1, simulations),
-  //                 M = ceil(simulations / K), total sims still capped
-  //                 at `simulations` (last world may run fewer than M).
-  // Recommended for very-wide-action / deep-game pairings (e.g.
-  // 6 nimmt!) where every sim re-sampling a fresh world starves any
-  // single deterministic line of visits.
+  // - PUCT (timed & untimed):
+  //     world_cap == 0 (default): uncapped — one fresh world per sim (`wk = sim`).
+  //     world_cap > 0: K = clamp(world_cap, 1, simulations) cached worlds,
+  //     visited round-robin (`wk = sim % K`) so early, mid, and late sims
+  //     cover all K worlds evenly.
+  // - Gumbel (Sequential Halving):
+  //     Slice-aligned worlds — every surviving root action evaluated in the
+  //     same halving slice shares the exact same world `wk` (Common Random
+  //     Numbers paired comparison; avoids gcd(m_active, K) action-to-world
+  //     aliasing), while across slices `wk = slice % K` cycles evenly through
+  //     all K worlds (with `world_cap == 0`, K = num_slices so each slice
+  //     draws a fresh world and every visit to a root action sees an
+  //     independent world).
+  // Recommended for hidden-info games with wide action spaces (e.g. 6 nimmt!)
+  // where re-sampling a fresh world every sim starves depth inside subtrees.
   int world_cap = 0;
   float c_puct = 1.4f;
   // First-play urgency for unvisited edges in PUCT. Unset: Q = 0 (legacy).
@@ -309,6 +312,14 @@ struct NetMctsStats {
   // Network evaluations the search requested (leaves for the tree searches,
   // rollout positions for kRollout). Root expansion included.
   std::int64_t network_evaluations = 0;
+  // Best child node immediately under root's winning edge when expanded.
+  // Allows multi-stage turns (e.g. Carcassonne tile + meeple) to share a
+  // single unified search budget without splitting into two trees.
+  int best_child_to_play = -1;
+  ActionId best_child_action = -1;
+  int best_child_visits = 0;
+  std::vector<ActionId> best_child_actions{};
+  std::vector<int> best_child_action_visits{};
 };
 
 ActionId select_action_from_visits(

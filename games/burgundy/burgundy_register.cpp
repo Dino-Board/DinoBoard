@@ -55,6 +55,7 @@ AnyMap serialize_burgundy(const IGameState& state) {
   AnyMap m;
   m["board_id"] = std::any(static_cast<int>(d.board_id));
   m["board_number"] = std::any(static_cast<int>(d.board_id + 1));
+  m["player_board_id"] = std::any(std::vector<int>{d.player_board_id[0], d.player_board_id[1]});
   m["current_player"] = std::any(static_cast<int>(d.current_player));
   m["is_terminal"] = std::any(d.terminal);
   m["winner"] = std::any(static_cast<int>(d.winner));
@@ -269,6 +270,7 @@ void load_burgundy_external(IGameState& state, const std::string& spec) {
     int bid = 0, h0 = kStartCastleHex, h1 = kStartCastleHex;
     iss >> bid >> h0 >> h1;
     d.board_id = static_cast<int8_t>(std::max(0, std::min(kNumBoards - 1, bid)));
+    d.player_board_id = {d.board_id, d.board_id};
     int hs[2] = {h0, h1};
     for (int p = 0; p < kNumPlayers; ++p) {
       d.players[at(p)].duchy.fill(-1);

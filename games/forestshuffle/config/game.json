@@ -1,0 +1,20 @@
+{
+  "game_id": "forestshuffle",
+  "display_name": "森森不息（双扩：高山+林缘）",
+  "display_name_en": "Forest Shuffle (Alpine + Woodland Edge)",
+  "victory_mode": "winner_takes_all",
+  "players": {
+    "min": 2,
+    "max": 2
+  },
+  "max_game_plies": 600,
+  "variants": {
+    "forestshuffle": {
+      "feature_dim": 0,
+      "action_space": 682,
+      "num_players": 2,
+      "belief_feature_dim": 840,
+      "belief_logit_count": 233
+    }
+  }
+}

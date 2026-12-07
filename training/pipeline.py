@@ -84,6 +84,14 @@ from .optimizer import (
     parse_optimizer_config,
 )
 from .ppo import PpoTrainer, parse_ppo_config
+from .replay_io import (
+    BELIEF_BUFFER_FILENAME,
+    REPLAY_BUFFER_FILENAME,
+    load_belief_buffer,
+    load_replay_buffer,
+    save_belief_buffer,
+    save_replay_buffer,
+)
 from .selfplay_eval import (
     PersistentPool,
     _collect_pool_paths,
@@ -298,6 +306,7 @@ def run_training_loop(
     save_every: int = 0,
     init_from: str | None = None,
     resume_from: str | None = None,
+    resume_buffer: bool = True,
     safe_mode: bool = False,
 ) -> None:
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -830,6 +839,31 @@ def run_training_loop(
             microbatch_cap=int(train_cfg.get("on_policy_microbatch_size", train_cfg.get("klent_microbatch_size", 512))))
     klent_search = {"policy_sampling": True, "policy_sampling_temperature": 1.0} if klent_cfg is not None else {}
 
+    if resume_from and ppo_trainer is None and klent_trainer is None:
+        buf_path = Path(resume_from) / REPLAY_BUFFER_FILENAME
+        if resume_buffer:
+            replay_buffer.extend(
+                load_replay_buffer(
+                    buf_path,
+                    maxlen=replay_buffer_size,
+                    expected_step=start_step - 1,
+                    game_id=game_id,
+                    feature_dim=feature_dim,
+                    variable_token_dim=variable_token_dim,
+                    action_space=action_space,
+                    num_players=num_players,
+                    compact_dtype=compact_dtype,
+                    has_score_target=score_head is not None,
+                    has_breakdown_target=breakdown_head is not None,
+                    breakdown_categories=breakdown_categories,
+                )
+            )
+        elif buf_path.exists():
+            logger.info(
+                f"Resume: --no-resume-buffer set; skipping saved {buf_path} "
+                f"(starting with empty replay buffer)"
+            )
+
     # Belief net plumbing (Plan §2.2 / §2.3). Activated only when the game
     # registers a belief feature extractor AND a 'belief' block is present
     # (CLI loads games/<id>/config/belief.json into train_config["belief"]).
@@ -872,10 +906,12 @@ def run_training_loop(
             weight_decay=belief_weight_decay,
         )
         belief_buffer = deque(maxlen=replay_buffer_size)
+        belief_expected_step = start_step - 1
         if resume_belief_path is not None:
             b_ckpt = torch.load(str(resume_belief_path), map_location="cpu", weights_only=False)
             belief_net.load_state_dict(b_ckpt["model_state_dict"])
             belief_optimizer.load_state_dict(b_ckpt["optimizer_state_dict"])
+            belief_expected_step = int(b_ckpt.get("step", start_step - 1))
             logger.info(
                 f"Resume: belief restored from {resume_belief_path} "
                 f"(last step={b_ckpt.get('step', '?')})"
@@ -885,6 +921,25 @@ def run_training_loop(
                 f"Resume: no belief_checkpoint.pt at {resume_from}; belief net "
                 f"reinitialized from scratch (PV continues from its checkpoint)."
             )
+        if resume_from:
+            b_buf_path = Path(resume_from) / BELIEF_BUFFER_FILENAME
+            if resume_buffer:
+                belief_buffer.extend(
+                    load_belief_buffer(
+                        b_buf_path,
+                        maxlen=replay_buffer_size,
+                        expected_step=belief_expected_step,
+                        game_id=game_id,
+                        belief_in=belief_in,
+                        belief_out=belief_out,
+                        num_players=num_players,
+                    )
+                )
+            elif b_buf_path.exists():
+                logger.info(
+                    f"Resume: --no-resume-buffer set; skipping saved {b_buf_path} "
+                    f"(starting with empty belief buffer)"
+                )
         # Initial export so the next step's selfplay can use the net via path.
         # Random-init for fresh runs; restored weights on resume — either way
         # the file reflects belief_net's current state_dict.
@@ -963,8 +1018,11 @@ def run_training_loop(
         + (f", {pool_cfg}, scores restored for {len(opponent_pool.scores)} checkpoints"
            if opponent_pool_enabled else "")
     )
-    logger.info(f"  replay_buffer: maxlen={replay_buffer_size}, "
-                f"storage={'compact/' + compact_dtype.name if compact_dtype is not None else 'lists'}")
+    logger.info(
+        f"  replay_buffer: maxlen={replay_buffer_size}, "
+        f"storage={'compact/' + compact_dtype.name if compact_dtype is not None else 'lists'}"
+        + (f", restored={len(replay_buffer)}" if resume_from else "")
+    )
     logger.info(f"  score_head: {score_head_cfg if score_head is not None else 'disabled'}")
     logger.info(f"  score_breakdown_head: "
                 f"{breakdown_head_cfg if breakdown_head is not None else 'disabled'}"
@@ -1754,6 +1812,33 @@ def run_training_loop(
                 with atomic_write(output_dir / "belief_checkpoint.pt") as tmp:
                     torch.save(belief_checkpoint, tmp)
             if stop_signal:
+                if ppo_trainer is None and klent_trainer is None and replay_buffer:
+                    save_replay_buffer(
+                        output_dir / REPLAY_BUFFER_FILENAME,
+                        replay_buffer,
+                        atomic_write=atomic_write,
+                        step=step,
+                        game_id=game_id,
+                        feature_dim=feature_dim,
+                        variable_token_dim=variable_token_dim,
+                        action_space=action_space,
+                        num_players=num_players,
+                        compact_dtype=compact_dtype,
+                        has_score_target=score_head is not None,
+                        has_breakdown_target=breakdown_head is not None,
+                        breakdown_categories=breakdown_categories,
+                    )
+                if belief_enabled and belief_buffer:
+                    save_belief_buffer(
+                        output_dir / BELIEF_BUFFER_FILENAME,
+                        belief_buffer,
+                        atomic_write=atomic_write,
+                        step=step,
+                        game_id=game_id,
+                        belief_in=belief_in,
+                        belief_out=belief_out,
+                        num_players=num_players,
+                    )
                 logger.info(f"Stop signal {stop_signal[0]} received: stopped after step {step} "
                             f"(checkpoint saved; --resume continues at step {step + 1})")
                 break

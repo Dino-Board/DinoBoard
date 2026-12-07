@@ -984,17 +984,6 @@ static ActionId run_tree_search(
     return best;
   };
 
-  // ISMCTS K × M split (see NetMctsConfig::world_cap):
-  //   K = number of distinct sampled worlds (outer loop)
-  //   M = sims per world (inner loop, all sharing the same world_seed)
-  // world_cap == 0 → legacy K=simulations, M=1 (every sim its own world).
-  // world_cap > 0 → K=clamp(world_cap, 1, simulations), M=ceil(sims/K).
-  // Total sims still hard-capped at `simulations`; the last world may
-  // run fewer than M iterations.
-  const int K = (cfg_.world_cap > 0)
-      ? std::clamp(cfg_.world_cap, 1, simulations)
-      : simulations;
-  const int M = (simulations + K - 1) / K;
 
   std::int64_t dag_reuse_hits = 0;
   std::int64_t depth_out_hits = 0;
@@ -1115,82 +1104,100 @@ static ActionId run_tree_search(
   // avoiding virtual-loss corruption inside surviving subtrees while still
   // amortizing GPU launches and guaranteeing every halving sees all backups.
   std::vector<char> gumbel_slice_end;
+  std::vector<int> gumbel_slice_idx;
+  int gumbel_num_slices = 0;
   if (gumbel) {
     const size_t n = gumbel_schedule.size();
     gumbel_slice_end.assign(n, 0);
+    gumbel_slice_idx.assign(n, 0);
+    int s = 0;
     for (size_t i = 0; i < n; ++i) {
-      gumbel_slice_end[i] =
-          (i + 1 == n || gumbel_schedule[i + 1] != gumbel_schedule[i]);
+      gumbel_slice_idx[i] = s;
+      if (i + 1 == n || gumbel_schedule[i + 1] != gumbel_schedule[i]) {
+        gumbel_slice_end[i] = 1;
+        ++s;
+      }
     }
+    gumbel_num_slices = std::max(1, s);
   }
   auto gumbel_round_ends = [&](int sim_index) {
     return gumbel && gumbel_slice_end[static_cast<size_t>(sim_index)] != 0;
+  };
+
+  // World scheduling (see NetMctsConfig::world_cap):
+  // - Gumbel: slice-aligned worlds. All surviving root actions evaluated in
+  //   the same Sequential Halving slice share the exact same world `wk`
+  //   (Common Random Numbers paired comparison; prevents action-to-world
+  //   aliasing from gcd(m_active, K)). Across slices, `wk = slice % K` cycles
+  //   evenly through all K worlds so every halving stage (including the final
+  //   2-action duel) covers the full world pool instead of only the last K/4
+  //   worlds. With `world_cap == 0`, K = gumbel_num_slices so each slice draws
+  //   a fresh world (every visit to any root action still sees an independent
+  //   world).
+  // - PUCT (timed & untimed): round-robin `wk = sim % K` across K cached
+  //   worlds when `world_cap > 0` (so early, mid, and late simulations sample
+  //   all K worlds evenly and timed/untimed share identical scheduling), or a
+  //   fresh world per sim (`wk = sim`) when `world_cap == 0`.
+  const int num_world_slots = gumbel ? gumbel_num_slices : simulations;
+  const int K = (cfg_.world_cap > 0)
+      ? std::clamp(cfg_.world_cap, 1, num_world_slots)
+      : num_world_slots;
+  const bool keep_worlds = (cfg_.world_cap > 0) && (K < num_world_slots);
+
+  struct WorldTemplate {
+    std::mt19937_64 rng;
+    std::unique_ptr<IGameState> state;
+    std::unique_ptr<IBeliefTracker> tracker;
+    bool ready = false;
+  };
+  std::vector<WorldTemplate> kept_worlds;
+  if (keep_worlds) kept_worlds.resize(static_cast<size_t>(K));
+  WorldTemplate fresh_world;
+  int fresh_world_wk = -1;
+
+  auto make_world = [&](int wk, WorldTemplate* dst) {
+    // Per-world subseed: every sim assigned to world `wk` starts descent from
+    // the same RNG state so randomize_unseen's sampled hidden world (and
+    // descent-time do_action_fast draws) are shared byte-equal across visits
+    // to that world. Run randomize_unseen ONCE per distinct world so belief
+    // sampling cost stays bounded by K.
+    const std::uint64_t world_seed = board_ai::rng::derive_subseed(
+        parent_seed, "mcts.world", static_cast<std::uint64_t>(wk));
+    dst->rng.seed(world_seed);
+    dst->state = root.clone_state();
+    if (cfg_.root_belief_tracker != nullptr) {
+      dst->tracker = cfg_.root_belief_tracker->clone();
+      dst->tracker->randomize_unseen(*dst->state, root.current_player(),
+                                     dst->rng);
+    } else {
+      dst->tracker.reset();
+    }
+    dst->ready = true;
   };
 
   int sim = 0;
   auto out_of_time = [&]() {
     return timed && sim > 0 && std::chrono::steady_clock::now() >= deadline;
   };
-  // Untimed: K passes of M sims, each pass its own world. Timed: one sim
-  // per pass, cycling through the K worlds (kept alive between visits when
-  // world_cap bounds them; with world_cap == 0 every sim is its own world
-  // anyway, so nothing is kept).
-  struct WorldTemplate {
-    std::mt19937_64 rng;
-    std::unique_ptr<IGameState> state;
-    std::unique_ptr<IBeliefTracker> tracker;
-  };
-  const bool keep_worlds = timed && cfg_.world_cap > 0;
-  std::vector<WorldTemplate> kept_worlds;
-  if (keep_worlds) kept_worlds.reserve(static_cast<size_t>(K));
-  WorldTemplate fresh_world;
-  const int passes = timed ? simulations : K;
-  const int sims_per_pass = timed ? 1 : M;
-  for (int pass = 0; pass < passes && sim < simulations && !out_of_time(); ++pass) {
-    const int wk = keep_worlds ? pass % K : pass;
-    WorldTemplate* world = nullptr;
-    if (keep_worlds && wk < static_cast<int>(kept_worlds.size())) {
-      world = &kept_worlds[static_cast<size_t>(wk)];
-    } else {
-      // Per-world subseed: every sim inside this world starts descent from
-      // the same RNG state so randomize_unseen's sampled hidden world is
-      // shared byte-equal across the M inner iterations. Divergence between
-      // inner sims comes only from the bandit picking different edges as
-      // edge visit counts grow.
-      const std::uint64_t world_seed = board_ai::rng::derive_subseed(
-          parent_seed, "mcts.world", static_cast<std::uint64_t>(wk));
 
-      // Run randomize_unseen ONCE per world (not per inner sim). For
-      // belief-aware games this can fire ONNX forward passes (belief-net
-      // posterior cached in the tracker, Plackett-Luce sampling, etc.) —
-      // amortizing it from K×M to K is the whole point of world_cap.
-      // The world_state / world_tracker
-      // produced here serve as templates for every inner sim, which clone
-      // them fresh before descent. world_rng's state after randomize is
-      // captured and copied into each inner's sim_rng so descent's
-      // do_action_fast draws stay bit-exact identical to the legacy
-      // per-sim re-randomize behavior.
-      WorldTemplate made;
-      made.rng.seed(world_seed);
-      made.state = root.clone_state();
-      if (cfg_.root_belief_tracker != nullptr) {
-        made.tracker = cfg_.root_belief_tracker->clone();
-        made.tracker->randomize_unseen(*made.state, root.current_player(),
-                                       made.rng);
+  for (; sim < simulations && !out_of_time(); ++sim) {
+    const int slot = gumbel ? gumbel_slice_idx[static_cast<size_t>(sim)] : sim;
+    const int wk = (cfg_.world_cap > 0) ? (slot % K) : slot;
+    WorldTemplate* world = nullptr;
+    if (keep_worlds) {
+      WorldTemplate& cached = kept_worlds[static_cast<size_t>(wk)];
+      if (!cached.ready) make_world(wk, &cached);
+      world = &cached;
+    } else {
+      if (!fresh_world.ready || fresh_world_wk != wk) {
+        make_world(wk, &fresh_world);
+        fresh_world_wk = wk;
       }
-      if (keep_worlds) {
-        kept_worlds.push_back(std::move(made));
-        world = &kept_worlds.back();
-      } else {
-        fresh_world = std::move(made);
-        world = &fresh_world;
-      }
+      world = &fresh_world;
     }
     const std::mt19937_64& world_rng = world->rng;
     const std::unique_ptr<IGameState>& world_state = world->state;
     const std::unique_ptr<IBeliefTracker>& world_tracker = world->tracker;
-
-    for (int wm = 0; wm < sims_per_pass && sim < simulations; ++wm, ++sim) {
     std::unique_ptr<IGameState> sim_state = world_state->clone_state();
 
     // Single per-sim RNG drives descent's do_action_fast draws. Initialized
@@ -1513,8 +1520,7 @@ static ActionId run_tree_search(
     validate_leaf_values(leaf_values, np, "leaf evaluation");
     backup(path_nodes, path_edges, leaf_values);
     if (gumbel_round_ends(sim)) flush_pending();
-    }  // inner M loop (sims sharing this world)
-  }  // outer K loop (worlds)
+  }  // simulation loop
   flush_pending();
 
   const Node& root_node = nodes[0];
@@ -1606,6 +1612,49 @@ static ActionId run_tree_search(
           out[static_cast<size_t>(p)] = rev[static_cast<size_t>(p)] / vc;
         }
       }
+    }
+    const int child_idx = root_node.edges[static_cast<size_t>(best_edge)].child;
+    if (child_idx >= 0 && child_idx < static_cast<int>(nodes.size()) &&
+        nodes[static_cast<size_t>(child_idx)].expanded &&
+        !nodes[static_cast<size_t>(child_idx)].edges.empty()) {
+      const Node& child_node = nodes[static_cast<size_t>(child_idx)];
+      stats->best_child_to_play = child_node.to_play;
+      stats->best_child_visits = child_node.visit_count;
+      stats->best_child_actions.clear();
+      stats->best_child_action_visits.clear();
+      stats->best_child_actions.reserve(child_node.edges.size());
+      stats->best_child_action_visits.reserve(child_node.edges.size());
+      for (const Edge& ce : child_node.edges) {
+        stats->best_child_actions.push_back(ce.action);
+        stats->best_child_action_visits.push_back(ce.visit_count);
+      }
+      int best_ce = 0;
+      if (gumbel) {
+        std::vector<float> child_sigma;
+        gumbel_sigma_q(child_node, gumbel_cfg, cfg_.value_clip, false, &child_sigma);
+        double best_cscore = -std::numeric_limits<double>::infinity();
+        bool any_visited = false;
+        for (const Edge& ce : child_node.edges) {
+          if (ce.visit_count > 0) { any_visited = true; break; }
+        }
+        for (size_t i = 0; i < child_node.edges.size(); ++i) {
+          if (any_visited && child_node.edges[i].visit_count <= 0) continue;
+          const double sc = safe_log(child_node.edges[i].prior) + child_sigma[i];
+          if (sc > best_cscore) {
+            best_cscore = sc;
+            best_ce = static_cast<int>(i);
+          }
+        }
+      } else {
+        int max_cv = -1;
+        for (size_t i = 0; i < child_node.edges.size(); ++i) {
+          if (child_node.edges[i].visit_count > max_cv) {
+            max_cv = child_node.edges[i].visit_count;
+            best_ce = static_cast<int>(i);
+          }
+        }
+      }
+      stats->best_child_action = child_node.edges[static_cast<size_t>(best_ce)].action;
     }
   }
   return root_node.edges[best_edge].action;
