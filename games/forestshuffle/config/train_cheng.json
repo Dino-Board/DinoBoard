@@ -1,0 +1,119 @@
+{
+  "network": {
+    "type": "token_transformer",
+    "d_model": 128,
+    "num_layers": 4,
+    "num_heads": 4,
+    "ffn_dim": 256,
+    "attention": "fused",
+    "anchor_embedding": false
+  },
+  "training": {
+    "steps": 2000,
+    "episodes_per_step": 160,
+    "batch_size": 512,
+    "learning_rate": 0.0003,
+    "lr_schedule": {
+      "type": "cosine",
+      "lr_min": 1e-05,
+      "warmup_steps": 40
+    },
+    "grad_clip_norm": 1.0,
+    "weight_decay": 0.0001,
+    "train_batches_per_step": 8,
+    "replay_buffer_size": 500000,
+    "compact_replay": {
+      "features_dtype": "float16"
+    },
+    "opening_exploration": {
+      "episode_ratio": 0.25,
+      "min_plies": 4,
+      "max_plies": 18,
+      "temperature": 1.25,
+      "uniform_mix": 0.15
+    },
+    "midgame_start": {
+      "episode_ratio": 0.15,
+      "min_plies": 30,
+      "max_plies": 100,
+      "temperature": 0.7,
+      "fork_min_choices": 3,
+      "fork_max_choices": 10
+    },
+    "playout_cap": {
+      "full_simulations": 200,
+      "fast_simulations": 40,
+      "full_search_prob": 0.25
+    },
+    "score_head": {
+      "loss_weight": 0.5,
+      "scale": 40.0
+    },
+    "score_breakdown_head": {
+      "loss_weight": 0.25,
+      "scale": 40.0
+    },
+    "ema": {
+      "decay": 0.99
+    },
+    "opponent_pool": {
+      "enabled": true,
+      "pool_size": 10,
+      "past_opponent_ratio": 0.15
+    },
+    "inference_precision": "fp16",
+    "eval_benchmarks": [
+      "heuristic_free"
+    ],
+    "selfplay_concurrency": {
+      "enabled": true,
+      "leaf_batch_size": 16,
+      "evaluator": {
+        "batch_size": 512,
+        "batch_timeout_us": 40,
+        "max_queue_size": 8192,
+        "intra_op_num_threads": 1,
+        "num_inference_threads": 2,
+        "providers": []
+      }
+    }
+  },
+  "mcts": {
+    "selfplay": {
+      "dirichlet_alpha": 0.0,
+      "dirichlet_total_alpha": 10.83,
+      "dirichlet_shaped": true,
+      "dirichlet_epsilon": 0.25,
+      "root_policy_temperature": {
+        "initial": 1.25,
+        "final": 1.1,
+        "halflife_plies": 20
+      },
+      "simulations": 200,
+      "temperature": 1.0,
+      "temperature_schedule": {
+        "enabled": true,
+        "initial": 0.8,
+        "final": 0.15,
+        "halflife_plies": 20
+      }
+    },
+    "eval": {
+      "simulations": 200
+    }
+  },
+  "heuristic_guidance": {
+    "name": "rule_v1",
+    "initial_ratio": 0.5,
+    "hold_steps": 15,
+    "steps": 45,
+    "temperature": 0.3
+  },
+  "runtime": {
+    "workers": 32,
+    "eval_every": 50,
+    "eval_games": 40,
+    "save_every": 25,
+    "seed": 20261206
+  }
+}

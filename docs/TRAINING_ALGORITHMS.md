@@ -10,6 +10,8 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 
 > **严禁自举价值目标（TD(λ) 禁令）**：在 AlphaZero 自弈训练中，价值头**必须始终监督纯终局真实胜负 `z`**。`value_target_td_lambda` 已在框架中被彻底删除并显式拦截——在 60–150+ ply 的长局桌游中，任何 `TD(λ) < 1` 都会导致开局终局权重衰减至 `<0.1%`，引发严重的**自举价值塌缩**（训练 `v_loss` 假跌、独立终局 `v_MSE` 与相关性恶化）。详见 `docs/EXTENDING_NETWORK_AND_SEARCH.md`。
 
+> **自弈训练统一使用带 `world_cap` 的 PUCT，不再使用 Gumbel 训练**：所有后续 AlphaZero 自弈训练统一采用标准 **PUCT + 合理 `world_cap`**（配 `dirichlet_shaped: true`、`root_policy_temperature`、`playout_cap`；无暗牌随机游戏用 `world_cap=0` 或 `100–300`，信念网游戏用 `world_cap=100–150` / `128` 对齐 `kBeliefSamples`，严禁对随机游戏设 `world_cap=1`）。`selfplay_search.algorithm: "gumbel"` 仅保留作引擎能力与推理/基准对比，**不用于新训练**。详见 [`docs/experiments/gumbel_worldcap_q_fluctuation/README.md`](experiments/gumbel_worldcap_q_fluctuation/README.md)。
+
 ---
 
 ## 一、三种训练算法总览与选型
@@ -105,6 +107,8 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 ```
 
 ### 2.2 切换为 Gumbel 自弈（`training.selfplay_search`）
+
+> **已弃用为训练默认方案**：新训练请统一使用 **2.1 PUCT + `world_cap`**，下方配置仅作历史参考与推理对比。
 
 在 `training` 下增加 `selfplay_search` 与 `mcts_selfplay_overrides`（并关闭 `playout_cap`）：
 
@@ -366,7 +370,7 @@ python -m training.cli \
   --providers cuda,cpu
 ```
 
-中断后继续训练时改用 `--resume runs/splendor_klent`（会恢复网络、优化器、`klent_q_head` / `ppo_state` 及当前步数）。
+中断后继续训练时改用 `--resume runs/splendor_klent`（会恢复网络、优化器、`klent_q_head` / `ppo_state` 及当前步数；AlphaZero 离线回放算法还会按需恢复优雅停训时保存的 replay buffer，详见 5.6 节）。
 
 ### 5.2 优化器：`adamw` vs `muon`
 
@@ -433,3 +437,37 @@ python -m training.cli \
 
 - 合法 `algorithm`：`"puct"` / `"gumbel"` / `"rollout"`；其余合法键：`gumbel_num_considered`、`gumbel_c_visit`、`gumbel_c_scale`、`gumbel_rescale_values`、`rollout_depth`、`rollout_rollouts_per_action`、`rollout_temperature`、`rollout_mmd_eta`、`rollout_mmd_alpha`、`rollout_opponent_temperature`、`rollout_opponent_topk`（未知键或非法类型启动即报错，不做静默降级）。
 - 评测与对局工具共享 `scripts/arena_utils.py`（批量并发对局、单步时间校准、paired bootstrap 95% CI、Bradley-Terry Elo、原子写盘）。
+
+### 5.6 优雅停训与 Replay Buffer 持久化续训
+
+对使用离线回放池的 AlphaZero 训练（及启用的 belief 网络），向训练进程发送 `SIGTERM`（推荐 `kill <pid>`）或 `SIGINT` 触发优雅停训时，流程会：
+
+1. 完成当前 step 的自弈、训练、评测与 `checkpoint.pt`（及 `belief_checkpoint.pt`）原子保存；
+2. 仅在优雅停训退出前，原子写入 `<output>/replay_buffer.npz`（启用 belief 时同时写入 `<output>/belief_buffer.npz`），**正常训练步零额外落盘开销**；
+3. 采用非压缩连续 NumPy 数组 + bit-packed legal mask + CSR 变长/稀疏存储，避免 pickle 膨胀并兼顾读写速度。
+
+续训时可通过 `--resume-buffer` / `--no-resume-buffer` 控制是否复用已保存的回放池：
+
+```bash
+# 默认（--resume-buffer）：复用优雅停训保存的 replay_buffer.npz / belief_buffer.npz，
+# 避免续训前几步在空 buffer 上反复刷少量新样本导致过拟合震荡
+python -m training.cli \
+  --game <game_id> \
+  --output runs/<run_name> \
+  --resume runs/<run_name> \
+  --providers cuda,cpu
+
+# 丢弃旧 buffer（--no-resume-buffer）：修完规则/搜索 bug 或切换采样分布后续训时使用
+python -m training.cli \
+  --game <game_id> \
+  --output runs/<run_name> \
+  --resume runs/<run_name> \
+  --no-resume-buffer \
+  --providers cuda,cpu
+```
+
+安全保护机制：
+- **步数一致性校验**：仅当 `replay_buffer.npz` 记录的 `step` 与 `checkpoint.pt` 的 `step` 完全一致时才会加载；若后续某次运行异常崩溃（未触发优雅停训），过期的旧 buffer 会被自动忽略并打印 warning。
+- **结构兼容性校验**：若续训时修改了 `game_id`、`feature_dim`、`variable_token_dim`、`action_space`、`compact_replay`、`score_head` 或 `score_breakdown_head`，会打印 warning 并退回空 buffer，避免 shape 报错。
+- **容量自动裁剪**：若续训时调小了 `replay_buffer_size`，自动保留最新的 `maxlen` 条样本。
+- **On-policy 算法（`ppo` / `klent`）**：不使用 replay buffer，停训与续训时自动跳过。

@@ -26,6 +26,7 @@
     "compact_replay": {
       "features_dtype": "float16"
     },
+    "symmetry_augmentation": true,
     "opening_exploration": {
       "episode_ratio": 0.25,
       "min_plies": 4,
@@ -45,26 +46,6 @@
       "full_simulations": 192,
       "fast_simulations": 48,
       "full_search_prob": 0.25
-    },
-    "selfplay_search": {
-      "algorithm": "gumbel",
-      "gumbel_num_considered": 16,
-      "gumbel_c_visit": 50.0,
-      "gumbel_c_scale": 0.25,
-      "gumbel_rescale_values": false
-    },
-    "mcts_selfplay_overrides": {
-      "world_cap": 1,
-      "dirichlet_alpha": 0.0,
-      "dirichlet_total_alpha": 0.0,
-      "dirichlet_shaped": false,
-      "dirichlet_epsilon": 0.0,
-      "dirichlet_on_first_n_plies": 0,
-      "root_policy_temperature": {
-        "initial": 1.0,
-        "final": 1.0,
-        "halflife_plies": 16
-      }
     },
     "score_head": {
       "loss_weight": 0.5,
@@ -110,19 +91,23 @@
         "final": 1.05,
         "halflife_plies": 16
       },
-      "simulations": 192,
-      "world_cap": 1,
+      "simulations": 256,
+      "world_cap": 64,
       "temperature": 1.0,
       "temperature_schedule": {
         "enabled": true,
         "initial": 0.85,
         "final": 0.1,
         "halflife_plies": 12
-      }
+      },
+      "c_puct": 1.0,
+      "fpu_reduction": 0.2
     },
     "eval": {
-      "simulations": 192,
-      "world_cap": 1
+      "simulations": 256,
+      "world_cap": 64,
+      "c_puct": 1.0,
+      "fpu_reduction": 0.2
     }
   },
   "heuristic_guidance": {

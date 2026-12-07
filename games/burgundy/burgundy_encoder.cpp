@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <array>
 #include <cstddef>
+#include <numeric>
+#include <stdexcept>
 
 #include "burgundy_rules.h"
 #include "burgundy_state.h"
@@ -152,14 +154,15 @@ TileEvalResult eval_tile_fast(const BurgundyData& d, int seat, int tid,
   TileEvalResult res;
   if (tid < 0) return res;
   const auto& ps = d.players[at(seat)];
-  const auto& topo = board_topology(d.board_id);
+  const int p_bid = d.board_for(seat);
+  const auto& topo = board_topology(p_bid);
   const int col = tile_color(tid);
   uint64_t cand = frontier_mask & topo.color_mask[at(col)];
   uint64_t col_mask = topo.color_mask[at(col)];
   while (cand) {
     int h = __builtin_ctzll(cand);
     cand &= (cand - 1);
-    if (!BurgundyRules::can_place_tile_on_hex(ps, d.board_id, tid, h)) continue;
+    if (!BurgundyRules::can_place_tile_on_hex(ps, p_bid, tid, h)) continue;
     ++res.legal_hexes;
     int vp = BurgundyRules::preview_placement_immediate_vp(d, seat, tid, h);
     if (vp > res.best_vp) res.best_vp = vp;
@@ -346,10 +349,11 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
   const int opp = 1 - me;
   const auto& me_ps = d.players[at(me)];
   const auto& opp_ps = d.players[at(opp)];
-  const auto& topo = board_topology(d.board_id);
+  const auto& me_topo = board_topology(d.board_for(me));
+  const auto& opp_topo = board_topology(d.board_for(opp));
   const PendingFrame& pf = d.top_pending();
-  const uint64_t me_front = compute_frontier_mask(me_ps, topo);
-  const uint64_t opp_front = compute_frontier_mask(opp_ps, topo);
+  const uint64_t me_front = compute_frontier_mask(me_ps, me_topo);
+  const uint64_t opp_front = compute_frontier_mask(opp_ps, opp_topo);
 
   out->clear();
   out->reserve(105 * kTokenDim);
@@ -419,11 +423,11 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
     }
     f[38] = clampf(static_cast<float>(me_ps.vp - opp_ps.vp) / 60.0f, -1.0f, 1.0f);
     f[39] = (d.round_order[0] == me) ? 1.0f : 0.0f;
-    f[40] = static_cast<float>(topo.size_hist[0]) / 10.0f;
-    f[41] = static_cast<float>(topo.size_hist[1]) / 10.0f;
-    f[42] = static_cast<float>(topo.size_hist[2]) / 10.0f;
-    f[43] = static_cast<float>(topo.size_hist[3]) / 6.0f;
-    f[44] = static_cast<float>(topo.size_hist[4]) / 4.0f;
+    f[40] = static_cast<float>(me_topo.size_hist[0]) / 10.0f;
+    f[41] = static_cast<float>(me_topo.size_hist[1]) / 10.0f;
+    f[42] = static_cast<float>(me_topo.size_hist[2]) / 10.0f;
+    f[43] = static_cast<float>(me_topo.size_hist[3]) / 6.0f;
+    f[44] = static_cast<float>(me_topo.size_hist[4]) / 4.0f;
   }
 
   // 2. Player
@@ -459,7 +463,8 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
     f[15] = static_cast<float>(sold_types) / 6.0f;
     f[16] = static_cast<float>(d.dice[at(seat)][0]) / 6.0f;
     f[17] = static_cast<float>(d.dice[at(seat)][1]) / 6.0f;
-    f[18] = compute_dice_coverage(ps, d.board_id, fr);
+    const auto& stopo = (idx == 0) ? me_topo : opp_topo;
+    f[18] = compute_dice_coverage(ps, d.board_for(seat), fr);
     f[19] = clampf(static_cast<float>(BurgundyRules::compute_endgame_knowledge_vp(ps)) / 40.0f, 0.0f, 1.5f);
     for (int k = 1; k <= 14; ++k) f[19 + k] = ps.has_k(k) ? 1.0f : 0.0f;
     f[34] = ps.has_k(15) ? 1.0f : 0.0f;
@@ -471,12 +476,12 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
     f[38] = static_cast<float>(bscore_k) / 4.0f;
     f[39] = clampf(static_cast<float>(ps.score_cat[0]) / 80.0f, 0.0f, 1.5f);
     int done_regs = 0;
-    for (int r = 0; r < topo.num_regions; ++r) {
-      uint64_t rm = topo.region_mask[at(r)];
+    for (int r = 0; r < stopo.num_regions; ++r) {
+      uint64_t rm = stopo.region_mask[at(r)];
       if ((ps.filled_mask & rm) == rm) ++done_regs;
     }
-    f[40] = static_cast<float>(done_regs) / static_cast<float>(std::max(1, topo.num_regions));
-    f[41] = static_cast<float>(topo.num_regions) / 24.0f;
+    f[40] = static_cast<float>(done_regs) / static_cast<float>(std::max(1, stopo.num_regions));
+    f[41] = static_cast<float>(stopo.num_regions) / 24.0f;
   }
 
   // 3. DepotGoods
@@ -512,10 +517,9 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
       }
     }
     f[22] = static_cast<float>(d.goods_bag[at(dep)]) / 7.0f;
-    uint64_t cmask = topo.color_mask[at(dep)];
     int total_c = kColorTotalHexes[at(dep)];
-    int me_filled = __builtin_popcountll(me_ps.filled_mask & cmask);
-    int opp_filled = __builtin_popcountll(opp_ps.filled_mask & cmask);
+    int me_filled = __builtin_popcountll(me_ps.filled_mask & me_topo.color_mask[at(dep)]);
+    int opp_filled = __builtin_popcountll(opp_ps.filled_mask & opp_topo.color_mask[at(dep)]);
     f[23] = static_cast<float>(me_filled) / static_cast<float>(total_c);
     f[24] = static_cast<float>(total_c - me_filled) / 12.0f;
     f[25] = static_cast<float>(opp_filled) / static_cast<float>(total_c);
@@ -559,10 +563,9 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
       f[28] = (!d.bought_this_turn && me_ps.has_k(6) && me_ps.silver >= 2) ? 1.0f : 0.0f;
       f[29] = (!d.bought_this_turn && me_ps.has_k(6) && me_ps.workers >= 2) ? 1.0f : 0.0f;
       if (pf.kind == kPendBldTake && ((pf.param0 >> col) & 1)) f[30] = 1.0f;
-      uint64_t cmask = topo.color_mask[at(col)];
       int tot = kColorTotalHexes[at(col)];
-      f[31] = static_cast<float>(tot - __builtin_popcountll(me_ps.filled_mask & cmask)) / 12.0f;
-      f[32] = static_cast<float>(tot - __builtin_popcountll(opp_ps.filled_mask & cmask)) / 12.0f;
+      f[31] = static_cast<float>(tot - __builtin_popcountll(me_ps.filled_mask & me_topo.color_mask[at(col)])) / 12.0f;
+      f[32] = static_cast<float>(tot - __builtin_popcountll(opp_ps.filled_mask & opp_topo.color_mask[at(col)])) / 12.0f;
     }
   }
 
@@ -583,10 +586,9 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
       f[27] = clampf(static_cast<float>(orr.best_vp) / 25.0f, 0.0f, 1.0f);
       f[28] = (!d.bought_this_turn && me_ps.silver >= 2) ? 1.0f : 0.0f;
       f[29] = (!d.bought_this_turn && me_ps.has_k(6) && me_ps.workers >= 2) ? 1.0f : 0.0f;
-      uint64_t cmask = topo.color_mask[at(col)];
       int tot = kColorTotalHexes[at(col)];
-      f[31] = static_cast<float>(tot - __builtin_popcountll(me_ps.filled_mask & cmask)) / 12.0f;
-      f[32] = static_cast<float>(tot - __builtin_popcountll(opp_ps.filled_mask & cmask)) / 12.0f;
+      f[31] = static_cast<float>(tot - __builtin_popcountll(me_ps.filled_mask & me_topo.color_mask[at(col)])) / 12.0f;
+      f[32] = static_cast<float>(tot - __builtin_popcountll(opp_ps.filled_mask & opp_topo.color_mask[at(col)])) / 12.0f;
     }
   }
 
@@ -610,11 +612,11 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
         f[23] = clampf(static_cast<float>(r.best_vp) / 25.0f, 0.0f, 1.0f);
         if (side == 0) {
           int min_w0 = 99, min_w1 = 99;
-          uint64_t cand = fr & topo.color_mask[at(col)];
+          uint64_t cand = fr & me_topo.color_mask[at(col)];
           while (cand) {
             int h = __builtin_ctzll(cand);
             cand &= (cand - 1);
-            if (!BurgundyRules::can_place_tile_on_hex(ps, d.board_id, tid, h)) continue;
+            if (!BurgundyRules::can_place_tile_on_hex(ps, d.board_for(me), tid, h)) continue;
             if (me_free) min_w0 = 0;
             else if (me_d0 > 0) min_w0 = std::min(min_w0, BurgundyRules::placement_workers_needed(ps, tid, h, me_d0, false));
             if (!me_free && me_d1 > 0) min_w1 = std::min(min_w1, BurgundyRules::placement_workers_needed(ps, tid, h, me_d1, false));
@@ -639,30 +641,32 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
     int seat = (side == 0) ? me : opp;
     const auto& ps = d.players[at(seat)];
     const int pos_grp = (side == 0) ? 1 : 2;
+    const auto& stopo = (side == 0) ? me_topo : opp_topo;
+    const int sbid = d.board_for(seat);
     for (int h = 0; h < kNumHexes; ++h) {
-      const auto& hd = topo.hexes[at(h)];
+      const auto& hd = stopo.hexes[at(h)];
       int anc = (side == 0) ? (kAnchorOwnHexBase + h + 1) : 0;
       int typ = (side == 0) ? kTypeOwnHex : kTypeOppHex;
       float* f = push_token(0, anc, typ, pos_grp, hd.q, hd.r,
                             0, 1 + (hd.die - 1), 7 + hd.color, 13 + hd.region);
 
       bool filled = ((ps.filled_mask & (uint64_t{1} << h)) != 0);
-      bool frontier = (!filled && ((ps.filled_mask & topo.neighbor_mask[at(h)]) != 0));
+      bool frontier = (!filled && ((ps.filled_mask & stopo.neighbor_mask[at(h)]) != 0));
       f[0] = filled ? 1.0f : 0.0f;
       f[1] = frontier ? 1.0f : 0.0f;
-      int ncnt = topo.neighbor_count[at(h)];
-      int filled_nb = __builtin_popcountll(ps.filled_mask & topo.neighbor_mask[at(h)]);
+      int ncnt = stopo.neighbor_count[at(h)];
+      int filled_nb = __builtin_popcountll(ps.filled_mask & stopo.neighbor_mask[at(h)]);
       int empty_nb = ncnt - filled_nb;
       uint32_t adj_unfilled_regs = 0;
       int same_reg_nb = 0;
       float small_reg_nb_score = 0.0f;
       for (int ni = 0; ni < ncnt; ++ni) {
-        int nh = topo.neighbors[at(h)][at(ni)];
-        const auto& nhd = topo.hexes[at(nh)];
+        int nh = stopo.neighbors[at(h)][at(ni)];
+        const auto& nhd = stopo.hexes[at(nh)];
         if (nhd.region == hd.region) ++same_reg_nb;
         if ((ps.filled_mask & (uint64_t{1} << nh)) == 0) {
           adj_unfilled_regs |= (uint32_t{1} << nhd.region);
-          int nrsz = topo.region_size[at(nhd.region)];
+          int nrsz = stopo.region_size[at(nhd.region)];
           if (nrsz == 1) small_reg_nb_score += 1.0f;
           else if (nrsz == 2) small_reg_nb_score += 0.55f;
           else if (nrsz == 3) small_reg_nb_score += 0.25f;
@@ -673,8 +677,8 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
       f[4 + hd.color] = 1.0f;
       f[10 + (hd.die - 1)] = 1.0f;
       int reg = hd.region;
-      int rsize = topo.region_size[at(reg)];
-      int rfilled = __builtin_popcountll(ps.filled_mask & topo.region_mask[at(reg)]);
+      int rsize = stopo.region_size[at(reg)];
+      int rfilled = __builtin_popcountll(ps.filled_mask & stopo.region_mask[at(reg)]);
       int rrem = rsize - rfilled;
       f[16] = static_cast<float>(rsize) / 8.0f;
       f[17] = static_cast<float>(rfilled) / static_cast<float>(std::max(1, rsize));
@@ -695,14 +699,14 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
         if (frontier) {
           bool any_st = false;
           for (int s = 0; s < kStorageCap; ++s) {
-            if (BurgundyRules::can_place_tile_on_hex(ps, d.board_id, ps.storage[at(s)], h)) {
+            if (BurgundyRules::can_place_tile_on_hex(ps, sbid, ps.storage[at(s)], h)) {
               any_st = true;
               break;
             }
           }
           f[34] = any_st ? 1.0f : 0.0f;
         }
-        if (pending_tid >= 0 && BurgundyRules::can_place_tile_on_hex(ps, d.board_id, pending_tid, h)) {
+        if (pending_tid >= 0 && BurgundyRules::can_place_tile_on_hex(ps, sbid, pending_tid, h)) {
           int w = BurgundyRules::placement_workers_needed(ps, pending_tid, h, pending_die_val, pending_is_free);
           if (w <= ps.workers) {
             f[35] = 1.0f;
@@ -762,12 +766,13 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
   const int opp = 1 - me;
   const auto& me_ps = d.players[at(me)];
   const auto& opp_ps = d.players[at(opp)];
-  const auto& topo = board_topology(d.board_id);
+  const auto& me_topo = board_topology(d.board_for(me));
+  const auto& opp_topo = board_topology(d.board_for(opp));
   const PendingFrame& pf = d.top_pending();
 
   // Single O(37) pass board summaries for both players
-  const PlayerBoardSummary me_sum = summarize_player_board(me_ps, topo);
-  const PlayerBoardSummary opp_sum = summarize_player_board(opp_ps, topo);
+  const PlayerBoardSummary me_sum = summarize_player_board(me_ps, me_topo);
+  const PlayerBoardSummary opp_sum = summarize_player_board(opp_ps, opp_topo);
 
   out->clear();
   out->reserve(105 * kTokenDim);
@@ -884,11 +889,11 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
     }
     f[38] = clampf(static_cast<float>(me_ps.vp - opp_ps.vp) / 60.0f, -1.0f, 1.0f);
     f[39] = (d.round_order[0] == me) ? 1.0f : 0.0f;
-    f[40] = static_cast<float>(topo.size_hist[0]) / 10.0f;
-    f[41] = static_cast<float>(topo.size_hist[1]) / 10.0f;
-    f[42] = static_cast<float>(topo.size_hist[2]) / 10.0f;
-    f[43] = static_cast<float>(topo.size_hist[3]) / 6.0f;
-    f[44] = static_cast<float>(topo.size_hist[4]) / 4.0f;
+    f[40] = static_cast<float>(me_topo.size_hist[0]) / 10.0f;
+    f[41] = static_cast<float>(me_topo.size_hist[1]) / 10.0f;
+    f[42] = static_cast<float>(me_topo.size_hist[2]) / 10.0f;
+    f[43] = static_cast<float>(me_topo.size_hist[3]) / 6.0f;
+    f[44] = static_cast<float>(me_topo.size_hist[4]) / 4.0f;
     f[67] = static_cast<float>(me_dice_left) / 2.0f;
     f[68] = static_cast<float>(opp_dice_left) / 2.0f;
   }
@@ -926,7 +931,8 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
     f[15] = static_cast<float>(sold_types) / 6.0f;
     f[16] = static_cast<float>(d.dice[at(seat)][0]) / 6.0f;
     f[17] = static_cast<float>(d.dice[at(seat)][1]) / 6.0f;
-    f[18] = compute_dice_coverage(ps, d.board_id, psum.frontier_mask);
+    const auto& stopo = (idx == 0) ? me_topo : opp_topo;
+    f[18] = compute_dice_coverage(ps, d.board_for(seat), psum.frontier_mask);
     int eg_k_vp = BurgundyRules::compute_endgame_knowledge_vp(ps);
     f[19] = clampf(static_cast<float>(eg_k_vp) / 40.0f, 0.0f, 1.5f);
     for (int k = 1; k <= 14; ++k) f[19 + k] = ps.has_k(k) ? 1.0f : 0.0f;
@@ -949,8 +955,8 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
     for (int c = 0; c < 6; ++c) {
       f[58 + c] = clampf(static_cast<float>(ps.score_cat[at(c)]) / kCatScale[c], 0.0f, 1.5f);
     }
-    f[64] = static_cast<float>(psum.done_regs) / static_cast<float>(std::max(1, topo.num_regions));
-    f[65] = static_cast<float>(topo.num_regions) / 24.0f;
+    f[64] = static_cast<float>(psum.done_regs) / static_cast<float>(std::max(1, stopo.num_regions));
+    f[65] = static_cast<float>(stopo.num_regions) / 24.0f;
     f[66] = static_cast<float>((d.dice[at(seat)][0] > 0 ? 1 : 0) + (d.dice[at(seat)][1] > 0 ? 1 : 0)) / 2.0f;
     f[67] = (ps.silver >= 2 && (d.current_player != seat || !d.bought_this_turn)) ? 1.0f : 0.0f;
     int proj_vp = ps.vp + unsold + ps.silver + (ps.workers / 2) + eg_k_vp;
@@ -993,10 +999,9 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
       }
     }
     f[22] = static_cast<float>(d.goods_bag[at(dep)]) / 7.0f;
-    uint64_t cmask = topo.color_mask[at(dep)];
     int total_c = kColorTotalHexes[at(dep)];
-    int me_filled = __builtin_popcountll(me_ps.filled_mask & cmask);
-    int opp_filled = __builtin_popcountll(opp_ps.filled_mask & cmask);
+    int me_filled = __builtin_popcountll(me_ps.filled_mask & me_topo.color_mask[at(dep)]);
+    int opp_filled = __builtin_popcountll(opp_ps.filled_mask & opp_topo.color_mask[at(dep)]);
     int me_rem = total_c - me_filled;
     int opp_rem = total_c - opp_filled;
     f[23] = static_cast<float>(me_filled) / static_cast<float>(total_c);
@@ -1064,10 +1069,9 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
       f[42] = (!d.bought_this_turn && me_ps.has_k(6) && me_ps.silver >= 2) ? 1.0f : 0.0f;
       f[43] = (!d.bought_this_turn && me_ps.has_k(6) && me_ps.workers >= 2) ? 1.0f : 0.0f;
       if (pf.kind == kPendBldTake && ((pf.param0 >> col) & 1)) f[44] = 1.0f;
-      uint64_t cmask = topo.color_mask[at(col)];
       int tot = kColorTotalHexes[at(col)];
-      f[45] = static_cast<float>(tot - __builtin_popcountll(me_ps.filled_mask & cmask)) / 12.0f;
-      f[46] = static_cast<float>(tot - __builtin_popcountll(opp_ps.filled_mask & cmask)) / 12.0f;
+      f[45] = static_cast<float>(tot - __builtin_popcountll(me_ps.filled_mask & me_topo.color_mask[at(col)])) / 12.0f;
+      f[46] = static_cast<float>(tot - __builtin_popcountll(opp_ps.filled_mask & opp_topo.color_mask[at(col)])) / 12.0f;
 
       // V2 2p opponent snatch threat & tempo [47..53]
       if (opp_dice_left > 0) {
@@ -1109,10 +1113,9 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
       f[41] = clampf(static_cast<float>(orr.best_vp) / 25.0f, 0.0f, 1.5f);
       f[42] = (!d.bought_this_turn && me_ps.silver >= 2) ? 1.0f : 0.0f;
       f[43] = (!d.bought_this_turn && me_ps.has_k(6) && me_ps.workers >= 2) ? 1.0f : 0.0f;
-      uint64_t cmask = topo.color_mask[at(col)];
       int tot = kColorTotalHexes[at(col)];
-      f[45] = static_cast<float>(tot - __builtin_popcountll(me_ps.filled_mask & cmask)) / 12.0f;
-      f[46] = static_cast<float>(tot - __builtin_popcountll(opp_ps.filled_mask & cmask)) / 12.0f;
+      f[45] = static_cast<float>(tot - __builtin_popcountll(me_ps.filled_mask & me_topo.color_mask[at(col)])) / 12.0f;
+      f[46] = static_cast<float>(tot - __builtin_popcountll(opp_ps.filled_mask & opp_topo.color_mask[at(col)])) / 12.0f;
       f[49] = opp_can_buy_black ? 1.0f : 0.0f;
       if (me_d0 > 0 && mr.best_place_w_for_die <= me_ps.workers) {
         f[50] = 1.0f - 0.25f * static_cast<float>(mr.best_place_w_for_die);
@@ -1151,11 +1154,11 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
         f[44] = clampf(static_cast<float>(r.legal_hexes) / 6.0f, 0.0f, 1.0f);
         if (side == 0) {
           int min_w0 = 99, min_w1 = 99;
-          uint64_t cand = psum.frontier_mask & topo.color_mask[at(col)];
+          uint64_t cand = psum.frontier_mask & me_topo.color_mask[at(col)];
           while (cand) {
             int h = __builtin_ctzll(cand);
             cand &= (cand - 1);
-            if (!BurgundyRules::can_place_tile_on_hex(ps, d.board_id, tid, h)) continue;
+            if (!BurgundyRules::can_place_tile_on_hex(ps, d.board_for(me), tid, h)) continue;
             if (me_free) min_w0 = 0;
             else if (me_d0 > 0) min_w0 = std::min(min_w0, BurgundyRules::placement_workers_needed(ps, tid, h, me_d0, false));
             if (!me_free && me_d1 > 0) min_w1 = std::min(min_w1, BurgundyRules::placement_workers_needed(ps, tid, h, me_d1, false));
@@ -1186,9 +1189,11 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
     const int sd0 = (side == 0) ? me_d0 : opp_d0;
     const int sd1 = (side == 0) ? me_d1 : opp_d1;
     const bool sfree = (side == 0) ? me_free : false;
+    const auto& stopo = (side == 0) ? me_topo : opp_topo;
+    const int sbid = d.board_for(seat);
 
     for (int h = 0; h < kNumHexes; ++h) {
-      const auto& hd = topo.hexes[at(h)];
+      const auto& hd = stopo.hexes[at(h)];
       int anc = (side == 0) ? (kAnchorOwnHexBase + h + 1) : 0;
       int typ = (side == 0) ? kTypeOwnHex : kTypeOppHex;
       int reg_rel_id = reg_rel_base + hd.region;
@@ -1204,19 +1209,19 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
       f[0] = filled ? 1.0f : 0.0f;
       f[1] = frontier ? 1.0f : 0.0f;
 
-      int ncnt = topo.neighbor_count[at(h)];
-      int filled_nb = __builtin_popcountll(ps.filled_mask & topo.neighbor_mask[at(h)]);
+      int ncnt = stopo.neighbor_count[at(h)];
+      int filled_nb = __builtin_popcountll(ps.filled_mask & stopo.neighbor_mask[at(h)]);
       int empty_nb = ncnt - filled_nb;
       uint32_t adj_unfilled_regs = 0;
       int same_reg_nb = 0;
       float small_reg_nb_score = 0.0f;
       for (int ni = 0; ni < ncnt; ++ni) {
-        int nh = topo.neighbors[at(h)][at(ni)];
-        const auto& nhd = topo.hexes[at(nh)];
+        int nh = stopo.neighbors[at(h)][at(ni)];
+        const auto& nhd = stopo.hexes[at(nh)];
         if (nhd.region == hd.region) ++same_reg_nb;
         if ((ps.filled_mask & (uint64_t{1} << nh)) == 0) {
           adj_unfilled_regs |= (uint32_t{1} << nhd.region);
-          int nrsz = topo.region_size[at(nhd.region)];
+          int nrsz = stopo.region_size[at(nhd.region)];
           if (nrsz == 1) small_reg_nb_score += 1.0f;
           else if (nrsz == 2) small_reg_nb_score += 0.55f;
           else if (nrsz == 3) small_reg_nb_score += 0.25f;
@@ -1228,8 +1233,8 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
       f[10 + (hd.die - 1)] = 1.0f;
 
       int reg = hd.region;
-      int rsize = topo.region_size[at(reg)];
-      int rfilled = __builtin_popcountll(ps.filled_mask & topo.region_mask[at(reg)]);
+      int rsize = stopo.region_size[at(reg)];
+      int rfilled = __builtin_popcountll(ps.filled_mask & stopo.region_mask[at(reg)]);
       int rrem = rsize - rfilled;
       f[16] = static_cast<float>(rsize) / 8.0f;
       f[17] = static_cast<float>(rfilled) / static_cast<float>(std::max(1, rsize));
@@ -1253,7 +1258,7 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
           for (int s = 0; s < kStorageCap; ++s) {
             int stid = ps.storage[at(s)];
             if (stid < 0) continue;
-            if (BurgundyRules::can_place_tile_on_hex(ps, d.board_id, stid, h)) {
+            if (BurgundyRules::can_place_tile_on_hex(ps, sbid, stid, h)) {
               any_st = true;
               f[43 + s * 3 + 0] = 1.0f;
               int mw = 99;
@@ -1270,7 +1275,7 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
           if (side == 0) f[34] = any_st ? 1.0f : 0.0f;
         }
         if (side == 0 && pending_tid >= 0 &&
-            BurgundyRules::can_place_tile_on_hex(ps, d.board_id, pending_tid, h)) {
+            BurgundyRules::can_place_tile_on_hex(ps, sbid, pending_tid, h)) {
           int w = BurgundyRules::placement_workers_needed(ps, pending_tid, h, pending_die_val, pending_is_free);
           if (w <= ps.workers) {
             f[35] = 1.0f;
@@ -1301,7 +1306,7 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
 
       // Strategic tempo & bonus indicators [60..64]
       if (!filled) {
-        uint64_t cmask = topo.color_mask[at(hd.color)];
+        uint64_t cmask = stopo.color_mask[at(hd.color)];
         uint64_t new_mask = ps.filled_mask | (uint64_t{1} << h);
         if ((new_mask & cmask) == cmask && d.color_bonus_claimed[at(hd.color)] < 2) {
           f[60] = 1.0f;
@@ -1318,9 +1323,68 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
         }
       }
       f[63] = (side == 0) ? 1.0f : 0.0f;
-      f[64] = ((other_ps.filled_mask & (uint64_t{1} << h)) != 0) ? 1.0f : 0.0f;
+      f[64] = (d.board_for(0) == d.board_for(1) && ((other_ps.filled_mask & (uint64_t{1} << h)) != 0)) ? 1.0f : 0.0f;
     }
   }
+}
+
+
+std::vector<EncoderSymmetry> BurgundyTokenEncoder::symmetries() const {
+  // Centered radius-3 universal hex grid (37 hexes: |q|<=3, |r|<=3, |q+r|<=3)
+  // is closed under all 12 D6 axial symmetries (6 rotations x 2 reflections):
+  //   q' = a*q + b*r,  r' = c*q + d*r  (e = f = 0).
+  // All hex token features and relation IDs are isotropic, entity_id=0 on hexes,
+  // and anchor_embedding=false, so even asymmetric printed boards gain exact
+  // 12x virtual-orientation data augmentation at zero replay-buffer cost.
+  static constexpr int kD6[12][4] = {
+      { 1,  0,  0,  1},  // 0: identity
+      { 0, -1,  1,  1},  // 1: rot 60
+      {-1, -1,  1,  0},  // 2: rot 120
+      {-1,  0,  0, -1},  // 3: rot 180
+      { 0,  1, -1, -1},  // 4: rot 240
+      { 1,  1, -1,  0},  // 5: rot 300
+      { 0,  1,  1,  0},  // 6: reflect (swap q, r)
+      { 1,  1,  0, -1},  // 7: reflect + rot 60
+      { 1,  0, -1, -1},  // 8: reflect + rot 120
+      { 0, -1, -1,  0},  // 9: reflect + rot 180
+      {-1, -1,  0,  1},  // 10: reflect + rot 240
+      {-1,  0,  1,  1},  // 11: reflect + rot 300
+  };
+
+  auto find_hex = [](int q, int r) -> int {
+    for (int h = 0; h < kNumHexes; ++h) {
+      if (kUniversalHexQ[at(h)] == q && kUniversalHexR[at(h)] == r) return h;
+    }
+    throw std::runtime_error("BurgundyTokenEncoder::symmetries: mapped hex out of 37-hex grid");
+  };
+
+  std::vector<EncoderSymmetry> out;
+  out.reserve(12);
+  for (int g = 0; g < 12; ++g) {
+    const int a = kD6[g][0];
+    const int b = kD6[g][1];
+    const int c = kD6[g][2];
+    const int d = kD6[g][3];
+
+    EncoderSymmetry sym;
+    sym.position_affine = {a, b, c, d, 0, 0};
+
+    sym.anchor_map.resize(static_cast<size_t>(kNumAnchors + 1));
+    std::iota(sym.anchor_map.begin(), sym.anchor_map.end(), 0);
+
+    sym.action_map.resize(static_cast<size_t>(kActionSpace));
+    std::iota(sym.action_map.begin(), sym.action_map.end(), 0);
+
+    for (int h = 0; h < kNumHexes; ++h) {
+      const int q = kUniversalHexQ[at(h)];
+      const int r = kUniversalHexR[at(h)];
+      const int gh = find_hex(a * q + b * r, c * q + d * r);
+      sym.anchor_map[static_cast<size_t>(1 + kAnchorOwnHexBase + h)] = 1 + kAnchorOwnHexBase + gh;
+      sym.action_map[static_cast<size_t>(kActPlaceHexBase + h)] = kActPlaceHexBase + gh;
+    }
+    out.push_back(std::move(sym));
+  }
+  return out;
 }
 
 }  // namespace board_ai::burgundy

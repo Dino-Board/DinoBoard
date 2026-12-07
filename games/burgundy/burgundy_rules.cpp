@@ -126,7 +126,7 @@ int BurgundyRules::sell_workers_needed(const PlayerState& ps, int goods_color, i
 
 int BurgundyRules::preview_placement_immediate_vp(const BurgundyData& d, int seat, int tile_id, int hex) {
   const auto& ps = d.players[at(seat)];
-  const auto& topo = board_topology(d.board_id);
+  const auto& topo = board_topology(d.board_for(seat));
   int vp = 0;
   int col = tile_color(tile_id);
   int reg = topo.hexes[at(hex)].region;
@@ -246,7 +246,7 @@ std::vector<ActionId> BurgundyRules::legal_actions(const IGameState& state) cons
 
   // 1. Resolve pending sub-decisions first
   if (pf.kind == kPendChooseStartCastle) {
-    const auto& topo = board_topology(d.board_id);
+    const auto& topo = board_topology(d.board_for(seat));
     for (int i = 0; i < 4; ++i) {
       int h = topo.castle_hexes[at(i)];
       if (h >= 0) out.push_back(kActPlaceHexBase + h);
@@ -262,7 +262,7 @@ std::vector<ActionId> BurgundyRules::legal_actions(const IGameState& state) cons
     const int die_val = (die_mode == 0) ? ad.d0_val : (die_mode == 1 ? ad.d1_val : 0);
     const int tid = ps.storage[at(slot)];
     for (int h = 0; h < kNumHexes; ++h) {
-      if (!can_place_tile_on_hex(ps, d.board_id, tid, h)) continue;
+      if (!can_place_tile_on_hex(ps, d.board_for(seat), tid, h)) continue;
       if (placement_workers_needed(ps, tid, h, die_val, is_free) <= ps.workers) {
         out.push_back(kActPlaceHexBase + h);
       }
@@ -279,7 +279,7 @@ std::vector<ActionId> BurgundyRules::legal_actions(const IGameState& state) cons
 
   if (pf.kind == kPendTownHall) {
     for (int s = 0; s < kStorageCap; ++s) {
-      if (any_hex_legal_for_storage_slot(ps, d.board_id, s, 0, true)) {
+      if (any_hex_legal_for_storage_slot(ps, d.board_for(seat), s, 0, true)) {
         out.push_back(kActPlaceSlotD0Base + s);
       }
     }
@@ -357,7 +357,7 @@ std::vector<ActionId> BurgundyRules::legal_actions(const IGameState& state) cons
     }
     out.push_back(kActWorkersD0);
     for (int s = 0; s < kStorageCap; ++s) {
-      if (any_hex_legal_for_storage_slot(ps, d.board_id, s, ad.d0_val, ad.is_free)) {
+      if (any_hex_legal_for_storage_slot(ps, d.board_for(seat), s, ad.d0_val, ad.is_free)) {
         out.push_back(kActPlaceSlotD0Base + s);
       }
     }
@@ -379,7 +379,7 @@ std::vector<ActionId> BurgundyRules::legal_actions(const IGameState& state) cons
       }
       out.push_back(kActWorkersD1);
       for (int s = 0; s < kStorageCap; ++s) {
-        if (any_hex_legal_for_storage_slot(ps, d.board_id, s, ad.d1_val, false)) {
+        if (any_hex_legal_for_storage_slot(ps, d.board_for(seat), s, ad.d1_val, false)) {
           out.push_back(kActPlaceSlotD1Base + s);
         }
       }
@@ -504,7 +504,7 @@ void BurgundyRules::execute_place_tile(BurgundyData& d, int seat, int tile_id, i
 
   const int col = tile_color(tile_id);
 
-  const auto& topo = board_topology(d.board_id);
+  const auto& topo = board_topology(d.board_for(seat));
 
   // 1. Area completion scoring
   const int reg = topo.hexes[at(hex)].region;
@@ -588,7 +588,7 @@ void BurgundyRules::execute_place_tile(BurgundyData& d, int seat, int tile_id, i
       case kBldTownHall: {
         bool can_place_any = false;
         for (int s = 0; s < kStorageCap; ++s) {
-          if (any_hex_legal_for_storage_slot(ps, d.board_id, s, 0, true)) { can_place_any = true; break; }
+          if (any_hex_legal_for_storage_slot(ps, d.board_for(seat), s, 0, true)) { can_place_any = true; break; }
         }
         if (can_place_any) d.push_pending(kPendTownHall, -1, -1);
         break;

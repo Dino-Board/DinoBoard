@@ -54,6 +54,7 @@ enum : viz::FieldId {
   kFPlayerBonusCount,
   kFPlayerMinesCount,
   kFPlayerScoreCat,
+  kFPlayerBoardId,
 };
 
 }  // namespace
@@ -111,6 +112,7 @@ const viz::VisibilitySchema& BurgundyState::schema() {
     pub("player_bonus_count", {kNumPlayers});
     pub("player_mines_count", {kNumPlayers});
     pub("player_score_cat", {kNumPlayers, 6});
+    pub("player_board_id", {kNumPlayers});
     return sc;
   }();
   return s;
@@ -237,8 +239,11 @@ void BurgundyState::reset_with_seed(std::uint64_t seed) {
   data = BurgundyData{};
 
   std::mt19937_64 rng(seed);
-  // Identical (random) board for both players across BGA official boards #1..#10 (0..9).
-  data.board_id = static_cast<int8_t>(std::uniform_int_distribution<int>(0, kNumBoards - 1)(rng));
+  // Independently sample each player's duchy across BGA official boards #1..#10 (0..9); boards may differ.
+  std::uniform_int_distribution<int> board_dist(0, kNumBoards - 1);
+  data.player_board_id[0] = static_cast<int8_t>(board_dist(rng));
+  data.player_board_id[1] = static_cast<int8_t>(board_dist(rng));
+  data.board_id = data.player_board_id[0];
   // First player fixed to seat 0 (standard DinoBoard convention; eval swaps seats symmetrically).
   data.game_first_player = 0;
   data.current_player = 0;
@@ -331,7 +336,8 @@ void BurgundyState::reset_with_seed(std::uint64_t seed) {
 StateHash64 BurgundyState::state_hash() const {
   std::size_t h = 0;
   auto mix = [&](std::size_t v) { hash_combine(h, v); };
-  mix(static_cast<std::size_t>(data.board_id));
+  mix(static_cast<std::size_t>(data.player_board_id[0]));
+  mix(static_cast<std::size_t>(data.player_board_id[1]));
   mix(static_cast<std::size_t>(data.current_player));
   mix(static_cast<std::size_t>(data.winner + 1));
   mix(static_cast<std::size_t>(data.terminal ? 1 : 0));
@@ -427,6 +433,7 @@ std::any BurgundyState::read_field_slot(viz::FieldId fid, const std::vector<int>
     case kFPlayerBonusCount: return static_cast<int>(data.players[at(idx[0])].bonus_tiles_count);
     case kFPlayerMinesCount: return static_cast<int>(data.players[at(idx[0])].mines_count);
     case kFPlayerScoreCat: return static_cast<int>(data.players[at(idx[0])].score_cat[at(idx[1])]);
+    case kFPlayerBoardId: return static_cast<int>(data.player_board_id[at(idx[0])]);
     default: throw std::out_of_range("BurgundyState::read_field_slot unknown fid");
   }
 }
@@ -481,6 +488,10 @@ void BurgundyState::write_field_slot(viz::FieldId fid, const std::vector<int>& i
     case kFPlayerBonusCount: data.players[at(idx[0])].bonus_tiles_count = static_cast<int8_t>(v); return;
     case kFPlayerMinesCount: data.players[at(idx[0])].mines_count = static_cast<int8_t>(v); return;
     case kFPlayerScoreCat: data.players[at(idx[0])].score_cat[at(idx[1])] = static_cast<int16_t>(v); return;
+    case kFPlayerBoardId:
+      data.player_board_id[at(idx[0])] = static_cast<int8_t>(std::max(0, std::min(kNumBoards - 1, v)));
+      if (idx[0] == 0) data.board_id = data.player_board_id[0];
+      return;
     default: throw std::out_of_range("BurgundyState::write_field_slot unknown fid");
   }
 }

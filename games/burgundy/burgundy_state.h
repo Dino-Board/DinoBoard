@@ -71,7 +71,10 @@ struct PlayerState {
 };
 
 struct BurgundyData {
-  int8_t board_id = 0;  // 0..9 -> BGA official duchy #1..#10 (identical for both players)
+  int8_t board_id = 0;  // 0..9 -> legacy alias for player_board_id[0]
+  std::array<int8_t, kNumPlayers> player_board_id{0, 0};  // 0..9 per player (supports same or different boards)
+
+  int board_for(int seat) const { return player_board_id[static_cast<size_t>(seat)]; }
   int8_t current_player = 0;
   int8_t game_first_player = 0;
   int8_t winner = -1;

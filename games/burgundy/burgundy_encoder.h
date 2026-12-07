@@ -134,6 +134,7 @@ class BurgundyTokenEncoder final : public IFeatureEncoder {
   void encode_features(const IGameState& masked_state, int perspective_player,
                        const IBeliefTracker* tracker,
                        std::vector<float>* out_features) const override;
+  std::vector<EncoderSymmetry> symmetries() const override;
 
   static std::string layout_json();
 

@@ -943,6 +943,18 @@ class GameSessionWrapper {
     }
     st["root_actions"] = root_actions_py;
     st["root_action_visits"] = root_visits_py;
+    st["best_child_to_play"] = stats.best_child_to_play;
+    st["best_child_action"] = static_cast<int>(stats.best_child_action);
+    st["best_child_visits"] = stats.best_child_visits;
+    py::list bc_actions_py;
+    py::list bc_visits_py;
+    for (size_t ei = 0; ei < stats.best_child_actions.size(); ++ei) {
+      bc_actions_py.append(static_cast<int>(stats.best_child_actions[ei]));
+      int v = ei < stats.best_child_action_visits.size() ? stats.best_child_action_visits[ei] : 0;
+      bc_visits_py.append(v);
+    }
+    st["best_child_actions"] = bc_actions_py;
+    st["best_child_action_visits"] = bc_visits_py;
     st["tail_solved"] = stats.tail_solved;
     st["tail_solve_value"] = stats.tail_solve_value;
     st["tail_solve_attempted"] = stats.tail_solve_attempted;

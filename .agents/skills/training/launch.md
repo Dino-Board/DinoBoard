@@ -69,7 +69,12 @@ nohup .venv-train-cpu/bin/python -m training.cli \
 
 Point `--resume` at the existing run dir. It restores from `checkpoint.pt`; if
 that's missing it recovers PV weights from the latest `model_step_*.onnx`
-(optimizer/LR-schedule state is reset in that fallback).
+(optimizer/LR-schedule state is reset in that fallback). If the previous run
+ended with a graceful stop (`SIGTERM` / `SIGINT`), `replay_buffer.npz` (and
+`belief_buffer.npz` when belief is enabled) are also reloaded by default
+(`--resume-buffer`), avoiding cold-buffer overfitting on the first resumed
+steps. Pass `--no-resume-buffer` to discard the saved buffer and start empty
+(recommended after fixing a rule or search bug so stale samples are not reused).
 
 ```bash
 cd /home/chihchi/Projects/DinoBoard && \
@@ -80,6 +85,9 @@ nohup .venv-train-cpu/bin/python -m training.cli \
   --resume runs/<run_name> \
   --workers 100 --providers cuda \
   > runs/<run_name>.nohup_resume.out 2>&1 &
+
+# Or discard saved replay_buffer.npz / belief_buffer.npz on resume:
+#   add --no-resume-buffer
 ```
 
 > Config edits (lr, world_cap, guidance, etc.) only fully apply to a
@@ -131,10 +139,13 @@ ps aux | grep "training.cli" | grep -v grep || echo "stopped"
 ```
 
 SIGTERM or SIGINT makes the pipeline finish the current step, write
-`checkpoint.pt` and exit (log line `Stop signal ... stopped after step N`),
-so the run is resumable. Use `kill` (SIGTERM) for `nohup ... &` jobs:
-background jobs ignore Ctrl+C-style SIGINT. A step can take minutes, so wait
-for the process to exit; avoid `kill -9` unless it's hung.
+`checkpoint.pt` plus `replay_buffer.npz` (and `belief_buffer.npz` if belief is
+enabled) atomically, and exit (log line `Stop signal ... stopped after step N`),
+so the run is resumable without losing the replay window. Normal steps never
+write the buffer to disk. Use `kill` (SIGTERM) for `nohup ... &` jobs:
+background jobs ignore Ctrl+C-style SIGINT. A step (plus writing a large replay
+buffer) can take time, so wait for the process to exit; avoid `kill -9` unless
+it's hung.
 
 ---
 

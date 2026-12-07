@@ -11,10 +11,10 @@
     "relative_position_radius": 6
   },
   "training": {
-    "steps": 6000,
+    "steps": 6800,
     "episodes_per_step": 256,
     "batch_size": 1024,
-    "learning_rate": 0.0002,
+    "learning_rate": 0.00018,
     "lr_schedule": {
       "type": "cosine",
       "lr_min": 5e-06
@@ -22,10 +22,11 @@
     "grad_clip_norm": 1.0,
     "weight_decay": 0.0001,
     "train_batches_per_step": 8,
-    "replay_buffer_size": 1200000,
+    "replay_buffer_size": 1500000,
     "compact_replay": {
       "features_dtype": "float16"
     },
+    "symmetry_augmentation": true,
     "opening_exploration": {
       "episode_ratio": 0.25,
       "min_plies": 4,
@@ -46,26 +47,6 @@
       "fast_simulations": 64,
       "full_search_prob": 0.25
     },
-    "selfplay_search": {
-      "algorithm": "gumbel",
-      "gumbel_num_considered": 16,
-      "gumbel_c_visit": 50.0,
-      "gumbel_c_scale": 0.25,
-      "gumbel_rescale_values": false
-    },
-    "mcts_selfplay_overrides": {
-      "world_cap": 1,
-      "dirichlet_alpha": 0.0,
-      "dirichlet_total_alpha": 0.0,
-      "dirichlet_shaped": false,
-      "dirichlet_epsilon": 0.0,
-      "dirichlet_on_first_n_plies": 0,
-      "root_policy_temperature": {
-        "initial": 1.0,
-        "final": 1.0,
-        "halflife_plies": 16
-      }
-    },
     "score_head": {
       "loss_weight": 0.5,
       "scale": 50.0
@@ -82,8 +63,9 @@
     "opponent_pool_size": 20,
     "inference_precision": "fp16",
     "eval_benchmarks": [
-      "heuristic_free"
+      "runs/burgundy_10boards_v2/models/benchmark_step_01275_fp16.onnx"
     ],
+    "eval_heuristic": "rule_v1",
     "selfplay_concurrency": {
       "enabled": true,
       "leaf_batch_size": 16,
@@ -96,8 +78,7 @@
         "num_inference_threads": 8,
         "providers": []
       }
-    },
-    "eval_heuristic": "v1_teacher_mcts"
+    }
   },
   "mcts": {
     "selfplay": {
@@ -111,7 +92,9 @@
         "halflife_plies": 16
       },
       "simulations": 256,
-      "world_cap": 1,
+      "world_cap": 64,
+      "c_puct": 1.0,
+      "fpu_reduction": 0.2,
       "temperature": 1.0,
       "temperature_schedule": {
         "enabled": true,
@@ -122,21 +105,23 @@
     },
     "eval": {
       "simulations": 256,
-      "world_cap": 1
+      "world_cap": 64,
+      "c_puct": 1.0,
+      "fpu_reduction": 0.2
     }
   },
   "heuristic_guidance": {
-    "name": "v1_teacher_mcts",
-    "initial_ratio": 0.65,
-    "hold_steps": 10,
-    "steps": 40,
+    "name": "rule_v1",
+    "initial_ratio": 0.0,
+    "hold_steps": 0,
+    "steps": 0,
     "temperature": 0.0
   },
   "runtime": {
     "workers": 256,
-    "eval_every": 50,
+    "eval_every": 100,
     "eval_games": 100,
-    "save_every": 25,
+    "save_every": 50,
     "seed": 20261206
   }
 }
