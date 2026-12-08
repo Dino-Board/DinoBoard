@@ -1,6 +1,6 @@
 # DinoBoard
 
-**English version:** [README.md](README.md)
+**English version:** [README.md](README.md) | **在线试玩（免安装，浏览器本地运行 AI）：** [dino-board.github.io/DinoBoard](https://dino-board.github.io/DinoBoard/)
 
 > **Drop a rulebook. Ship a superhuman AI.**
 >

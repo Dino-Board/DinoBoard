@@ -218,23 +218,20 @@ init();
 document.getElementById('th-game').textContent = t('home.table_game');
 document.getElementById('ai-table-note').textContent = t('home.table_note');
 
-const S = t('home.strength_strong');
-const M = t('home.strength_medium');
-const R = t('home.strength_random');
 const AI_DATA = [
-  ['TicTacToe',   S+'/✓', '—',    '—'],
-  ['Quoridor',    S+'/✓', '—',    '—'],
-  ['Azul',        M+'/✓', M+'/✓', M+'/✓'],
-  ['Splendor',    M+'/✓', M+'/✓', M+'/✓'],
-  ['Love Letter', R+'/✓', R+'/✓', R+'/✓'],
-  ['Coup',        R+'/✓', R+'/✓', R+'/✓'],
-  ['6 nimmt!',    S+'/✓', S+'/✗', S+'/✗'],
-  ["Liar's Dice", M+'/✓', M+'/✓', M+'/✓'],
-  ['Harmonies',   M+'/✓', M+'/✗', M+'/✗'],
-  ['Jaipur',      M+'/✓', '—',    '—'],
-  ['Carcassonne', M+'/✓', '—',    '—'],
-  ['Maskmen',     '—',    R+'/✓', R+'/✗'],
-  ['Burgundy',    S+'/✓', '—',    '—'],
+  ['TicTacToe',   '✓', '—', '—'],
+  ['Quoridor',    '✓', '—', '—'],
+  ['Azul',        '✓', '✓', '✓'],
+  ['Splendor',    '✓', '✓', '✓'],
+  ['Love Letter', '✓', '✓', '✓'],
+  ['Coup',        '✓', '✓', '✓'],
+  ['6 nimmt!',    '✓', '✗', '✗'],
+  ["Liar's Dice", '✓', '✓', '✓'],
+  ['Harmonies',   '✓', '✗', '✗'],
+  ['Jaipur',      '✓', '—', '—'],
+  ['Carcassonne', '✓', '—', '—'],
+  ['Maskmen',     '—', '✓', '✗'],
+  ['Burgundy',    '✓', '—', '—'],
 ];
 const tbody = document.getElementById('ai-table-body');
 for (const [name, c2, c3, c4] of AI_DATA) {

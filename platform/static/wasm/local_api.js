@@ -3,6 +3,7 @@
  * Activated ONLY when `window.__DINOBOARD_PAGES__` is injected by the static
  * Pages build. Local FastAPI development never loads this module.
  */
+import { getLang } from '../general/i18n.js';
 
 let worker = null;
 let readyPromise = null;
@@ -38,7 +39,7 @@ function updateProgressToast(msg) {
     document.body.appendChild(toastEl);
   }
   if (toastHideTimer) { clearTimeout(toastHideTimer); toastHideTimer = 0; }
-  const isZh = (typeof navigator !== 'undefined' && (navigator.language || '').toLowerCase().startsWith('zh'));
+  const isZh = getLang() === 'zh';
 
   if (msg.stage === 'downloading') {
     const pct = msg.total > 0 ? Math.min(100, Math.round((msg.loaded / msg.total) * 100)) : 0;

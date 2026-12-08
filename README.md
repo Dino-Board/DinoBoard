@@ -1,6 +1,6 @@
 # DinoBoard
 
-**中文版:** [README_CN.md](README_CN.md)
+**中文版:** [README_CN.md](README_CN.md) | **Play online (in-browser WASM + ONNX AI, no install):** [dino-board.github.io/DinoBoard](https://dino-board.github.io/DinoBoard/)
 
 > **Drop a rulebook. Ship a superhuman AI.**
 >
