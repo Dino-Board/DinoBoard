@@ -28,7 +28,36 @@ sys.path.insert(0, str(PROJECT_ROOT))
 sys.path.insert(0, str(PROJECT_ROOT / "platform"))
 
 from model_paths import find_belief_model_path, find_model_path  # noqa: E402
-from training.mcts_profile import resolve_profile  # noqa: E402
+
+
+def resolve_web_profile(game_id: str, profile_name: str) -> dict:
+    """Resolve games/<id>/config/{mcts,web}.json using stdlib only (no dinoboard_engine)."""
+    cfg_dir = PROJECT_ROOT / "games" / game_id / "config"
+    merged: dict = {}
+    mcts_path = cfg_dir / "mcts.json"
+    if mcts_path.exists():
+        merged.update(json.loads(mcts_path.read_text(encoding="utf-8")))
+    web_path = cfg_dir / "web.json"
+    if web_path.exists():
+        web_cfg = json.loads(web_path.read_text(encoding="utf-8"))
+        if profile_name in web_cfg:
+            merged.update(web_cfg[profile_name])
+    return {
+        "simulations": int(merged.get("simulations", 100)),
+        "world_cap": int(merged.get("world_cap", 64)),
+        "c_puct": float(merged.get("c_puct", 1.5)),
+        "fpu_reduction": merged.get("fpu_reduction", None),
+        "temperature": float(merged.get("temperature", 0.0)),
+        "opponent_selection": str(merged.get("opponent_selection", "puct")),
+        "top_k": int(merged.get("top_k", 0)),
+        "search": dict(merged.get("search") or {}),
+        "tail_solve": {
+            "enabled": bool(merged.get("tail_solve_enabled", False)),
+            "depth_limit": int(merged.get("tail_solve_depth_limit", 12)),
+            "node_budget": int(merged.get("tail_solve_node_budget", 50000)),
+            "auxiliary_weight": float(merged.get("tail_solve_auxiliary_weight", 0.01)),
+        },
+    }
 
 
 def load_heuristic_web_selector(game_id: str) -> dict:
@@ -169,25 +198,6 @@ def compile_wasm(web_games: list[dict], wasm_out_dir: Path, jobs: int) -> None:
     print(f"[wasm] Built dinoboard_wasm.wasm ({wasm_size:.2f} MB)")
 
 
-def profile_to_dict(p) -> dict:
-    return {
-        "simulations": p.simulations,
-        "world_cap": p.world_cap,
-        "c_puct": p.c_puct,
-        "fpu_reduction": p.fpu_reduction,
-        "temperature": p.temperature,
-        "opponent_selection": p.opponent_selection,
-        "top_k": p.top_k,
-        "search": dict(p.search),
-        "tail_solve": {
-            "enabled": p.tail_solve_enabled,
-            "depth_limit": p.tail_solve_depth_limit,
-            "node_budget": p.tail_solve_node_budget,
-            "auxiliary_weight": p.tail_solve_auxiliary_weight,
-        },
-    }
-
-
 def build_catalog_and_models(web_games: list[dict], out_dir: Path) -> dict:
     models_dir = out_dir / "models"
     models_dir.mkdir(parents=True, exist_ok=True)
@@ -235,8 +245,8 @@ def build_catalog_and_models(web_games: list[dict], out_dir: Path) -> dict:
                 copied_models[b_name] = Path(bp)
             variant_models[vid] = {"model": m_name, "belief": b_name}
 
-        live_prof = resolve_profile(gid, "web_expert")
-        anal_prof = resolve_profile(gid, "analysis")
+        live_prof = resolve_web_profile(gid, "web_expert")
+        anal_prof = resolve_web_profile(gid, "analysis")
         h_web = load_heuristic_web_selector(gid)
 
         catalog_games.append({
@@ -249,10 +259,10 @@ def build_catalog_and_models(web_games: list[dict], out_dir: Path) -> dict:
             "victory_mode": cfg.get("victory_mode", "winner_takes"),
             "web_variants": web_variants,
             "variant_models": variant_models,
-            "web_expert": profile_to_dict(live_prof),
+            "web_expert": live_prof,
             "analysis": {
-                "simulations": anal_prof.simulations,
-                "world_cap": anal_prof.world_cap,
+                "simulations": anal_prof["simulations"],
+                "world_cap": anal_prof["world_cap"],
             },
             "heuristic_web": h_web,
         })
