@@ -22,10 +22,7 @@ register({
     'home.lang_btn': 'EN',
     'home.lang_btn_title': 'Switch to English',
     'home.table_game': '游戏',
-    'home.table_note': '格式：启发式强度/网络。✓ = 已训练网络，✗ = 无训练网络，— = 不支持该变体。',
-    'home.strength_strong': '强',
-    'home.strength_medium': '中等',
-    'home.strength_random': '随机',
+    'home.table_note': '✓ = 已训练 AI 网络，✗ = 暂未训练，— = 不支持该人数。',
 
     // ───────── layout / common ─────────
     'layout.zoom_out_title': '缩小',
@@ -164,10 +161,7 @@ register({
     'home.lang_btn': '中',
     'home.lang_btn_title': '切换到中文',
     'home.table_game': 'Game',
-    'home.table_note': 'Format: heuristic strength / network. ✓ = trained network, ✗ = no trained network, — = variant not supported.',
-    'home.strength_strong': 'Strong',
-    'home.strength_medium': 'Medium',
-    'home.strength_random': 'Random',
+    'home.table_note': '✓ = trained AI network, ✗ = not yet trained, — = player count not supported.',
 
     // ───────── layout / common ─────────
     'layout.zoom_out_title': 'Zoom out',
