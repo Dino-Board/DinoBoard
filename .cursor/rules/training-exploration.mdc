@@ -12,8 +12,8 @@ alwaysApply: false
 How to notice that selfplay has locked onto one line of play, and the
 framework options that counter it. All of them work for every game, are
 **off unless configured**, and act in selfplay only — eval and the
-web AI never explore. Field types and validation: `game-config-reference`.
-For how policy lock-in interacts with value overconfidence: `training-overconfidence`.
+web AI never explore. Field types and validation: `game-config/reference.md`.
+For how policy lock-in interacts with value overconfidence: [overconfidence.md](overconfidence.md).
 
 ## The problem
 
@@ -24,12 +24,12 @@ never searched deeply enough to show it. Symptoms: every selfplay game opens
 the same way, one placement pattern is reused regardless of the position, and
 the model is weak in positions it never steers into.
 
-An opponent pool (`training-hyperparams`) varies the *opponent*. The options here
+An opponent pool (`hyperparams.md`) varies the *opponent*. The options here
 vary the *starting positions* and the *root search*, and combine freely with it.
 
 Not among them: the played-move temperature (`temperature_schedule`). Use these
 options for variety and let `temperature_schedule` decay exponentially (`halflife_plies`
-around 8% of a game's real plies, `initial: 0.8 -> final: 0.1`; see `training-hyperparams`):
+around 8% of a game's real plies, `initial: 0.8 -> final: 0.1`; see `hyperparams.md`):
 every noisy move played *after* search degrades game quality and corrupts value targets.
 
 | Option | Config | Acts on |
@@ -67,7 +67,7 @@ heuristic-guided plies are left out):
 
 Plot them with
 `python3 scripts/plot_training_metrics.py runs/<run> --fields prior_ent,prior_top1,search_ent,policy_kl`
-(see `plot-metrics-reference`).
+(see `plot-metrics/reference.md`).
 
 ---
 

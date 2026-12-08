@@ -1,6 +1,8 @@
 # AI Pipeline, Advanced Operations & Replay
 
-## 1. AI Pipeline — How Decision + Analysis Works
+## 1. AI Pipeline — Single-Tier AI & Precompute
+
+DinoBoard uses a **unified single AI tier** configured per game in `games/<id>/config/web.json` (`web_expert` & `analysis` both set to `simulations: 100`, with each game's tuned `c_puct`, `world_cap`, `fpu_reduction`, `tail_solve`, etc.). If a requested player count has no trained ONNX model on disk, `sessions.py` falls back gracefully to the registered heuristic selector, while the sidebar automatically disables unsupported player counts (`暂不支持` / `N/A`) based on `/api/games/available`'s `supported_ai_players`.
 
 Every human-to-play position runs MCTS **once** (precompute). The result serves two purposes:
 - Smart hint (if requested)
@@ -22,34 +24,18 @@ Every human-to-play position runs MCTS **once** (precompute). The result serves 
 Error path: any exception → [error] (with pipe["error"] message)
 ```
 
-`[analyzing]` is a cache read, NOT a new MCTS. Only when precompute failed (cancelled, timeout) does it run inline MCTS as fallback. Non-expert difficulty skips analyzing + precompute entirely (uses `schedule_pipeline_ai_only` which goes straight from `[queued]` to `[ai_thinking]`).
+`[analyzing]` is a cache read, NOT a new MCTS. Only when precompute failed (cancelled, timeout) does it run inline MCTS as fallback.
 
 ### Multi-step AI turns: backend walks ONE action, frontend loops
 
-A pipeline worker invocation computes and commits **exactly one** AI action.
-For games where one player takes multiple sub-actions in a row (intra-turn
-multi-action like Jaipur's exchange phases, or Harmonies' select-slot →
-place-tokens → take-card sequence), **do not loop in the worker**. The
-frontend `app.js` `pollPipeline` loop already drives this:
+A pipeline worker invocation computes and commits **exactly one** AI action. For games where one player takes multiple sub-actions in a row (intra-turn multi-action like Jaipur's exchange phases, Harmonies' select-slot → place-tokens → take-card sequence, or Burgundy's bonus sub-phases), **do not loop in the worker**. The frontend `app.js` `pollPipeline` loop already drives this:
 
 ```
 [ai action arrives] → animate → render → if current_player still ∈ ai_players:
     POST /ai-action again → next worker invocation → next single action → ...
 ```
 
-Looping inside the worker collapses every sub-action into a single transition
-that overwrites `pipe["ai_action"]` / `pipe["ai_action_info"]`. The frontend
-only ever sees the LAST sub-action; every intermediate animation is lost. If
-a multi-action AI turn appears to "stall" or "skip steps", the bug is almost
-always on the **game-rules side** (`do_action_fast` not advancing
-`current_player`, an exchange phase machine not transitioning, a
-`legal_actions` deadlock) — not in the pipeline. Fix it at the rule level.
-
-Historic regression: Jaipur exchange "卡住" was a `do_action_fast` bug in the
-camel-count phase that left `current_player` unchanged forever; "fixing" it
-by adding a worker-side loop hid the rules bug AND silently broke
-Harmonies' multi-step AI animations, because the frontend's per-step
-animation hook only fires once per `/ai-action` round-trip.
+Looping inside the worker collapses every sub-action into a single transition that overwrites `pipe["ai_action"]` / `pipe["ai_action_info"]`. The frontend only ever sees the LAST sub-action; every intermediate animation is lost. If a multi-action AI turn appears to "stall" or "skip steps", fix it at the **game-rules level** (`do_action_fast` / phase machine / `legal_actions`).
 
 ### Drop-score calculation
 
@@ -68,37 +54,31 @@ All handled by the framework — game code does NOT implement these:
 
 | Operation | Mechanism |
 |-----------|-----------|
-| **Undo** | Loops `step-back`, skipping AI responses and consecutive same-player moves (via `last_actor`). Cancels pipeline, rebuilds session, triggers new precompute. |
-| **Play for opponent** | Steps back to target AI's action start, then human plays in their seat. `config.disableForce: true` hides this for hidden-info games. |
+| **Undo** | Loops `step-back`, skipping AI responses and consecutive same-player moves (via `last_actor`). Cancels pipeline & active animations (`cancelTransition()`), rebuilds session, triggers new precompute. |
 | **Smart hint** | Reuses precompute result. If precompute still running, waits up to 8s. Does not trigger additional MCTS. |
-| **Win-rate toggle** | Controls info-panel win-rate pill + mistake markers. Default state from `config.showWinrateDefault` (must be `false` for hidden-info games — values are based on root values which include true hidden state). |
+| **Win-rate toggle** | Controls info-panel win-rate pill + mistake markers. Default state from `config.showWinrateDefault` (MUST be `false` for hidden-info games — root values include true hidden state). |
+| **Replay viewer** | Available on **all** terminal games (and via JSON upload). Supports `1x`/`2x` playback speed, jump to mistake/blunder, toggle hidden-info reveal (`ctx.revealHidden`), and explicit `Exit replay` button. |
 
-### Interaction flow
+> **Turn ownership invariant**: `POST /api/games/{id}/action` only accepts actions when `gs.current_player == sess["human_player"]` and `!actor_is_opaque`. AI turns always execute via `/ai-action`.
 
-**Human plays**: cancel pipeline → apply + render → wait for precompute analysis → show drop → AI thinks → AI plays → render → start next precompute
+### Interaction & Async-Race Safety
 
-**Undo**: cancel pipeline → loop step-back (skip consecutive same-actor) → render → start precompute
-
-**Hint**: if precompute ready → show immediately. If still running → show "analyzing..." → auto-update when done.
+- **Generation guards (`sessionGen`, `playGen`, `renderGen`)**: `app.js` increments `sessionGen` on every new game and calls `cancelTransition()` before starting a new game, undoing, or entering replay — stale async callbacks are ignored and never overwrite current state.
+- **Game-over modal guard (`gameOverShown`)**: Prevents the terminal modal from popping repeatedly when the user toggles checkboxes or triggers re-renders at game end.
 
 ---
 
 ## 3. C++ Components for Web
 
-Two C++ functions registered on GameBundle that the web frontend consumes:
+Two C++ functions registered on `GameBundle` that the web frontend consumes:
 
 ### StateSerializer
 `(const IGameState&) -> AnyMap` — serializes game state to JSON for the frontend.
 
-The frontend receives this via `GET /api/games/{session_id}` under
-`gameState.state`. Framework fields (`current_player`, `legal_actions`,
-`winner`, `human_player`, etc.) stay at the top level; game-specific serializer
-fields are not merged into the top-level object.
+The frontend receives this via `GET /api/games/{session_id}` under `gameState.state`. Framework fields (`current_player`, `legal_actions`, `winner`, `human_player`, etc.) stay at the top level; game-specific serializer fields are not merged into the top-level object.
 
 ### ActionDescriptor
-`(ActionId) -> AnyMap` — translates an action ID to a human-readable description.
-
-Used by `formatOpponentMove` and `formatSuggestedMove` in the frontend.
+`(ActionId) -> AnyMap` — translates an action ID to a human-readable description. Used by `formatOpponentMove` and `formatSuggestedMove` in the frontend.
 
 ---
 
@@ -108,31 +88,33 @@ Used by `formatOpponentMove` and `formatSuggestedMove` in the frontend.
 
 | Feature | Description |
 |---------|-------------|
-| Zoom controls | +/- buttons, persisted to localStorage |
-| Sidebar collapse | Toggle button, persisted |
+| Auto-Fit & Zoom controls | `ResizeObserver` Auto-Fit (~92% viewport, `[50%, 125%]`), per-game manual zoom persisted at `dino_board_zoom.<gameId>`, click percentage to reset to Auto-Fit |
+| Supported player counts | Automatically disables unsupported player-count buttons (`暂不支持` / `N/A`) from `/api/games/available`'s `supported_ai_players` |
+| Variant switcher | Optional `config.variants` buttons in Start card (e.g. Harmonies Side A / Side B), forwarded as `variant` to `POST /api/games` |
+| Sidebar collapse | Toggle button; triggers `refs.refit()` automatically |
 | Info panel | Turn indicator, opponent move pill, win-rate pill, suggestion pill, custom extensions |
-| Replay viewer | Auto-shown after game ends (expert difficulty), per-frame drop-score |
-| i18n | `t(key)` with auto language detection |
+| Replay viewer | Available after any finished game; `1x`/`2x` speed, mistake/blunder jump, `Exit replay`, frame-synced text & non-blocking `reveal` toast |
+| i18n | `t(key)` with auto language detection (`zh` / `en`) |
 
 ### Allowed imports (game JS should only import these)
 
 | Module | Exports | Use |
 |--------|---------|-----|
-| `general/app.js` | `createApp(config)` | **Only** entry point |
-| `general/i18n.js` | `t`, `tList`, `register`, `getLang`, `setLang` | Translation |
-| `general/api.js` | `apiGet`, `apiPost`, `API_BASE` | Only for non-standard API calls (rare) |
+| `/static/general/app.js` | `createApp(config)` | **Only** entry point |
+| `/static/general/i18n.js` | `t`, `tList`, `register`, `getLang`, `setLang` | Translation |
+| `/static/general/api.js` | `apiGet`, `apiPost`, `API_BASE` | Only for non-standard API calls (rare) |
 
 **Do NOT import** `sidebar`, `modal`, `info_panel`, `replay`, `animate`, `layout`, `pipeline` — these are framework-internal. Influence info panel content via `config.extensions` or `config.formatOpponentMove`.
 
 ---
 
-## 5. Replay Format
+## 5. Replay Format & Playback Semantics
 
 Unified JSON format for online games and evaluation scripts:
 
 ```json
 {
-  "game_id": "quoridor",
+  "game_id": "burgundy",
   "seed": 42,
   "players": { "player_0": {"name": "model", "type": "model"}, ... },
   "result": {"winner": 0, "draw": false, "total_plies": 75},
@@ -141,8 +123,9 @@ Unified JSON format for online games and evaluation scripts:
 }
 ```
 
-- `frames` optional — online games include full frames with analysis; eval scripts only include `action_history`, frontend builds frames on load via `POST /api/replay/build`
-- Expert difficulty only
+- `frames` optional — online games include full frames with analysis; eval scripts only include `action_history`, frontend builds frames on load via `POST /api/replay/build`.
+- **Frame-sync semantics**: When animating step `idx` (from `allFrames[idx - 1]` to `allFrames[idx]`), the info panel displays the move being animated (`allFrames[idx - 1]`'s board transitions via `frame`'s action) so move description and board animation stay synchronized instead of jumping a ply ahead.
+- **Autoplay**: Clicking Play at the terminal frame restarts from frame 0 automatically; pausing cancels the active sleep immediately (`wakeable sleep` + `playGen`) so no duplicate playback loops can ever run concurrently.
 
 ---
 
@@ -152,12 +135,13 @@ Handled by `createApp` internally — game code does not call these directly:
 
 | Endpoint | Method | Purpose |
 |----------|--------|---------|
-| `/api/games` | POST | Create session |
-| `/api/games/{id}` | GET | Get state |
-| `/api/games/{id}/action` | POST | Submit action |
-| `/api/games/{id}/ai-action` | POST | Trigger AI move |
-| `/api/games/{id}/ai-hint` | POST | Get hint |
-| `/api/games/{id}/step-back` | POST | Undo |
+| `/api/games/available` | GET | Game list, display names, `has_web`, `supported_ai_players` |
+| `/api/games` | POST | Create session (accepts `game_id`, `seed`, `human_player`, `num_players`, `difficulty`, optional `variant`) |
+| `/api/games/{id}` | GET | Get viewer-filtered state |
+| `/api/games/{id}/action` | POST | Submit human action (rejected unless `current_player == human_player`) |
+| `/api/games/{id}/ai-action` | POST | Trigger single AI move |
+| `/api/games/{id}/ai-hint` | POST | Get hint from precompute |
+| `/api/games/{id}/step-back` | POST | Undo single ply (looped by frontend for logical undo) |
 | `/api/games/{id}/pipeline` | GET | Poll AI status |
 | `/api/games/{id}/replay` | GET | Get replay frames |
-| `/api/replay/build` | POST | Build frames from action_history |
+| `/api/replay/build` | POST | Build frames from `action_history` |

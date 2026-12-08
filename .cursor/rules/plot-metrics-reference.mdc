@@ -23,7 +23,7 @@ To plot named `train.log` fields instead — standard ones included — pass
 `--fields`. The chart is auto-scaled and written to a separate file:
 
 ```bash
-# Search-diversity read-out (policy lock-in check, see training-exploration)
+# Search-diversity read-out (policy lock-in check, see training/exploration.md)
 python3 scripts/plot_training_metrics.py runs/<run_dir> --fields prior_ent,prior_top1,search_ent,policy_kl
 
 # Output: runs/<run_dir>/field_metrics.png

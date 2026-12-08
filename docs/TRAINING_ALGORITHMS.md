@@ -21,7 +21,7 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 | 自弈方式 | C++ 树搜索（PUCT / Gumbel） | C++ 无搜索策略采样（`policy_sampling`） | C++ 无搜索改进策略采样 \(\pi' \propto \exp((\beta\ell + Q)/(\alpha+\beta))\) |
 | 数据使用 | Off-Policy 回放池（`replay_buffer`） | 纯 On-Policy（当步数据跑 `epochs` 轮后丢弃） | 纯 On-Policy（当步数据跑 `epochs` 轮后丢弃） |
 | 采样吞吐（Splendor 参考） | ~150（PUCT）~ 4,200（Gumbel）smp/s | ~53,000 smp/s | ~57,000 smp/s |
-| 策略更新机制 | 拟合搜索访问分布 / Gumbel 改进策略 | 裁剪重要性采样比率 + GAE 优势 + 熵奖励 | 闭式解析目标 \(\pi'\) 交叉熵 + \(Q(s,a)\) / \(V(s)\) 拟合 \(\lambda\)-return \(G^\lambda\) |
+| 策略更新机制 | 拟合搜索访问分布 / Gumbel 改进策略；价值头**严禁 TD(λ)**，只拟合纯终局 `z` | 裁剪重要性采样比率 + 纯终局 Monte Carlo 优势 \(A_t = z - V(s_t)\) + 熵奖励（**禁用 TD/GAE 自举**） | 闭式解析目标 \(\pi'\) 交叉熵 + \(Q(s,a)\) / \(V(s)\) 拟合纯终局 `z`（**禁用 TD/λ 自举**） |
 | 策略熵稳定性 | 依赖 Dirichlet / 温度 / 探索选项 | 长训易熵坍缩（需精细调 `entropy_coef` / `magnet`） | 稳态满足 \(\ln \pi^* = Q/\alpha + C\)，**天然抗熵坍缩** |
 | 兼容辅助能力 | 全支持（`playout_cap`、`ema`、`symmetry`、`tail_solve`、`score_breakdown_head`） | 支持 `score_head`、`midgame_start`、`opening_exploration`、多卡/AMP/异步自弈 | 支持 `score_head`、`ema`、`midgame_start`、`opening_exploration` |
 | 推荐场景 | 强战术精确计算、小步数深博弈、或作为冷启动热身 | 吞吐优先的大规模无搜索强化学习（多卡长训） | **综合首选**：无搜索高吞吐 + 高稳态熵 + 强价值估计，配 Gumbel 推理最强 |
@@ -134,13 +134,13 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 ```
 
 - Gumbel 自弈会在根节点加入 Gumbel 噪声执行 Sequential Halving，并以改进策略 \(\pi_{\text{improved}}\) 作为浮点策略监督目标。
-- 关键防过拟合/防锁死旋钮（`opening_exploration`、`midgame_start`、指数半衰期温度、shaped Dirichlet 噪声等）详见 `.claude/skills/training/exploration.md` 与 `katago-techniques.md`。
+- 关键防过拟合/防锁死旋钮（`opening_exploration`、`midgame_start`、指数半衰期温度、shaped Dirichlet 噪声等）详见 `.agents/skills/training/exploration.md` 与 `katago-techniques.md`。
 
 ---
 
 ## 三、配置方式 2：`ppo`（无搜索策略采样 + GAE 裁剪策略梯度）
 
-设 `training.algorithm = "ppo"` 并提供**完整且精确键集**的 `training.ppo` 块（共 9 个键，缺一不可、多一报错）。
+设 `training.algorithm = "ppo"` 并提供**完整且精确键集**的 `training.ppo` 块（共 8 个键，缺一不可、多一报错；已禁用 `gae_lambda` 自举，统一用纯终局 `z` 监督）。
 
 ### 3.1 推荐配置模板（Splendor 实测最优 `nomagnet + Muon`）
 
@@ -159,7 +159,6 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
       "clip": 0.2,
       "epochs": 3,
       "minibatch_size": 4096,
-      "gae_lambda": 0.95,
       "value_loss_weight": 1.0,
       "entropy_coef": 0.003,
       "magnet": {
@@ -218,7 +217,6 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 | `clip` | PPO 策略比率裁剪阈值 \(\epsilon\) | `0.2` |
 | `epochs` | 每步当批数据的最大训练轮数 | `3` |
 | `minibatch_size` | 逻辑 minibatch 大小（优势标准化与梯度更新粒度） | `4096` |
-| `gae_lambda` | 按各席位独立回合序列计算的 GAE \(\lambda\) | `0.95` |
 | `value_loss_weight` | 价值头 MSE 损失权重 | `1.0` |
 | `entropy_coef` | 策略熵正则系数 | `0.003` ~ `0.01` |
 | `magnet` | 磁力 KL 正则（`policy`: `"init"` 或 `"uniform"`，`coef_initial` / `coef_final` 线性退火；设为 `0.0` 关闭） | 关闭（`0.0`）或微弱锚定 |
@@ -242,7 +240,7 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 
 ## 四、配置方式 3：`klent`（解析逆向 KL/熵正则 + 显式 Q 头）
 
-设 `training.algorithm = "klent"` 并提供**完整且精确键集**的 `training.klent` 块（共 8 个键）。
+设 `training.algorithm = "klent"` 并提供**完整且精确键集**的 `training.klent` 块（共 7 个键；已禁用 `tau`/`lambda` 自举，统一用纯终局 `z` 监督）。
 
 KLENT 在主干上附加一个与 policy head 同构的动作价值头 \(Q_\theta(s, a) \in [-1, 1]\)（`tanh` 输出，默认全零初始化），每步按闭式解析公式构造改进策略：
 
@@ -252,8 +250,8 @@ KLENT 在主干上附加一个与 policy head 同构的动作价值头 \(Q_\thet
 
 - **双 ONNX 导出**：
   - `models/model_klent_selfplay.onnx`：输出 `(improved_logits, value)`，供 C++ `policy_sampling` 直接按 \(\pi'\) 高吞吐采样；
-  - `models/model_latest.onnx`：标准 `(policy_logits, value)` 模型（其中独立状态价值头 \(V_\theta(s)\) 同步拟合席位旋转后的 \(G^\lambda\)），**测试/上线时直接兼容 PUCT / Gumbel / Rollout 搜索**。
-- **目标构造**：使用期望状态价值 \(V_t = \sum_{a \in \text{legal}} \pi'(a \mid s_t) Q_\theta(s_t, a)\) 与 \(\lambda = e^{-1/\tau}\) 递推精确 \(\lambda\)-return \(G_t^\lambda\)（两人零和交替回合自动带符号翻转，三人及以上按各席位独立递推）。
+  - `models/model_latest.onnx`：标准 `(policy_logits, value)` 模型（其中独立状态价值头 \(V_\theta(s)\) 在 KLENT on-policy 循环内同步拟合席位旋转后的纯终局 `z`），**测试/上线时直接兼容 PUCT / Gumbel / Rollout 搜索**。
+- **目标构造**：严格使用纯终局回报 `z`（`terminal_z[player]`）作为 \(Q_\theta(s_t, a_t)\) 与 \(V_\theta(s_t)\) 的回归监督目标，不使用任何 \(\lambda\)-return / TD 自举（避免长步数棋牌上 \(Q\) 初始坍缩或自举偏差放大）。
 
 ### 4.1 推荐配置模板（Splendor 实测最强 `combo + Muon`）
 
@@ -271,7 +269,6 @@ KLENT 在主干上附加一个与 policy head 同构的动作价值头 \(Q_\thet
     "klent": {
       "alpha": 0.03,
       "beta": 0.3,
-      "tau": 8.0,
       "epochs": 2,
       "minibatch_size": 4096,
       "q_loss_weight": 1.0,
@@ -325,7 +322,6 @@ KLENT 在主干上附加一个与 policy head 同构的动作价值头 \(Q_\thet
 |---|---|---|
 | `alpha` | 熵正则强度（决定稳态策略锐度 \(\ln\pi^* = Q/\alpha + C\)） | `0.03`（不要低于 `0.01`，过小会降熵并拖长对局） |
 | `beta` | 逆向 KL 信任域强度（控制单步策略更新幅度 \(\beta/(\alpha+\beta)\)） | **`0.3`**（显著优于 `0.1`，可将单步 KL 稳定在 ~`0.0015`） |
-| `tau` | \(\lambda\)-return 衰减时间常数（\(\lambda = e^{-1/\tau}\)） | **`8.0`**（\(\lambda \approx 0.8825\)；过大如 `20.0` 会导致 \(Q\) 拟合方差暴涨） |
 | `epochs` | 每步当批样本的监督拟合轮数 | **`2`**（让 policy head 和 Q-head 充分吃透当步目标） |
 | `minibatch_size` | 每轮 SGD 的 minibatch 大小 | `4096` |
 | `q_loss_weight` | 动作价值头 \(Q(s_t, a_t)\) 对 \(G_t^\lambda\) 的 MSE 权重 | `1.0` |
@@ -393,8 +389,8 @@ python -m training.cli \
 无论模型由哪种算法训练，测试时均推荐使用 **Gumbel** 搜索（`gumbel_rescale_values: false` 为引擎默认值，务必保持 `false`）：
 
 - **AlphaZero / PPO 产物（较低熵策略）**：
-  - Splendor：`gumbel_num_considered=16, gumbel_c_visit=50.0, gumbel_c_scale=0.1, leaf_batch_size=256`
-  - Carcassonne（变长 token）：`gumbel_num_considered=8, gumbel_c_visit=50.0, gumbel_c_scale=0.3, leaf_batch_size=256, world_cap=100`（ONNX 批量推理 `batch_size=256`）
+  - Splendor（CRN Gumbel 实测最优，见 [`docs/experiments/crn_gumbel_4games_tuning/`](experiments/crn_gumbel_4games_tuning/README.md)）：`gumbel_num_considered=16, gumbel_c_visit=50.0, gumbel_c_scale=0.1, world_cap=100, leaf_batch_size=16`
+  - Carcassonne（变长 token，CRN Gumbel 实测较旧 `m=8, c_scale=0.3, world_cap=100` 高 **+88.7 Elo**）：`gumbel_num_considered=16, gumbel_c_visit=50.0, gumbel_c_scale=0.1, world_cap=0, leaf_batch_size=32`
 - **KLENT 产物（高稳态熵策略，`ent ≈ 1.3`）**：
   - 建议调高 **`gumbel_c_scale=1.0`**（让搜索更充分信任 Q 值，如 `gumbel_num_considered=16, gumbel_c_visit=50.0, gumbel_c_scale=1.0, leaf_batch_size=64`）。
 
@@ -435,7 +431,7 @@ python -m training.cli \
 }
 ```
 
-- 合法 `algorithm`：`"puct"` / `"gumbel"` / `"rollout"`；其余合法键：`gumbel_num_considered`、`gumbel_c_visit`、`gumbel_c_scale`、`gumbel_rescale_values`、`rollout_depth`、`rollout_rollouts_per_action`、`rollout_temperature`、`rollout_mmd_eta`、`rollout_mmd_alpha`、`rollout_opponent_temperature`、`rollout_opponent_topk`（未知键或非法类型启动即报错，不做静默降级）。
+- 合法 `algorithm`：`"puct"` / `"gumbel"` / `"exact_bag"` / `"rollout"`；其余合法键：`gumbel_num_considered`、`gumbel_c_visit`、`gumbel_c_scale`、`gumbel_rescale_values`、`rollout_depth`、`rollout_rollouts_per_action`、`rollout_temperature`、`rollout_mmd_eta`、`rollout_mmd_alpha`、`rollout_opponent_temperature`、`rollout_opponent_topk`（未知键或非法类型启动即报错，不做静默降级）。
 - 评测与对局工具共享 `scripts/arena_utils.py`（批量并发对局、单步时间校准、paired bootstrap 95% CI、Bradley-Terry Elo、原子写盘）。
 
 ### 5.6 优雅停训与 Replay Buffer 持久化续训

@@ -1,6 +1,6 @@
 # Web Frontend Patterns
 
-Common patterns, directory structure, and pre-ship checklist for game web frontends.
+Common patterns, directory structure, browser verification workflow, and pre-ship checklist for game web frontends.
 
 ---
 
@@ -10,7 +10,7 @@ Every game frontend must use the platform i18n system. Import and register trans
 
 ```javascript
 import { createApp } from '/static/general/app.js';
-import { t, register } from '/static/general/i18n.js';
+import { t, tList, register } from '/static/general/i18n.js';
 
 register({
   zh: {
@@ -29,7 +29,7 @@ register({
 - Key format: `<game_id>.<semantic_name>`
 - Use `t('key')` for strings, `t('key', { param: value })` for interpolation (`{param}` in template).
 - Use `tList('key')` for array-valued entries (color names, card names).
-- Lookup order: current language -> 'en' fallback -> key itself (visible "missing" rather than blank).
+- Lookup order: current language -> `'en'` fallback -> key itself (visible "missing" rather than blank).
 - Language detection: localStorage `dinoboard.lang`, then `navigator.language`. Toggle triggers page reload.
 
 ---
@@ -44,7 +44,7 @@ Game JS files may import from:
 | `/static/general/i18n.js` | `t`, `tList`, `register`, `getLang`, `setLang` |
 | `/static/general/api.js` | `apiPost`, `apiGet`, `API_BASE` (rarely needed directly) |
 
-Do NOT import from `sidebar.js`, `animate.js`, `layout.js`, `info_panel.js`, `replay.js`, `modal.js`, `pipeline.js` -- these are internal to the platform.
+Do NOT import from `sidebar.js`, `animate.js`, `layout.js`, `info_panel.js`, `replay.js`, `modal.js`, `pipeline.js` — these are internal to the platform.
 
 ---
 
@@ -70,6 +70,38 @@ For `getPlayerSymbol`, return labels in absolute indexing (the platform handles 
 
 ---
 
+## Hidden Info, Replay & Auto-Submit Guards
+
+Four recurring real-world bugs to prevent by construction:
+
+1. **Always gate opponent private rendering on `ctx.revealHidden`**:
+   - Live play: opponent hands / face-down reserves stay face-down (and backend strips them anyway).
+   - Replay with "Reveal opponent hidden info" checked: `ctx.revealHidden === true` and `gameState.state` carries truth — render opponent cards face-up! (Missing this gate made Maskmen unable to inspect opponent hands during replay.)
+2. **Always gate auto-submit helpers on `ctx.canPlay && !ctx.state.replayMode`**:
+   - If your UI auto-submits trivial choices (e.g. Coup losing your last influence card), NEVER fire `ctx.submitAction()` during replay or when `!ctx.canPlay`.
+3. **Never inherit dark-sidebar colors into light modals/flyers**:
+   - Explicitly set `color: #1e293b` (or dark foreground) on white cards, popups, and reveal modals so light text never becomes white-on-white.
+4. **Reset local UI draft state in `onGameStart`, `onUndo`, and `onActionSubmitted`**:
+   - Clears stale selected die/card/hex highlights immediately whenever a session resets or an action commits.
+
+---
+
+## Board Variants Pattern
+
+When a game has multiple board layouts or rulesets with distinct registered engine variants (e.g. Harmonies Side A River `harmonies_a_tok` vs Side B Islands `harmonies_tok`):
+1. Ensure every variant is declared in `games/<id>/config/game.json` under `variants` and registered in C++.
+2. Pass `variants` + `defaultVariant` to `createApp(...)`:
+   ```javascript
+   variants: [
+     { id: 'harmonies_a_tok', label: t('harm.variant_a') },
+     { id: 'harmonies_tok', label: t('harm.variant_b') },
+   ],
+   defaultVariant: 'harmonies_tok',
+   ```
+3. Read geometry/action layout from `gameState.state` (e.g. `board_side`, `board_columns`, `action_layout`) instead of hardcoding a single variant's constants, and show the active variant clearly in the board header.
+
+---
+
 ## Directory Structure
 
 ```
@@ -87,6 +119,7 @@ games/<id>/web/
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>DinoBoard - MyGame</title>
   <link rel="stylesheet" href="/static/common.css">
   <link rel="stylesheet" href="/static/general/layout.css">
   <link rel="stylesheet" href="styles.css">
@@ -105,10 +138,14 @@ import { t, tList, register } from '/static/general/i18n.js';
 
 register({ zh: { /* ... */ }, en: { /* ... */ } });
 
+const uiState = { selected: null };
+function resetUi() { uiState.selected = null; }
+
 function renderBoard(container, gs, ctx) {
   if (!gs) { container.innerHTML = ''; return; }
-  // Build/update DOM. Use ctx.canPlay to gate interactivity.
-  // Use ctx.submitAction(actionId) on click handlers.
+  // Build/update DOM. Gate interactivity on ctx.canPlay.
+  // Gate opponent-private display on ctx.revealHidden.
+  // Call ctx.submitAction(actionId) on spatial clicks.
 }
 
 function describeTransition(prev, next, actionInfo, actionId) {
@@ -125,58 +162,84 @@ createApp({
   getPlayerSymbol: (idx) => t(`<id>.player_${idx}`),
   formatOpponentMove: (info, actionId, actor) => { /* ... */ },
   formatSuggestedMove: (info, actionId, actor) => { /* ... */ },
+  showWinrateDefault: true, // set false for hidden-info games!
+  onGameStart: resetUi,
+  onUndo: resetUi,
+  onActionSubmitted: resetUi,
 });
 ```
 
 ---
 
-## Pre-Ship Checklist (19 items)
+## Browser E2E Verification Loop (Mandatory Before Shipping)
 
-### Functionality
-1. [ ] `createApp` called with correct `gameId` matching manifest.json
-2. [ ] `renderBoard` renders all game state; empty state handled (gs===null)
-3. [ ] All legal actions reachable via natural interaction (no action-ID buttons)
-4. [ ] `ctx.canPlay` gating: interactive elements disabled when not human's turn
-5. [ ] `ctx.submitAction(actionId)` called with correct action ID from legal_actions
-6. [ ] Multi-step actions (e.g. gem selection) tracked in local state, submitted as single actionId
+Static code inspection misses visual clipping, contrast bugs, and animation timing glitches. Always verify against a running local server:
 
-### Animation
-7. [ ] `describeTransition` defined and returns steps for every action type
-8. [ ] fly steps have correct from/to selectors (test: elements exist in prevState's DOM)
-9. [ ] hideFrom or onStart used appropriately per source element type
-10. [ ] reveal modals used for private-info events (Priest peek, Baron compare)
-11. [ ] popup used for ephemeral status (score change, block notification)
-
-### Visual
-12. [ ] Spatial anchoring: no layout shift when contents change
-13. [ ] Current player indicator visible and prominent
-14. [ ] Legal-action hover feedback present
-15. [ ] Touch targets >= 44px on mobile
-16. [ ] Works at mobile viewport (board scaled, no horizontal scroll)
-
-### i18n
-17. [ ] All user-visible strings use `t()` / `tList()`
-18. [ ] Both zh and en translations registered
-19. [ ] No hardcoded Chinese/English text in renderBoard
+1. Start local web server (`python platform/app.py` on port `8000`; never touch isolated production bridge services on `:8765`/`:8768`/`:8771`).
+2. Open `/games/<id>/` in a real browser and **capture screenshots** before start, mid-game, and at terminal/replay.
+3. Verify geometry via DevTools/CDP:
+   - `.board-content` `getBoundingClientRect().top >= 0` and `left >= 0` (zero edge clipping under Auto-Fit!).
+   - Unsupported player counts display `暂不支持` and are `disabled`.
+   - Zero console errors / uncaught rejections.
+4. Play through real turns: human action → animation → AI response → Hint → Undo → Terminal modal → **Replay autoplay (`1x` and `2x`)** + Pause + Prev/Next + `Exit replay`.
+5. Run backend web tests: `PYTHONPATH=.:build pytest tests/framework/test_web_config.py tests/framework/test_web_hidden_actions.py tests/framework/test_web_no_hidden_info.py`.
 
 ---
 
-## Known UI BUGs
+## Pre-Ship Checklist (22 items)
 
-- **BUG-020**: Animation flyer sizing wrong under CSS transform:scale() -- fixed in animate.js (auto-detects scale from rendered rect vs offsetWidth).
-- **BUG-035**: reveal modal click-to-dismiss blocks replay autoplay -- fixed with 1800ms auto-dismiss when `ctx.autoplay`.
-- General: if animation selectors break after a DOM restructure, the engine catches the error and falls back to instant render. Fix the selectors rather than relying on this safety net.
+### Functionality
+1. [ ] `createApp` called with correct `gameId` matching `manifest.json` & `game.json`
+2. [ ] `renderBoard` renders all game state; empty state handled (`gs === null`)
+3. [ ] All legal actions reachable via natural spatial interaction (no action-ID buttons)
+4. [ ] `ctx.canPlay` gating on all clicks and auto-submit helpers (`&& !ctx.state.replayMode`)
+5. [ ] `ctx.submitAction(actionId)` called with valid ID from `legal_actions`
+6. [ ] Multi-step actions tracked in local state, reset in `onGameStart`/`onUndo`/`onActionSubmitted`
+7. [ ] Hidden-info games: `showWinrateDefault: false` AND opponent-private UI gated on `ctx.revealHidden`
+8. [ ] Multi-variant games: `variants` + `defaultVariant` wired, active variant clearly displayed
+
+### Animation
+9. [ ] `describeTransition` defined and returns steps for every action type
+10. [ ] `fly` steps have valid `from`/`to` selectors against `prevState` DOM (no hidden/0×0 targets)
+11. [ ] `width`/`height` explicit whenever `from` is a container; `onStart`/`hideFrom`/`hideTo` chosen cleanly
+12. [ ] `reveal` used for private-info events; `popup` used for ephemeral status/scores
+13. [ ] Swaps/reshuffles use `mode: 'sequence'` or staged timing so sprites don't collide
+
+### Visual & Layout
+14. [ ] Spatial anchoring: no layout shift when contents change
+15. [ ] Current player indicator visible and prominent; legal actions have hover feedback
+16. [ ] Touch targets >= 44px; WCAG AA contrast verified (no white-on-white flyers/modals)
+17. [ ] Auto-Fit verified in browser screenshots (no top/left/bottom clipping on desktop or narrow screens)
+
+### i18n
+18. [ ] All user-visible strings use `t()` / `tList()` (including tooltips & banner labels)
+19. [ ] Both `zh` and `en` translations registered
+20. [ ] No hardcoded Chinese/English text in `renderBoard`
+
+### Verification
+21. [ ] End-to-end browser walkthrough (start, play, AI move, hint, undo, replay autoplay 1x/2x, exit replay) passed with screenshots checked
+22. [ ] Framework web pytest suite passed
+
+---
+
+## Known UI BUGs & Fixes
+
+- **BUG-020**: Animation flyer sizing wrong under CSS `transform:scale()` — fixed in `animate.js` (auto-detects scale from rendered rect vs `offsetWidth`).
+- **BUG-035**: `reveal` modal blocks replay autoplay — fixed in `animate.js` by rendering a **non-blocking top banner toast** (`.anim-reveal-toast`) during replay autoplay and `revealHidden` playback (live play keeps blocking modal + keyboard `Enter`/`Space`/`Escape` dismiss).
+- **Top-clip under Auto-Fit `scale > 1`**: Games overriding `.board-stage { align-items: flex-start }` clipped at `y < 0` when `transformOrigin` was `center` — fixed in `layout.js` by auto-anchoring `originY = 'top'` whenever `alignItems` is `flex-start`/`start`.
+- **Zero-rect flyers shooting to `(0, 0)`**: Fixed in `animate.js` with zero-rect guards (`w === 0 && h === 0`), though games should still keep selectors valid.
+- **Replay pause coroutine leak / frame-text desync**: Fixed in `replay.js` with `playGen`/`renderGen`, wakeable sleep, and pre-transition display frame alignment.
 
 ---
 
 ## Reference Implementations
 
-Study these shipped games when building a new frontend:
-
 | Game | File | Best for |
 |------|------|----------|
+| Burgundy | `games/burgundy/web/burgundy.js` | Heavy Euro inline-SVG 37-hex estates (10 official boards), 8 interrupt sub-phases, rich tooltips |
+| Harmonies | `games/harmonies/web/harmonies.js` | `variants` Side A / Side B switcher, dynamic `board_columns`/`action_layout`, multi-step turns |
 | Azul | `games/azul/web/azul.js` | Multi-phase settlement animation (action → round-end → bonus highlights) |
 | Splendor | `games/splendor/web/splendor.js` | Complex multi-step interactions (buy = gems + card), stable screen-slot reconciliation |
-| 6 nimmt! | `games/6nimmit/web/6nimmit.js` | Simultaneous-action + run steps, `hideSeatPicker` config |
-| Coup | `games/coup/web/coup.js` | Reveal modals + hidden-info handling, `disableForce` + `showWinrateDefault: false` |
-| Love Letter | `games/loveletter/web/loveletter.js` | Reveal modals + card play animation, guard guess modal, `revealHidden` usage |
+| 6 nimmt! | `games/6nimmit/web/6nimmit.js` | Simultaneous-action + `run` steps, `hideSeatPicker` config |
+| Coup | `games/coup/web/coup.js` | `group` with `mode: 'sequence'` + `hideTo`, `reveal` + hidden-info handling, `showWinrateDefault: false` |
+| Love Letter | `games/loveletter/web/loveletter.js` | `reveal` (Priest peek / Baron compare), card play animation, guard guess modal, `revealHidden` usage |

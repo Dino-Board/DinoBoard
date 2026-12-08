@@ -449,7 +449,6 @@ createApp({
   defaultSeat: 'random',
   // Hidden-info game (own dice owner-only): showing winrate or smart-hint
   // would leak truth via root values.
-  disableForce: true,
   showWinrateDefault: false,
   onGameStart: () => { draft = { count: 1, face: MIN_BID_FACE }; },
 });

@@ -13,6 +13,7 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 import dinoboard_engine as engine
+from model_paths import find_model_path
 
 from .sessions import (
     GAME_CONFIGS,
@@ -49,6 +50,7 @@ class CreateGameRequest(BaseModel):
     human_player: int = 0
     num_players: int = 2
     difficulty: str = "expert"
+    variant: str | None = None
 
 
 class ActionRequest(BaseModel):
@@ -110,14 +112,32 @@ def available_games():
         key=lambda kv: (order_index.get(kv[0], len(display_order)), kv[0]),
     )
     games = []
+    registered_raw = set(engine.available_games())
     for gid, cfg in sorted_items:
         has_web = (PROJECT_ROOT / "games" / gid / "web" / "index.html").exists()
+        web_variants = cfg.get("web_variants", {})
+        pl = cfg["players"]
+        supported_ai_players = []
+        for n in range(pl["min"], pl["max"] + 1):
+            wv = web_variants.get(str(n))
+            cand = f"{gid}_{n}p"
+            if wv is not None and wv in registered_raw:
+                actual = wv
+            elif cand in registered_raw:
+                actual = cand
+            elif gid in registered_raw:
+                actual = gid
+            else:
+                continue
+            if find_model_path(actual):
+                supported_ai_players.append(n)
         games.append({
             "game_id": gid,
             "display_name": cfg.get("display_name", gid),
             "display_name_en": cfg.get("display_name_en", cfg.get("display_name", gid)),
             "players": cfg["players"],
             "has_web": has_web,
+            "supported_ai_players": supported_ai_players,
         })
     return {"games": games}
 
@@ -143,7 +163,8 @@ def create_game(req: CreateGameRequest):
     try:
         seed = _session_seed(req.seed)
         session_id, sess = create_session(
-            req.game_id, seed, req.human_player, req.num_players, req.difficulty)
+            req.game_id, seed, req.human_player, req.num_players, req.difficulty,
+            variant=req.variant)
         logger.info("web game %s: %s seed=%d", session_id, sess["actual_id"], seed)
     except Exception as e:
         raise HTTPException(400, str(e))
@@ -178,11 +199,10 @@ def apply_action(session_id: str, req: ActionRequest):
     gs = sess["game_session"]
     if gs.is_terminal:
         raise HTTPException(400, "game is already over")
-    # "Play for the opponent" only where the human sees everything that
-    # opponent sees. Otherwise accepting / rejecting a move would tell the
-    # human which moves the opponent's hidden cards allow.
-    if actor_is_opaque(gs, sess["human_player"]):
-        raise HTTPException(400, "cannot act for a player whose hidden information you cannot see")
+    # Only the human player may submit actions via /action (AI turns go
+    # through /ai-action). Also guards against acting on opaque seats.
+    if gs.current_player != sess["human_player"] or actor_is_opaque(gs, sess["human_player"]):
+        raise HTTPException(400, "not human player's turn")
 
     # Must wait for any running pipeline worker to finish before mutating
     # sess["game_session"] / action_history, otherwise the worker's late

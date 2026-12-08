@@ -852,10 +852,7 @@ function renderPlayerArea(container, gameState, ctx) {
         continue;
       }
       if (!item.visible && !isHuman && !ctx.revealHidden) {
-        // Face-down reserve (drawn from deck) — kept hidden even when
-        // playing for the AI seat via 替对手落子, since we mustn't reveal
-        // its identity. Buy_reserved on a hidden slot is therefore not
-        // exposed; the human can still play other actions for the AI.
+        // Face-down reserve (drawn from deck) — hidden during live play.
         // Replay-mode reveal-hidden bypasses this gate so the user can
         // see the AI's face-down picks during review.
         const hidden = document.createElement('div');
@@ -866,10 +863,6 @@ function renderPlayerArea(container, gameState, ctx) {
         continue;
       }
       const buyResAid = BUY_RESERVED + ri;
-      // canBuy: own seat normally, OR AI seat during 替对手落子 (force mode
-      // makes ctx.canPlay true while current_player is the AI seat).
-      // The visibility gate above already ensures we never offer a buy
-      // for a face-down reserve.
       const isActingSeat = playing && p === cp;
       const canBuy = isActingSeat && legalSet.has(buyResAid);
       const actions = canBuy ? [{ label: t('spl.btn_buy_reserved'), onClick: () => ctx.submitAction(buyResAid) }] : [];

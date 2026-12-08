@@ -29,7 +29,7 @@ Self-play overconfidence has **two distinct failure modes** — **policy overcon
 
 In PUCT, unvisited or low-prior moves face the first-play urgency penalty `Q(parent) - fpu_reduction * sqrt(visited_prior)`. Once one move gets an early prior edge, rival moves stop getting enough simulations to prove their true value, and cross-entropy sharpens `P` further on the winner.
 
-Do **not** fight policy collapse by raising played-move `temperature_schedule` late into the game (that ruins game quality and value targets) or by adding an entropy bonus to the policy loss (that blurs tactical forced moves everywhere). Instead, layer four selfplay-only controls (`training-exploration`):
+Do **not** fight policy collapse by raising played-move `temperature_schedule` late into the game (that ruins game quality and value targets) or by adding an entropy bonus to the policy loss (that blurs tactical forced moves everywhere). Instead, layer four selfplay-only controls (`exploration.md`):
 
 ### Layer A — Soften root priors (`root_policy_temperature`)
 ```json
@@ -78,7 +78,7 @@ new_samples_per_step = episodes_per_step * avg_searched_plies * full_search_prob
 sample_reuse         = (batch_size * train_batches_per_step) / new_samples_per_step
 buffer_steps         = replay_buffer_size / new_samples_per_step
 ```
-- **Target `sample_reuse` in `0.5 - 0.9` (strictly `< 1.0`)**: reduce `train_batches_per_step` or raise `episodes_per_step` if reuse approaches `1.5-2.0` (where Harmonies and Carcassonne both went overconfident; see `value-overfit-reference`).
+- **Target `sample_reuse` in `0.5 - 0.9` (strictly `< 1.0`)**: reduce `train_batches_per_step` or raise `episodes_per_step` if reuse approaches `1.5-2.0` (where Harmonies and Carcassonne both went overconfident; see `value-overfit` skill).
 - **Target `buffer_steps >= 100` (`100-200` steps of games)**: a narrow buffer (`20-50` steps) lets the value head overfit recent trajectories and amplifies strategy oscillation.
 
 ### Keep value targets clean — Fast exponential `temperature_schedule`
@@ -90,10 +90,10 @@ buffer_steps         = replay_buffer_size / new_samples_per_step
   "halflife_plies": 5
 }
 ```
-Sampling played moves at `T = 0.5-1.0` deep into the midgame injects random blunders into the trajectory; early positions are then labeled with who blundered last rather than who stood better, adding variance while encouraging spurious memorization. Set `halflife_plies ~ 0.08 * avg_game_plies` so `T` is `87.5%` decayed to `0.1` by `~24%` of the game (`training-hyperparams`).
+Sampling played moves at `T = 0.5-1.0` deep into the midgame injects random blunders into the trajectory; early positions are then labeled with who blundered last rather than who stood better, adding variance while encouraging spurious memorization. Set `halflife_plies ~ 0.08 * avg_game_plies` so `T` is `87.5%` decayed to `0.1` by `~24%` of the game (`hyperparams.md`).
 
 ### Anchor representations with dense auxiliary heads & symmetries
-- **Auxiliary score heads (`score_head`, `score_breakdown_head`)**: predicting continuous final score margin `(own - best_opp) / scale` (and per-category score breakdown in multi-track games like Ark Nova) gives dense, low-variance gradients on every state instead of binary `+-1` outcomes alone (`training-katago-techniques`).
+- **Auxiliary score heads (`score_head`, `score_breakdown_head`)**: predicting continuous final score margin `(own - best_opp) / scale` (and per-category score breakdown in multi-track games like Ark Nova) gives dense, low-variance gradients on every state instead of binary `+-1` outcomes alone (`katago-techniques.md`).
 - **Symmetry augmentation (`symmetry_augmentation: true`)**: whenever the encoder exposes board symmetries (e.g. Carcassonne rotations, Harmonies reflections), each SGD draw sees a random symmetry transform rather than an identical feature vector.
 - **Regularization (`weight_decay: 1e-4`, `ema.decay: 0.999`)**: bounds logit/value weight norm growth and smooths exported selfplay/eval weights across steps.
 
@@ -101,7 +101,7 @@ Sampling played moves at `T = 0.5-1.0` deep into the midgame injects random blun
 
 ## Recovery Checklist When Overconfidence Appears
 
-1. **Run diagnostics before editing configs**: inspect `prior_ent / policy_kl` in `train.log` for policy lock-in, and run the fresh-game value probe (`value-overfit-reference`) on 400+ zero-noise games to check fresh MSE vs `v_loss` and midgame calibration slope.
+1. **Run diagnostics before editing configs**: inspect `prior_ent / policy_kl` in `train.log` for policy lock-in, and run the fresh-game value probe (`value-overfit` skill) on 400+ zero-noise games to check fresh MSE vs `v_loss` and midgame calibration slope.
 2. **If policy-locked (value still calibrated, `slope ~ 0.9-1.1`)**: enable `root_policy_temperature`, `dirichlet_shaped: true`, `opening_exploration`, and `midgame_start`, then `--resume`.
 3. **If value-overconfident (`fresh MSE >> v_loss`, midgame `slope < 0.75`)**: do **not** continue from `checkpoint.pt`. Probe earlier `models/model_step_*.onnx` checkpoints to find the last calibrated one (often near the end of heuristic guidance), lower `train_batches_per_step` so `reuse < 1.0`, enlarge `replay_buffer_size` to `>= 100` steps, and restart from that healthy checkpoint.
 

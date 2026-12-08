@@ -57,7 +57,7 @@ Shared knobs every profile inherits. All fields are optional (fall back to _BASE
 #### network
 | Field | Type | Description |
 |-------|------|-------------|
-| type | "mlp" \| "token_transformer" | Network type; other values are rejected. |
+| type | "mlp" \| "token_transformer" \| registered custom | Built-in `"mlp"` / `"token_transformer"`, or any network registered via `register_network()` (see `docs/EXTENDING_NETWORK_AND_SEARCH.md`); unknown values are rejected. |
 | hidden_layers | int[] | (mlp) Layer widths, e.g. [512,512,512,512] |
 | activation | "relu" | (mlp) Activation function. Only `"relu"` is implemented; other values are rejected. |
 | residual | bool | (mlp) Enable residual connections |
@@ -66,6 +66,8 @@ Shared knobs every profile inherits. All fields are optional (fall back to _BASE
 | attention | "matmul" \| "fused" | (token_transformer, optional, default "matmul") Exported attention graph only; weights and training are identical. "fused" emits onnxruntime's `com.microsoft::MultiHeadAttention` (long token sets, see `training/performance.md`). |
 | relative_position_radius | int ≥ 1 | (token_transformer) Required exactly when the token layout has `token_positions`, rejected otherwise. Attention adds a learned per-head bias per clipped offset (dx, dy) in [-R, R]² between positioned tokens, one table shared by all blocks. |
 | anchor_embedding | bool | (token_transformer, optional, default true) false drops the learned per-anchor embedding (needs a layout with anchors; anchors still bind actions), so with relative positions the network sees board positions only as offsets. |
+| value_pool | "mean" \| "type_pool" | (token_transformer, optional, default `"mean"`) Value head pooling mode (`"type_pool"` pools per token type before combining — recommended for multi-entity games). |
+| graph_sparse_mask | bool | (token_transformer, optional, default false) Enable star-global + relation-sparse attention mask (requires `global_token_types` / relation columns in `TokenLayout`). |
 
 `token_transformer` needs an encoder that exposes a `TokenLayout`
 (`engine.game_metadata(id)["token_layout"]`), i.e. a `_tok` variant such as
@@ -78,6 +80,8 @@ are always resolved from the base file).
 #### training
 | Field | Type | Description |
 |-------|------|-------------|
+| algorithm | "alphazero" \| "ppo" \| "klent" | Optional (default `"alphazero"`). Selects MCTS self-play, on-policy PPO, or KLENT (with `training.ppo` / `training.klent` blocks; see `docs/TRAINING_ALGORITHMS.md`). Note: `value_target_td_lambda` is banned in AlphaZero. |
+| optimizer | "adamw" \| "muon" | Optional (default `"adamw"`). `"muon"` orthogonalizes 2D weight updates and improves convergence on transformers. |
 | steps | int | Total training steps |
 | episodes_per_step | int | Self-play episodes per step |
 | batch_size | int | Training batch size |
@@ -100,6 +104,7 @@ are always resolved from the base file).
 | opponent_pool_uniform_mix | float | [0, 1], default 0.1. Share of the uniform distribution mixed into the quality draw |
 | playout_cap | object | KataGo playout cap randomization: `{"full_simulations": int, "fast_simulations": int, "full_search_prob": float}`. Each selfplay MCTS ply is a full search (root noise, training sample) with probability full_search_prob, else a fast search without noise whose sample is dropped. Replaces the profile's simulations; exclusive with simulations_start; requires selfplay_concurrency. Splendor transformer 800/150/0.25: 6.4x games/hour, 1.5x training samples/hour vs 2000 every ply |
 | score_head | object | Training-only auxiliary head predicting the final score margin: `{"loss_weight": float, "scale": float}`, both > 0. Target per seat = (own score − best other score) / scale, MSE weighted by loss_weight. Needs the game's `final_score_extractor` (`has_final_score_extractor` in metadata); not exported to ONNX. Can be toggled across resumes |
+| score_breakdown_head | object | Training-only auxiliary head predicting per-category score breakdown: `{"loss_weight": float, "scale": float}`. Requires the game's `score_breakdown_extractor`; not exported to ONNX. |
 | ema | object | `{"decay": float}`, 0 < decay < 1. Exported ONNX models (selfplay/eval) use an exponential moving average of the weights, updated after every optimizer step; the checkpoint stores it as `ema_state_dict` |
 | compact_replay | object | `{"features_dtype": "float16" \| "float32"}`. Replay buffer keeps features as numpy arrays in that dtype and policies sparse (densified per batch); selfplay returns numpy samples. Requires selfplay_concurrency. For large feature vectors (carcassonne_tok: up to ~15k floats, ~30 KB/sample in fp16 vs ~0.45 MB as Python float lists) |
 | inference_precision | string | `"fp32"` (default) or `"fp16"`: selfplay/eval run an fp16 copy under `models/fp16/` (fp32 I/O); checkpoints stay fp32. Worth it when GPU-bound (Splendor d128 transformer: +38% sims/s) |
@@ -239,7 +244,7 @@ Each selector in heuristic.json: `{ "name": "<named_key>", "temperature": 0.0 }`
 
 ## belief.json — Belief Network (Optional)
 
-Only for games with a learned belief network (coup, liarsdice, maskmen, arknova, 6nimmit).
+Only for games with a learned belief network (coup, liarsdice, maskmen, arknova, 6nimmit, brass, forestshuffle).
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -300,6 +305,9 @@ All five profiles share the same mcts.json baseline. Dirichlet defaults to 0/0/0
 |------|-------------|
 | `--init-from <path.pt>` | Warmstart from existing checkpoint weights |
 | `--resume <output_dir>` | Resume interrupted training from checkpoint.pt in that directory |
+| `--resume-buffer` / `--no-resume-buffer` | On `--resume`, reuse (default) or discard the persisted `replay_buffer.npz` / `belief_buffer.npz` saved on graceful stop |
+| `--devices <ids>` | Comma-separated GPU IDs (e.g. `"0,1"`) overriding `evaluator.devices` |
+| `--workers <n>` | Override `runtime.workers` concurrent selfplay worker count |
 | `--providers <comma-sep>` | Override selfplay_concurrency.evaluator.providers (e.g. `"coreml,cpu"` or `"cuda,cpu"`) |
 | `--train-config <path>` | Override train.json path |
 | `--config-override <path.json>` | Deep-merge a JSON object file into train config |

@@ -695,6 +695,7 @@ function renderRevealPanel(st, legalSet, humanPlayer, ctx, titleText) {
 }
 
 function scheduleAutoSingleCardChoice(st, humanPlayer, isReveal, legalCardActions, ctx) {
+  if (!ctx || !ctx.canPlay || (ctx.state && ctx.state.replayMode)) return;
   if (legalCardActions.length !== 1) return;
   const actionId = legalCardActions[0];
   const key = [
@@ -1183,7 +1184,7 @@ function buildChallengeRevealStep(revealer, revealedChar, prevSt) {
   body.appendChild(chipWrap);
 
   const caption = document.createElement('div');
-  caption.style.cssText = 'font-size:14px; color:#e2e8f0; text-align:center;';
+  caption.style.cssText = 'font-size:14px; color:#1e293b; font-weight:600; text-align:center;';
   let captionText = t('coup.challenge_caption', { n: revealer, role: charLabel(revealedChar) });
   if (claimedRole != null) {
     captionText += matched
@@ -1261,7 +1262,6 @@ createApp({
   // Hidden-info game (opponent's influence cards are face-down): can't
   // play for them, and AI 胜率 reads MCTS root values seeded with the
   // human's true cards, so its swings would leak the player's roles.
-  disableForce: true,
   showWinrateDefault: false,
   onActionSubmitted: () => { resetPending(); },
   onGameStart: () => { resetPending(); },

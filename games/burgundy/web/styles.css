@@ -1,0 +1,560 @@
+/* The Castles of Burgundy (勃艮第城堡) — DinoBoard Web UI */
+
+.bg-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 6px 8px 10px;
+  max-width: 1180px;
+  margin: 0 auto;
+  user-select: none;
+}
+
+/* ── Top status bar ── */
+.bg-topbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: linear-gradient(180deg, #fffdf7 0%, #f5efe0 100%);
+  border: 1px solid #d6c7a1;
+  border-radius: 10px;
+  padding: 6px 10px;
+  font-size: 12px;
+  color: #3b2f1e;
+  box-shadow: 0 2px 6px rgba(92, 69, 34, 0.08);
+}
+
+.bg-phase-group,
+.bg-order-group,
+.bg-bonus-group,
+.bg-upcoming-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.bg-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-weight: 700;
+  font-size: 12px;
+  background: #ede3c8;
+  border: 1px solid #cdb989;
+  color: #3f2f17;
+}
+.bg-badge.phase {
+  background: #7c2d12;
+  color: #fff7ed;
+  border-color: #9a3412;
+}
+.bg-badge.white-die {
+  background: #ffffff;
+  border: 1.5px solid #94a3b8;
+  color: #0f172a;
+}
+
+.bg-bonus-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid rgba(0, 0, 0, 0.18);
+}
+.bg-bonus-chip.claimed-all {
+  opacity: 0.35;
+  text-decoration: line-through;
+}
+
+/* ── Market: 6 numbered depots + Black Market ── */
+.bg-market {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr)) minmax(156px, 1.35fr);
+  gap: 6px;
+  align-items: stretch;
+}
+
+.bg-depot {
+  background: #fffdf8;
+  border: 1.5px solid #d5c59f;
+  border-radius: 10px;
+  padding: 5px 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  position: relative;
+  transition: border-color 0.15s, box-shadow 0.15s, transform 0.12s;
+}
+.bg-depot.black {
+  background: linear-gradient(180deg, #27272a 0%, #18181b 100%);
+  border-color: #52525b;
+  color: #f4f4f5;
+}
+.bg-depot.ship-selectable {
+  border-color: #0284c7;
+  box-shadow: 0 0 0 2px rgba(2, 132, 199, 0.35);
+  cursor: pointer;
+}
+.bg-depot.ship-selectable:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 4px 12px rgba(2, 132, 199, 0.35);
+}
+
+.bg-depot-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.bg-die-pip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  font-size: 13px;
+  font-weight: 900;
+  background: #f8fafc;
+  border: 1.5px solid #64748b;
+  color: #0f172a;
+}
+.bg-die-pip.p0 { background: #dbeafe; border-color: #2563eb; color: #1e3a8a; }
+.bg-die-pip.p1 { background: #fee2e2; border-color: #dc2626; color: #7f1d1d; }
+.bg-die-pip.spent { opacity: 0.3; filter: grayscale(0.8); }
+.bg-die-pip.active-die {
+  box-shadow: 0 0 0 2.5px #f59e0b;
+  transform: scale(1.08);
+}
+
+.bg-depot-slots {
+  display: flex;
+  gap: 5px;
+  justify-content: center;
+  flex-wrap: wrap;
+}
+.bg-depot.black .bg-depot-slots {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 4px;
+  justify-items: center;
+}
+
+.bg-depot-goods {
+  display: flex;
+  gap: 3px;
+  flex-wrap: wrap;
+  min-height: 22px;
+  padding-top: 3px;
+  border-top: 1px dashed #e2d5b5;
+  align-items: center;
+}
+
+/* ── Hex Tile Pill (used in depots, storage, flying sprites) ── */
+.bg-tile {
+  width: 58px;
+  height: 52px;
+  clip-path: polygon(50% 0%, 100% 25%, 100% 75%, 50% 100%, 0% 75%, 0% 25%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 2px 3px;
+  font-size: 10px;
+  font-weight: 800;
+  line-height: 1.05;
+  position: relative;
+  color: #1f2937;
+  transition: transform 0.12s, filter 0.12s;
+  flex-shrink: 0;
+}
+.bg-tile.empty {
+  background: rgba(148, 163, 184, 0.22);
+  color: #94a3b8;
+  font-weight: 600;
+}
+.bg-depot.black .bg-tile.empty {
+  background: rgba(255, 255, 255, 0.08);
+  color: #71717a;
+}
+
+.bg-tile-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.bg-tile-wrap.clickable {
+  cursor: pointer;
+}
+.bg-tile-wrap.clickable .bg-tile {
+  filter: drop-shadow(0 0 3px #f59e0b);
+}
+.bg-tile-wrap.clickable:hover .bg-tile {
+  transform: scale(1.09);
+  filter: drop-shadow(0 0 6px #f59e0b);
+}
+.bg-tile-wrap.clickable::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 2px solid #f59e0b;
+  pointer-events: none;
+  animation: bg-pulse 1.4s ease-in-out infinite;
+}
+
+.bg-tile-wrap.selected-slot::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  border: 2.5px solid #16a34a;
+  pointer-events: none;
+}
+
+.bg-cost-pill {
+  position: absolute;
+  bottom: -4px;
+  right: -4px;
+  background: #0f172a;
+  color: #fde047;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 0 4px;
+  border-radius: 999px;
+  border: 1px solid #f59e0b;
+  line-height: 15px;
+  pointer-events: none;
+  z-index: 2;
+}
+.bg-cost-pill.silver {
+  background: #1e293b;
+  color: #e2e8f0;
+  border-color: #94a3b8;
+}
+
+.bg-tile-icon { font-size: 15px; line-height: 1; }
+.bg-tile-lbl { font-size: 9px; margin-top: 1px; max-width: 52px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* Tile colors */
+.col-0 { background: #e8cfa1; color: #4a3519; } /* Building - beige */
+.col-1 { background: #a7e07e; color: #1b4312; } /* Livestock - light green */
+.col-2 { background: #fde067; color: #5c3d00; } /* Knowledge - yellow */
+.col-3 { background: #2f7d4d; color: #f0fdf4; } /* Castle - dark green */
+.col-4 { background: #9ca3af; color: #111827; } /* Mine - gray */
+.col-5 { background: #60a5fa; color: #0c2d5e; } /* Ship - blue */
+
+/* Goods crate colors (die 1..6) */
+.bg-good {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 800;
+  border: 1.5px solid rgba(0, 0, 0, 0.22);
+  position: relative;
+}
+.bg-good.clickable {
+  cursor: pointer;
+  box-shadow: 0 0 0 2px #f59e0b;
+}
+.bg-good.clickable:hover {
+  transform: translateY(-1px);
+}
+.good-0 { background: #93c5fd; color: #1e3a8a; } /* 1 - Sky */
+.good-1 { background: #d8b4fe; color: #4c1d95; } /* 2 - Purple */
+.good-2 { background: #f9a8d4; color: #831843; } /* 3 - Pink */
+.good-3 { background: #fca5a5; color: #7f1d1d; } /* 4 - Red */
+.good-4 { background: #d6b892; color: #452811; } /* 5 - Brown */
+.good-5 { background: #fdba74; color: #7c2d12; } /* 6 - Orange */
+
+/* ── Contextual Action / Die Bar ── */
+.bg-prompt-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #ffffff;
+  border: 1.5px solid #cbd5e1;
+  border-radius: 10px;
+  padding: 7px 12px;
+  min-height: 44px;
+}
+.bg-prompt-bar.my-turn {
+  border-color: #f59e0b;
+  background: #fffbeb;
+}
+
+.bg-prompt-text {
+  font-size: 13px;
+  font-weight: 700;
+  color: #1e293b;
+}
+
+.bg-prompt-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.bg-act-btn {
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 7px;
+  border: 1.5px solid #cbd5e1;
+  background: #f8fafc;
+  color: #0f172a;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.bg-act-btn:hover { background: #e2e8f0; }
+.bg-act-btn.active {
+  background: #f59e0b;
+  border-color: #d97706;
+  color: #ffffff;
+}
+.bg-act-btn.primary {
+  background: #2563eb;
+  border-color: #1d4ed8;
+  color: #ffffff;
+}
+.bg-act-btn.primary:hover { background: #1d4ed8; }
+.bg-act-btn.warn {
+  background: #dc2626;
+  border-color: #b91c1c;
+  color: #ffffff;
+}
+.bg-act-btn.skip {
+  background: #475569;
+  border-color: #334155;
+  color: #ffffff;
+}
+
+/* ── Player Duchy Panels ── */
+.bg-players-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  align-items: start;
+}
+
+.bg-player-card {
+  background: #fffdf9;
+  border: 2px solid #d6c9ab;
+  border-radius: 12px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+}
+.bg-player-card.active-turn {
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.25);
+}
+.bg-player-card.is-human {
+  background: #fffffe;
+}
+
+.bg-player-hdr {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.bg-player-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 800;
+  color: #0f172a;
+}
+
+.bg-seat-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  display: inline-block;
+}
+.bg-seat-dot.p0 { background: #2563eb; }
+.bg-seat-dot.p1 { background: #dc2626; }
+
+.bg-vp-pill {
+  background: linear-gradient(135deg, #f59e0b, #d97706);
+  color: #ffffff;
+  font-weight: 900;
+  font-size: 13px;
+  padding: 2px 9px;
+  border-radius: 999px;
+}
+
+.bg-stats-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: #334155;
+}
+.bg-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  border-radius: 6px;
+  padding: 2px 6px;
+}
+
+/* ── 37-Hex SVG Duchy Board ── */
+.bg-duchy-wrap {
+  width: 100%;
+  display: flex;
+  justify-content: center;
+  background: radial-gradient(circle at center, #f6f1e3 0%, #e7dec6 100%);
+  border: 1px solid #cbb992;
+  border-radius: 10px;
+  padding: 4px;
+}
+.bg-duchy-svg {
+  width: 100%;
+  max-width: 470px;
+  height: auto;
+  display: block;
+}
+
+.bg-hex-g.clickable {
+  cursor: pointer;
+}
+.bg-hex-g.clickable .bg-hex-poly {
+  stroke: #f59e0b;
+  stroke-width: 3.2;
+  filter: drop-shadow(0 0 4px rgba(245, 158, 11, 0.85));
+}
+.bg-hex-g.clickable:hover .bg-hex-poly {
+  stroke: #16a34a;
+  stroke-width: 3.8;
+}
+
+/* ── Storage + Goods + Knowledge footer ── */
+.bg-personal-grid {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px;
+  align-items: center;
+}
+
+.bg-subbox {
+  background: #f8f5ec;
+  border: 1px solid #dcd0b4;
+  border-radius: 8px;
+  padding: 5px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.bg-subbox-title {
+  font-size: 10px;
+  font-weight: 800;
+  color: #6b5b3e;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.bg-storage-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.bg-goods-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  align-items: center;
+  min-height: 24px;
+}
+
+.bg-knowledge-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+.bg-k-chip {
+  font-size: 11px;
+  font-weight: 800;
+  background: #fef08a;
+  border: 1px solid #ca8a04;
+  color: #713f12;
+  border-radius: 5px;
+  padding: 1px 5px;
+  cursor: help;
+}
+
+.bg-score-cats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 10px;
+  color: #64748b;
+  padding-top: 2px;
+  border-top: 1px solid #ece3ce;
+}
+
+.bg-flying-tile {
+  width: 54px;
+  height: 48px;
+  clip-path: polygon(50% 0%, 100% 25%, 100% 75%, 50% 100%, 0% 75%, 0% 25%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  font-size: 11px;
+  font-weight: 800;
+  box-shadow: 0 6px 16px rgba(0, 0, 0, 0.35);
+}
+
+@keyframes bg-pulse {
+  0%, 100% { opacity: 0.95; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(1.06); }
+}
+
+@media (max-width: 980px) {
+  .bg-market {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  .bg-depot.black {
+    grid-column: span 3;
+  }
+  .bg-depot.black .bg-depot-slots {
+    grid-template-columns: repeat(4, 1fr);
+  }
+  .bg-players-row {
+    grid-template-columns: 1fr;
+  }
+}

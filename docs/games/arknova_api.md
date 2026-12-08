@@ -34,7 +34,7 @@ the state after each step (with Python's random outcomes replayed) must be
 identical. 2000 games on Map 0 (about 1.14 million steps) agree, and 300 games
 over all ten maps in turn (`--maps all`, the default; 181,020 steps).
 
-Checked against the rulebook (`games/arknova/Arche_Nova_Rules_EN_Low_2022_01.pdf`)
+Checked against the official Ark Nova rulebook (English edition)
 and the official FAQ and errata (Feuerland, Ark Nova FAQ V2,
 https://www.feuerland-spiele.de/fileadmin/game/Arche_Nova/Arche_Nova_FAQ_V2_EN_A4_low.pdf),
 ark-nova-ai departs from them in six places, which the engine fixes:

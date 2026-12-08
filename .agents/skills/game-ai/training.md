@@ -4,7 +4,7 @@
 
 - Training is config-driven: `train.json` + `heuristic.json`. No code changes per run.
 - Self-play loss not decreasing is normal (opponent also gets stronger).
-- Latest model always moves forward, never rolls back. Best model tracked independently.
+- Latest model always moves forward, never rolls back (no gating or `model_best.onnx`; see `training/SKILL.md` DEC-002).
 - Eval must use the same compiled code as selfplay.
 - The entire selfplay pipeline runs in C++. Never write Python fallback.
 - ONNX model is mandatory for selfplay/arena/eval. No uniform-policy fallback.

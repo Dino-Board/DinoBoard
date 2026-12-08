@@ -99,6 +99,25 @@ class TestAnimalCards:
                    for a in gs.get_legal_actions())
         # Took card flag set.
         assert st1["took_card_this_turn"] is True
+        # Rulebook (p. 4, p. 12): market slot stays empty until END_TURN.
+        assert st1["animal_market"][0] == 0
+        assert sum(1 for c in st1["animal_market"] if c > 0) == 4
+        assert st1["animal_deck_count"] == st0["animal_deck_count"]
+        # Finish placing the 3 tokens and end the turn -> market refills to 5.
+        lay = st1["action_layout"]
+        while True:
+            st_cur = gs.get_state_dict()
+            if sum(st_cur["selected_tokens"]) == 0:
+                break
+            place_actions = [a for a in gs.get_legal_actions()
+                             if lay["place_token"] <= a < lay["place_cube"]]
+            gs.apply_action(place_actions[0])
+        gs.apply_action(lay["end_turn"])
+        st2 = gs.get_state_dict()
+        assert st2["animal_market"][0] > 0
+        assert st2["animal_market"][0] != take_card_id
+        assert len(set(st2["animal_market"])) == 5
+        assert st2["animal_deck_count"] == st0["animal_deck_count"] - 1
 
 
 class TestPatternMatching:

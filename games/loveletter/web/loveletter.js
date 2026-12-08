@@ -1259,11 +1259,8 @@ createApp({
   difficulties: ['heuristic', 'casual', 'expert'],
   defaultDifficulty: 'expert',
   defaultSeat: 'random',
-  // Hidden-info game: 替对手落子 makes no sense — you don't see opp's
-  // hand. AI 胜率 also leaks: it's computed from MCTS that knows the
-  // human's true hand, so it swings sharply when the human draws a
-  // strong card and lets the user infer it.
-  disableForce: true,
+  // Hidden-info game: default winrate off — MCTS root values include
+  // the human's true hand and could leak information.
   showWinrateDefault: false,
   onActionSubmitted: () => { resetPending(); },
   onGameStart: () => { resetPending(); resetDiscardOrder(); },

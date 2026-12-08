@@ -49,19 +49,21 @@ algorithm walkthrough.
 | Splendor | random + light hidden info | 中等/✓ | 中等/✗ | 中等/✗ |
 | Love Letter | random + hidden info | 随机/✓ | 随机/✓ | 随机/✓ |
 | Coup | bluff | 随机/✓ | 随机/✗ | 随机/✓ |
-| 6 nimmt! | simultaneous + hidden info | 强/✗ | 强/✗ | 强/✗ |
+| 6 nimmt! | simultaneous + hidden info | 强/✓ | 强/✗ | 强/✗ |
 | Liar's Dice | bluff | 中等/✓ | 中等/✓ | 中等/✓ |
-| Harmonies | random | 中等/✗ | 中等/✗ | 中等/✗ |
+| Harmonies | random | 中等/✓ | 中等/✗ | 中等/✗ |
 | Jaipur | random + hidden info | 中等/✓ | — | — |
-| Carcassonne | random + hidden info | 中等/✗ | — | — |
+| Carcassonne | random + hidden info | 中等/✓ | — | — |
 | Maskmen | hidden info | — | 随机/✓ | 随机/✗ |
 | Ark Nova | random + hidden info | 未评估/✗ | — | — |
 | Brass: Birmingham | random + hidden info | 中等/✗ | — | — |
+| The Castles of Burgundy | random (dice + bag draw) | 中等/✓ | — | — |
+| Forest Shuffle | random + hidden info | 中等/✗ | — | — |
 
 > Cell format: **heuristic strength / network**. ✓ = trained network available, ✗ = no trained network, — = variant not supported.
 >
-> Token-transformer networks: Ark Nova and Brass: Birmingham (graph-sparse + autoregressive belief) by default; Splendor, Carcassonne and Harmonies via `games/<game>/config/train_transformer*.json` (`carcassonne_rtok_v2` / `harmonies_tok_v2`).
-> 2p web games of Splendor, Carcassonne, Harmonies and Ark Nova run the transformer variant (`web_variants` in `game.json`): trained models for Splendor and Carcassonne, randomly initialised ones for Harmonies and Ark Nova.
+> Token-transformer networks: Ark Nova, Brass: Birmingham (graph-sparse + autoregressive belief), The Castles of Burgundy (V2 full-dense hex-graph + V1 teacher), and Forest Shuffle (token + RelationBias + autoregressive belief) by default; Splendor, Carcassonne, Harmonies, Azul, and 6 nimmt! via their `*_tok` / `*_rtok_v2` variants and `train_transformer*.json` configs.
+> 2p web games of Splendor, Carcassonne, and Harmonies run trained transformer variants (`web_variants` in `game.json`); Ark Nova's bundled `arknova_2p.onnx` is currently random-init.
 
 ---
 
@@ -171,5 +173,5 @@ DinoBoard is built on AlphaZero / ISMCTS. These don't fit:
 - [docs/EXTENDING_NETWORK_AND_SEARCH.md](docs/EXTENDING_NETWORK_AND_SEARCH.md) — modular networks, plugin search registry & TD(λ) ban
 - [docs/INFERENCE_OPTIMIZATION.md](docs/INFERENCE_OPTIMIZATION.md) — ONNX opset 17, fused attention, CUDA Graphs, IoBinding & FP16 sidecar
 - [docs/FRAMEWORK_DESIGN_RATIONALE.md](docs/FRAMEWORK_DESIGN_RATIONALE.md) — design motivation
-- [docs/experiments/](docs/experiments/README.md) — reproducible experiment bundles (Splendor KLENT 1h & 12h)
-- `docs/games/<game>_api.md` — per-game API integration docs (including `brass_api.md`)
+- [docs/experiments/](docs/experiments/README.md) — reproducible experiment bundles (Splendor KLENT 1h & 12h, CRN Gumbel 4-game tuning, Gumbel/world_cap Q-fluctuation analysis)
+- `docs/games/<game>_api.md` — per-game API integration docs (including `brass_api.md`, `burgundy_api.md`, `forestshuffle_api.md`)

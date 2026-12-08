@@ -353,7 +353,7 @@ action——**不能依赖外部 history buffer**。任何 rules / viz 用得到
 不确定性既不能写成确定的 base viz、也不能写成 `do_action_fast` 里
 的 deterministic reveal。这是范式硬冲突，不是补 helper 能解决的，
 详见 [FEATURES_OVERVIEW.md §框架局限性](../FEATURES_OVERVIEW.md)
-第 6 条。
+第 5 条。
 
 ---
 
@@ -487,4 +487,4 @@ DinoBoard 把隐藏信息桌游的可见性契约从"作者小心写对"提到"�
 - **端到端自动化** — 从规则实现到训练到 web 对战，一条 pipeline 跑通
 - **LLM 原生工作流** — Claude Code skill 按任务自动加载正确的接口参考和已知坑点，OpenSpiel 没有这套（它面向手写代码的研究者，不需要）
 
-八款游戏已经验证了这条路线：从完全信息（TicTacToe / Quoridor）到对称随机（Azul）到非对称隐藏（Splendor / Love Letter）到 bluff（Coup / Liar's Dice）到同时行动（6 nimmt!），每种类型都有训练好的 AI 和可玩的 web 前端。
+现有游戏矩阵已经覆盖并验证了这条路线：从完全信息（TicTacToe / Quoridor）到对称随机（Azul / Harmonies / Carcassonne / The Castles of Burgundy）到非对称隐藏（Splendor / Love Letter / Jaipur / Brass: Birmingham / Forest Shuffle / Ark Nova）到 bluff（Coup / Liar's Dice）到同时行动（6 nimmt!）与关系推理出牌（Maskmen），涵盖多种核心桌游机制。

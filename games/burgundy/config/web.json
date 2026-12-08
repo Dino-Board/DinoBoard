@@ -1,14 +1,18 @@
 {
   "web_expert": {
-    "simulations": 1200,
-    "world_cap": 1
+    "simulations": 100,
+    "world_cap": 1,
+    "c_puct": 1.0,
+    "fpu_reduction": 0.2
   },
   "web_casual": {
-    "simulations": 16,
-    "world_cap": 1
+    "simulations": 100,
+    "world_cap": 1,
+    "c_puct": 1.0,
+    "fpu_reduction": 0.2
   },
   "analysis": {
-    "simulations": 1200,
+    "simulations": 100,
     "world_cap": 1
   }
 }

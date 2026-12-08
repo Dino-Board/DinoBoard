@@ -35,19 +35,21 @@
 | Splendor | 随机 + 轻量隐藏信息 | 中等/✓ | 中等/✗ | 中等/✗ |
 | Love Letter | 随机 + 隐藏信息 | 随机/✓ | 随机/✓ | 随机/✓ |
 | Coup | 诈唬 | 随机/✓ | 随机/✗ | 随机/✓ |
-| 6 nimmt! | 同时行动 + 隐藏信息 | 强/✗ | 强/✗ | 强/✗ |
+| 6 nimmt! | 同时行动 + 隐藏信息 | 强/✓ | 强/✗ | 强/✗ |
 | Liar's Dice | 诈唬 | 中等/✓ | 中等/✓ | 中等/✓ |
-| Harmonies | 随机 | 中等/✗ | 中等/✗ | 中等/✗ |
+| Harmonies | 随机 | 中等/✓ | 中等/✗ | 中等/✗ |
 | Jaipur | 随机 + 隐藏信息 | 中等/✓ | — | — |
-| Carcassonne | 随机 + 隐藏信息 | 中等/✗ | — | — |
+| Carcassonne | 随机 + 隐藏信息 | 中等/✓ | — | — |
 | Maskmen | 隐藏信息 | — | 随机/✓ | 随机/✗ |
 | Ark Nova | 随机 + 隐藏信息 | 未评估/✗ | — | — |
 | Brass: Birmingham（工业革命：伯明翰） | 随机 + 隐藏信息 | 中等/✗ | — | — |
+| The Castles of Burgundy（勃艮第城堡） | 随机（骰子 + 摸袋） | 中等/✓ | — | — |
+| Forest Shuffle（森森不息） | 随机 + 隐藏信息 | 中等/✗ | — | — |
 
 > 格式：**启发式强度/网络**。✓ = 已训练网络，✗ = 无训练网络，— = 不支持该变体。
 >
-> Token transformer 网络：Ark Nova 与 Brass: Birmingham（图稀疏编码 + 自回归信念网络）默认使用；Splendor、Carcassonne、Harmonies 通过 `games/<game>/config/train_transformer*.json`（及 `carcassonne_rtok_v2` / `harmonies_tok_v2`）启用。
-> Splendor、Carcassonne、Harmonies、Ark Nova 四个游戏的 2 人网页对局使用 transformer 变体（`game.json` 的 `web_variants`）：Splendor 和 Carcassonne 是训练好的模型，Harmonies 和 Ark Nova 是随机初始化的模型。
+> Token transformer 网络：Ark Nova、Brass: Birmingham（图稀疏编码 + 自回归信念网络）、The Castles of Burgundy（V2 全连接六角图 + V1 教师模型）与 Forest Shuffle（Token + RelationBias + 自回归信念网络）默认使用；Splendor、Carcassonne、Harmonies、Azul、6 nimmt! 通过各自的 `*_tok` / `*_rtok_v2` 变体与 `train_transformer*.json` 启用。
+> Splendor、Carcassonne、Harmonies 的 2 人网页对局运行已训练的 transformer 变体（`game.json` 中的 `web_variants`）；Ark Nova 仓库内的 `arknova_2p.onnx` 目前仍为随机初始化占位权重。
 
 ---
 
@@ -140,5 +142,5 @@ python scripts/arknova_board.py --ref ~/ark-nova-fork   # [--model m.onnx] [--pr
 - [docs/EXTENDING_NETWORK_AND_SEARCH.md](docs/EXTENDING_NETWORK_AND_SEARCH.md) — 网络模块化扩展、可插拔搜索框架与 TD(λ) 禁令
 - [docs/INFERENCE_OPTIMIZATION.md](docs/INFERENCE_OPTIMIZATION.md) — 推理与算子优化（ONNX opset 17 / 融合注意力 / CUDA Graphs / IoBinding / FP16）
 - [docs/FRAMEWORK_DESIGN_RATIONALE.md](docs/FRAMEWORK_DESIGN_RATIONALE.md) — 设计动机
-- [docs/experiments/](docs/experiments/README.md) — 算法对照实验复现包（Splendor KLENT 1h / 12h）
-- `docs/games/<game>_api.md` — 各游戏 API 集成文档（含 `brass_api.md`）
+- [docs/experiments/](docs/experiments/README.md) — 算法与搜索对照实验复现包（Splendor KLENT 1h / 12h、四游戏 CRN Gumbel 调优、Gumbel/`world_cap` 胜率波动排查）
+- `docs/games/<game>_api.md` — 各游戏 API 集成文档（含 `brass_api.md`、`burgundy_api.md`、`forestshuffle_api.md`）

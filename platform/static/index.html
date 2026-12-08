@@ -175,14 +175,16 @@ langBtn.title = t('home.lang_btn_title');
 langBtn.addEventListener('click', () => setLang(lang === 'zh' ? 'en' : 'zh'));
 
 async function init() {
-  const resp = await fetch('/api/games/available');
+  const pagesCfg = window.__DINOBOARD_PAGES__ || null;
+  const basePath = pagesCfg ? (pagesCfg.basePath || '') : '';
+  const resp = await fetch(pagesCfg ? (basePath + '/config/web_catalog.json') : '/api/games/available');
   const data = await resp.json();
   const grid = document.getElementById('games');
 
   for (const game of data.games) {
     const card = document.createElement('a');
     card.className = 'game-card' + (game.has_web ? '' : ' disabled');
-    card.href = game.has_web ? '/games/' + game.game_id + '/' : '#';
+    card.href = game.has_web ? basePath + '/games/' + game.game_id + '/' : '#';
     if (!game.has_web) {
       card.addEventListener('click', function(e) { e.preventDefault(); });
     }
@@ -220,18 +222,19 @@ const S = t('home.strength_strong');
 const M = t('home.strength_medium');
 const R = t('home.strength_random');
 const AI_DATA = [
-  ['TicTacToe',  S+'/✓', '—',    '—'],
-  ['Quoridor',   S+'/✓', '—',    '—'],
-  ['Azul',       M+'/✓', M+'/✗', M+'/✗'],
-  ['Splendor',   M+'/✓', M+'/✗', M+'/✗'],
-  ['Love Letter',R+'/✓', R+'/✓', R+'/✓'],
-  ['Coup',       R+'/✓', R+'/✗', R+'/✓'],
-  ['6 nimmt!',   S+'/✓', S+'/✗', S+'/✗'],
-  ["Liar's Dice",M+'/✓', M+'/✓', M+'/✓'],
-  ['Harmonies',  M+'/✗', M+'/✗', M+'/✗'],
-  ['Jaipur',     M+'/✓', '—',    '—'],
-  ['Carcassonne',M+'/✗', '—',    '—'],
-  ['Maskmen',    '—',    R+'/✓', R+'/✗'],
+  ['TicTacToe',   S+'/✓', '—',    '—'],
+  ['Quoridor',    S+'/✓', '—',    '—'],
+  ['Azul',        M+'/✓', M+'/✓', M+'/✓'],
+  ['Splendor',    M+'/✓', M+'/✓', M+'/✓'],
+  ['Love Letter', R+'/✓', R+'/✓', R+'/✓'],
+  ['Coup',        R+'/✓', R+'/✓', R+'/✓'],
+  ['6 nimmt!',    S+'/✓', S+'/✗', S+'/✗'],
+  ["Liar's Dice", M+'/✓', M+'/✓', M+'/✓'],
+  ['Harmonies',   M+'/✓', M+'/✗', M+'/✗'],
+  ['Jaipur',      M+'/✓', '—',    '—'],
+  ['Carcassonne', M+'/✓', '—',    '—'],
+  ['Maskmen',     '—',    R+'/✓', R+'/✗'],
+  ['Burgundy',    S+'/✓', '—',    '—'],
 ];
 const tbody = document.getElementById('ai-table-body');
 for (const [name, c2, c3, c4] of AI_DATA) {

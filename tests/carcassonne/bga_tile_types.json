@@ -1,5 +1,5 @@
 {
-  "_provenance": "Board Game Arena Carcassonne `gamedatas.tile_types` (feature spots and their links) and the number of base-game tiles of each type (`gamedatas.tile_data`, expansion 0), copied unchanged from a live BGA table capture: bga-dinoboard/tests/fixtures/carcassonne-bga-frame.json. Edges: 1 up, 2 right, 3 bottom, 4 left. Field links: border halves 10..17 clockwise from the left half of the top edge. `citylink` lists the city spots a field borders; `bonus` marks a pennant.",
+  "_provenance": "Board Game Arena Carcassonne `gamedatas.tile_types` (feature spots and their links) and the number of base-game tiles of each type (`gamedatas.tile_data`, expansion 0), copied unchanged from a live BGA table capture. Edges: 1 up, 2 right, 3 bottom, 4 left. Field links: border halves 10..17 clockwise from the left half of the top edge. `citylink` lists the city spots a field borders; `bonus` marks a pennant.",
   "tile_counts": {"1": 1, "2": 2, "3": 3, "4": 2, "5": 3, "6": 2, "7": 1, "8": 2, "9": 2, "10": 3, "11": 5, "12": 3, "13": 3, "14": 3, "15": 4, "16": 8, "17": 9, "18": 4, "19": 1, "20": 4, "21": 2, "22": 1, "23": 3, "24": 1},
   "tile_types": {
     "1": {"abbey": null, "city": {"2": {"link": [1, 2, 4]}}, "field": {"3": {"citylink": [2], "link": [15]}, "4": {"citylink": [2], "link": [14]}}, "road": {"1": {"link": [3]}}},

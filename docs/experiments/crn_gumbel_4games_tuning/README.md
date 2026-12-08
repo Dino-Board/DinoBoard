@@ -6,8 +6,8 @@
   - Gumbel：同一 Sequential Halving 切片内所有存活根动作共享同一隐藏世界 `wk = slice % K`（Common Random Numbers 配对比较），跨切片均匀轮询全部 `K` 个世界；`world_cap=0` 时每个切片独立抽取新鲜 CRN 世界。
   - PUCT：timed 与 untimed 统一采用 `wk = sim % K` 轮询 `K` 个缓存世界；`world_cap=0` 时每次模拟独立抽世界。
 - **测试模型**：
-  - **璀璨宝石** `splendor_tok`：`games/splendor/model/splendor_tok_2p.onnx`（15.67 MB，SHA256 `e722689f8497`，来自 `cheng` `exp_splendor_4m_v2/run/models/model_step_16200.onnx`，FP16 7.87 MB）
-  - **卡卡颂** `carcassonne_rtok_v2`：`games/carcassonne/model/carcassonne_rtok_v2_2p.onnx`（12.50 MB，SHA256 `9cf5f89220b8`，来自 `seeta` `exp_carc_rtok_v2_gumbel_15d/run/models/model_step_05150.onnx`，FP16 6.33 MB）
+  - **璀璨宝石** `splendor_tok`：`games/splendor/model/splendor_tok_2p.onnx`（15.67 MB，SHA256 `e722689f8497`，训练 checkpoint `step 16200`，FP16 7.87 MB）
+  - **卡卡颂** `carcassonne_rtok_v2`：`games/carcassonne/model/carcassonne_rtok_v2_2p.onnx`（12.50 MB，SHA256 `9cf5f89220b8`，训练 checkpoint `step 5150`，FP16 6.33 MB）
   - **自然和弦** `harmonies_tok`：`games/harmonies/model/harmonies_tok_2p.onnx`（8.19 MB，SHA256 `5ea1d5a73ce8`，Board B）
   - **勃艮第** `burgundy`：`games/burgundy/model/burgundy_2p.onnx`（10.41 MB，SHA256 `47a17135310c`）
 - **原始数据与复现脚本**：

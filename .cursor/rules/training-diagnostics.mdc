@@ -24,8 +24,9 @@ Symptom-to-cause checklist, concurrent inference setup, config principles, and k
 | 6 | "Unknown game" error at startup | Game not in manifest.json or not compiled | Check games/manifest.json `enabled: true`; rebuild with `python3 setup.py build_ext --inplace` |
 | 7 | Value head outputs wrong shape | num_players mismatch | Verify game.json variants match C++ state's num_players |
 | 8 | "Tuned a config knob, no effect on training/eval" | Param defined in config/profile but never forwarded through one of the layers (CLI → pipeline → worker → binding → C++). Each layer's own default silently absorbs the missing arg. | See [Always verify param-flow](#always-verify-param-flow) below. `grep -rn '<param>'` and walk the chain before assuming the change took effect. |
-| 9 | Every selfplay game opens the same way / one pattern reused everywhere; `prior_ent` near 0, `prior_top1` near 1 while eval has stalled | Policy overconfidence / lock-in: PUCT keeps visiting what the prior already prefers, equally good alternatives never get searched | See `training-overconfidence` and `training-exploration`: `opening_exploration` + `midgame_start` fork, exponential `root_policy_temperature`, shaped `dirichlet_total_alpha`, opponent pool |
-| 10 | In pure self-play `v_loss` keeps falling but eval stalls; on freshly generated games the value's error is higher than the logged `v_loss`, and higher than a small regression on scoreboard numbers | Value overconfidence: value head memorises the outcomes of the games in the replay buffer (too many sample draws per game, window of too few games) | Keep sample reuse `< 1.0` (fewer `train_batches_per_step`, see `training-overconfidence` and `training-hyperparams`), `replay_buffer_size` >= 100 steps, fast exponential `temperature_schedule`, `score_head`, symmetry augmentation; probe & rollback policy: `value-overfit-reference` |
+| 9 | Every selfplay game opens the same way / one pattern reused everywhere; `prior_ent` near 0, `prior_top1` near 1 while eval has stalled | Policy overconfidence / lock-in: PUCT keeps visiting what the prior already prefers, equally good alternatives never get searched | See [overconfidence.md](overconfidence.md) and [exploration.md](exploration.md): `opening_exploration` + `midgame_start` fork, exponential `root_policy_temperature`, shaped `dirichlet_total_alpha`, opponent pool |
+| 10 | In pure self-play `v_loss` keeps falling but eval stalls; on freshly generated games the value's error is higher than the logged `v_loss`, and higher than a small regression on scoreboard numbers | Value overconfidence: value head memorises the outcomes of the games in the replay buffer (too many sample draws per game, window of too few games) | Keep sample reuse `< 1.0` (fewer `train_batches_per_step`, see [overconfidence.md](overconfidence.md) and [hyperparams.md](hyperparams.md)), `replay_buffer_size` >= 100 steps, fast exponential `temperature_schedule`, `score_head`, symmetry augmentation; probe & rollback policy: `value-overfit` skill |
+| 11 | Logged `v_loss` drops dramatically (e.g. `< 0.05`) while held-out terminal `v_MSE` & `v_corr` get worse | **Bootstrap value collapse** caused by `TD(λ)` or mixing `V_search` into value targets | **NEVER** use `TD(λ)` or bootstrapped value targets in board-game selfplay (`value_target_td_lambda` is permanently removed and rejected). Always train on pure terminal `z` + `score_head` / `score_breakdown_head`. See `docs/EXTENDING_NETWORK_AND_SEARCH.md`. |
 
 ---
 
@@ -202,10 +203,10 @@ Both bugs were invisible to every test, every metric, and every loss curve. Only
 **Cause**: Eval profile accidentally inherited non-zero dirichlet from a shared config.
 **Fix**: Dirichlet defaults to 0/0/0 in baseline. Only selfplay profile sets non-zero.
 
-### BUG-016: Stale replay buffer
-**Symptom**: Training loss decreases but model plays badly.
-**Cause**: replay_buffer_size too large relative to episodes_per_step; model trains on very old data.
-**Fix**: replay_buffer_size should hold ~10-20 steps worth of data.
+### BUG-016: Oversized / stale replay buffer
+**Symptom**: Model adapts slowly to a newly improved policy or stays biased toward early random-play data.
+**Cause**: `replay_buffer_size` spans many hundreds of steps (`500+` steps) of early random/weak play so fresh self-play data is drowned out.
+**Fix**: Target ~`100-200` steps worth of samples (`replay_buffer_size >= 100 * samples_per_step`, with sample reuse `<= 1.0`). Never shrink the buffer to `10-20` steps — a tiny buffer drives sample reuse up and triggers severe value overfitting (see `overconfidence.md` and `/value-overfit`).
 
 ### BUG-018: Temperature in eval
 **Symptom**: Eval games look random.
@@ -226,4 +227,4 @@ Both bugs were invisible to every test, every metric, and every loss curve. Only
 **Decision**: Documented as normal behavior. Self-play loss is not a training quality signal because the opponent improves at the same rate. Eval win-rate vs fixed baseline is the correct metric.
 
 ### DEC-002: No gating
-**Decision**: Selfplay always plays the latest model (AlphaZero), and the pipeline plays no latest-vs-best match and writes no `model_best.onnx` (only `models/model_latest.onnx` and periodic `models/model_step_*.onnx`). Gating never fed the training data, cost 2-5% of a run, and late in runs sat near 50%, so it decided nothing. Measure progress with the benchmark eval and head-to-head games between checkpoints (`value-overfit-reference`).
+**Decision**: Selfplay always plays the latest model (AlphaZero), and the pipeline plays no latest-vs-best match and writes no `model_best.onnx` (only `models/model_latest.onnx` and periodic `models/model_step_*.onnx`). Gating never fed the training data, cost 2-5% of a run, and late in runs sat near 50%, so it decided nothing. Measure progress with the benchmark eval and head-to-head games between checkpoints (`value-overfit` skill).

@@ -64,15 +64,17 @@ Shared knobs every profile inherits. All fields are optional (fall back to _BASE
 #### network
 | Field | Type | Description |
 |-------|------|-------------|
-| type | "mlp" \| "token_transformer" | Network type; other values are rejected. |
+| type | "mlp" \| "token_transformer" \| registered custom | Built-in `"mlp"` / `"token_transformer"`, or any network registered via `register_network()` (see `docs/EXTENDING_NETWORK_AND_SEARCH.md`); unknown values are rejected. |
 | hidden_layers | int[] | (mlp) Layer widths, e.g. [512,512,512,512] |
 | activation | "relu" | (mlp) Activation function. Only `"relu"` is implemented; other values are rejected. |
 | residual | bool | (mlp) Enable residual connections |
 | block_size | int | (mlp) Layers per residual block (typically 2) |
 | d_model / num_layers / num_heads / ffn_dim | int | (token_transformer) All four required; `d_model % num_heads == 0`. |
-| attention | "matmul" \| "fused" | (token_transformer, optional, default "matmul") Exported attention graph only; weights and training are identical. "fused" emits onnxruntime's `com.microsoft::MultiHeadAttention` (long token sets, see `training-performance`). |
+| attention | "matmul" \| "fused" | (token_transformer, optional, default "matmul") Exported attention graph only; weights and training are identical. "fused" emits onnxruntime's `com.microsoft::MultiHeadAttention` (long token sets, see `training/performance.md`). |
 | relative_position_radius | int ≥ 1 | (token_transformer) Required exactly when the token layout has `token_positions`, rejected otherwise. Attention adds a learned per-head bias per clipped offset (dx, dy) in [-R, R]² between positioned tokens, one table shared by all blocks. |
 | anchor_embedding | bool | (token_transformer, optional, default true) false drops the learned per-anchor embedding (needs a layout with anchors; anchors still bind actions), so with relative positions the network sees board positions only as offsets. |
+| value_pool | "mean" \| "type_pool" | (token_transformer, optional, default `"mean"`) Value head pooling mode (`"type_pool"` pools per token type before combining — recommended for multi-entity games). |
+| graph_sparse_mask | bool | (token_transformer, optional, default false) Enable star-global + relation-sparse attention mask (requires `global_token_types` / relation columns in `TokenLayout`). |
 
 `token_transformer` needs an encoder that exposes a `TokenLayout`
 (`engine.game_metadata(id)["token_layout"]`), i.e. a `_tok` variant such as
@@ -85,6 +87,8 @@ are always resolved from the base file).
 #### training
 | Field | Type | Description |
 |-------|------|-------------|
+| algorithm | "alphazero" \| "ppo" \| "klent" | Optional (default `"alphazero"`). Selects MCTS self-play, on-policy PPO, or KLENT (with `training.ppo` / `training.klent` blocks; see `docs/TRAINING_ALGORITHMS.md`). Note: `value_target_td_lambda` is banned in AlphaZero. |
+| optimizer | "adamw" \| "muon" | Optional (default `"adamw"`). `"muon"` orthogonalizes 2D weight updates and improves convergence on transformers. |
 | steps | int | Total training steps |
 | episodes_per_step | int | Self-play episodes per step |
 | batch_size | int | Training batch size |
@@ -101,20 +105,21 @@ are always resolved from the base file).
 | eval_benchmarks | string[] | Benchmark list, e.g. ["heuristic_free"] |
 | opponent_pool_enabled | bool | Enable past-model opponent pool |
 | opponent_pool_self_ratio | float | Fraction of games vs self (vs pool) |
-| opponent_pool_sampling | string | `"quality"` (default): OpenAI Five quality scores, steered by the pool games' outcomes; `"uniform"`: every checkpoint in the window equally likely. See `training-hyperparams` |
+| opponent_pool_sampling | string | `"quality"` (default): OpenAI Five quality scores, steered by the pool games' outcomes; `"uniform"`: every checkpoint in the window equally likely. See `training/hyperparams.md` |
 | opponent_pool_window | float | (0, 1], default 1. Only checkpoints from the last `window` fraction of the run so far are opponents |
 | opponent_pool_quality_lr | float | Default 0.01. Quality score lost per pool game the latest model wins (OpenAI Five's η) |
 | opponent_pool_uniform_mix | float | [0, 1], default 0.1. Share of the uniform distribution mixed into the quality draw |
 | playout_cap | object | KataGo playout cap randomization: `{"full_simulations": int, "fast_simulations": int, "full_search_prob": float}`. Each selfplay MCTS ply is a full search (root noise, training sample) with probability full_search_prob, else a fast search without noise whose sample is dropped. Replaces the profile's simulations; exclusive with simulations_start; requires selfplay_concurrency. Splendor transformer 800/150/0.25: 6.4x games/hour, 1.5x training samples/hour vs 2000 every ply |
 | score_head | object | Training-only auxiliary head predicting the final score margin: `{"loss_weight": float, "scale": float}`, both > 0. Target per seat = (own score − best other score) / scale, MSE weighted by loss_weight. Needs the game's `final_score_extractor` (`has_final_score_extractor` in metadata); not exported to ONNX. Can be toggled across resumes |
+| score_breakdown_head | object | Training-only auxiliary head predicting per-category score breakdown: `{"loss_weight": float, "scale": float}`. Requires the game's `score_breakdown_extractor`; not exported to ONNX. |
 | ema | object | `{"decay": float}`, 0 < decay < 1. Exported ONNX models (selfplay/eval) use an exponential moving average of the weights, updated after every optimizer step; the checkpoint stores it as `ema_state_dict` |
 | compact_replay | object | `{"features_dtype": "float16" \| "float32"}`. Replay buffer keeps features as numpy arrays in that dtype and policies sparse (densified per batch); selfplay returns numpy samples. Requires selfplay_concurrency. For large feature vectors (carcassonne_tok: up to ~15k floats, ~30 KB/sample in fp16 vs ~0.45 MB as Python float lists) |
 | inference_precision | string | `"fp32"` (default) or `"fp16"`: selfplay/eval run an fp16 copy under `models/fp16/` (fp32 I/O); checkpoints stay fp32. Worth it when GPU-bound (Splendor d128 transformer: +38% sims/s) |
 | opening_exploration | object | Random starting positions: `{"episode_ratio", "min_plies", "max_plies", "temperature", "uniform_mix"}`, all five required. With probability episode_ratio (in [0, 1]; 0 = off) an episode opens with uniform{min_plies..max_plies} unsearched plies sampled from the acting seat's raw policy P as `(1 − uniform_mix)·P^(1/temperature)/Z + uniform_mix/n`; those plies are never training samples. 1 ≤ min_plies ≤ max_plies < max_game_plies, temperature > 0, uniform_mix in [0, 1]. Works for every game. Logged as `expl_eps` / `expl_plies` |
 | midgame_start | object | KataGo-style fast midgame play-in + tournament fork: `{"episode_ratio", "min_plies", "max_plies", "temperature", "fork_min_choices", "fork_max_choices"}`, all six required. Mutually exclusive per episode with `opening_exploration` (`opening.episode_ratio + midgame.episode_ratio <= 1.0`; `0` = off). Prefix plies `0 .. K-2` sample from masked raw policy at `temperature > 0` (`uniform_mix = 0`); final prefix ply `K-1` (when `fork_max_choices > 0`) draws `k = uniform{fork_min_choices..fork_max_choices}` clamped to `[1, n-1]` distinct legal moves without replacement and plays the highest-prior one (`0, 0` disables fork). Prefix plies are never training samples. Logged as `mid_eps` / `mid_plies` |
-| symmetry_augmentation | bool | Default false. Each sampled training example gets a uniformly random board symmetry of the encoder (`IFeatureEncoder::symmetries`, `engine/core/feature_encoder.h`) applied at batch time to its features, policy target and legal mask (`training/symmetry.py`); the replay buffer is unchanged. Rejected when the encoder offers no symmetries. Encoders with static tables: Harmonies (4 per board side). Encoders with sample-dependent symmetries (`sample_symmetry_count` / `apply_sample_symmetry`): `carcassonne_tok` (4 quarter turns). How to give an encoder symmetries: `game-ai-encoder` |
+| symmetry_augmentation | bool | Default false. Each sampled training example gets a uniformly random board symmetry of the encoder (`IFeatureEncoder::symmetries`, `engine/core/feature_encoder.h`) applied at batch time to its features, policy target and legal mask (`training/symmetry.py`); the replay buffer is unchanged. Rejected when the encoder offers no symmetries. Encoders with static tables: Harmonies (4 per board side). Encoders with sample-dependent symmetries (`sample_symmetry_count` / `apply_sample_symmetry`): `carcassonne_tok` (4 quarter turns). How to give an encoder symmetries: `game-ai/encoder.md` |
 
-When to use `playout_cap`, `score_head`, `ema` (and the MCTS `fpu_reduction`) and what they cost: `training-katago-techniques`. `opening_exploration`, `midgame_start`, and the selfplay-only MCTS exploration fields: `training-exploration` and `training-overconfidence`. Throughput knobs (`inference_precision`, concurrency, providers): `training-performance`.
+When to use `playout_cap`, `score_head`, `ema` (and the MCTS `fpu_reduction`) and what they cost: `training/katago-techniques.md`. `opening_exploration`, `midgame_start`, and the selfplay-only MCTS exploration fields: `training/exploration.md` and `training/overconfidence.md`. Throughput knobs (`inference_precision`, concurrency, providers): `training/performance.md`.
 
 #### training.selfplay_concurrency
 | Field | Type | Description |
@@ -126,7 +131,7 @@ When to use `playout_cap`, `score_head`, `ema` (and the MCTS `fpu_reduction`) an
 | evaluator.batch_timeout_us | int | Microseconds to wait for batch fill |
 | evaluator.max_queue_size | int | Max pending requests; must be >= workers * leaf_batch_size |
 | evaluator.intra_op_num_threads | int | ONNX intra-op threads |
-| evaluator.num_inference_threads | int | Inference threads, each with its own ONNX session. Required when enabled. 2 on a single GPU; keep `workers * leaf_batch_size >= num_inference_threads * batch_size` (see `training-performance`). |
+| evaluator.num_inference_threads | int | Inference threads, each with its own ONNX session. Required when enabled. 2 on a single GPU; keep `workers * leaf_batch_size >= num_inference_threads * batch_size` (see `training/performance.md`). |
 | evaluator.devices | list[int] | Optional GPU ids for the cuda/tensorrt providers (default device 0). Thread i uses `devices[i % n]`; `num_inference_threads` must be a multiple of n. CLI `--devices` overrides. |
 | evaluator.providers | string[] | ONNX execution providers (empty = CPU) |
 
@@ -137,7 +142,7 @@ Selfplay is the ONLY place dirichlet non-zero values belong.
 Eval profile is used for the benchmark eval. There is no gating (AlphaZero): selfplay always plays the latest model (`models/model_latest.onnx`), and periodic checkpoints are saved as `models/model_step_*.onnx`.
 
 Three exploration fields may appear only in `selfplay` (rejected in mcts.json,
-web.json and `eval`); when and how to use them: `training-exploration`.
+web.json and `eval`); when and how to use them: `training/exploration.md`.
 
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
@@ -246,11 +251,11 @@ Each selector in heuristic.json: `{ "name": "<named_key>", "temperature": 0.0 }`
 
 ## belief.json — Belief Network (Optional)
 
-Only for games with a learned belief network (coup, liarsdice, maskmen, arknova, 6nimmit).
+Only for games with a learned belief network (coup, liarsdice, maskmen, arknova, 6nimmit, brass, forestshuffle).
 
 | Field | Type | Description |
 |-------|------|-------------|
-| type | "mlp"\|"per_entity"\|"autoregressive" | `mlp`: one MLP over the flat features. `per_entity`: one shared MLP scores each entity (needs the extractor's `entity_layout()`). `autoregressive`: a trunk over the features and a head over [trunk output, prefix] score the next element of a sorted hand (needs `sequence_layout()`). See `game-ai-belief-net` |
+| type | "mlp"\|"per_entity"\|"autoregressive" | `mlp`: one MLP over the flat features. `per_entity`: one shared MLP scores each entity (needs the extractor's `entity_layout()`). `autoregressive`: a trunk over the features and a head over [trunk output, prefix] score the next element of a sorted hand (needs `sequence_layout()`). See game-ai belief-net.md |
 | architecture | int[] | Hidden layer widths (`autoregressive`: of the trunk) |
 | head | int[] | `autoregressive` only: hidden layer widths of the per-step head |
 | activation | "relu" | Activation function. Only `"relu"` is implemented; other values are rejected. |
@@ -307,6 +312,9 @@ All five profiles share the same mcts.json baseline. Dirichlet defaults to 0/0/0
 |------|-------------|
 | `--init-from <path.pt>` | Warmstart from existing checkpoint weights |
 | `--resume <output_dir>` | Resume interrupted training from checkpoint.pt in that directory |
+| `--resume-buffer` / `--no-resume-buffer` | On `--resume`, reuse (default) or discard the persisted `replay_buffer.npz` / `belief_buffer.npz` saved on graceful stop |
+| `--devices <ids>` | Comma-separated GPU IDs (e.g. `"0,1"`) overriding `evaluator.devices` |
+| `--workers <n>` | Override `runtime.workers` concurrent selfplay worker count |
 | `--providers <comma-sep>` | Override selfplay_concurrency.evaluator.providers (e.g. `"coreml,cpu"` or `"cuda,cpu"`) |
 | `--train-config <path>` | Override train.json path |
 | `--config-override <path.json>` | Deep-merge a JSON object file into train config |

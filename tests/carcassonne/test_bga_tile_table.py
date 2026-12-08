@@ -3,7 +3,7 @@
 `bga_tile_types.json` is Board Game Arena's own `tile_types` table (the
 geometry its Carcassonne implementation plays by) plus its base-game tile
 counts, extracted unchanged from a live table capture kept in the owner's
-bga-dinoboard project (tests/fixtures/carcassonne-bga-frame.json). Per tile
+a live BGA Carcassonne table capture (`bga_tile_types.json`). Per tile
 type it lists the city / road / field / abbey spots with the edges (1 up,
 2 right, 3 bottom, 4 left) or border halves (10..17, clockwise from the left
 half of the top edge) they reach, which cities each field borders, and

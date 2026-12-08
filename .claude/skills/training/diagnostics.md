@@ -195,10 +195,10 @@ Both bugs were invisible to every test, every metric, and every loss curve. Only
 **Cause**: Eval profile accidentally inherited non-zero dirichlet from a shared config.
 **Fix**: Dirichlet defaults to 0/0/0 in baseline. Only selfplay profile sets non-zero.
 
-### BUG-016: Stale replay buffer
-**Symptom**: Training loss decreases but model plays badly.
-**Cause**: replay_buffer_size too large relative to episodes_per_step; model trains on very old data.
-**Fix**: replay_buffer_size should hold ~10-20 steps worth of data.
+### BUG-016: Oversized / stale replay buffer
+**Symptom**: Model adapts slowly to a newly improved policy or stays biased toward early random-play data.
+**Cause**: `replay_buffer_size` spans many hundreds of steps (`500+` steps) of early random/weak play so fresh self-play data is drowned out.
+**Fix**: Target ~`100-200` steps worth of samples (`replay_buffer_size >= 100 * samples_per_step`, with sample reuse `<= 1.0`). Never shrink the buffer to `10-20` steps — a tiny buffer drives sample reuse up and triggers severe value overfitting (see `overconfidence.md` and `/value-overfit`).
 
 ### BUG-018: Temperature in eval
 **Symptom**: Eval games look random.

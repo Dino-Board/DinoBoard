@@ -5,7 +5,7 @@ import { createInfoPanel } from './info_panel.js';
 import { createReplayController } from './replay.js';
 import { createPipelinePoller } from './pipeline.js';
 import { createModal } from './modal.js';
-import { playTransition } from './animate.js';
+import { playTransition, cancelTransition } from './animate.js';
 import { t } from './i18n.js';
 import './i18n_strings.js';
 
@@ -16,23 +16,28 @@ export function createApp(config) {
     humanPlayer: 0,
     aiPlayers: [1],
     busy: false,
-    forceMode: false,
     hintPending: false,
     lastAiWinrate: null,
     lastAiWinrateProven: null,  // 'win' | 'loss' | 'draw' | null
     replayMode: false,
     difficulty: null,
+    variant: config.defaultVariant || (Array.isArray(config.variants) && config.variants[0] ? config.variants[0].id : null),
+    gameOverShown: false,
+    sessionGen: 0,
   };
 
-  const refs = buildLayout();
+  const refs = buildLayout(config.gameId);
   const poller = createPipelinePoller();
 
   const sidebar = createSidebar(refs.sidebar, config, {
     onStart: startGame,
     onUndo: handleUndo,
-    onForce: handleForce,
     onHint: handleHint,
     onLoadReplay: handleLoadReplay,
+    onVariantChange(v) {
+      state.variant = v;
+      if (config.onVariantChange) config.onVariantChange(v, ctx);
+    },
   });
 
   const infoPanel = createInfoPanel(refs.infoCol, config);
@@ -64,21 +69,11 @@ export function createApp(config) {
 
   modal.onReplay(() => enterReplay());
   modal.onRestart(() => {
-    startGame(sidebar.getSideMode(), sidebar.getDifficulty(), sidebar.getNumPlayers());
+    startGame(sidebar.getSideMode(), sidebar.getDifficulty(), sidebar.getNumPlayers(), sidebar.getVariant());
   });
   replay.onExit(() => exitReplay());
-  replay.onRenderFrame(async (frame, allFrames, prevFrame) => {
+  replay.onRenderFrame(async (frame, allFrames, prevFrame, opts = {}) => {
     if (config.onReplayFrames) config.onReplayFrames(allFrames);
-    // Show the position BEFORE the analyzed move (frame[i] stores the
-    // state AFTER action i), so the user can compare their own choice at
-    // that vantage point with the AI suggestion in the analysis card.
-    // The side panel still describes `frame` itself.
-    //
-    // Special case: the synthetic terminal-display frame appended by the
-    // replay controller is itself a copy of the real last frame — it
-    // displays the post-final-move position (the actual terminal layout
-    // that no other replay step exposes). Skip the "show previous" shift
-    // so it renders the post-state, not the pre-state of itself.
     const idx = allFrames.indexOf(frame);
     const displayFrame = frame.__terminal_display
         ? frame
@@ -88,17 +83,22 @@ export function createApp(config) {
         ? prevFrame
         : (prevIdx > 0 ? allFrames[prevIdx - 1]
             : (prevIdx === 0 ? prevFrame : null));
-    // Animate when the displayed positions are exactly one ply apart
-    // (sequential playback / next button). The action that connects them
-    // is whatever produced `displayFrame` — i.e. the move being analyzed
-    // on the SOURCE step. So pressing "next" while at step k animates
-    // action k playing out, then lands on step k+1's pre-action position.
     const prevPly = prevDisplay && prevDisplay.ply_index;
     const curPly = displayFrame && displayFrame.ply_index;
     const adjacent = prevDisplay && typeof prevPly === 'number'
         && typeof curPly === 'number' && curPly - prevPly === 1;
     if (adjacent && displayFrame.action_info && config.describeTransition) {
-      await animateTransition(prevDisplay, displayFrame, displayFrame.action_info, displayFrame.action_id, { autoplay: replay.isPlaying() });
+      // Update top info panel to describe the move currently animating BEFORE
+      // the flight runs, so the viewer reads the matching move label while
+      // watching the flight.
+      updateReplayInfo(displayFrame);
+      await animateTransition(prevDisplay, displayFrame, displayFrame.action_info, displayFrame.action_id, {
+        autoplay: !!(opts && opts.autoplay),
+        replay: true,
+        revealHidden: ctx.revealHidden,
+        speedScale: opts && opts.speedScale,
+      });
+      if (!state.replayMode) return;
     }
     if (config.renderBoard) {
       config.renderBoard(refs.boardCol, displayFrame, ctx);
@@ -107,6 +107,7 @@ export function createApp(config) {
       config.renderPlayerArea(refs.playerArea, displayFrame, ctx);
     }
     updateReplayInfo(frame);
+    if (refs.refit) refs.refit();
   });
 
   const ctx = {
@@ -114,7 +115,7 @@ export function createApp(config) {
     get canPlay() {
       if (!state.gameState || state.gameState.is_terminal) return false;
       if (state.busy || poller.isPolling()) return false;
-      return !state.aiPlayers.includes(state.gameState.current_player) || state.forceMode;
+      return !state.aiPlayers.includes(state.gameState.current_player);
     },
     // Replay-only flag: when true, game frontends should render
     // opponent-private slots (LL hand, Splendor face-down reserved cards,
@@ -135,14 +136,13 @@ export function createApp(config) {
     setInfoStatus(text) { infoPanel.setStatus(text); },
   };
 
-  // Advanced ops (undo / force / hint) require the human's turn during
+  // Advanced ops (undo / hint) require the human's turn during
   // a live game — replay, terminal, no-game, busy, AI's turn all lock.
-  // `forceMode` counts as human's turn (we're making a move as the opp).
   function canHumanInteract() {
     if (state.replayMode) return false;
     if (!state.gameState || state.gameState.is_terminal) return false;
     if (state.busy || poller.isPolling()) return false;
-    return !state.aiPlayers.includes(state.gameState.current_player) || state.forceMode;
+    return !state.aiPlayers.includes(state.gameState.current_player);
   }
 
   // Start button: lockable everywhere `canHumanInteract` locks EXCEPT
@@ -154,7 +154,7 @@ export function createApp(config) {
     if (state.replayMode) return !replay.isPlaying();
     if (!state.gameState) return true;
     if (state.gameState.is_terminal) return true;
-    return !state.aiPlayers.includes(state.gameState.current_player) || state.forceMode;
+    return !state.aiPlayers.includes(state.gameState.current_player);
   }
 
   function updateSidebarButtons() {
@@ -180,6 +180,7 @@ export function createApp(config) {
     if (config.extensions) {
       infoPanel.updateExtensions(state.gameState, config.extensions);
     }
+    if (refs.refit) refs.refit();
   }
 
   async function animateTransition(prevState, newState, actionInfo, actionId, options) {
@@ -246,14 +247,15 @@ export function createApp(config) {
       infoPanel.setWinrate(
         sidebar.getShowWinrate() ? state.lastAiWinrate : null,
         sidebar.getShowWinrate() ? state.lastAiWinrateProven : null);
-      showGameOverModal();
+      if (!state.gameOverShown) {
+        state.gameOverShown = true;
+        showGameOverModal();
+      }
       return;
     }
 
     if (poller.isPolling()) {
       infoPanel.setTurn(t('info.turn_prefix') + playerLabel(gs.current_player) + t('app.thinking_suffix'));
-    } else if (state.forceMode) {
-      infoPanel.setTurn(t('app.force_mode_label'));
     } else {
       infoPanel.setTurn(t('info.turn_prefix') + playerLabel(gs.current_player));
     }
@@ -309,7 +311,7 @@ export function createApp(config) {
 
   function showGameOverModal() {
     const gs = state.gameState;
-    const showReplay = state.difficulty === 'expert';
+    const showReplay = true;
     if (config.customGameOverModal) {
       const result = config.customGameOverModal(gs, state.humanPlayer);
       if (result) {
@@ -327,17 +329,17 @@ export function createApp(config) {
     }
   }
 
-  async function startGame(sideMode, difficulty, numPlayers) {
+  async function startGame(sideMode, difficulty, numPlayers, variant) {
     exitReplay();
+    cancelTransition();
     modal.hide();
+    const myGen = ++state.sessionGen;
 
     numPlayers = numPlayers || 2;
     let humanPlayer;
     if (sideMode === 'random') {
       humanPlayer = Math.floor(Math.random() * numPlayers);
     } else if (sideMode === 'last') {
-      // Used by simultaneous-action games (hideSeatPicker) — human takes
-      // the last seat so every AI commits first.
       humanPlayer = numPlayers - 1;
     } else {
       humanPlayer = parseInt(sideMode) || 0;
@@ -350,59 +352,51 @@ export function createApp(config) {
 
     state.humanPlayer = humanPlayer;
     state.aiPlayers = aiPlayers;
-    state.difficulty = difficulty;
-    state.forceMode = false;
+    state.difficulty = difficulty || 'expert';
+    state.variant = variant !== undefined ? variant : sidebar.getVariant();
+    state.gameOverShown = false;
     state.lastAiWinrate = null;
     state.lastAiWinrateProven = null;
     state.busy = false;
     poller.cancel();
 
-    // Reset the info panel up-front so a previous game's "对手动作 / 提示
-    // / 胜率" pills don't bleed into the new game. updateInfoPanel won't
-    // re-clear them later because gameState is non-null after the create
-    // call, so we have to do it here. The gameIntro then becomes the
-    // initial guidance until the opponent's first move arrives.
     infoPanel.reset();
 
     try {
-      const data = await apiPost(API_BASE, {
+      const payload = {
         game_id: config.gameId,
         seed: Math.floor(Math.random() * 1000000),
         human_player: humanPlayer,
         num_players: numPlayers,
-        difficulty: difficulty,
-      });
+        difficulty: state.difficulty,
+      };
+      if (state.variant) payload.variant = state.variant;
+      const data = await apiPost(API_BASE, payload);
+      if (myGen !== state.sessionGen) return;
 
       state.sessionId = data.session_id;
       state.gameState = data;
       state.humanPlayer = data.human_player;
       state.aiPlayers = data.ai_players;
+      state.difficulty = data.difficulty || state.difficulty;
       if (config.onGameStart) config.onGameStart();
-      sidebar.rebuildForceButtons(state.aiPlayers);
 
-      const diffLabels = {
-        heuristic: t('sidebar.diff_heuristic'),
-        casual: t('sidebar.diff_casual'),
-        expert: t('sidebar.diff_expert'),
-      };
       const seatLabel = config.getPlayerSymbol ? config.getPlayerSymbol(humanPlayer) : t('app.player_n', { n: humanPlayer });
       sidebar.setStartMsg(t('app.start_msg', {
         n: numPlayers,
         seat: seatLabel,
-        diff: diffLabels[difficulty] || difficulty,
       }));
-      // Brief operation hint shown until the opponent makes the first
-      // move — gives a fresh restart some context instead of a blank pill.
-      // Cleared on the first opp action / undo / force.
       sidebar.setOpsMsg(config.gameIntro || '');
 
       render();
 
       if (state.aiPlayers.includes(state.gameState.current_player)) {
         await apiPost(API_BASE + '/' + state.sessionId + '/ai-action', {});
-        await pollPipeline();
+        if (myGen !== state.sessionGen) return;
+        await pollPipeline(myGen);
       }
     } catch (e) {
+      if (myGen !== state.sessionGen) return;
       sidebar.setStartMsg(e.message);
     }
   }
@@ -412,11 +406,13 @@ export function createApp(config) {
     if (!state.gameState || state.gameState.is_terminal) return;
 
     const cp = state.gameState.current_player;
-    const canAct = !state.aiPlayers.includes(cp) || state.forceMode;
+    const canAct = !state.aiPlayers.includes(cp);
     if (!canAct) return;
     if (!state.gameState.legal_actions.includes(actionId)) return;
 
     poller.cancel();
+    cancelTransition();
+    const myGen = state.sessionGen;
     state.hintPending = false;
     infoPanel.setSuggest(null);
     state.busy = true;
@@ -425,34 +421,26 @@ export function createApp(config) {
     try {
       const prevState = state.gameState;
       const data = await apiPost(API_BASE + '/' + state.sessionId + '/action', { action_id: actionId });
+      if (myGen !== state.sessionGen) return;
 
       await animateTransition(prevState, data, data.action_info, actionId);
+      if (myGen !== state.sessionGen) return;
 
       state.gameState = data;
-      // Human just moved — clear any stashed AI last-action so the
-      // message pill doesn't keep showing the previous AI move while
-      // it's our turn / AI is thinking.
       state.gameState.last_action_info = null;
       state.gameState.last_action_id = null;
       state.gameState.last_action_actor = null;
-
-      if (state.forceMode) {
-        state.forceMode = false;
-        state.busy = false;
-        render();
-        sidebar.setOpsMsg(t('app.force_done'));
-        return;
-      }
 
       state.busy = false;
       render();
 
       if (state.gameState.is_terminal && state.difficulty === 'expert') {
-        await pollPipeline();
+        await pollPipeline(myGen);
       } else if (!state.gameState.is_terminal && state.aiPlayers.includes(state.gameState.current_player)) {
-        await pollPipeline();
+        await pollPipeline(myGen);
       }
     } catch (e) {
+      if (myGen !== state.sessionGen) return;
       sidebar.setOpsMsg(t('app.error_prefix', { msg: e.message }));
       state.busy = false;
       updateSidebarButtons();
@@ -512,49 +500,27 @@ export function createApp(config) {
     });
   }
 
-  async function pollPipeline() {
+  async function pollPipeline(myGen = state.sessionGen) {
     while (true) {
+      if (myGen !== state.sessionGen || state.replayMode) break;
       const result = await pollOnce();
-      if (!result) break;
+      if (!result || myGen !== state.sessionGen || state.replayMode) break;
 
       const prevState = state.gameState;
-      // Actor of the just-finished AI move = whoever was current before the
-      // move. Some games (Love Letter) need actor in formatMove to detect
-      // self-target no-op fallbacks.
       const aiActor = prevState ? prevState.current_player : null;
-      // Update the opponent-action pill BEFORE animation starts so the
-      // player can read what the opponent did while watching the move
-      // animate (instead of discovering it only after the animation
-      // finishes and the state re-renders).
       if (result.aiActionInfo && config.formatOpponentMove) {
         infoPanel.setMessage(config.formatOpponentMove(result.aiActionInfo, result.aiAction, aiActor));
       }
-      // Public events of the AI move (same shape as replay frames'
-      // `events` and the /action response): games read them from the new
-      // frame when the action id itself is a hidden stand-in.
       result.data.events = result.aiEvents || [];
       await animateTransition(prevState, result.data, result.aiActionInfo, result.aiAction);
+      if (myGen !== state.sessionGen || state.replayMode) break;
 
       state.gameState = result.data;
-      // Attach AI's last action so updateInfoPanel can render it via
-      // formatOpponentMove. The backend's /session endpoint doesn't
-      // include last_action_info itself; we stitch it in client-side
-      // from the pipeline's ai_action_info so the info panel's message
-      // pill updates each AI move.
       state.gameState.last_action_info = result.aiActionInfo;
       state.gameState.last_action_id = result.aiAction;
       state.gameState.last_action_actor = aiActor;
-      // Surface the AI's just-completed search value to the human as a
-      // winrate pill, in BOTH casual and expert difficulty. Casual skips
-      // the analysis pipeline (drop-score, smart-hint) but the AI itself
-      // still ran MCTS to pick its move, so root_values[humanPlayer] is
-      // sitting right there — zero extra search cost. Expert keeps the
-      // same behavior; the analysis path doesn't feed this slot.
       state.lastAiWinrate = result.humanWinrate;
       state.lastAiWinrateProven = result.humanWinrateProven || null;
-      // Clear the start-of-game intro once the opponent has moved —
-      // info panel "对手动作" pill now carries the live message and
-      // the ops-msg slot is free for transient prompts (失误, etc).
       sidebar.setOpsMsg('');
       render();
 
@@ -563,6 +529,7 @@ export function createApp(config) {
 
       const aiPause = config.aiStepPause || 200;
       await new Promise(r => setTimeout(r, aiPause));
+      if (myGen !== state.sessionGen || state.replayMode) break;
       await apiPost(API_BASE + '/' + state.sessionId + '/ai-action', {}).catch(() => {});
     }
   }
@@ -575,6 +542,7 @@ export function createApp(config) {
     }
 
     poller.cancel();
+    cancelTransition();
     state.hintPending = false;
     infoPanel.setSuggest(null);
     state.busy = true;
@@ -587,14 +555,12 @@ export function createApp(config) {
         const data = await apiPost(API_BASE + '/' + state.sessionId + '/step-back', {});
         state.gameState = data;
         attempts++;
-        // An opponent holding hidden cards has options the server does not
-        // send (legal_actions_hidden): an empty list there is not a dead end.
         if (!data.legal_actions.length && !data.legal_actions_hidden) break;
         if (state.aiPlayers.includes(data.current_player)) continue;
         if (data.last_actor === humanTag) continue;
         break;
       }
-      state.forceMode = false;
+      state.gameOverShown = false;
       state.lastAiWinrate = null;
       state.lastAiWinrateProven = null;
       if (config.onUndo) config.onUndo();
@@ -608,67 +574,10 @@ export function createApp(config) {
     }
   }
 
-  async function handleForce(targetPlayer) {
-    if (!state.sessionId || state.busy || state.replayMode) return;
-    if (state.gameState.is_terminal) {
-      sidebar.setOpsMsg(t('app.cant_force_terminal'));
-      return;
-    }
-
-    poller.cancel();
-    state.hintPending = false;
-    infoPanel.setSuggest(null);
-    state.busy = true;
-    updateSidebarButtons();
-    sidebar.setOpsMsg('');
-    try {
-      let attempts = 0;
-      while (attempts < 20) {
-        const data = await apiPost(API_BASE + '/' + state.sessionId + '/step-back', {});
-        state.gameState = data;
-        attempts++;
-        if (!data.legal_actions.length && !data.legal_actions_hidden) break;
-        const isTarget = targetPlayer !== undefined
-          ? data.current_player === targetPlayer
-          : state.aiPlayers.includes(data.current_player);
-        if (!isTarget) continue;
-        const actorTag = 'player_' + data.current_player;
-        if (data.last_actor === actorTag) continue;
-        break;
-      }
-      const cp = state.gameState.current_player;
-      const reached = targetPlayer !== undefined ? cp === targetPlayer : state.aiPlayers.includes(cp);
-      if (reached && state.gameState.legal_actions_hidden) {
-        // That opponent holds cards we cannot see: its options are not
-        // ours to pick. Hand the turn back to the AI.
-        state.busy = false;
-        render();
-        sidebar.setOpsMsg(t('app.force_hidden'));
-        await apiPost(API_BASE + '/' + state.sessionId + '/ai-action', {});
-        await pollPipeline();
-      } else if (reached) {
-        state.forceMode = true;
-        state.busy = false;
-        render();
-        const name = config.getPlayerSymbol ? config.getPlayerSymbol(cp) : t('app.player_n', { n: cp });
-        // Brief flow hint — user already clicked the button, so just
-        // tell them what's expected next. (Re-undo cancels.)
-        sidebar.setOpsMsg(t('app.force_hint', { label: name }));
-      } else {
-        state.busy = false;
-        sidebar.setOpsMsg(t('app.force_unreachable'));
-      }
-    } catch (e) {
-      sidebar.setOpsMsg(e.message);
-      state.busy = false;
-      updateSidebarButtons();
-    }
-  }
-
   async function handleHint() {
     if (!state.sessionId || state.busy || state.replayMode) return;
     if (state.gameState.is_terminal) {
-      sidebar.setOpsMsg(t('app.cant_force_terminal'));
+      sidebar.setOpsMsg(t('app.game_already_over'));
       return;
     }
     if (state.hintPending || poller.isPolling()) return;
@@ -694,6 +603,8 @@ export function createApp(config) {
 
   async function enterReplay() {
     if (!state.sessionId) return;
+    poller.cancel();
+    cancelTransition();
     modal.hide();
     try {
       state.replayMode = true;
@@ -711,6 +622,7 @@ export function createApp(config) {
 
   function exitReplay() {
     if (!state.replayMode) return;
+    cancelTransition();
     replay.exit();
     state.replayMode = false;
     render();
@@ -755,6 +667,8 @@ export function createApp(config) {
       return;
     }
 
+    poller.cancel();
+    cancelTransition();
     replayMeta = extractPlayersMeta(data);
     replay.setResolveActor(resolveActorName);
 
@@ -769,17 +683,11 @@ export function createApp(config) {
     } else if (data.action_history) {
       sidebar.setOpsMsg(header + t('app.replay_building_suffix'));
       try {
-        const resp = await fetch('/api/replay/build', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            game_id: data.game_id,
-            seed: data.seed,
-            action_history: data.action_history,
-          }),
+        const built = await apiPost('/api/replay/build', {
+          game_id: data.game_id,
+          seed: data.seed,
+          action_history: data.action_history,
         });
-        if (!resp.ok) throw new Error(t('app.replay_build_failed_status', { status: resp.status }));
-        const built = await resp.json();
         modal.hide();
         state.replayMode = true;
         updateSidebarButtons();

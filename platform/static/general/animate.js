@@ -7,122 +7,85 @@ import { t } from './i18n.js';
  * which returns an array of animation steps. This module executes them on the
  * current DOM (still showing the old state), then the caller re-renders.
  *
- * If ANY step fails (bad selector, createElement throws, etc.), it is silently
- * skipped. If the whole describeTransition throws, the caller catches it and
- * falls back to instant render. The game never freezes due to animation bugs.
- *
- * Step types:
- *   fly       — move a floating element from one position to another
- *   flyGroup  — run multiple fly sub-flights in PARALLEL (all start and
- *               end together, same total duration as a single fly)
- *   group     — run arbitrary child steps in PARALLEL (generalizes
- *               flyGroup to any mix of fly/popup/highlight)
- *   popup     — show a floating text or element at a target location that
- *               floats up and fades out (e.g. "+5" score pops on a wall
- *               cell). Target rect is captured when the step starts; the
- *               target's later re-render doesn't move the popup.
- *   run       — invoke an arbitrary callback to mutate the DOM between
- *               other animation steps (e.g. show an intermediate "pattern
- *               row filled" state in Azul's round-end settlement before
- *               the subsequent pattern→wall flights start).
- *   fadeOut   — fade an existing DOM element to transparent
- *   highlight — briefly add a CSS class to an element
- *   pause     — wait for a duration (for sequencing)
- *   reveal    — blocking modal that shows information revealed privately
- *               to the perspective player (e.g. Love Letter Priest peek
- *               or Baron comparison). Animation resumes only when the
- *               user clicks the acknowledge button. Use when an action's
- *               outcome is information the player must actually see —
- *               a passive popup is too easy to miss, especially when
- *               multiple AI turns stack up. Fields:
- *                 title    — modal heading
- *                 body     — HTMLElement or HTML string describing what
- *                            was revealed
- *                 buttonText — optional, defaults to '知道了'
- *                 timeoutMs  — optional auto-dismiss; omit for
- *                            acknowledge-only (recommended — the whole
- *                            point is forcing the player to see it)
- *
- * fly step fields:
- *   from         — CSS selector or HTMLElement (start position)
- *   to           — CSS selector or HTMLElement (end position)
- *   createElement — () => HTMLElement (visual for the flying object)
- *   duration     — ms (default 350)
- *   width/height — optional explicit size for the flying element. When
- *                  omitted, the source element's rect size is used. Use
- *                  this when `from` resolves to a container bigger than
- *                  the logical "thing flying" (e.g. a factory disc vs. a
- *                  single tile).
- *   onStart(srcEl) — optional callback invoked AFTER the source rect is
- *                  captured and the flying sprite is created, but
- *                  BEFORE the sprite animates. Use this to transform
- *                  the source DOM into its "post-take" representation
- *                  (e.g. show an empty-slot ghost where the tile was).
- *                  Preferred over `hideFrom: true` when the source is a
- *                  container with a meaningful empty-state background
- *                  — hiding the whole container also hides that
- *                  background, which users read as "the slot broke"
- *                  rather than "the tile was taken". (See Web design
- *                  principles doc for the "don't hide a container to
- *                  hide its contents" rule.)
- *   hideFrom     — if true, source element becomes invisible for the
- *                  rest of the transition (visibility:hidden, keeps
- *                  layout). Simpler than onStart but hides the whole
- *                  source including any empty-state background. Use
- *                  only when the source has no meaningful empty state
- *                  to preserve (e.g. a specific tile with no ghost
- *                  backing, or a factory disc whose visible-empty
- *                  state naturally appears at re-render).
- *   onComplete   — optional callback after flight finishes, for updating
- *                  DOM text (e.g. decrementing a counter) so subsequent
- *                  steps see the intermediate visual state
- *
- * flyGroup step fields:
- *   flights       — array of fly-step objects (without the `type` field).
- *                   All are launched simultaneously and awaited together.
- *   The flyGroup itself has no duration; it finishes when the slowest
- *   flight finishes.
+ * Supports:
+ *   - Cooperative cancellation via cancelTransition() so pausing replay,
+ *     stepping rapidly, undoing, or starting a new game immediately tears
+ *     down mid-flight sprites and modals without leaving stale DOM behind.
+ *   - group with optional `mode: 'sequence'` (sequential) or default parallel.
+ *   - Zero-rect guards so detached / hidden elements never fly to/from (0, 0).
+ *   - Non-blocking toast presentation for `reveal` steps during replay
+ *     autoplay or when full information is already revealed in replay.
  */
 
 const DEFAULT_DURATION = 350;
 const STEP_GAP = 60;
-// Hard ceiling on a single transition's total duration. Mostly there to
-// catch a runaway animation chain (a buggy describeTransition that
-// returns hundreds of steps); legitimate long sequences like Azul's
-// per-tile round-end settlement can exceed 5s on 4-player games when
-// many rows clear at once. 30s gives plenty of room without letting a
-// pathological chain freeze the UI indefinitely.
 const MAX_QUEUE_MS = 30000;
+const REPLAY_AUTOPLAY_REVEAL_MS = 1400;
+const REPLAY_REVEALED_TOAST_MS = 1100;
 
-// Default auto-dismiss for `reveal` modals during replay autoplay: a
-// fixed duration that's long enough to read a single line, short enough
-// to not stall scrubbing. Live play and manual replay scrub still use
-// the step's own timeoutMs (typically omitted → click-to-dismiss).
-const REPLAY_AUTOPLAY_REVEAL_MS = 1800;
+let activeCancel = null;
+
+export function cancelTransition() {
+  if (activeCancel) {
+    const fn = activeCancel;
+    activeCancel = null;
+    try { fn(); } catch (_) {}
+  }
+}
 
 export async function playTransition(steps, options = {}) {
   if (!steps || !steps.length) return;
+
+  // Cancel any prior in-flight transition cleanly before starting a new one.
+  cancelTransition();
 
   const overlay = document.createElement('div');
   overlay.className = 'anim-overlay';
   document.body.appendChild(overlay);
 
   const hidden = [];
+  const cleanups = [];
+  let aborted = false;
+
+  const abortNow = () => {
+    if (aborted) return;
+    aborted = true;
+    while (cleanups.length) {
+      const fn = cleanups.pop();
+      try { fn(); } catch (_) {}
+    }
+  };
+  activeCancel = abortNow;
+
+  const speedScale = (typeof options.speedScale === 'number' && options.speedScale > 0)
+    ? options.speedScale
+    : (options.autoplay ? 0.8 : 1.0);
+
   const deadline = Date.now() + MAX_QUEUE_MS;
-  const ctx = { autoplay: !!options.autoplay };
+  const ctx = {
+    autoplay: !!options.autoplay,
+    replay: !!options.replay,
+    revealHidden: !!options.revealHidden,
+    speedScale,
+    isAborted: () => aborted,
+    addCleanup: (fn) => cleanups.push(fn),
+    scaleMs: (ms) => Math.max(40, Math.round(ms * speedScale)),
+  };
+
   try {
     for (let i = 0; i < steps.length; i++) {
-      if (Date.now() > deadline) break;
+      if (aborted || Date.now() > deadline) break;
       try {
         await executeStep(overlay, steps[i], hidden, ctx);
       } catch (e) {
         console.warn('[anim] step skipped:', e);
       }
-      if (i < steps.length - 1) await sleep(STEP_GAP);
+      if (aborted) break;
+      if (i < steps.length - 1) await abortableSleep(ctx.scaleMs(STEP_GAP), ctx);
     }
   } finally {
-    // Restore visibility of all hidden elements before caller re-renders
-    // (the re-render will replace the DOM anyway, but be safe)
+    if (activeCancel === abortNow) activeCancel = null;
+    abortNow();
     for (const el of hidden) {
       el.style.visibility = '';
     }
@@ -130,8 +93,19 @@ export async function playTransition(steps, options = {}) {
   }
 }
 
-function sleep(ms) {
-  return new Promise(r => setTimeout(r, ms));
+function abortableSleep(ms, ctx) {
+  if (!ctx || ctx.isAborted()) return Promise.resolve();
+  return new Promise(resolve => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(tid);
+      resolve();
+    };
+    const tid = setTimeout(finish, ms);
+    ctx.addCleanup(finish);
+  });
 }
 
 function resolveEl(ref) {
@@ -141,35 +115,85 @@ function resolveEl(ref) {
   return null;
 }
 
-function getRect(ref) {
+function getVisibleRect(ref) {
   const el = resolveEl(ref);
   if (!el) return null;
-  return el.getBoundingClientRect();
+  const rect = el.getBoundingClientRect();
+  // Guard against detached / display:none / collapsed elements whose rect
+  // collapses to (0,0,0,0), which would otherwise shoot flyers to the top-left.
+  if (rect.width <= 0 && rect.height <= 0) return null;
+  return rect;
 }
 
 async function executeStep(overlay, step, hidden, ctx) {
-  if (!step || !step.type) return;
+  if (!step || !step.type || ctx.isAborted()) return;
   switch (step.type) {
-    case 'fly': return stepFly(overlay, step, hidden);
+    case 'fly': return stepFly(overlay, step, hidden, ctx);
     case 'flyGroup': return stepFlyGroup(overlay, step, hidden, ctx);
     case 'group': return stepGroup(overlay, step, hidden, ctx);
-    case 'popup': return stepPopup(overlay, step);
-    case 'run': return stepRun(step);
-    case 'fadeOut': return stepFadeOut(step);
-    case 'highlight': return stepHighlight(step);
-    case 'pause': return sleep(step.duration || 200);
+    case 'popup': return stepPopup(overlay, step, ctx);
+    case 'run': return stepRun(step, ctx);
+    case 'fadeOut': return stepFadeOut(step, ctx);
+    case 'highlight': return stepHighlight(step, ctx);
+    case 'pause': return abortableSleep(ctx.scaleMs(step.duration || 200), ctx);
     case 'reveal': return stepReveal(step, ctx);
   }
 }
 
-// Blocking modal used for private-info reveals (Priest peek, Baron
-// compare, etc.). Lives OUTSIDE the anim-overlay because the overlay
-// is pointer-events:none and gets removed when playTransition resolves;
-// the modal needs to be interactive and must close itself. We still
-// respect MAX_QUEUE_MS upstream — the modal's awaiting promise will be
-// abandoned if the deadline hits before the user clicks, but the DOM is
-// cleaned up in a finally.
+// Non-blocking toast used for reveal steps during replay autoplay (and
+// manual replay when hidden info is already shown on the board), so the
+// user can always click Pause / Prev / Next without a full-screen modal
+// blocking the controls.
+async function stepRevealToast(step, ctx) {
+  if (ctx.isAborted()) return;
+  const toast = document.createElement('div');
+  toast.className = 'anim-reveal-toast';
+  if (step.title) {
+    const h = document.createElement('div');
+    h.className = 'anim-reveal-toast-title';
+    h.textContent = step.title;
+    toast.appendChild(h);
+  }
+  const bodyEl = document.createElement('div');
+  bodyEl.className = 'anim-reveal-toast-body';
+  if (step.body instanceof HTMLElement) {
+    bodyEl.appendChild(step.body);
+  } else if (typeof step.body === 'string') {
+    bodyEl.innerHTML = step.body;
+  }
+  toast.appendChild(bodyEl);
+  document.body.appendChild(toast);
+
+  const baseMs = step.timeoutMs || (ctx.revealHidden ? REPLAY_REVEALED_TOAST_MS : REPLAY_AUTOPLAY_REVEAL_MS);
+  const dur = ctx.scaleMs(baseMs);
+  try {
+    await new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(tid);
+        resolve();
+      };
+      toast.addEventListener('click', finish);
+      const tid = setTimeout(finish, dur);
+      ctx.addCleanup(finish);
+    });
+  } finally {
+    toast.remove();
+  }
+}
+
+// Blocking modal used during live play for private-info reveals (Love Letter
+// Priest peek, Baron compare, Coup challenge reveal). During replay autoplay
+// or full-info replay, delegates to non-blocking stepRevealToast so playback
+// controls stay reachable and autoplay never stalls behind a dimmed screen.
 async function stepReveal(step, ctx) {
+  if (ctx.isAborted()) return;
+  if (ctx.autoplay || (ctx.replay && ctx.revealHidden)) {
+    return stepRevealToast(step, ctx);
+  }
+
   const backdrop = document.createElement('div');
   backdrop.className = 'anim-reveal-backdrop';
   const panel = document.createElement('div');
@@ -200,20 +224,25 @@ async function stepReveal(step, ctx) {
   try {
     await new Promise((resolve) => {
       let done = false;
-      const finish = () => { if (done) return; done = true; resolve(); };
+      let tid = null;
+      const onKey = (ev) => {
+        if (ev.key === 'Enter' || ev.key === 'Escape' || ev.key === ' ') {
+          ev.preventDefault();
+          finish();
+        }
+      };
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (tid) clearTimeout(tid);
+        document.removeEventListener('keydown', onKey);
+        resolve();
+      };
       btn.addEventListener('click', finish);
-      // Backdrop click does NOT dismiss — we want the player to make a
-      // deliberate acknowledgement. An errant mouse move shouldn't hide
-      // the only reveal they get.
-      // Replay autoplay overrides click-to-dismiss with a fixed timeout
-      // — the user opted in to "play this game back automatically", so
-      // hanging on a modal that wants a click is wrong. Live play and
-      // manual scrubbing keep whatever the step itself specified.
-      const effectiveTimeout = (ctx && ctx.autoplay && !step.timeoutMs)
-        ? REPLAY_AUTOPLAY_REVEAL_MS
-        : step.timeoutMs;
-      if (effectiveTimeout && effectiveTimeout > 0) {
-        setTimeout(finish, effectiveTimeout);
+      document.addEventListener('keydown', onKey);
+      ctx.addCleanup(finish);
+      if (step.timeoutMs && step.timeoutMs > 0) {
+        tid = setTimeout(finish, step.timeoutMs);
       }
       btn.focus();
     });
@@ -222,15 +251,16 @@ async function stepReveal(step, ctx) {
   }
 }
 
-async function stepRun(step) {
+async function stepRun(step, ctx) {
+  if (ctx.isAborted()) return;
   if (typeof step.fn === 'function') step.fn();
 }
 
 async function stepFlyGroup(overlay, step, hidden, ctx) {
-  if (!step.flights || !step.flights.length) return;
+  if (!step.flights || !step.flights.length || ctx.isAborted()) return;
   await Promise.all(
     step.flights.map(flight =>
-      stepFly(overlay, flight, hidden).catch(e => {
+      stepFly(overlay, flight, hidden, ctx).catch(e => {
         console.warn('[anim] flight in group skipped:', e);
       })
     )
@@ -238,7 +268,22 @@ async function stepFlyGroup(overlay, step, hidden, ctx) {
 }
 
 async function stepGroup(overlay, step, hidden, ctx) {
-  if (!step.children || !step.children.length) return;
+  if (!step.children || !step.children.length || ctx.isAborted()) return;
+  // Support mode: 'sequence' (used by e.g. Coup reshuffle) as well as default parallel.
+  if (step.mode === 'sequence') {
+    for (let i = 0; i < step.children.length; i++) {
+      if (ctx.isAborted()) break;
+      try {
+        await executeStep(overlay, step.children[i], hidden, ctx);
+      } catch (e) {
+        console.warn('[anim] sequence child skipped:', e);
+      }
+      if (i < step.children.length - 1 && !ctx.isAborted()) {
+        await abortableSleep(ctx.scaleMs(STEP_GAP), ctx);
+      }
+    }
+    return;
+  }
   await Promise.all(
     step.children.map(child =>
       executeStep(overlay, child, hidden, ctx).catch(e => {
@@ -248,10 +293,11 @@ async function stepGroup(overlay, step, hidden, ctx) {
   );
 }
 
-async function stepPopup(overlay, step) {
-  const rect = getRect(step.target);
+async function stepPopup(overlay, step, ctx) {
+  if (ctx.isAborted()) return;
+  const rect = getVisibleRect(step.target);
   if (!rect) return;
-  const dur = step.duration || 900;
+  const dur = ctx.scaleMs(step.duration || 900);
 
   const el = document.createElement('div');
   el.className = 'anim-popup' + (step.className ? (' ' + step.className) : '');
@@ -261,30 +307,50 @@ async function stepPopup(overlay, step) {
     el.textContent = String(step.content != null ? step.content : '');
   }
 
-  const w = step.width || 60;
-  const h = step.height || 28;
-  Object.assign(el.style, {
+  // Center around target without forcing a narrow fixed 60px box that clips
+  // multi-word labels (like Chinese action bubbles).
+  const styleObj = {
     position: 'fixed',
-    left: (rect.left + rect.width / 2 - w / 2) + 'px',
-    top: (rect.top + rect.height / 2 - h / 2) + 'px',
-    width: w + 'px',
-    height: h + 'px',
+    left: (rect.left + rect.width / 2) + 'px',
+    top: (rect.top + rect.height / 2) + 'px',
     pointerEvents: 'none',
     zIndex: '10002',
-    // Driven by the anim-popup keyframes in common.css.
     animationDuration: dur + 'ms',
-  });
+  };
+  if (step.width != null) {
+    styleObj.width = step.width + 'px';
+    styleObj.marginLeft = (-step.width / 2) + 'px';
+  } else {
+    styleObj.minWidth = '56px';
+    styleObj.marginLeft = '0';
+  }
+  if (step.height != null) {
+    styleObj.height = step.height + 'px';
+    styleObj.marginTop = (-step.height / 2) + 'px';
+  } else {
+    styleObj.minHeight = '28px';
+  }
+  Object.assign(el.style, styleObj);
   overlay.appendChild(el);
-  await sleep(dur);
+  if (step.width == null) {
+    const measuredW = el.offsetWidth;
+    if (measuredW > 0) el.style.marginLeft = (-measuredW / 2) + 'px';
+  }
+  if (step.height == null) {
+    const measuredH = el.offsetHeight;
+    if (measuredH > 0) el.style.marginTop = (-measuredH / 2) + 'px';
+  }
+  await abortableSleep(dur, ctx);
   el.remove();
 }
 
-async function stepFly(overlay, step, hidden) {
-  const fromRect = getRect(step.from);
-  const toRect = getRect(step.to);
+async function stepFly(overlay, step, hidden, ctx) {
+  if (ctx.isAborted()) return;
+  const fromRect = getVisibleRect(step.from);
+  const toRect = getVisibleRect(step.to);
   if (!fromRect || !toRect) return;
 
-  const dur = step.duration || DEFAULT_DURATION;
+  const dur = ctx.scaleMs(step.duration || DEFAULT_DURATION);
 
   let flyer;
   if (step.createElement) {
@@ -295,17 +361,6 @@ async function stepFly(overlay, step, hidden) {
   }
   if (!flyer) return;
 
-  // Size: caller-specified width/height wins (for when `from` is a
-  // bigger container than the logical thing flying). Otherwise inherit
-  // from source rect so the default case still works for Splendor etc.
-  // The flyer is appended to <body>, so it's not affected by ancestor
-  // CSS transforms. But callers' explicit width/height are unscaled CSS
-  // pixels (e.g. Azul's FLY_TILE_SIZE=40 to match .tile's 40px). When
-  // the board container has `transform: scale(0.6)` (default on phone
-  // viewports), the source element renders ~24px on screen but our
-  // flyer would draw at 40px and visibly balloon mid-flight. Scale
-  // explicit sizes by the source's effective transform so the sprite
-  // matches the rendered tile.
   const srcElForScale = resolveEl(step.from);
   let scale = 1;
   if (srcElForScale && srcElForScale.offsetWidth > 0) {
@@ -313,8 +368,6 @@ async function stepFly(overlay, step, hidden) {
   }
   const w = step.width != null ? step.width * scale : fromRect.width;
   const h = step.height != null ? step.height * scale : fromRect.height;
-  // Center the flyer on the source/destination rects rather than
-  // top-left-aligning. Matters when the flyer is smaller than the rect.
   const startLeft = fromRect.left + fromRect.width / 2 - w / 2;
   const startTop = fromRect.top + fromRect.height / 2 - h / 2;
   const endLeft = toRect.left + toRect.width / 2 - w / 2;
@@ -333,10 +386,6 @@ async function stepFly(overlay, step, hidden) {
   });
   overlay.appendChild(flyer);
 
-  // Hide the source NOW (not after the flight) so the animation reads as
-  // "this thing moved there" rather than "a copy flew while the original
-  // stayed, then popped out". We capture the source rect above before
-  // hiding so the flight still starts at the correct position.
   const srcEl = resolveEl(step.from);
   if (step.onStart && srcEl) {
     try { step.onStart(srcEl); } catch (e) { console.warn('[anim] onStart failed:', e); }
@@ -345,40 +394,60 @@ async function stepFly(overlay, step, hidden) {
     srcEl.style.visibility = 'hidden';
     hidden.push(srcEl);
   }
+  const dstEl = resolveEl(step.to);
+  if (step.hideTo && dstEl) {
+    dstEl.style.visibility = 'hidden';
+    hidden.push(dstEl);
+  }
 
   await new Promise(resolve => {
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => {
+    if (ctx.isAborted()) { resolve(); return; }
+    let raf1 = 0, raf2 = 0, done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+      resolve();
+    };
+    ctx.addCleanup(finish);
+    raf1 = requestAnimationFrame(() => {
+      if (done) return;
+      raf2 = requestAnimationFrame(() => {
+        if (done) return;
         flyer.style.left = endLeft + 'px';
         flyer.style.top = endTop + 'px';
-        resolve();
+        finish();
       });
     });
   });
 
-  await sleep(dur + 20);
+  await abortableSleep(dur + 20, ctx);
   flyer.remove();
 
-  if (step.onComplete) {
+  if (!ctx.isAborted() && step.onComplete) {
     try { step.onComplete(); } catch (e) { console.warn('[anim] onComplete failed:', e); }
   }
 }
 
-async function stepFadeOut(step) {
+async function stepFadeOut(step, ctx) {
+  if (ctx.isAborted()) return;
   const el = resolveEl(step.target);
   if (!el) return;
-  const dur = step.duration || DEFAULT_DURATION;
+  const dur = ctx.scaleMs(step.duration || DEFAULT_DURATION);
   el.style.transition = `opacity ${dur}ms ease`;
   el.style.opacity = '0';
-  await sleep(dur);
+  await abortableSleep(dur, ctx);
 }
 
-async function stepHighlight(step) {
+async function stepHighlight(step, ctx) {
+  if (ctx.isAborted()) return;
   const el = resolveEl(step.target);
   if (!el) return;
-  const dur = step.duration || 600;
+  const dur = ctx.scaleMs(step.duration || 600);
   const cls = step.className || 'anim-highlight';
   el.classList.add(cls);
-  await sleep(dur);
+  ctx.addCleanup(() => el.classList.remove(cls));
+  await abortableSleep(dur, ctx);
   el.classList.remove(cls);
 }

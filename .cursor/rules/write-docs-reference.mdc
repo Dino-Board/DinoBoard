@@ -12,14 +12,15 @@ alwaysApply: false
 
 | Change type | Update |
 |-------------|--------|
-| New game added | `games/manifest.json` (sources + capabilities), game's `docs/games/<game>_api.md` |
+| New game added | `games/manifest.json` (sources + capabilities), `README.md`, `README_CN.md`, `FEATURES_OVERVIEW.md`, and `docs/games/<game>_api.md` |
 | New framework feature | `ALGORITHM_OVERVIEW.md` if it affects search/viz/protocol; relevant skill reference.md |
-| Config field added/renamed | `.claude/skills/game-config/reference.md` |
-| Web API changed | `.claude/skills/web-dev/api.md` |
-| Training feature added | `.claude/skills/game-ai/training.md` or `.claude/skills/training/` |
-| C++ interface changed | `.claude/skills/game-rules/` or `.claude/skills/game-ai/` (whichever interface) |
+| Config field added/renamed | `.agents/skills/game-config/reference.md` |
+| Web API changed | `.agents/skills/web-dev/api.md` |
+| Training feature added | `.agents/skills/game-ai/training.md` or `.agents/skills/training/` |
+| C++ interface changed | `.agents/skills/game-rules/` or `.agents/skills/game-ai/` (whichever interface) |
 | Bug fixed | Nothing unless it reveals a new pitfall worth documenting in the relevant skill's "Known Issues" section |
-| Test added/renamed | `.claude/skills/game-test/` if test patterns changed |
+| Test added/renamed | `.agents/skills/game-test/` if test patterns changed |
+| Any skill edited | Keep `.agents/skills/`, `.claude/skills/`, and `.cursor/rules/*.mdc` in sync |
 
 ## Top-level docs (human-facing, committed to git)
 
