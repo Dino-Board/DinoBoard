@@ -33,8 +33,18 @@ async function ensureInit(cfgBasePath) {
   initPromise = (async () => {
     // 1. Load ONNX Runtime Web (WASM SIMD, single-threaded so GitHub Pages
     //    works without COOP/COEP SharedArrayBuffer headers).
-    importScripts(ORT_CDN_BASE + 'ort.wasm.min.js');
-    ort.env.wasm.wasmPaths = ORT_CDN_BASE;
+    //    Prefer self-hosted bundle under /static/wasm/ort/ (zero external CDN
+    //    dependency for fast/reliable access worldwide & in China), falling
+    //    back to jsDelivr only when self-hosted files aren't bundled.
+    const localOrtBase = self.location.origin + basePath + '/static/wasm/ort/';
+    let ortBase = localOrtBase;
+    try {
+      importScripts(localOrtBase + 'ort.wasm.min.js');
+    } catch (_) {
+      ortBase = ORT_CDN_BASE;
+      importScripts(ORT_CDN_BASE + 'ort.wasm.min.js');
+    }
+    ort.env.wasm.wasmPaths = ortBase;
     ort.env.wasm.numThreads = 1;
     ort.env.wasm.simd = true;
 

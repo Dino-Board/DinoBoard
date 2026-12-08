@@ -21,7 +21,19 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
+
+ORT_WEB_VERSION = "1.20.1"
+ORT_WEB_FILES = (
+    "ort.wasm.min.js",
+    "ort-wasm-simd-threaded.mjs",
+    "ort-wasm-simd-threaded.wasm",
+)
+ORT_WEB_MIRRORS = (
+    f"https://cdn.jsdelivr.net/npm/onnxruntime-web@{ORT_WEB_VERSION}/dist/",
+    f"https://unpkg.com/onnxruntime-web@{ORT_WEB_VERSION}/dist/",
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -345,11 +357,42 @@ def copy_static_and_games(web_games: list[dict], out_dir: Path, base_path: str) 
     print(f"[site] Assembled static site in {out_dir} (base_path={base_path!r})")
 
 
+def bundle_ort_web(wasm_dir: Path) -> None:
+    """Bundle onnxruntime-web WASM runtime locally (zero external CDN dependency)."""
+    ort_dir = wasm_dir / "ort"
+    ort_dir.mkdir(parents=True, exist_ok=True)
+    total_bytes = 0
+    for fname in ORT_WEB_FILES:
+        dst = ort_dir / fname
+        if dst.exists() and dst.stat().st_size > 0:
+            total_bytes += dst.stat().st_size
+            continue
+        last_err = None
+        for mirror in ORT_WEB_MIRRORS:
+            url = mirror + fname
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "DinoBoard-Pages-Builder/1.0"})
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    data = resp.read()
+                if not data:
+                    raise RuntimeError("empty response")
+                dst.write_bytes(data)
+                total_bytes += len(data)
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+        if last_err is not None:
+            raise RuntimeError(f"Failed to download {fname} from ORT mirrors: {last_err}")
+    print(f"[ort] Bundled onnxruntime-web@{ORT_WEB_VERSION} ({total_bytes / (1024 * 1024):.2f} MB) -> {ort_dir}")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build DinoBoard static GitHub Pages bundle")
     ap.add_argument("--out", default="dist_pages", help="Output directory (default: dist_pages)")
     ap.add_argument("--base-path", default="/DinoBoard", help="URL base path (e.g. /DinoBoard or '')")
     ap.add_argument("--skip-wasm", action="store_true", help="Skip em++ compile (reuse existing wasm)")
+    ap.add_argument("--skip-ort", action="store_true", help="Skip downloading self-hosted onnxruntime-web")
     ap.add_argument("-j", "--jobs", type=int, default=max(1, (os.cpu_count() or 4)), help="Parallel compile jobs")
     args = ap.parse_args()
 
@@ -373,6 +416,9 @@ def main() -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     copy_static_and_games(web_games, out_dir, base_path)
     build_catalog_and_models(web_games, out_dir)
+
+    if not args.skip_ort:
+        bundle_ort_web(wasm_dir)
 
     if args.skip_wasm:
         if saved_wasm:
