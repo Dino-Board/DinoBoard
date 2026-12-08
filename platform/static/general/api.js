@@ -20,7 +20,17 @@ async function fetchWithRetry(url, init, { retries = 3, backoffMs = 500 } = {}) 
   throw new Error(t('api.network_failed', { msg }));
 }
 
+async function tryLocalApi(method, url, body) {
+  if (typeof window === 'undefined' || !window.__DINOBOARD_PAGES__) return null;
+  const base = window.__DINOBOARD_PAGES__.basePath || '';
+  const mod = await import(base + '/static/wasm/local_api.js');
+  return mod.localRequest(method, url, body);
+}
+
 export async function apiGet(url) {
+  if (typeof window !== 'undefined' && window.__DINOBOARD_PAGES__) {
+    return tryLocalApi('GET', url, null);
+  }
   const resp = await fetchWithRetry(url);
   if (!resp.ok) {
     const err = await resp.json().catch(() => ({}));
@@ -30,6 +40,9 @@ export async function apiGet(url) {
 }
 
 export async function apiPost(url, body) {
+  if (typeof window !== 'undefined' && window.__DINOBOARD_PAGES__) {
+    return tryLocalApi('POST', url, body);
+  }
   const resp = await fetchWithRetry(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

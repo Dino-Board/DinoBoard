@@ -450,6 +450,28 @@ function renderOpponents(parent, st, ctx, numPlayers) {
     cnt.textContent = t('mm.opp_count', { n: count });
     row.appendChild(cnt);
 
+    // Honor ctx.revealHidden during replay so opponents' actual hands are shown.
+    if (ctx && ctx.revealHidden && Array.isArray(pd.hand_count)) {
+      const revealRow = document.createElement('div');
+      revealRow.className = 'mm-opp-reveal-hand';
+      revealRow.style.cssText = 'display:flex; gap:6px; flex-wrap:wrap; align-items:center; margin-top:4px;';
+      for (let typ = 0; typ < TYPE_COUNT; typ++) {
+        const c = pd.hand_count[typ] || 0;
+        if (c <= 0) continue;
+        const chip = document.createElement('span');
+        chip.style.cssText = 'display:inline-flex; align-items:center; gap:3px; padding:1px 6px; border-radius:999px; background:rgba(15,23,42,0.08); font-size:12px; font-weight:700;';
+        const mini = makeMask(typ);
+        mini.style.transform = 'scale(0.55)';
+        mini.style.margin = '-6px -4px';
+        chip.appendChild(mini);
+        const num = document.createElement('span');
+        num.textContent = '×' + c;
+        chip.appendChild(num);
+        revealRow.appendChild(chip);
+      }
+      if (revealRow.childNodes.length) row.appendChild(revealRow);
+    }
+
     wrap.appendChild(row);
   }
   parent.appendChild(wrap);
@@ -620,7 +642,6 @@ createApp({
   defaultDifficulty: 'expert',
   defaultNumPlayers: 3,
   defaultSeat: 'random',
-  disableForce: true,
   showWinrateDefault: false,
   onGameStart: () => { roundChain = []; prevIsFirstPlay = 1; },
 });

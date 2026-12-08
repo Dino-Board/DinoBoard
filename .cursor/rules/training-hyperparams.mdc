@@ -50,10 +50,12 @@ Set in mcts.json baseline ONLY. All profiles inherit it. Never override per-prof
 
 | Setting | When |
 |---------|------|
-| 0 (default) | Most games. Every sim samples its own world. |
-| 4-150 | Hidden-info / very wide action spaces (6nimmit, liarsdice: 150). Amortizes determinization cost: K worlds x M sims/world. |
+| 0 (unlimited) | Public-stochastic / no-belief games at high inference budgets (e.g. Carcassonne, Harmonies, Burgundy inference) — every sim samples its own world, avoiding any variance floor. |
+| 64-300 | Training self-play on stochastic games (`64-300`), or belief-net games (`100-150` / `128` matching `kBeliefSamples`) to amortize determinization cost and keep per-world search deep. |
 
-Higher world_cap = more sims per world = deeper per-world search but less world diversity.
+Higher `world_cap` = more world diversity (fewer sims per world); lower `world_cap` = deeper per-world search but a hard Monte Carlo variance floor.
+- **Never set a tiny `world_cap` (such as `1` or `16`) on stochastic/dice/bag-draw games** — at high simulation counts it caps world diversity and amplifies Q-value variance by 10x–40x (see `docs/experiments/gumbel_worldcap_q_fluctuation/README.md`).
+- **Self-play training uses PUCT + `world_cap`**, not Gumbel (Gumbel is reserved for inference and benchmarking; see `docs/TRAINING_ALGORITHMS.md`).
 
 ---
 
@@ -83,8 +85,8 @@ Only for games that can implement `do_action_deterministic` cleanly. Games with 
 
 ### Rules of thumb
 - Residual connections essential for depth >= 6; `block_size: 2` (pairs of layers per residual block) is standard.
-- On desktop hardware (e.g. 9950X3D), going from 256 to 512 width has negligible throughput loss — prefer 512 when hardware allows.
-- Activation: always "relu" (no benefit from alternatives in this architecture).
+- On modern multi-core CPUs or GPUs, going from 256 to 512 width has modest throughput cost — prefer 512 for MLP models when hardware allows, and prefer `token_transformer` + `muon` (or `adamw`) for complex entity-rich games.
+- Activation (MLP): always `"relu"` (no benefit from alternatives in this architecture).
 
 ### Token transformer (`network.type: "token_transformer"`)
 
@@ -117,7 +119,7 @@ How to enable for a game:
 
 Sizing: the Splendor recipe is `d_model 128, num_layers 4, num_heads 4,
 ffn_dim 256` (about 0.6M parameters), small enough that selfplay is bound by
-evaluator latency (see `training-performance` before growing it).
+evaluator latency (see [performance.md](performance.md) before growing it).
 Long token sets (carcassonne_tok: up to ~160) are attention-bound: `attention: "fused"`;
 grids use `token_positions` + `relative_position_radius` (`carcassonne_tok`, `harmonies_tok`).
 
@@ -158,7 +160,7 @@ Example: `lr=2e-4, lr_min=4e-6` (50x decay).
 
 ## Batch Size and Replay
 
-Target **sample reuse below 1**: `reuse = batch_size * train_batches_per_step / new samples per step` (with `playout_cap`, count only the recorded full-search plies), with a replay buffer of about 100 or more steps of data. Every sample of a game carries the same win/loss label, so high reuse trains each game's one label many times and the value head memorises outcomes instead of generalising (symptom: `training-diagnostics` row 10). Carcassonne and Harmonies turned overconfident at reuse near 2 and recovered below 1, confirmed by fresh-game value probes and head-to-head games against the old runs: see `value-overfit-reference`.
+Target **sample reuse below 1**: `reuse = batch_size * train_batches_per_step / new samples per step` (with `playout_cap`, count only the recorded full-search plies), with a replay buffer of about 100 or more steps of data. Every sample of a game carries the same win/loss label, so high reuse trains each game's one label many times and the value head memorises outcomes instead of generalising (symptom: diagnostics.md row 10). Carcassonne and Harmonies turned overconfident at reuse near 2 and recovered below 1, confirmed by fresh-game value probes and head-to-head games against the old runs: see the `value-overfit` skill.
 
 | Field | Typical | Notes |
 |-------|---------|-------|
@@ -186,7 +188,7 @@ For bluff games, prefer a large buffer (150-200 steps of data) over the default.
 
 ### alpha by action space
 - Rule of thumb for fixed `dirichlet_alpha`: `alpha ~ 10 / action_space_size` (tictactoe `1.0`, loveletter `1.0`, coup `0.5-1.2`, quoridor `0.17`).
-- **Preferred for variable or wide branching (`N >= 20`)**: set `dirichlet_alpha: 0.0`, `dirichlet_total_alpha: 10.83`, and `dirichlet_shaped: true` (KataGo adaptive + log-prior shaped concentration: 50% uniform `1/N` + 50% excess log-prior capped at `max(0.01, 1/N)`). See `training-exploration` and `training-overconfidence`.
+- **Preferred for variable or wide branching (`N >= 20`)**: set `dirichlet_alpha: 0.0`, `dirichlet_total_alpha: 10.83`, and `dirichlet_shaped: true` (KataGo adaptive + log-prior shaped concentration: 50% uniform `1/N` + 50% excess log-prior capped at `max(0.01, 1/N)`). See [exploration.md](exploration.md) and [overconfidence.md](overconfidence.md).
 
 ---
 
@@ -206,7 +208,7 @@ Uses **KataGo-style exponential halflife decay** (`Search::interpolateEarly` in 
 (Legacy linear `decay_plies` has been completely removed and raises `ValueError`.)
 
 **Rule: follow KataGo's early-decay rhythm (`halflife_plies ~ 0.08 * avg_game_plies`).**
-Played-move temperature picks the move actually executed from finished visit counts; it does not change search or policy targets, only the trajectory and terminal `z` labels. Sampling noisy moves deep into a game degrades play and corrupts value labels (`training-overconfidence`). Position diversity comes from `opening_exploration` + `midgame_start` (`training-exploration`), not from a slow played-move temperature.
+Played-move temperature picks the move actually executed from finished visit counts; it does not change search or policy targets, only the trajectory and terminal `z` labels. Sampling noisy moves deep into a game degrades play and corrupts value labels ([overconfidence.md](overconfidence.md)). Position diversity comes from `opening_exploration` + `midgame_start` ([exploration.md](exploration.md)), not from a slow played-move temperature.
 
 - **KataGo reference (`selfplay8b20.cfg`)**: `initial: 0.8`, `final: 0.1`, `halflife_plies: 19` on ~240-ply 19x19 Go (`19 / 240 ~ 8%`).
   - At `1 * halflife_plies` (~8% of game): `50%` decayed (`T = 0.45`) — opening moves still branch cleanly.
@@ -229,11 +231,11 @@ Played-move temperature picks the move actually executed from finished visit cou
 | steps | **Absolute** step at which the ratio reaches 0 (linear decay from `hold_steps` to `steps`; must be > `hold_steps`). E.g. hold 100 / steps 1000 = 100 held + 900 decaying |
 | initial_ratio | 1.0 = 100% heuristic actions. 0.5 = 50/50. Default: **1.0**. `0.0` with `steps: 0` disables guidance. |
 | temperature | Heuristic action temperature. Default: **1.0** for games requiring mixed strategies (bluff/hidden-info), **0.0** (greedy) otherwise. |
-| until_win_rate | Hold until the eval win rate reaches a threshold, then decay (`steps: 0`; schema in `game-config-reference`). One 100-game eval is ±10%: raise `eval_games`. |
+| until_win_rate | Hold until the eval win rate reaches a threshold, then decay (`steps: 0`; schema in `game-config/reference.md`). One 100-game eval is ±10%: raise `eval_games`. |
 
-Guidance duration by heuristic strength:
-- Strong heuristic (PV model from previous training run, or strong rule heuristic): `hold_steps: 1000, steps: 2000, initial_ratio: 1.0`
-- Medium heuristic (basic rule heuristic): `hold_steps: 100, steps: 200, initial_ratio: 1.0`
+Guidance duration (prefer **light, short** guidance so the policy never locks onto the teacher):
+- Default for new training / V2 runs (`< 3%` of total steps): `initial_ratio: 0.65-0.85, hold_steps: 5-15, steps: 30-80` (just enough to escape cold-start draws/random play, then let pure self-play take over — see `new-game-playbook/reference.md`).
+- Adaptive cutoff: use `until_win_rate` (`steps: 0`) when the heuristic's strength relative to early training is uncertain. Avoid long `1000-2000`-step full-ratio schedules, which cause policy lock-in and waste self-play budget.
 
 Policy target (`p` label) by teacher type: `mcts_pv` teachers (ONNX PV or C++ PV evaluator + MCTS) supervise the teacher's post-search visit distribution `p` (matching training-phase MCTS), whereas non-MCTS `rule` teachers supervise a strict one-hot `p` label on the chosen action.
 

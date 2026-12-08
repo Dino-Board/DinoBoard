@@ -1,7 +1,7 @@
 # 勃艮第 & 自然和弦：同回合 Q 值剧烈波动、价值校准与 Gumbel / `world_cap` 采样机制联合排查报告
 
 - **日期**：2026-12-06
-- **代码基线**：DinoBoard `7a8672b`（`engine/search/net_mcts.cpp`）+ `bga-dinoboard` 线上桥接配置
+- **代码基线**：DinoBoard `7a8672b`（`engine/search/net_mcts.cpp`）+ 线上推理桥接配置
 - **测试模型**：
   - 勃艮第：`burgundy_2p.onnx`（SHA256 前 12 位 `47a17135310c`，11 MB，训练于 `burgundy_10boards_v2` 约 Step 1060）
   - 自然和弦：`harmonies_tok_2p.onnx`（SHA256 前 12 位 `5ea1d5a73ce8`，8.2 MB）
@@ -13,11 +13,11 @@
 
 在两款具有**多步回合（single turn = 3–7 个连续子动作）+ 回合间随机事件**的桌游中，线上实盘均反复出现同一类异常体验：
 
-1. **勃艮第（BGA 桌 `958842016` & Hullqin `burgundy:aigym`）**：
+1. **勃艮第（线上实战对局回放）**：
    - A–D 阶段长时间显示 **95%–98.2%** 胜率（`q = +0.90 ~ +0.96`）；
    - 进入 E 阶段后，在**己方完全确定性、无掷骰的同一回合内**剧烈跳水（例如 `step 90→91→92`: `+0.342 → +0.078 → -0.036`；`step 93→94`: `-0.064 → -0.531`，胜率跌至 **23.4%**）；
    - 下一轮真实骰子落地后，164 ms 内算穿终局瞬间拉回 **`+0.995 → +1.000`**（**100%**）。
-2. **自然和弦（Hullqin `harmonies-aigym.log`，180 个 Bot 回合 / 860 步，PUCT 17k–60k sims）**：
+2. **自然和弦（线上对战日志，180 个 Bot 回合 / 860 步，PUCT 17k–60k sims）**：
    - 同一确定性回合（未翻新牌）内出现连续单调暴跌，最典型一局（`2026-12-01 10:53`，`v100 → v106`）：
      `选地形 (+0.68) → 放建筑 (+0.68) → 放花田 (+0.50) → 放山 (+0.28) → 放鱼 (+0.27) → 放鱼 (+0.17) → 结束回合 (+0.08)`，单回合净跌 **`-0.60`**；下一回合跌至 `-0.57`（21.5%），终局却以 **`103 : 91`** 获胜。
 
@@ -103,8 +103,8 @@
 由于两款游戏**单回合由 3–7 个高分支子动作构成**且**每次搜索都会丢弃上一棵树从零重搜**：
 1. 回合第 1 步时，树必须先穿过己方剩余 4–6 层动作，有效触达对手下一回合与终局结算的深度非常有限；
 2. 每落地 1 个己方确定性子动作，下一次重搜就**白赚 1–2 层有效深度**，一旦在残局恰好跨过「看到对手最优反击 / 终局胜负线」的临界深度，就会表现为**同回合内连续单调跳水**；
-3. 实战中如果对手未走出 MCTS 假定的极限反击（自然和弦 `2026-12-01 10:53`）或己方在最后 1 轮掷出关键点数（勃艮第 BGA `958842016` `13:28:40` 掷出「2只奶牛」），`Q` 就会立刻反转为 `+1.000`。
-4. 勃艮第 BGA 桥接 `medium` 档还带有时间抖动（`jitter`），使相邻两步 `sims` 在 `2,692 ~ 11,839` 间大幅跳变，进一步加剧相邻步骤的地平线深度差。
+3. 实战中如果对手未走出 MCTS 假定的极限反击（自然和弦 `2026-12-01 10:53`）或己方在最后 1 轮掷出关键点数（勃艮第实战末轮掷出「2只奶牛」），`Q` 就会立刻反转为 `+1.000`。
+4. 勃艮第线上桥接 `medium` 档还带有时间抖动（`jitter`），使相邻两步 `sims` 在 `2,692 ~ 11,839` 间大幅跳变，进一步加剧相邻步骤的地平线深度差。
 
 ---
 
@@ -113,7 +113,7 @@
 ### 4.1 源码级缺陷定位
 
 1. **`world_cap=16` 与 untimed Gumbel 顺序循环碰撞 → 决胜阶段只看 4 个骰子世界**
-   - `bridge/config.py:617` 设为 `BURGUNDY_WORLD_CAP = 16`，`bridge/burgundy.py:534` 甚至写死了 `world_cap=max(1, int(world_cap))`（无法设为 `0`），同时 Gumbel 强制 `time_limit_ms = 0.0`（`timed = false`）。
+   - 原桥接配置将勃艮第 `world_cap` 设为 `16` 且下限钳制在 `max(1, int(world_cap))`（无法设为 `0`），同时 Gumbel 强制 `time_limit_ms = 0.0`（`timed = false`）。
    - 在 `engine/search/net_mcts.cpp:1147-1201` 中，`timed = false` 时外层按顺序跑 `K = 16` 个世界，每个世界内层连续跑 `M = ceil(sims / 16)` 次模拟（线上约 `450` 次/世界），且每次模拟都拷贝**完全相同的 `world_rng`**。
    - 勃艮第**无 belief tracker**，`world_cap` 唯一做的就是把所有未来骰子与布袋抽样锁死在 16 个 RNG 种子里。
    - 而 Gumbel Sequential Halving（`m=16 → 8 → 4 → 2`）按 `sim = 0..N-1` 顺序划分 4 个阶段，**决定最终胜负手且占最优招 >50% 访问量的第 4 阶段，只跑在最后 4 个世界（`Worlds 12..15`）上**——即仅凭 4 组未来骰子决定整步的 `best_value`！
@@ -157,10 +157,10 @@
 
 | 优先级 | 改动位置 | 建议措施 | 预期收益 |
 | :---: | --- | --- | --- |
-| **P0** | `bga-dinoboard/bridge/config.py` + `bridge/burgundy.py:534` | `BURGUNDY_WORLD_CAP` 改为 `0`，并将 `max(1, int(world_cap))` 放开为 `max(0, int(world_cap))`（无 belief 游戏不做人为世界封顶） | 消除 Gumbel Stage 4 仅看 4 个骰子世界的方差地板，1024+ sims 下 `std(q)` 降低 **10×–40×** |
-| **P0** | `bga-dinoboard/bridge/config.py` | 若勃艮第继续使用 Gumbel，将 `BURGUNDY_GUMBEL_C_SCALE` 从 `1.0` 降至 `0.25`（对齐 `train.json`）或 `0.1` | 消除高 sims 下内部节点 `softmax` 死贪心坍缩与错招跳水 |
+| **P0** | 推理桥接配置（勃艮第） | `world_cap` 改为 `0`，放开下限允许 `0`（无 belief 游戏不做人为世界封顶） | 消除 Gumbel Stage 4 仅看 4 个骰子世界的方差地板，1024+ sims 下 `std(q)` 降低 **10×–40×** |
+| **P0** | 推理桥接配置（勃艮第） | 若勃艮第继续使用 Gumbel，将 `gumbel_c_scale` 从 `1.0` 降至 `0.25`（对齐 `train.json`）或 `0.1` | 消除高 sims 下内部节点 `softmax` 死贪心坍缩与错招跳水 |
 | **P1** | `DinoBoard/engine/search/net_mcts.cpp:1143-1155` | 将 untimed 模式 `world_cap > 0` 的顺序 `K × M` 改为与 timed 一致的轮转 `pass % K`（尤其配合 Gumbel Sequential Halving） | 根治所有未来启用 belief + Gumbel 游戏的阶段世界偏斜 |
-| **P1** | `bga-dinoboard/bridge/config.py` | 自然和弦（无 belief tracker）将 `HARMONIES_WORLD_CAP` 从 `150` 改为 `0` | 消除 17k–60k sims 时的 150-世界地板 |
+| **P1** | 推理桥接配置（自然和弦） | 自然和弦（无 belief tracker）将 `world_cap` 从 `150` 改为 `0` | 消除 17k–60k sims 时的 150-世界地板 |
 | **P1** | 搜索棋力评测（待跑） | 用高预算（2000–4000 sims）正面评测 `PUCT w=0` vs `Gumbel w=0 c=0.25` vs `Gumbel w=16 c=1.0` | 验证高模拟数下勃艮第线上最优搜索算法 |
 | **P2** | 引擎 / 桥接层架构 | 在同一己方回合的确定性子动作之间支持 **MCTS 子树复用（subtree reuse）** | 从根源平滑多步回合地平线跳变，并等效倍增回合内有效算深 |
 | **P2** | 线上模型同步 | 将 `burgundy_2p.onnx` 从 `09:28` 旧版同步到 `runs/burgundy_10boards_v2/models/model_latest.onnx`（Step 1275，87.5% vs V1） | 提升整体局面评估精度与棋力 |

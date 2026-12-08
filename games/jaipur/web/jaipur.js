@@ -428,6 +428,5 @@ createApp({
   defaultDifficulty: 'expert',
   defaultSeat: 'random',
   showWinrateDefault: false,
-  disableForce: true,
   gameIntro: '和 BGA 一样：点选市场的牌、手牌或自己的骆驼，再按出现的按钮——拿取 / 拿走全部骆驼 / 出售 ×k（可以只卖一部分）/ 交换（至少 2 张，不能拿回同种货物）。钻石/黄金/白银至少卖 2 张。',
 });

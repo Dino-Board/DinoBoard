@@ -41,10 +41,12 @@ Set in mcts.json baseline ONLY. All profiles inherit it. Never override per-prof
 
 | Setting | When |
 |---------|------|
-| 0 (default) | Most games. Every sim samples its own world. |
-| 4-150 | Hidden-info / very wide action spaces (6nimmit, liarsdice: 150). Amortizes determinization cost: K worlds x M sims/world. |
+| 0 (unlimited) | Public-stochastic / no-belief games at high inference budgets (e.g. Carcassonne, Harmonies, Burgundy inference) — every sim samples its own world, avoiding any variance floor. |
+| 64-300 | Training self-play on stochastic games (`64-300`), or belief-net games (`100-150` / `128` matching `kBeliefSamples`) to amortize determinization cost and keep per-world search deep. |
 
-Higher world_cap = more sims per world = deeper per-world search but less world diversity.
+Higher `world_cap` = more world diversity (fewer sims per world); lower `world_cap` = deeper per-world search but a hard Monte Carlo variance floor.
+- **Never set a tiny `world_cap` (such as `1` or `16`) on stochastic/dice/bag-draw games** — at high simulation counts it caps world diversity and amplifies Q-value variance by 10x–40x (see `docs/experiments/gumbel_worldcap_q_fluctuation/README.md`).
+- **Self-play training uses PUCT + `world_cap`**, not Gumbel (Gumbel is reserved for inference and benchmarking; see `docs/TRAINING_ALGORITHMS.md`).
 
 ---
 
@@ -74,8 +76,8 @@ Only for games that can implement `do_action_deterministic` cleanly. Games with 
 
 ### Rules of thumb
 - Residual connections essential for depth >= 6; `block_size: 2` (pairs of layers per residual block) is standard.
-- On desktop hardware (e.g. 9950X3D), going from 256 to 512 width has negligible throughput loss — prefer 512 when hardware allows.
-- Activation: always "relu" (no benefit from alternatives in this architecture).
+- On modern multi-core CPUs or GPUs, going from 256 to 512 width has modest throughput cost — prefer 512 for MLP models when hardware allows, and prefer `token_transformer` + `muon` (or `adamw`) for complex entity-rich games.
+- Activation (MLP): always `"relu"` (no benefit from alternatives in this architecture).
 
 ### Token transformer (`network.type: "token_transformer"`)
 
@@ -222,9 +224,9 @@ Played-move temperature picks the move actually executed from finished visit cou
 | temperature | Heuristic action temperature. Default: **1.0** for games requiring mixed strategies (bluff/hidden-info), **0.0** (greedy) otherwise. |
 | until_win_rate | Hold until the eval win rate reaches a threshold, then decay (`steps: 0`; schema in `game-config/reference.md`). One 100-game eval is ±10%: raise `eval_games`. |
 
-Guidance duration by heuristic strength:
-- Strong heuristic (PV model from previous training run, or strong rule heuristic): `hold_steps: 1000, steps: 2000, initial_ratio: 1.0`
-- Medium heuristic (basic rule heuristic): `hold_steps: 100, steps: 200, initial_ratio: 1.0`
+Guidance duration (prefer **light, short** guidance so the policy never locks onto the teacher):
+- Default for new training / V2 runs (`< 3%` of total steps): `initial_ratio: 0.65-0.85, hold_steps: 5-15, steps: 30-80` (just enough to escape cold-start draws/random play, then let pure self-play take over — see `new-game-playbook/reference.md`).
+- Adaptive cutoff: use `until_win_rate` (`steps: 0`) when the heuristic's strength relative to early training is uncertain. Avoid long `1000-2000`-step full-ratio schedules, which cause policy lock-in and waste self-play budget.
 
 Policy target (`p` label) by teacher type: `mcts_pv` teachers (ONNX PV or C++ PV evaluator + MCTS) supervise the teacher's post-search visit distribution `p` (matching training-phase MCTS), whereas non-MCTS `rule` teachers supervise a strict one-hot `p` label on the chosen action.
 

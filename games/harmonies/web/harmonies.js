@@ -4,6 +4,10 @@ import { t, tList, register } from '/static/general/i18n.js';
 register({
   zh: {
     'harm.title': '自然和弦',
+    'harm.variant_a': 'A面 · 河流',
+    'harm.variant_b': 'B面 · 岛屿',
+    'harm.board_side_a': 'A面 · 河流版（23格）',
+    'harm.board_side_b': 'B面 · 岛屿版（25格）',
     'harm.intro': '从中央 5 个槽位选一个，把全部 token 取走。点击你的棋盘放置 token（按颜色一次一个）。可以拿动物卡，并在地形完成时放置动物方块。放地形、拿卡、放动物可穿插进行。',
     'harm.player_0': '玩家 0',
     'harm.player_1': '玩家 1',
@@ -37,6 +41,10 @@ register({
   },
   en: {
     'harm.title': 'Harmonies',
+    'harm.variant_a': 'Side A · River',
+    'harm.variant_b': 'Side B · Islands',
+    'harm.board_side_a': 'Side A · River (23 hexes)',
+    'harm.board_side_b': 'Side B · Islands (25 hexes)',
     'harm.intro': 'Pick a central slot to take all its tokens, then place them on your board. You can also take an animal card and later place an animal cube when terrain matches.',
     'harm.player_0': 'Player 0',
     'harm.player_1': 'Player 1',
@@ -568,17 +576,20 @@ function renderBoard(container, gameState, ctx) {
   // Status banner.
   const status = document.createElement('div');
   status.className = 'harm-banner';
+  const sideLabel = st.board_side === 'A' ? t('harm.board_side_a') : t('harm.board_side_b');
+  let statusText = '';
   if (gameState.is_terminal) {
     const w = gameState.winner;
-    status.textContent = (w === myIdx) ? t('harm.status_win')
+    statusText = (w === myIdx) ? t('harm.status_win')
       : (w === -1) ? t('harm.status_draw') : t('harm.status_lose');
   } else if (canPlay) {
     status.classList.add('my-turn');
-    if (!st.turn_started) status.textContent = t('harm.status_pick_slot');
-    else status.textContent = t('harm.status_your_turn');
+    if (!st.turn_started) statusText = t('harm.status_pick_slot');
+    else statusText = t('harm.status_your_turn');
   } else {
-    status.textContent = t('harm.status_ai_thinking');
+    statusText = t('harm.status_ai_thinking');
   }
+  status.textContent = sideLabel + ' ｜ ' + statusText;
   root.appendChild(status);
 
   // Animal market.
@@ -732,13 +743,16 @@ createApp({
   gameTitle: t('harm.title'),
   gameIntro: t('harm.intro'),
   players: { min: 2, max: 4 },
+  variants: [
+    { id: 'harmonies_a_tok', label: t('harm.variant_a') },
+    { id: 'harmonies_tok', label: t('harm.variant_b') },
+  ],
+  defaultVariant: 'harmonies_tok',
   renderBoard,
   describeTransition,
   formatOpponentMove: formatMove,
   formatSuggestedMove: formatMove,
   getPlayerSymbol: (idx) => t('harm.player_' + idx),
-  difficulties: ['heuristic', 'casual', 'expert'],
-  defaultDifficulty: 'heuristic',
   defaultSeat: 'random',
   showWinrateDefault: true,
   onGameStart() {

@@ -2,7 +2,7 @@
 
 Lessons from Carcassonne and Harmonies (token transformer, KataGo options). In both, the
 value head started memorising the outcomes of the games in the replay buffer and became
-overconfident; eval vs the heuristic stayed high while gating stalled. Restarting with
+overconfident; eval vs the heuristic stayed high while head-to-head progress against earlier checkpoints stalled (when gating was historically used, it stalled too; gating has since been removed per DEC-002). Restarting with
 less sample reuse fixed it, and head-to-head games against the old run's checkpoints
 confirmed the new runs are much stronger.
 

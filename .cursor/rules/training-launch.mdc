@@ -9,8 +9,8 @@ alwaysApply: false
 # Launching, Resuming & Stopping Training
 
 Operational runbook for starting a training run, attaching GPU, resuming, and
-stopping cleanly. For *what values to set*, see `training-hyperparams`; for
-*diagnosing a sick run*, see `training-diagnostics`.
+stopping cleanly. For *what values to set*, see hyperparams.md; for *diagnosing
+a sick run*, see diagnostics.md.
 
 ---
 
@@ -44,7 +44,7 @@ scripts/gpu_env.sh` in the same shell before launching with `--providers cuda`.
 
 ### Heuristic-guidance phase nuance
 
-During heuristic guidance (the first `hold_steps + steps` window at ratio
+During heuristic guidance (steps up to `heuristic_guidance.steps`, at ratio
 1.0), self-play picks actions via the hand-written C++ PV heuristic, NOT the
 ONNX model — so ONNX GPU inference is mostly idle in that window. But PyTorch
 training still runs on GPU every step, and after guidance ends the model takes
@@ -77,7 +77,12 @@ nohup .venv-train-cpu/bin/python -m training.cli \
 
 Point `--resume` at the existing run dir. It restores from `checkpoint.pt`; if
 that's missing it recovers PV weights from the latest `model_step_*.onnx`
-(optimizer/LR-schedule state is reset in that fallback).
+(optimizer/LR-schedule state is reset in that fallback). If the previous run
+ended with a graceful stop (`SIGTERM` / `SIGINT`), `replay_buffer.npz` (and
+`belief_buffer.npz` when belief is enabled) are also reloaded by default
+(`--resume-buffer`), avoiding cold-buffer overfitting on the first resumed
+steps. Pass `--no-resume-buffer` to discard the saved buffer and start empty
+(recommended after fixing a rule or search bug so stale samples are not reused).
 
 ```bash
 cd /home/chihchi/Projects/DinoBoard && \
@@ -88,11 +93,21 @@ nohup .venv-train-cpu/bin/python -m training.cli \
   --resume runs/<run_name> \
   --workers 100 --providers cuda \
   > runs/<run_name>.nohup_resume.out 2>&1 &
+
+# Or discard saved replay_buffer.npz / belief_buffer.npz on resume:
+#   add --no-resume-buffer
 ```
 
 > Config edits (lr, world_cap, guidance, etc.) only fully apply to a
 > **fresh** run. Resume keeps the schedule/step counter from the checkpoint —
 > if you changed hyperparameters to fix a bad run, start fresh, don't resume.
+> Exception: the KataGo-style options (auxiliary heads, EMA, FPU, playout
+> cap) are designed to be switched on or off at resume — see
+> [katago-techniques.md](katago-techniques.md#resume-behavior).
+
+To run a non-default recipe (e.g. the Splendor transformer), add
+`--train-config games/<base>/config/<recipe>.json` to the launch command, and
+pass the same file again on every resume.
 
 ---
 
@@ -102,7 +117,7 @@ nohup .venv-train-cpu/bin/python -m training.cli \
 # Confirm the process is alive
 ps aux | grep "training.cli" | grep -v grep
 
-# Follow the metrics log (per-step p_loss/v_loss/lr + eval/gating)
+# Follow the metrics log (per-step p_loss/v_loss/lr + eval)
 # sleep 3s so nohup has time to create the log file before tail opens it
 sleep 3 && tail -f runs/<run_name>/train.log
 ```
@@ -131,8 +146,14 @@ kill <training_pid> <tail_pid>
 ps aux | grep "training.cli" | grep -v grep || echo "stopped"
 ```
 
-A clean `kill` (SIGTERM) lets the pipeline finish the current step and flush
-`checkpoint.pt`, so the run is resumable. Avoid `kill -9` unless it's hung.
+SIGTERM or SIGINT makes the pipeline finish the current step, write
+`checkpoint.pt` plus `replay_buffer.npz` (and `belief_buffer.npz` if belief is
+enabled) atomically, and exit (log line `Stop signal ... stopped after step N`),
+so the run is resumable without losing the replay window. Normal steps never
+write the buffer to disk. Use `kill` (SIGTERM) for `nohup ... &` jobs:
+background jobs ignore Ctrl+C-style SIGINT. A step (plus writing a large replay
+buffer) can take time, so wait for the process to exit; avoid `kill -9` unless
+it's hung.
 
 ---
 

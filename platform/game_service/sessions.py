@@ -109,6 +109,7 @@ def create_session(
     human_player: int,
     num_players: int,
     difficulty: str,
+    variant: Optional[str] = None,
 ) -> tuple[str, dict]:
     if difficulty not in _DIFFICULTY_TO_PROFILE:
         raise ValueError(
@@ -120,11 +121,18 @@ def create_session(
     if game_id not in GAME_CONFIGS:
         raise ValueError(f"unknown game_id {game_id!r}, not found in GAME_CONFIGS")
 
-    # game.json `web_variants`: the registered variant web games use for a
-    # player count (e.g. {"2": "splendor_tok"}), instead of <game>_<N>p / <game>.
+    # Optional explicit variant (e.g. harmonies Side A `harmonies_a_tok` vs
+    # Side B `harmonies_tok`). Must be declared under this game's `variants`
+    # and registered in the engine.
     web_variant = GAME_CONFIGS[game_id].get("web_variants", {}).get(str(num_players))
     candidate = f"{game_id}_{num_players}p"
-    if web_variant is not None:
+    if variant is not None:
+        allowed_variants = GAME_CONFIGS[game_id].get("variants", {})
+        if variant not in allowed_variants or variant not in engine.available_games():
+            raise ValueError(
+                f"unknown or unregistered variant {variant!r} for {game_id!r}")
+        actual_id = variant
+    elif web_variant is not None:
         if web_variant not in engine.available_games():
             raise ValueError(
                 f"{game_id!r} game.json web_variants names {web_variant!r} for "
@@ -144,12 +152,18 @@ def create_session(
     if use_model:
         model_path = find_model_path(actual_id)
         if not model_path:
-            raise FileNotFoundError(
-                f"no trained model found for {actual_id}. "
-                f"Expected at {expected_model_path(actual_id).relative_to(PROJECT_ROOT)}. "
-                f"Copy from runs/<run_name>/models/model_latest.onnx after training, "
-                f"renaming to <variant>.onnx."
+            # With the frontend unified to a single AI tier (no difficulty
+            # selector), player counts that don't yet have a trained ONNX
+            # model (e.g. 6nimmit 3p/4p, harmonies 3p/4p, maskmen 4p) fall
+            # back gracefully to the registered heuristic AI instead of 400.
+            logger.warning(
+                "no trained model found for %s (expected at %s); "
+                "falling back to heuristic AI",
+                actual_id,
+                expected_model_path(actual_id).relative_to(PROJECT_ROOT),
             )
+            use_model = False
+            difficulty = "heuristic"
 
     if use_model:
         game_victory_mode = GAME_CONFIGS[game_id].get("victory_mode", "winner_takes")

@@ -1139,8 +1139,6 @@ createApp({
   // Simultaneous-action game — seat order has no meaning. Hide the seat
   // picker; the framework defaults the human to seat 0.
   hideSeatPicker: true,
-  // The opponents' hands are hidden: there is nothing to pick for them.
-  disableForce: true,
   renderBoard,
   renderPlayerArea,
   describeTransition,

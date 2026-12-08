@@ -5,7 +5,7 @@
 An external platform drives a DinoBoard AI through the pybind11 `GameSession` (in
 `bindings/py_engine.cpp`) in observation mode. The AI holds no ground truth -- it receives
 observations (a public snapshot at the start, then action_id + events + public_snapshot per action)
-and returns decisions. The bridges that play on other sites (BGA, hullqin) rebuild a session from
+and returns decisions. External bridges (e.g. online board-game platforms) typically rebuild a session from
 the table's public snapshot for every decision.
 
 ## Integration flow

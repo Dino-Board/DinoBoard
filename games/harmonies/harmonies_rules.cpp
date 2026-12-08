@@ -119,8 +119,25 @@ bool HarmoniesRules<NPlayers, Side>::card_matches_at(
 }
 
 template <int NPlayers, int Side>
-void HarmoniesRules<NPlayers, Side>::apply_take_card(
-    State& s, int card_id, std::mt19937_64& rng) {
+void HarmoniesRules<NPlayers, Side>::refill_animal_market(State& s, std::mt19937_64& rng) {
+  for (int slot = 0; slot < kSlots; ++slot) {
+    if (s.animal_market[slot] != 0 || s.animal_deck_count <= 0) continue;
+    std::vector<int> candidates;
+    candidates.reserve(s.animal_deck_count);
+    for (int c = 0; c < kAnimalCards; ++c) {
+      if (s.animal_deck[c]) candidates.push_back(c);
+    }
+    if (!candidates.empty()) {
+      const int pick = static_cast<int>(rng() % static_cast<std::uint64_t>(candidates.size()));
+      s.animal_market[slot] = static_cast<std::int8_t>(candidates[pick] + 1);
+      s.animal_deck[candidates[pick]] = 0;
+    }
+    --s.animal_deck_count;
+  }
+}
+
+template <int NPlayers, int Side>
+void HarmoniesRules<NPlayers, Side>::apply_take_card(State& s, int card_id) {
   const int p = s.current_player_;
   // Find market slot containing this card.
   int slot = -1;
@@ -138,22 +155,9 @@ void HarmoniesRules<NPlayers, Side>::apply_take_card(
   s.held_cards[p][hand_slot] = static_cast<std::int8_t>(card_id);
   s.cube_initial[p][hand_slot] = static_cast<std::int8_t>(card.num_cubes);
   s.cube_remaining[p][hand_slot] = static_cast<std::int8_t>(card.num_cubes);
-  // Refill market: randomly draw from animal_deck if any remains.
-  int next_card = 0;
-  if (s.animal_deck_count > 0) {
-    std::vector<int> candidates;
-    candidates.reserve(s.animal_deck_count);
-    for (int c = 0; c < kAnimalCards; ++c) {
-      if (s.animal_deck[c]) candidates.push_back(c);
-    }
-    if (!candidates.empty()) {
-      const int pick = static_cast<int>(rng() % static_cast<std::uint64_t>(candidates.size()));
-      next_card = candidates[pick] + 1;
-      s.animal_deck[candidates[pick]] = 0;
-    }
-    --s.animal_deck_count;
-  }
-  s.animal_market[slot] = static_cast<std::int8_t>(next_card);  // 0 if deck empty
+  // Rulebook (p. 4, p. 12): animal market is NOT refilled mid-turn; leave slot
+  // empty until apply_end_turn refills the row back to 5 cards.
+  s.animal_market[slot] = 0;
   s.took_card_this_turn = true;
 }
 
@@ -311,8 +315,9 @@ template <int NPlayers, int Side>
 void HarmoniesRules<NPlayers, Side>::apply_end_turn(State& s, std::mt19937_64& rng) {
   // Recompute landscape scores before refill (cheap, idempotent).
   recompute_landscape_scores(s);
-  // Refill any cleared slot.
+  // Refill any cleared central-board slot and empty animal-market slot.
   refill_central_board(s, rng);
+  refill_animal_market(s, rng);
 
   // Reset per-turn state.
   s.turn_started = false;
@@ -434,7 +439,7 @@ void HarmoniesRules<NPlayers, Side>::do_action_fast_impl(
     return;
   }
   if (a >= kActTakeCardBase && a < kActPlaceTokenBase) {
-    apply_take_card(s, a - kActTakeCardBase + 1, rng);
+    apply_take_card(s, a - kActTakeCardBase + 1);
     return;
   }
   if (a >= Geo::kActPlaceCubeBase && a < Geo::kActEndTurn) {

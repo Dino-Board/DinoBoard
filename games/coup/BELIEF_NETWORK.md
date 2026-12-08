@@ -1,8 +1,8 @@
 # Coup 信念网络（Learned Belief Posterior）
 
 本文档介绍 Coup 上启用的网络化 belief 实现。框架级接口/调用流见
-[ALGORITHM_OVERVIEW §8.4](../../ALGORITHM_OVERVIEW.md#84-可选网络化-belieflearned-posterior)；
-配置字段见 [CONFIG_REFERENCE belief.json](../../docs/guide/CONFIG_REFERENCE.md#beliefjson可选仅启用网络化-belief-的游戏)。
+[ALGORITHM_OVERVIEW §4](../../ALGORITHM_OVERVIEW.md#4-tracker-与-belief)；
+配置字段见 [game-config/reference.md (`belief.json`)](../../.agents/skills/game-config/reference.md)。
 本文只讲 Coup 自己的特征 / 输出 / tracker 状态机 / 采样公式。
 
 ---
@@ -406,7 +406,7 @@ schedule（默认 `lr_max=3e-4 → lr_min=3e-5`）；独立 replay buffer
 
 Belief temperature 不写入配置，框架固定为 1.0。
 
-详见 [CONFIG_REFERENCE belief.json](../../docs/guide/CONFIG_REFERENCE.md#beliefjson可选仅启用网络化-belief-的游戏)。
+详见 [game-config/reference.md (`belief.json`)](../../.agents/skills/game-config/reference.md)。
 
 ---
 

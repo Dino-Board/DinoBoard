@@ -80,7 +80,7 @@ Cross-check `/training` → `performance.md`:
 - Run CUDA FP16 inference (`"inference_precision": "fp16"`, `DINO_PREFER_FP16=1`, NVIDIA libs in `LD_LIBRARY_PATH`, `--providers cuda --devices ...`).
 - **Power-of-2 CUDA Graph buckets**: Set `evaluator.batch_size` to a power of 2 (`128`, `256`, `512`) — never non-power-of-2 values like `384` (which pads to `512` and wastes 25% compute).
 - Sweep `(episodes_per_step, workers, leaf_batch_size, evaluator.batch_size, num_inference_threads)` for 2–3 minutes before a long run. Keep `workers == episodes_per_step`; prefer smaller `leaf_batch_size` (`8` or `16`) on throughput ties to reduce virtual-loss noise; target `~95–100%` GPU utilization.
-- Keep `network` identical between local warmup `train.json` and multi-GPU cluster config (`train_cheng.json`) for seamless `--resume`.
+- Keep `network` identical between local warmup `train.json` and multi-GPU cluster config (`train_multigpu.json`) for seamless `--resume`.
 
 ## 7. V2 Iteration: Tune Search Algorithm with V1
 

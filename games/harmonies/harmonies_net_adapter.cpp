@@ -1012,6 +1012,47 @@ void HarmoniesTokenEncoder<NPlayers, Side>::encode_features(const IGameState& ma
       }
     }
   }
+  std::array<bool, kColors> opp_advances{}, opp_completes{};
+  for (int p = 0; p < NPlayers; ++p) {
+    if (p == me) continue;
+    const auto pi = static_cast<std::size_t>(p);
+    auto* pc = cached[pi];
+    for (int i = 0; i < kHandSize; ++i) {
+      const int cid = s.held_cards[pi][static_cast<std::size_t>(i)];
+      if (cid <= 0) continue;
+      const auto& fit = Cache::get_fit(pc, cid);
+      if (fit.missing >= kInf) continue;
+      const auto& aft = Cache::get_after(pc, cid);
+      for (int x = 0; x < kHexes; ++x) {
+        for (int c = 0; c < kColors; ++c) {
+          const int m = aft[static_cast<std::size_t>(x * kColors + c)];
+          if (m < 0) continue;
+          if (m < fit.missing) opp_advances[static_cast<std::size_t>(c)] = true;
+          if (m == 0 && fit.missing > 0) opp_completes[static_cast<std::size_t>(c)] = true;
+        }
+      }
+    }
+  }
+  std::array<std::array<float, kColors>, NPlayers> best_color_delta{};
+  std::array<std::array<bool, kColors>, NPlayers> has_color_delta{};
+  for (int p = 0; p < NPlayers; ++p) {
+    const auto pi = static_cast<std::size_t>(p);
+    const auto& tt = s.tower_type[pi];
+    const auto& ha = s.has_animal[pi];
+    const auto& del = cached[pi]->deltas;
+    for (int c = 0; c < kColors; ++c) {
+      float best = 0.0f;
+      bool any = false;
+      for (int x = 0; x < kHexes; ++x) {
+        if (ha[static_cast<std::size_t>(x)] || kTowerTransition[tt[static_cast<std::size_t>(x)]][c] < 0) continue;
+        const float d = static_cast<float>(del[static_cast<std::size_t>(x * kColors + c)]);
+        if (!any || d > best) best = d;
+        any = true;
+      }
+      best_color_delta[pi][static_cast<std::size_t>(c)] = best;
+      has_color_delta[pi][static_cast<std::size_t>(c)] = any;
+    }
+  }
 
   // ---- global ----
   {
@@ -1069,6 +1110,7 @@ void HarmoniesTokenEncoder<NPlayers, Side>::encode_features(const IGameState& ma
     f[hpf::islands] = static_cast<float>(Geo::kIslands ? cached[pi]->facts.islands : cached[pi]->facts.river) / 8.0f;
     f[hpf::spaces] = static_cast<float>(s.space_remaining[pi]) / static_cast<float>(kHexes);
     int cubes = 0, held = 0, open = 0;
+    std::array<float, kColors> color_need{};
     for (int h = 0; h < kHexes; ++h) cubes += s.has_animal[pi][static_cast<std::size_t>(h)];
     for (int i = 0; i < kHandSize; ++i) {
       const int cid = s.held_cards[pi][static_cast<std::size_t>(i)];
@@ -1077,6 +1119,12 @@ void HarmoniesTokenEncoder<NPlayers, Side>::encode_features(const IGameState& ma
       const auto& card = kCards[cid - 1];
       const int placed = s.cube_initial[pi][static_cast<std::size_t>(i)] - s.cube_remaining[pi][static_cast<std::size_t>(i)];
       open += card.scores[card.num_cubes - 1] - (placed > 0 ? card.scores[placed - 1] : 0);
+      for (int pc = 0; pc < card.pattern_size; ++pc) {
+        const int tower = target_tower(card.pieces[pc]);
+        for (int lv = 0; lv < 3 && kTowerStack[tower][lv] > 0; ++lv) {
+          color_need[static_cast<std::size_t>(kTowerStack[tower][lv] - 1)] += 0.125f;
+        }
+      }
     }
     f[hpf::cubes_placed] = static_cast<float>(cubes) / static_cast<float>(kHexes);
     f[hpf::cards_held] = static_cast<float>(held) / 4.0f;
@@ -1093,14 +1141,18 @@ void HarmoniesTokenEncoder<NPlayers, Side>::encode_features(const IGameState& ma
     f[hpf::ready_cubes] = static_cast<float>(ready[pi].cubes) / 8.0f;
     f[hpf::potential_total] = static_cast<float>(potential) / 100.0f;
     f[hpf::potential_margin] = static_cast<float>(potential - best_other_potential) / 50.0f;
+    for (int c = 0; c < kColors; ++c) {
+      f[hpf::color_need + c] = std::min(color_need[static_cast<std::size_t>(c)], 2.0f);
+      f[hpf::best_color_delta + c] = best_color_delta[pi][static_cast<std::size_t>(c)] / 10.0f;
+    }
   }
 
   // ---- central-board slots ----
   for (int sl = 0; sl < kSlots; ++sl) {
     float* f = at(token(kSlotToken, 0, 1 + kAnchorSlot + sl));
-    int total = 0, adv = 0, comp = 0;
-    float best = 0.0f;
-    bool any_best = false;
+    int total = 0, adv = 0, comp = 0, opp_adv = 0, opp_comp = 0;
+    float best = 0.0f, opp_best = 0.0f;
+    bool any_best = false, any_opp = false;
     for (int c = 0; c < kColors; ++c) {
       const int n = s.central_board_counts[static_cast<std::size_t>(sl)][static_cast<std::size_t>(c)];
       f[hsf::tokens + c] = static_cast<float>(n) / 3.0f;
@@ -1108,17 +1160,30 @@ void HarmoniesTokenEncoder<NPlayers, Side>::encode_features(const IGameState& ma
       if (n == 0) continue;
       if (advances[static_cast<std::size_t>(c)]) adv += n;
       if (completes[static_cast<std::size_t>(c)]) comp += n;
-      for (int x = 0; x < kHexes; ++x) {
-        if (my_ha[static_cast<std::size_t>(x)] || kTowerTransition[my_tt[static_cast<std::size_t>(x)]][c] < 0) continue;
-        const float d = static_cast<float>(my_cache->deltas[static_cast<std::size_t>(x * kColors + c)]);
+      if (opp_advances[static_cast<std::size_t>(c)]) opp_adv += n;
+      if (opp_completes[static_cast<std::size_t>(c)]) opp_comp += n;
+      if (has_color_delta[static_cast<std::size_t>(me)][static_cast<std::size_t>(c)]) {
+        const float d = best_color_delta[static_cast<std::size_t>(me)][static_cast<std::size_t>(c)];
         if (!any_best || d > best) best = d;
         any_best = true;
+      }
+      for (int o = 0; o < NPlayers; ++o) {
+        if (o == me) continue;
+        const auto oi = static_cast<std::size_t>(o);
+        if (has_color_delta[oi][static_cast<std::size_t>(c)]) {
+          const float d = best_color_delta[oi][static_cast<std::size_t>(c)];
+          if (!any_opp || d > opp_best) opp_best = d;
+          any_opp = true;
+        }
       }
     }
     f[hsf::total] = static_cast<float>(total) / 3.0f;
     f[hsf::best_landscape] = best / 10.0f;
     f[hsf::advancing] = static_cast<float>(adv) / 3.0f;
     f[hsf::completing] = static_cast<float>(comp) / 3.0f;
+    f[hsf::opp_best_landscape] = opp_best / 10.0f;
+    f[hsf::opp_advancing] = static_cast<float>(opp_adv) / 3.0f;
+    f[hsf::opp_completing] = static_cast<float>(opp_comp) / 3.0f;
   }
 
   // ---- cards ----
@@ -1155,11 +1220,15 @@ void HarmoniesTokenEncoder<NPlayers, Side>::encode_features(const IGameState& ma
     write_progress(f, cid, 0, kCards[cid - 1].num_cubes);
     write_fit(f, Cache::get_fit(my_cache, cid));
     int opp_best = kInf;
+    int opp_max_ready = 0;
     for (int o = 0; o < NPlayers; ++o) {
       if (o == me) continue;
-      opp_best = std::min(opp_best, Cache::get_fit(cached[static_cast<std::size_t>(o)], cid).missing);
+      const auto& ofit = Cache::get_fit(cached[static_cast<std::size_t>(o)], cid);
+      opp_best = std::min(opp_best, ofit.missing);
+      opp_max_ready = std::max(opp_max_ready, ofit.ready);
     }
     f[hkf::opp_missing] = clip_missing(opp_best);
+    f[hkf::opp_ready] = static_cast<float>(opp_max_ready) / static_cast<float>(kHexes);
   }
   for (int k = 0; k < NPlayers; ++k) {
     const int p = (me + k) % NPlayers;

@@ -24,6 +24,7 @@ venv/
 # Build
 build/
 dist/
+dist_pages/
 *.egg-info/
 CMakeFiles/
 CMakeCache.txt
@@ -103,3 +104,6 @@ benchmarks/
 tmp/
 
 # External-GT compiled binaries (built locally from .cpp; the source is in tree)
+
+# Commercial rulebook PDFs (copyrighted — keep local only)
+*.pdf

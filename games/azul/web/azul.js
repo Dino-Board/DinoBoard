@@ -441,7 +441,7 @@ function renderPlayerArea(container, gameState, ctx) {
       t('azul.player_score_suffix', { n: pd.score || 0 });
     boardEl.appendChild(titleEl);
 
-    const shouldHighlight = hasSelection && canPlay && ((isHuman && !appState.forceMode) || (appState.forceMode && isCurrent));
+    const shouldHighlight = hasSelection && canPlay && isHuman && isCurrent;
 
     const gridEl = document.createElement('div');
     gridEl.className = 'board-grid';

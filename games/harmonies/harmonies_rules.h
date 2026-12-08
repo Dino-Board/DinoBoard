@@ -29,9 +29,10 @@ class HarmoniesRules final : public IGameRules {
  private:
   static int draw_one_token(State& s, std::mt19937_64& rng);
   static void refill_central_board(State& s, std::mt19937_64& rng);
+  static void refill_animal_market(State& s, std::mt19937_64& rng);
   static void apply_select_slot(State& s, int slot);
   static void apply_place_token(State& s, int hex, int color);
-  static void apply_take_card(State& s, int card_id, std::mt19937_64& rng);
+  static void apply_take_card(State& s, int card_id);
   static void apply_place_cube(State& s, int hex, int card_id);
   static void apply_end_turn(State& s, std::mt19937_64& rng);
 

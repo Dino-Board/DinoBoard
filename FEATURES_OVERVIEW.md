@@ -38,7 +38,7 @@
 
 | 机制 | 解决什么 | 哪些游戏用 |
 |------|---------|-----------|
-| 信念网络 | uniform 采样退化（bluff 信号被一抹平） | Coup, Liar's Dice |
+| 信念网络 | uniform 采样退化（隐藏手牌/诈唬信号被一抹平） | Coup, Liar's Dice, 6 nimmt!, Maskmen, Brass, Forest Shuffle |
 | 冻结对手 | 对手全知化（sim 内 opp 太强） | Coup, 6 nimmt!, Liar's Dice |
 | 对手池 | mirror selfplay 策略坍缩 | Coup |
 | 世界容量 | 隐藏空间大导致 bandit 深度=0 | 6 nimmt!, Liar's Dice |
@@ -59,8 +59,14 @@
 | Coup | bluff | 四板斧范例（信念网络 + 冻结对手 + 对手池） |
 | 6 nimmt! | 同时行动 | 同时行动范式 + 世界容量 |
 | Liar's Dice | bluff | 四板斧范例（信念网络 + 世界容量） |
+| Harmonies | 对称随机 | 六角地形/动物板拼放 + 全连接 Token Transformer（`harmonies_tok` / `harmonies_tok_v2`） |
+| Jaipur | 随机 + 隐藏手牌 | 集市交易与奖励代币随机堆 + 手牌追踪 tracker |
+| Carcassonne | 对称随机 | 拼图旋转/米宝部署 + 2D 相对位置偏置 Token Transformer（`carcassonne_rtok_v2`） |
+| Maskmen | 隐藏信息 | 3–4 人强弱关系推导 + 信念网络 |
 | Ark Nova | 随机 + 隐藏手牌 | 分解式动作 + 变长 token 编码 + 公开动作投影（给 belief 用） |
 | Brass: Birmingham | 随机 + 隐藏手牌 | 17 阶段分解式动作机 + 图稀疏关系 Token Transformer + 自回归信念网络（530→40）+ 5 项分项得分头 |
+| The Castles of Burgundy | 随机（骰子 + 摸袋） | 10 张公国版图通用六角图编码（V2 80 维全连接 + RelationBias）+ 6 项分项得分头 + 袋摸随机不存牌序 |
+| Forest Shuffle | 随机 + 隐藏手牌 | 双扩 233 张牌 + 9 阶段分解式动作机（682 动作）+ 56 维 Token Transformer + 自回归信念网络（840→233） |
 
 ---
 
@@ -80,7 +86,7 @@ Value head N 维 perspective-relative（`values[0]`=当前玩家）。网络可�
 
 ## Web 前端
 
-每个游戏必须有可玩的 web 前端——这是验证 AI 行为的最终标尺。
+常规游戏配备内置可玩的 `web/` 前端——这是验证 AI 行为的最终标尺；超大规模复杂桌游（如 Ark Nova）或新建引擎阶段也可通过外部前端适配脚本或 `GameSession` API 进行交互验收。
 
 设计原则：自然交互（不要每动作一按钮）、空间锚定、动作动画、视觉可辨。
 

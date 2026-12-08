@@ -365,6 +365,27 @@ def expected_tokens(d: dict, me: int) -> dict:
                for x in range(n) if (x, c) in a) for c in range(1, 7)]
     comp = [any(f["missing"] < INF and f["missing"] > 0 and a[(x, c)] == 0 for f, a in zip(fits, after)
                 for x in range(n) if (x, c) in a) for c in range(1, 7)]
+    opp_adv = [False] * 6
+    opp_comp = [False] * 6
+    for o in range(nplayers):
+        if o == me:
+            continue
+        for cid in players[o]["held_cards"]:
+            if cid <= 0:
+                continue
+            ofit = fit_summary(geo, tts[o], has[o], cid)
+            if ofit["missing"] >= INF:
+                continue
+            for x in range(n):
+                for c in range(1, 7):
+                    if can_place(tts[o], has[o], x, c):
+                        t2 = list(tts[o])
+                        t2[x] = transition(tts[o][x], c)
+                        m = card_fit(geo, t2, has[o], cid)[0]
+                        if m < ofit["missing"]:
+                            opp_adv[c - 1] = True
+                        if m == 0 and ofit["missing"] > 0:
+                            opp_comp[c - 1] = True
 
     exp = {}
     # global
@@ -396,6 +417,18 @@ def expected_tokens(d: dict, me: int) -> dict:
         assert sum(bd) == pl["landscape_score"], "landscape score disagrees with the reference scorer"
         water_count = (dict(islands=len(groups(geo, tts[p], lambda t: t != 1)[1]) / 8) if side == "B"
                        else dict(river=river_facts(geo, tts[p])[0] / 8))
+        color_need = [0.0] * 6
+        for cid in pl["held_cards"]:
+            if cid <= 0:
+                continue
+            for _, targets in cards()[cid]["pieces"]:
+                tower = target_tower(targets)
+                stack = ["Red", "Red"] if tower == 7 else STACKS[tower]
+                for col in stack:
+                    color_need[COLOURS.index(col)] += 0.125
+        color_need = [min(v, 2.0) for v in color_need]
+        best_cd = [max((dl[p][(x, c)] for x in range(n) if (x, c) in dl[p]), default=0) / 10
+                   for c in range(1, 7)]
         exp["player"].append(dict(
             seat=[1.0 if i == k else 0.0 for i in range(4)], to_move=d["current_player"] == p,
             first_player=d["first_player"] == p, animal_score=pl["animal_score"] / 50,
@@ -404,15 +437,21 @@ def expected_tokens(d: dict, me: int) -> dict:
             buildings=bd[3] / 20, water=bd[4] / 20, **water_count, spaces=pl["space_remaining"] / n,
             cubes_placed=sum(has[p]) / n, cards_held=sum(1 for c in pl["held_cards"] if c > 0) / 4,
             card_points_open=points_of(pl) / 40, ready_points=plans[p][0] / 20, ready_cubes=plans[p][1] / 8,
-            potential_total=potential / 100, potential_margin=(potential - max(others_potential)) / 50))
+            potential_total=potential / 100, potential_margin=(potential - max(others_potential)) / 50,
+            color_need=color_need, best_color_delta=best_cd))
 
     exp["slot"] = {}
     for s, counts in enumerate(d["central_board_counts"]):
         cand = [dl[me][(x, c)] for c in range(1, 7) if counts[c - 1] for x in range(n) if (x, c) in dl[me]]
+        opp_cand = [dl[o][(x, c)] for o in range(nplayers) if o != me
+                    for c in range(1, 7) if counts[c - 1] for x in range(n) if (x, c) in dl[o]]
         exp["slot"][s] = dict(tokens=[v / 3 for v in counts], total=sum(counts) / 3,
                               best_landscape=(max(cand) if cand else 0) / 10,
                               advancing=sum(counts[c - 1] for c in range(1, 7) if adv[c - 1]) / 3,
-                              completing=sum(counts[c - 1] for c in range(1, 7) if comp[c - 1]) / 3)
+                              completing=sum(counts[c - 1] for c in range(1, 7) if comp[c - 1]) / 3,
+                              opp_best_landscape=(max(opp_cand) if opp_cand else 0) / 10,
+                              opp_advancing=sum(counts[c - 1] for c in range(1, 7) if opp_adv[c - 1]) / 3,
+                              opp_completing=sum(counts[c - 1] for c in range(1, 7) if opp_comp[c - 1]) / 3)
 
     def card_static(cid):
         card = cards()[cid]
@@ -441,9 +480,12 @@ def expected_tokens(d: dict, me: int) -> dict:
     for cid in d["animal_market"]:
         if cid <= 0:
             continue
-        opp = min((card_fit(geo, tts[o], has[o], cid)[0] for o in range(nplayers) if o != me), default=INF)
+        opp_fits = [fit_summary(geo, tts[o], has[o], cid) for o in range(nplayers) if o != me]
+        opp = min((f["missing"] for f in opp_fits), default=INF)
+        opp_ready = max((f["ready"] for f in opp_fits), default=0)
         exp["market"][cid] = dict(market=1.0, **card_static(cid), **progress(cid, 0, len(cards()[cid]["scores"])),
-                                  **fit_feats(fit_summary(geo, my_tt, my_ha, cid)), opp_missing=clip_missing(opp))
+                                  **fit_feats(fit_summary(geo, my_tt, my_ha, cid)),
+                                  opp_missing=clip_missing(opp), opp_ready=opp_ready / n)
     exp["held"] = {}
     for k, p in enumerate(seats):
         pl = players[p]

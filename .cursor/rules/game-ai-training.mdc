@@ -11,7 +11,7 @@ alwaysApply: false
 
 - Training is config-driven: `train.json` + `heuristic.json`. No code changes per run.
 - Self-play loss not decreasing is normal (opponent also gets stronger).
-- Latest model always moves forward, never rolls back. Best model tracked independently.
+- Latest model always moves forward, never rolls back (no gating or `model_best.onnx`; see `training/SKILL.md` DEC-002).
 - Eval must use the same compiled code as selfplay.
 - The entire selfplay pipeline runs in C++. Never write Python fallback.
 - ONNX model is mandatory for selfplay/arena/eval. No uniform-policy fallback.
@@ -244,7 +244,9 @@ alongside the standard loss/win-rate columns.
 Configured by `train.json::training.opponent_pool_enabled` and
 `opponent_pool_self_ratio`. When enabled, each selfplay batch mixes mirror games
 against the latest model with games against historical `model_step_*.onnx`
-checkpoints from the current run's `models/` directory.
+checkpoints from the current run's `models/` directory. By default
+the checkpoints are drawn by quality scores that the pool games' outcomes keep
+up to date (`opponent_pool_sampling`, `training/hyperparams.md`).
 
 ## Config defaults and validation
 

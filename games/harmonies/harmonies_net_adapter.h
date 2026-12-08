@@ -125,16 +125,17 @@ HARMONIES_FOR_EACH_VARIANT(HARMONIES_EXTERN_HarmoniesBeliefTracker)
   X(total_score, 1) X(margin, 1) X(trees, 1) X(mountains, 1) X(fields, 1) X(buildings, 1) \
   X(water, 1) X(islands, 1) X(spaces, 1) X(cubes_placed, 1) X(cards_held, 1)              \
   X(card_points_open, 1) X(ready_points, 1) X(ready_cubes, 1) X(potential_total, 1)        \
-  X(potential_margin, 1)
+  X(potential_margin, 1) X(color_need, 6) X(best_color_delta, 6)
 
 #define HARMONIES_SLOT_FEATURES(X)                                                        \
-  X(tokens, 6) X(total, 1) X(best_landscape, 1) X(advancing, 1) X(completing, 1)
+  X(tokens, 6) X(total, 1) X(best_landscape, 1) X(advancing, 1) X(completing, 1)          \
+  X(opp_best_landscape, 1) X(opp_advancing, 1) X(opp_completing, 1)
 
 #define HARMONIES_CARD_FEATURES(X)                                                        \
   X(market, 1) X(my_hand, 1) X(opp_hand, 1) X(holder_seat, 4) X(rank, 4)                  \
   X(pattern_size, 1) X(need, 6) X(habitat, 6) X(cubes_total, 1) X(cubes_left, 1)          \
   X(points_now, 1) X(next_points, 1) X(full_points, 1) X(missing, 1) X(no_fit, 1)         \
-  X(ready, 1) X(opp_missing, 1) X(placeable, 1)
+  X(ready, 1) X(opp_missing, 1) X(placeable, 1) X(opp_ready, 1)
 
 #define HARMONIES_CELL_FEATURES(X)                                                        \
   X(tower, 13) X(height, 1) X(animal, 1) X(points, 1) X(field_group, 1) X(island, 1)      \
@@ -151,13 +152,13 @@ HARMONIES_FOR_EACH_VARIANT(HARMONIES_EXTERN_HarmoniesBeliefTracker)
   X(rank, 4) X(points, 1) X(completes, 1) X(cubes_left, 1) X(blocks, 1)
 
 #define HARMONIES_V2_PLAYER_FEATURES(X)                                                   \
-  HARMONIES_PLAYER_FEATURES(X) X(color_need, 6) X(best_color_delta, 6)
+  HARMONIES_PLAYER_FEATURES(X)
 
 #define HARMONIES_V2_SLOT_FEATURES(X)                                                     \
-  HARMONIES_SLOT_FEATURES(X) X(opp_best_landscape, 1) X(opp_advancing, 1) X(opp_completing, 1)
+  HARMONIES_SLOT_FEATURES(X)
 
 #define HARMONIES_V2_CARD_FEATURES(X)                                                     \
-  HARMONIES_CARD_FEATURES(X) X(mkt_rank, 5) X(opp_ready, 1)
+  HARMONIES_CARD_FEATURES(X) X(mkt_rank, 5)
 
 #define HARMONIES_V2_CELL_FEATURES(X)                                                     \
   HARMONIES_CELL_FEATURES(X) X(mkt_part, 5) X(mkt_missing, 5) X(mkt_ready, 5)

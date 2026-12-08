@@ -931,8 +931,8 @@ function describeTransition(prevState, nextState, actionInfo, actionId) {
 createApp({
   gameId: 'carcassonne',
   players: { min: 2, max: 2 },
-  difficulties: ['heuristic', 'casual', 'expert'],
-  defaultDifficulty: 'heuristic',
+  difficulties: ['expert'],
+  defaultDifficulty: 'expert',
   gameIntro: t('carc.intro'),
   renderBoard,
   describeTransition,

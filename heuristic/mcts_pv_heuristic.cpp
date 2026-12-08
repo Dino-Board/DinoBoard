@@ -76,6 +76,17 @@ std::unique_ptr<IHeuristic> MctsPVHeuristic::make_from_onnx(
         "MctsPVHeuristic::make_from_onnx: leaf_batch_size must be >= 1 ('" +
         name + "')");
   }
+#ifdef BOARD_AI_WASM_STUB_ONNX_HEURISTIC
+  // In WebAssembly builds, neural inference runs in JS (onnxruntime-web) via
+  // WasmPolicyValueEvaluator. Defer/skip eager native ONNX loading for optional
+  // teacher/benchmark heuristics registered inside GameRegistry::create().
+  auto h = std::unique_ptr<MctsPVHeuristic>(new MctsPVHeuristic(
+      std::move(name), /*evaluator=*/nullptr, /*owned=*/nullptr, value_model,
+      simulations, c_puct, world_cap, leaf_batch_size));
+  h->model_path_hint_ = model_path;
+  h->encoder_hint_ = encoder;
+  return h;
+#else
   auto onnx = std::make_unique<infer::OnnxPolicyValueEvaluator>(
       model_path, encoder);
   if (!onnx->is_ready()) {
@@ -90,6 +101,7 @@ std::unique_ptr<IHeuristic> MctsPVHeuristic::make_from_onnx(
   h->model_path_hint_ = model_path;
   h->encoder_hint_ = encoder;
   return h;
+#endif
 }
 
 MctsPVHeuristic::MctsPVHeuristic(
@@ -145,6 +157,11 @@ HeuristicResult MctsPVHeuristic::pick(IGameState& masked_state,
                                       const IBeliefTracker* tracker,
                                       const IGameRules& rules,
                                       std::uint64_t rng_seed) const {
+  if (!evaluator_) {
+    throw std::runtime_error(
+        "MctsPVHeuristic::pick: native ONNX evaluator unavailable for '" +
+        name_ + "'");
+  }
   search::NetMctsConfig cfg = search_config();
   cfg.root_belief_tracker = tracker;
 

@@ -130,6 +130,8 @@
 | 21 | 1 | `ready_cubes` | 取得 `ready_points` 要放的方块数 ÷8 |
 | 22 | 1 | `potential_total` | 总分 + `ready_points`，÷100 |
 | 23 | 1 | `potential_margin` | `potential_total` 减去其他玩家里最高的同一值，÷50 |
+| 24-29 | 6 | `color_need` | 手牌图案对各色令牌总需求 ÷8（截到 2） |
+| 30-35 | 6 | `best_color_delta` | 各色在该玩家版图上单放一枚的最大地形分变化 ÷10 |
 
 #### `slot`
 
@@ -142,6 +144,9 @@
 | 7 | 1 | `best_landscape` | 这些颜色在我版图上单放一枚能得到的最大地形分变化 ÷10 |
 | 8 | 1 | `advancing` | 颜色能让某张手牌所需令牌数减少（在某格）的令牌数 ÷3 |
 | 9 | 1 | `completing` | 颜色能让某张手牌立刻可放方块的令牌数 ÷3 |
+| 10 | 1 | `opp_best_landscape` | 这些颜色在对手版图上单放一枚能得到的最大地形分变化 ÷10 |
+| 11 | 1 | `opp_advancing` | 颜色能让对手某张手牌所需令牌数减少的令牌数 ÷3 |
+| 12 | 1 | `opp_completing` | 颜色能让对手某张手牌立刻可放方块的令牌数 ÷3 |
 
 #### `card`
 
@@ -167,6 +172,7 @@
 | 31 | 1 | `ready` | 现在能放方块的格数 ÷25 |
 | 32 | 1 | `opp_missing` | 仅市场牌：对手里最少的 `missing` |
 | 33 | 1 | `placeable` | 仅手牌：取得持有者 `ready_points` 的方案里这张牌放几块 ÷5 |
+| 34 | 1 | `opp_ready` | 仅市场牌：对手里最多的立即可放方块格数 ÷25 |
 
 #### `cell`
 
