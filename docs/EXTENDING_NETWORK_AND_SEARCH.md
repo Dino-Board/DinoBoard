@@ -153,7 +153,7 @@ register_search_schema(
 - `train.json` 中的 `training.selfplay_search`（自弈训练）
 - `mcts.json` / `tools/eval_model.py`（模型对战与启发式评测）
 - `dinoboard_engine.run_arena_match` / `run_concurrent_arena_batch`
-- `dinoboard_engine.GameSession.get_ai_action`（Web / REST 在线对弈）
+- `dinoboard_engine.GameSession.get_ai_action`（Web / 外部平台在线对弈）
 - 可通过 `dinoboard_engine.list_search_algorithms()` 查询当前 C++ 已注册的全部搜索算法。
 
 ---

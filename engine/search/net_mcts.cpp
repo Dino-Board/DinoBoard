@@ -44,6 +44,12 @@ struct Edge {
   // counts as one extra visit with value -1 during selection only; never
   // touches visit_count / value_sum, so it reverts exactly.
   int virtual_loss = 0;
+  // Turn-aware Expecti-Softmax-Max fields (only used by algorithm="turn_gumbel").
+  float turn_q_sum = 0.0f;
+  float turn_q = 0.0f;
+  bool has_turn_q = false;
+  int first_child = -1;
+  bool det_same_player = false;
 };
 
 struct Node {
@@ -56,6 +62,9 @@ struct Node {
   // Network value of the node for `to_play`, set at expansion (Gumbel's
   // mixed-value completion of unvisited edges reads it).
   float raw_value = 0.0f;
+  // Turn-aware Softmax-Max value (only used by algorithm="turn_gumbel").
+  float turn_value = 0.0f;
+  bool has_turn_value = false;
 };
 
 // One (edge, outcome) pair: the traversals of `edge` of node `parent` that
@@ -251,6 +260,11 @@ struct GumbelParams {
   float c_scale = 0.1f;
   bool rescale_values = false;
   bool noise = false;
+  // Turn-aware extensions (algorithm="turn_gumbel" only; all off for "gumbel").
+  float turn_max_tau = 0.0f;
+  float turn_max_mix = 1.0f;
+  bool turn_batch_slices = false;
+  bool turn_dag_share = false;
 };
 
 static const std::unordered_set<std::string>& gumbel_allowed_keys() {
@@ -264,15 +278,39 @@ static const std::unordered_set<std::string>& gumbel_allowed_keys() {
   return k;
 }
 
-static GumbelParams parse_gumbel_params(const SearchAlgorithmSpec& spec) {
+static const std::unordered_set<std::string>& turn_gumbel_allowed_keys() {
+  static const std::unordered_set<std::string> k = {
+      "gumbel_num_considered",
+      "gumbel_c_visit",
+      "gumbel_c_scale",
+      "gumbel_rescale_values",
+      "gumbel_noise",
+      "turn_max_tau",
+      "turn_max_mix",
+      "turn_batch_slices",
+      "turn_dag_share",
+  };
+  return k;
+}
+
+static GumbelParams parse_gumbel_params(const SearchAlgorithmSpec& spec, bool allow_turn = false) {
   const SearchParamMap params = spec.resolved_params();
-  validate_allowed_search_keys(params, gumbel_allowed_keys(), "gumbel");
+  validate_allowed_search_keys(
+      params,
+      allow_turn ? turn_gumbel_allowed_keys() : gumbel_allowed_keys(),
+      allow_turn ? "turn_gumbel" : "gumbel");
   GumbelParams g;
   g.num_considered = get_search_int(params, "gumbel_num_considered", g.num_considered);
   g.c_visit = get_search_float(params, "gumbel_c_visit", g.c_visit);
   g.c_scale = get_search_float(params, "gumbel_c_scale", g.c_scale);
   g.rescale_values = get_search_bool(params, "gumbel_rescale_values", g.rescale_values);
   g.noise = spec.explore_noise || get_search_bool(params, "gumbel_noise", g.noise);
+  if (allow_turn) {
+    g.turn_max_tau = get_search_float(params, "turn_max_tau", g.turn_max_tau);
+    g.turn_max_mix = get_search_float(params, "turn_max_mix", g.turn_max_mix);
+    g.turn_batch_slices = get_search_bool(params, "turn_batch_slices", g.turn_batch_slices);
+    g.turn_dag_share = get_search_bool(params, "turn_dag_share", g.turn_dag_share);
+  }
   return g;
 }
 
@@ -293,10 +331,13 @@ static void gumbel_sigma_q(const Node& node, const GumbelParams& g,
   double visited_prior = 0.0;
   double weighted_q = 0.0;
   int max_n = 0;
+  const bool use_turn_q = (g.turn_max_tau > 0.0f || g.turn_dag_share);
   for (const Edge& e : node.edges) {
     max_n = std::max(max_n, e.visit_count + (count_inflight ? e.virtual_loss : 0));
     if (e.visit_count > 0) {
-      const double q = static_cast<double>(e.value_sum) / e.visit_count;
+      const double q = (use_turn_q && e.has_turn_q)
+          ? static_cast<double>(e.turn_q)
+          : static_cast<double>(e.value_sum) / e.visit_count;
       sum_n += e.visit_count;
       visited_prior += e.prior;
       weighted_q += static_cast<double>(e.prior) * q;
@@ -310,8 +351,13 @@ static void gumbel_sigma_q(const Node& node, const GumbelParams& g,
   std::vector<double> completed(n);
   for (size_t i = 0; i < n; ++i) {
     const Edge& e = node.edges[i];
-    completed[i] = e.visit_count > 0
-        ? static_cast<double>(e.value_sum) / e.visit_count : v_mix;
+    if (e.visit_count > 0) {
+      completed[i] = (use_turn_q && e.has_turn_q)
+          ? static_cast<double>(e.turn_q)
+          : static_cast<double>(e.value_sum) / e.visit_count;
+    } else {
+      completed[i] = v_mix;
+    }
     lo = std::min(lo, completed[i]);
     hi = std::max(hi, completed[i]);
   }
@@ -999,6 +1045,7 @@ static ActionId run_tree_search(
 
   // Backup. Standard path-walk; in a DAG each node's visit_count tracks
   // total visits across all parent paths.
+  const bool turn_aware = gumbel && (gumbel_cfg.turn_max_tau > 0.0f || gumbel_cfg.turn_dag_share);
   auto backup = [&](const std::vector<int>& path_nodes,
                     const std::vector<int>& path_edges,
                     const std::vector<float>& leaf_values) {
@@ -1009,6 +1056,44 @@ static ActionId run_tree_search(
       const float v = clip_value(leaf_values[tp], cfg_.value_clip);
       n.visit_count += 1;
       n.value_sum += v;
+
+      if (turn_aware) {
+        const float mean_v = n.value_sum / static_cast<float>(n.visit_count);
+        bool any_visited_edge = false;
+        double max_q = -std::numeric_limits<double>::infinity();
+        if (gumbel_cfg.turn_max_tau > 0.0f) {
+          for (const Edge& e : n.edges) {
+            if (e.visit_count > 0) {
+              any_visited_edge = true;
+              const double qe = e.has_turn_q
+                  ? static_cast<double>(e.turn_q)
+                  : static_cast<double>(e.value_sum) / e.visit_count;
+              if (qe > max_q) max_q = qe;
+            }
+          }
+        }
+        if (any_visited_edge && gumbel_cfg.turn_max_tau > 0.0f) {
+          double w_sum = 0.0;
+          double wq_sum = 0.0;
+          const double tau = static_cast<double>(gumbel_cfg.turn_max_tau);
+          for (const Edge& e : n.edges) {
+            if (e.visit_count <= 0) continue;
+            const double qe = e.has_turn_q
+                ? static_cast<double>(e.turn_q)
+                : static_cast<double>(e.value_sum) / e.visit_count;
+            const double w = static_cast<double>(e.visit_count) * std::exp(tau * (qe - max_q));
+            w_sum += w;
+            wq_sum += w * qe;
+          }
+          const float sm_v = (w_sum > 0.0) ? static_cast<float>(wq_sum / w_sum) : mean_v;
+          const float mix = std::clamp(gumbel_cfg.turn_max_mix, 0.0f, 1.0f);
+          n.turn_value = (1.0f - mix) * mean_v + mix * sm_v;
+        } else {
+          n.turn_value = mean_v;
+        }
+        n.has_turn_value = true;
+      }
+
       if (i > 0) {
         const int parent_idx = path_nodes[static_cast<size_t>(i - 1)];
         const int parent_edge_idx = path_edges[static_cast<size_t>(i - 1)];
@@ -1017,6 +1102,21 @@ static ActionId run_tree_search(
         Edge& parent_edge = nodes[parent_idx].edges[parent_edge_idx];
         parent_edge.visit_count += 1;
         parent_edge.value_sum += pv;
+        if (turn_aware) {
+          if (parent_edge.det_same_player && n.has_turn_value) {
+            parent_edge.turn_q = n.turn_value;
+            parent_edge.has_turn_q = true;
+          } else {
+            const float backed_pv =
+                (np == 2 && n.to_play != nodes[parent_idx].to_play &&
+                 n.has_turn_value && gumbel_cfg.turn_max_tau > 0.0f)
+                ? -n.turn_value
+                : pv;
+            parent_edge.turn_q_sum += backed_pv;
+            parent_edge.turn_q = parent_edge.turn_q_sum / static_cast<float>(parent_edge.visit_count);
+            parent_edge.has_turn_q = true;
+          }
+        }
         if (cfg_.uct2_arrival_visits) {
           arrivals[ArrivalKey{parent_idx, parent_edge_idx, node_idx}]
               .visit_count += 1;
@@ -1104,24 +1204,41 @@ static ActionId run_tree_search(
   // avoiding virtual-loss corruption inside surviving subtrees while still
   // amortizing GPU launches and guaranteeing every halving sees all backups.
   std::vector<char> gumbel_slice_end;
+  std::vector<char> gumbel_stage_end;
   std::vector<int> gumbel_slice_idx;
   int gumbel_num_slices = 0;
   if (gumbel) {
     const size_t n = gumbel_schedule.size();
     gumbel_slice_end.assign(n, 0);
+    gumbel_stage_end.assign(n, 0);
     gumbel_slice_idx.assign(n, 0);
+    std::vector<std::pair<size_t, size_t>> slice_spans;
     int s = 0;
+    size_t span_start = 0;
     for (size_t i = 0; i < n; ++i) {
       gumbel_slice_idx[i] = s;
       if (i + 1 == n || gumbel_schedule[i + 1] != gumbel_schedule[i]) {
         gumbel_slice_end[i] = 1;
+        slice_spans.emplace_back(span_start, i - span_start + 1);
+        span_start = i + 1;
         ++s;
+      }
+    }
+    // Halving stage ends when the next slice shrinks (e.g. m=16->8->4->2) or at end.
+    for (size_t si = 0; si < slice_spans.size(); ++si) {
+      const size_t end_i = slice_spans[si].first + slice_spans[si].second - 1;
+      if (si + 1 == slice_spans.size() ||
+          slice_spans[si + 1].second < slice_spans[si].second) {
+        gumbel_stage_end[end_i] = 1;
       }
     }
     gumbel_num_slices = std::max(1, s);
   }
   auto gumbel_round_ends = [&](int sim_index) {
-    return gumbel && gumbel_slice_end[static_cast<size_t>(sim_index)] != 0;
+    if (!gumbel) return false;
+    return gumbel_cfg.turn_batch_slices
+        ? (gumbel_stage_end[static_cast<size_t>(sim_index)] != 0)
+        : (gumbel_slice_end[static_cast<size_t>(sim_index)] != 0);
   };
 
   // World scheduling (see NetMctsConfig::world_cap):
@@ -1474,7 +1591,17 @@ static ActionId run_tree_search(
       // paths (e.g. if the rules-apply leads to different worlds), we always
       // overwrite — but for correctness we expect the same (edge, sim world)
       // to produce the same hash, so this is typically stable.
-      nodes[cur_idx].edges[best_edge].child = next_idx;
+      Edge& traversed_edge = nodes[cur_idx].edges[best_edge];
+      if (turn_aware) {
+        if (traversed_edge.first_child < 0) {
+          traversed_edge.first_child = next_idx;
+          traversed_edge.det_same_player =
+              (nodes[next_idx].to_play == nodes[cur_idx].to_play);
+        } else if (traversed_edge.first_child != next_idx) {
+          traversed_edge.det_same_player = false;
+        }
+      }
+      traversed_edge.child = next_idx;
 
       path_edges.push_back(best_edge);
       const int parent_idx = cur_idx;
@@ -1717,6 +1844,47 @@ class GumbelSearchAlgorithm final : public ISearchAlgorithm {
   }
 };
 
+class TurnGumbelSearchAlgorithm final : public ISearchAlgorithm {
+ public:
+  std::string name() const override { return "turn_gumbel"; }
+  bool supports_selfplay() const override { return true; }
+
+  void validate(const NetMctsConfig& cfg, const SearchAlgorithmSpec& spec) const override {
+    if (cfg.root_dirichlet_alpha > 0.0f || cfg.root_dirichlet_total_alpha > 0.0f ||
+        cfg.root_dirichlet_shaped || cfg.root_dirichlet_epsilon > 0.0f ||
+        cfg.root_policy_temperature != 1.0f) {
+      throw std::invalid_argument(
+          "NetMctsConfig: root Dirichlet noise and root policy temperature are "
+          "PUCT exploration knobs; algorithm=turn_gumbel does not use them");
+    }
+    if (cfg.cover_root_edges) {
+      throw std::invalid_argument(
+          "NetMctsConfig: cover_root_edges is PUCT-only (algorithm=turn_gumbel)");
+    }
+    if (cfg.time_limit_ms > 0.0) {
+      throw std::invalid_argument(
+          "NetMctsConfig: algorithm=turn_gumbel needs a fixed simulation budget; time_limit_ms must be 0");
+    }
+    if (cfg.opponent_selection != OpponentSelection::kPuct) {
+      throw std::invalid_argument(
+          "NetMctsConfig: algorithm=turn_gumbel requires opponent_selection=puct");
+    }
+    const GumbelParams g = parse_gumbel_params(spec, true);
+    if (g.num_considered < 1 || !(std::isfinite(g.c_visit) && g.c_visit >= 0.0f) ||
+        !(std::isfinite(g.c_scale) && g.c_scale > 0.0f) ||
+        !(std::isfinite(g.turn_max_tau) && g.turn_max_tau >= 0.0f) ||
+        !(std::isfinite(g.turn_max_mix) && g.turn_max_mix >= 0.0f && g.turn_max_mix <= 1.0f)) {
+      throw std::invalid_argument(
+          "NetMctsConfig.turn_gumbel: invalid parameter range");
+    }
+  }
+
+  ActionId search(const SearchContext& ctx) const override {
+    const GumbelParams g = parse_gumbel_params(ctx.cfg.search_spec, true);
+    return run_tree_search(ctx, true, g);
+  }
+};
+
 }  // namespace
 
 namespace detail {
@@ -1724,6 +1892,7 @@ namespace detail {
 void register_builtin_tree_searches() {
   register_search_algorithm(std::make_shared<PuctSearchAlgorithm>());
   register_search_algorithm(std::make_shared<GumbelSearchAlgorithm>());
+  register_search_algorithm(std::make_shared<TurnGumbelSearchAlgorithm>());
 }
 
 }  // namespace detail

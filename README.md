@@ -6,11 +6,12 @@
 >
 > Tell an LLM "add Azul" in one sentence — it reads the rulebook,
 > writes the C++ rules engine, runs the full test suite, trains an
-> AI, and generates the web frontend. You just sign off.
+> AI, and optionally generates the web frontend. You just sign off.
 
 An AlphaZero-style framework for **general board games**, turning
-"rule engine + AI decision + web play" into an end-to-end loop
-that stays trustworthy under LLM-assisted development.
+"rule engine + AI decision + human verification (built-in web UI or
+external test platform API)" into an end-to-end loop that stays
+trustworthy under LLM-assisted development.
 
 ---
 
@@ -30,9 +31,13 @@ trustworthy even under vibe coding:
    interface to obtain a truth pointer. Structural safety, not
    contractual.
 
-3. **Mandatory web frontend** — training metrics can look fine while
-   the AI throws a winning move. A human spots it within 30 seconds
-   of play.
+3. **Recommended web frontend (or API-connected test platform)** —
+   training metrics can look fine while the AI throws a winning move;
+   a human spots it within 30 seconds of play. A built-in web UI is
+   recommended, though games integrated with an external test
+   platform via the `GameSession` API (such as current medium/heavy
+   strategy games like Ark Nova, Brass: Birmingham, and Forest
+   Shuffle) don't need one.
 
 See [ALGORITHM_OVERVIEW.md](ALGORITHM_OVERVIEW.md) for the full
 algorithm walkthrough.
@@ -41,26 +46,26 @@ algorithm walkthrough.
 
 ## Games
 
-| Game | Type | 2p | 3p | 4p |
-|------|------|----|----|-----|
-| TicTacToe | perfect info | 强/✓ | — | — |
-| Quoridor | perfect info | 强/✓ | — | — |
-| Azul | random | 中等/✓ | 中等/✗ | 中等/✗ |
-| Splendor | random + light hidden info | 中等/✓ | 中等/✗ | 中等/✗ |
-| Love Letter | random + hidden info | 随机/✓ | 随机/✓ | 随机/✓ |
-| Coup | bluff | 随机/✓ | 随机/✗ | 随机/✓ |
-| 6 nimmt! | simultaneous + hidden info | 强/✓ | 强/✗ | 强/✗ |
-| Liar's Dice | bluff | 中等/✓ | 中等/✓ | 中等/✓ |
-| Harmonies | random | 中等/✓ | 中等/✗ | 中等/✗ |
-| Jaipur | random + hidden info | 中等/✓ | — | — |
-| Carcassonne | random + hidden info | 中等/✓ | — | — |
-| Maskmen | hidden info | — | 随机/✓ | 随机/✗ |
-| Ark Nova | random + hidden info | 未评估/✗ | — | — |
-| Brass: Birmingham | random + hidden info | 中等/✗ | — | — |
-| The Castles of Burgundy | random (dice + bag draw) | 中等/✓ | — | — |
-| Forest Shuffle | random + hidden info | 中等/✗ | — | — |
+| Game | Type | 2p | 3p | 4p | Web UI |
+|------|------|----|----|----|--------|
+| TicTacToe | perfect info | ✓ | — | — | ✓ |
+| Quoridor | perfect info | ✓ | — | — | ✓ |
+| Azul | random | ✓ | ✗ | ✗ | ✓ |
+| Splendor | random + light hidden info | ✓ | ✗ | ✗ | ✓ |
+| Love Letter | random + hidden info | ✓ | ✓ | ✓ | ✓ |
+| Coup | bluff | ✓ | ✗ | ✓ | ✓ |
+| 6 nimmt! | simultaneous + hidden info | ✓ | ✗ | ✗ | ✓ |
+| Liar's Dice | bluff | ✓ | ✓ | ✓ | ✓ |
+| Harmonies | random | ✓ | ✗ | ✗ | ✓ |
+| Jaipur | random + hidden info | ✓ | — | — | ✓ |
+| Carcassonne | random + hidden info | ✓ | — | — | ✓ |
+| Maskmen | hidden info | — | ✓ | ✗ | ✓ |
+| Ark Nova | random + hidden info | ✗ | — | — | — |
+| Brass: Birmingham | random + hidden info | ✗ | — | — | — |
+| The Castles of Burgundy | random (dice + bag draw) | ✓ | — | — | ✓ |
+| Forest Shuffle | random + hidden info | ✗ | — | — | — |
 
-> Cell format: **heuristic strength / network**. ✓ = trained network available, ✗ = no trained network, — = variant not supported.
+> Cell legend: ✓ = trained network available (or built-in Web UI), ✗ = supported variant without a trained network yet, — = not supported / no built-in Web UI.
 >
 > Token-transformer networks: Ark Nova, Brass: Birmingham (graph-sparse + autoregressive belief), The Castles of Burgundy (V2 full-dense hex-graph + V1 teacher), and Forest Shuffle (token + RelationBias + autoregressive belief) by default; Splendor, Carcassonne, Harmonies, Azul, and 6 nimmt! via their `*_tok` / `*_rtok_v2` variants and `train_transformer*.json` configs.
 > 2p web games of Splendor, Carcassonne, and Harmonies run trained transformer variants (`web_variants` in `game.json`); Ark Nova's bundled `arknova_2p.onnx` is currently random-init.
@@ -104,14 +109,10 @@ RUN_DIR=runs/${GAME}_$(date +%Y%m%d_%H%M%S)
 mkdir -p "$RUN_DIR"
 
 # CPU (adjust --workers to your core count)
-OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-nohup python3 -m training.cli --game "$GAME" --output "$RUN_DIR" \
-    --workers 4 > "$RUN_DIR/train.log" 2>&1 &
+OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 nohup python3 -m training.cli --game "$GAME" --output "$RUN_DIR"     --workers 4 > "$RUN_DIR/train.log" 2>&1 &
 
 # GPU/CoreML: add --providers cuda,cpu or --providers coreml,cpu
-# Token transformer on several GPUs: --game splendor_tok \
-#   --train-config games/splendor/config/train_transformer_kata_guided.json \
-#   --providers cuda,cpu --devices 0,1
+# Token transformer on several GPUs: --game splendor_tok #   --train-config games/splendor/config/train_transformer_kata_guided.json #   --providers cuda,cpu --devices 0,1
 ```
 
 ### Web play
@@ -119,25 +120,6 @@ nohup python3 -m training.cli --game "$GAME" --output "$RUN_DIR" \
 ```bash
 cd platform && python -m uvicorn app:app --host 0.0.0.0 --port 8000
 open http://localhost:8000
-```
-
-### Ark Nova on ark-nova-ai's board
-
-DinoBoard has no Ark Nova page of its own. `scripts/arknova_board.py` starts the server of
-[ark-nova-ai](https://github.com/collinfeng/ark-nova-ai) (MIT, a separate checkout) for its page and
-logins, with DinoBoard's C++ engine as the referee: the game, the option texts, the activity feed and
-the page's rule hints come from C++, and ark-nova-ai's rules are not loaded. `--ref` is a checkout
-of the `rulebook` branch of [Zhiqi-Wang/ark-nova-ai](https://github.com/Zhiqi-Wang/ark-nova-ai/tree/rulebook):
-the three places where ark-nova-ai departs from the rulebook fixed, and the `arknova/play/table.py`
-and `arknova/play/rules.py` hooks (see `docs/games/arknova_api.md`). Its card data is not
-distributed; build it as that repository's README says. Two opponents on Map 0: `dinoboard`,
-DinoBoard's token transformer with MCTS (`games/arknova/model/arknova_2p.onnx`; `--model` picks
-another), and the C++ `beam_3x8` search.
-
-```bash
-git clone -b rulebook https://github.com/Zhiqi-Wang/ark-nova-ai.git ~/ark-nova-fork
-python scripts/arknova_board.py --ref ~/ark-nova-fork   # [--model m.onnx] [--profile web_casual]
-# the page: cd ~/ark-nova-fork/web && pnpm install && pnpm build, then open http://127.0.0.1:8765
 ```
 
 ---
@@ -149,19 +131,17 @@ python scripts/arknova_board.py --ref ~/ark-nova-fork   # [--model m.onnx] [--pr
 3. Iterate on test failures — `pytest tests/<new_game>/` all-green
    means "game is ready"
 4. `python -m training.cli --game <id>` kicks off training
-5. Verify in the web UI
+5. Verify via the web UI (recommended) or an external test platform over the `GameSession` API
 
 ---
 
 ## Scope boundaries
 
-DinoBoard is built on AlphaZero / ISMCTS. These don't fit:
+DinoBoard is built on AlphaZero / ISMCTS with a god-view visibility
+schema. Two structural mismatches don't fit:
 
-1. **Precise mixed-strategy equilibria** (Texas Hold'em) — approximate mixing (Coup / Liar's Dice bluff) is in scope
-2. **Combinatorial action explosion** (DouDizhu 27k+, MTG deckbuilding)
-3. **Cooperative games** (Hanabi) — self-play converges to private conventions
-4. **Single-player games** (Solitaire, 2048) — no opponent = no training signal
-5. **Closed-eye phases** (Werewolf) — viz is a god-view function
+1. **Precise mixed-strategy equilibria** (Texas Hold'em) — AlphaZero/ISMCTS trains deterministic policies and cannot converge to exact Nash mixed equilibria; approximate mixing (Coup / Liar's Dice bluffs) is in scope
+2. **Closed-eye phases** (Werewolf night) — `viz` is a deterministic god-view function and cannot represent higher-order uncertainty ("not knowing whether an opponent gained information")
 
 ---
 
@@ -173,5 +153,5 @@ DinoBoard is built on AlphaZero / ISMCTS. These don't fit:
 - [docs/EXTENDING_NETWORK_AND_SEARCH.md](docs/EXTENDING_NETWORK_AND_SEARCH.md) — modular networks, plugin search registry & TD(λ) ban
 - [docs/INFERENCE_OPTIMIZATION.md](docs/INFERENCE_OPTIMIZATION.md) — ONNX opset 17, fused attention, CUDA Graphs, IoBinding & FP16 sidecar
 - [docs/FRAMEWORK_DESIGN_RATIONALE.md](docs/FRAMEWORK_DESIGN_RATIONALE.md) — design motivation
-- [docs/experiments/](docs/experiments/README.md) — reproducible experiment bundles (Splendor KLENT 1h & 12h, CRN Gumbel 4-game tuning, Gumbel/world_cap Q-fluctuation analysis)
+- [docs/experiments/](docs/experiments/README.md) — reproducible experiment bundles (Splendor KLENT 1h & 12h, CRN Gumbel 4-game tuning, Gumbel/world_cap Q-fluctuation analysis, Harmonies multi-action search)
 - `docs/games/<game>_api.md` — per-game API integration docs (including `brass_api.md`, `burgundy_api.md`, `forestshuffle_api.md`)

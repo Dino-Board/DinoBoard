@@ -26,6 +26,7 @@ int project_count(const Player& pl, ProjIcon icon) {
   if (icon == ProjIcon::kPIconAllAnimals) {
     int n = 0;
     for (int k = 0; k < kNumAnimalCategories; ++k) n += have[k] > 0;
+    if (pl.marine_worlds && have[kIcon_sea_animal] > 0) ++n;
     return n;
   }
   if (icon == ProjIcon::kPIconAllContinents) {
@@ -63,9 +64,9 @@ struct Extra {
   CardIdx card;
 };
 
-std::vector<Extra> slot_extras(const Player& pl, CardIdx project, int slot_index) {
+std::vector<Extra> slot_extras(const State& s, int p, CardIdx project, int slot_index) {
+  const Player& pl = s.players[p];
   const CardDef& pj = card(project);
-  const ProjectSlot& slot = pj.slots[slot_index];
   std::vector<Extra> out;
   switch (pj.proj_category) {
     case ProjCategory::kProjRelease:
@@ -76,18 +77,20 @@ std::vector<Extra> slot_extras(const Player& pl, CardIdx project, int slot_index
       return out;
     case ProjCategory::kProjBase:
     case ProjCategory::kProjNormal:
-      if (slot.required < 0) return out;
-      {
-        int count = project_count(pl, pj.proj_icon);
-        if (count >= slot.required) {
-          out.push_back({kExtraNone, kNoCard});
-          return out;
-        }
-        if (pj.proj_category == ProjCategory::kProjBase && count + 1 >= slot.required) {
-          for (CardIdx b : sr::breeding_cards(pl)) out.push_back({kExtraToken, b});
-        }
+    case ProjCategory::kProjPlan: {
+      int req = mw::effective_project_slot_req(s, project, slot_index);
+      if (req < 0) return out;
+      int count = project_count(pl, pj.proj_icon);
+      if (pj.proj_category == ProjCategory::kProjBase && s.wild_icon_active) ++count;
+      if (count >= req) {
+        out.push_back({kExtraNone, kNoCard});
+        return out;
+      }
+      if (pj.proj_category == ProjCategory::kProjBase && count + 1 >= req) {
+        for (CardIdx b : sr::breeding_cards(pl)) out.push_back({kExtraToken, b});
       }
       return out;
+    }
     default:
       return out;
   }
@@ -112,7 +115,7 @@ std::vector<SupportChoice> support_choices(const State& s, int p, CardIdx projec
   if (mine && !(pj.proj_category == ProjCategory::kProjRelease && sr::multi_support_release(pl))) return out;
   for (int k = 0; k < pj.n_slots; ++k) {
     if (taken && taken->slot[k] != -1) continue;
-    for (const Extra& e : slot_extras(pl, project, k)) {
+    for (const Extra& e : slot_extras(s, p, project, k)) {
       for (int t = 0; t < kNumMapTokens; ++t) {
         if (pl.tokens[t]) out.push_back({k + 1, t, e});
       }
@@ -154,10 +157,28 @@ void project_options(const State& s, int p, bool side2, std::vector<Option>& out
 
 // ---- tasks ------------------------------------------------------------------------
 
+// Returns total workers needed for `task` at `remaining` strength, or -1 if impossible.
+// On MW Association 2 Side II, extra workers may reduce the task value by 2 each.
+int task_workers_required(const State& s, int p, int task, int remaining, bool side2, int* cost_out = nullptr) {
+  const Player& pl = s.players[p];
+  int base_w = workers_needed(pl, task);
+  if (base_w < 0) return -1;
+  int val = sr::task_value(pl, task);
+  int extra_w = 0;
+  if (val > remaining) {
+    if (!(s.marine_worlds && side2 && action_variant(s, p, kAssociation) == 2)) return -1;
+    extra_w = (val - remaining + 1) / 2;
+    if (base_w + extra_w > pl.active_workers()) return -1;
+  }
+  if (cost_out) *cost_out = std::max(0, val - 2 * extra_w);
+  return base_w + extra_w;
+}
+
 void task_options(const State& s, int p, int remaining, int used, bool side2, std::vector<Option>& out) {
   const Player& pl = s.players[p];
+  const int var = s.marine_worlds ? action_variant(s, p, kAssociation) : 0;
   for (int task = 0; task < kNumTasks; ++task) {
-    if ((used >> task & 1) || sr::task_value(pl, task) > remaining || workers_needed(pl, task) < 0) continue;
+    if ((used >> task & 1) || task_workers_required(s, p, task, remaining, side2) < 0) continue;
     if (task == kTaskReputation) {
       // Capped at 9 without Cards II, the task would gain nothing (BGA does not offer it then).
       if (!g_upstream_rules && pl.reputation >= kReputationCapWithoutCardsII && !pl.is_upgraded(kCards)) continue;
@@ -172,6 +193,10 @@ void task_options(const State& s, int p, int remaining, int used, bool side2, st
       }
     } else {
       project_options(s, p, side2, out);
+      // MW Association 2 Side I: may hire an association worker on the Conservation project task.
+      if (var == 2 && !side2 && pl.workers < kMaxWorkers) {
+        out.push_back(opt(Head::hire_worker));
+      }
     }
   }
 }
@@ -183,28 +208,45 @@ int task_of(Head h) {
     case Head::university: return kTaskUniversity;
     case Head::support: case Head::play_project: case Head::play_project_display:
     case Head::release: case Head::play_release: case Head::play_release_display:
+    case Head::hire_worker:
       return kTaskProject;
     default: engine_error("act_association: not a task");
   }
 }
 
-int donation_cost(const State& s) {
-  return s.donations < kNumDonationCosts ? kDonationCosts[s.donations] : kDonationFinalCost;
+int donation_cost(const State& s, int p, bool assoc_action = true) {
+  int base = s.donations < kNumDonationCosts ? kDonationCosts[s.donations] : kDonationFinalCost;
+  if (s.marine_worlds) {
+    const Player& pl = s.players[p];
+    if (sr::has(pl, 273)) base -= icons(pl)[kIcon_science];
+    if (assoc_action && action_variant(s, p, kAssociation) == 3 && is_upgraded(s, p, kAssociation)) {
+      base -= pl.xtokens;
+    }
+  }
+  return std::max(0, base);
 }
 
 bool can_donate(const State& s, int p, const Frame& f) {
-  return f.d[fd::assoc_side2] && f.d[fd::assoc_used] && !f.d[fd::assoc_donated] && s.players[p].money >= donation_cost(s);
+  return f.d[fd::assoc_side2] && f.d[fd::assoc_used] && !f.d[fd::assoc_donated] &&
+         s.players[p].money >= donation_cost(s, p, f.d[fd::assoc_strength] > 0);
+}
+
+bool can_assoc4_draw(const State& s, int p, const Frame& f) {
+  return s.marine_worlds && f.d[fd::assoc_side2] && f.d[fd::assoc_strength] > 0 && f.d[fd::assoc_used] &&
+         !f.d[fd::assoc_donated] && action_variant(s, p, kAssociation) == 4;
 }
 
 bool anything_possible(const State& s, int p, const Frame& f) {
   std::vector<Option> opts;
   task_options(s, p, f.d[fd::assoc_remaining], f.d[fd::assoc_used], f.d[fd::assoc_side2], opts);
-  return !opts.empty() || can_donate(s, p, f);
+  return !opts.empty() || can_donate(s, p, f) || can_assoc4_draw(s, p, f);
 }
 
 bool association_feasible(State& s, int p, int strength) {
+  const bool upg = is_upgraded(s, p, kAssociation);
+  if (s.marine_worlds && action_variant(s, p, kAssociation) == 4 && !upg && strength >= 5) return true;
   std::vector<Option> opts;
-  task_options(s, p, strength, 0, is_upgraded(s, p, kAssociation), opts);
+  task_options(s, p, strength, 0, upg, opts);
   return !opts.empty();
 }
 
@@ -222,7 +264,12 @@ void association_options(State& s, int fi, std::vector<Option>& out) {
   const Frame& f = frame(s, fi);
   int p = f.player;
   task_options(s, p, f.d[fd::assoc_remaining], f.d[fd::assoc_used], f.d[fd::assoc_side2], out);
+  if (s.marine_worlds && !f.d[fd::assoc_side2] && f.d[fd::assoc_used] == 0 && f.d[fd::assoc_strength] >= 5 &&
+      action_variant(s, p, kAssociation) == 4) {
+    out.push_back(opt(Head::assoc_det));
+  }
   if (can_donate(s, p, f)) out.push_back(opt(Head::donate));
+  if (can_assoc4_draw(s, p, f)) out.push_back(opt(Head::assoc_draw));
   if (f.d[fd::assoc_used]) out.push_back(opt(Head::done));
 }
 
@@ -259,7 +306,7 @@ struct TaskEffects {
 TaskEffects task_effects(State& s, int p, const Option& o) {
   TaskEffects e;
   e.head = o.head;
-  if (o.head == Head::reputation) return e;
+  if (o.head == Head::reputation || o.head == Head::hire_worker) return e;
   if (o.head == Head::partner_zoo || o.head == Head::university) {
     e.arg = o.a[0];
     return e;
@@ -285,12 +332,22 @@ TaskEffects task_effects(State& s, int p, const Option& o) {
   } else if (o.a[3] == kExtraRelease) {
     e.release = o.a[4];
   }
+  // Consume MW wild-icon gray tile if supporting a base project needed it.
+  if (s.wild_icon_active && card(e.project).proj_category == ProjCategory::kProjBase) {
+    int req = mw::effective_project_slot_req(s, e.project, e.position - 1);
+    if (project_count(pl, card(e.project).proj_icon) < req) s.wild_icon_active = false;
+  }
   return e;
 }
 
 void run_task_effects(State& s, int p, const TaskEffects& e, Chance& ch) {
   if (e.head == Head::reputation) {
     gain(s, p, EffectKind::kEffReputation, kTaskReputationGain);
+    return;
+  }
+  if (e.head == Head::hire_worker) {
+    gain(s, p, EffectKind::kEffWorker, 1);
+    ++s.players[p].workers_out[kTaskProject];  // new worker joins the worker on this task until break
     return;
   }
   if (e.head == Head::partner_zoo) {
@@ -303,7 +360,11 @@ void run_task_effects(State& s, int p, const TaskEffects& e, Chance& ch) {
   }
   const CardDef& pj = card(e.project);
   if (e.played) {
-    for (int i = 0; i < pj.n_play_bonus; ++i) gain(s, p, pj.play_bonus[i]);
+    if (pj.proj_category == ProjCategory::kProjPlan) {
+      mw::resolve_plan_play_bonus(s, p, e.project, ch);
+    } else {
+      for (int i = 0; i < pj.n_play_bonus; ++i) gain(s, p, pj.play_bonus[i]);
+    }
   }
   if (e.release != kNoCard) release_animal(s, p, e.release);
   ProjectTokens* t = s.tokens_of(e.project);
@@ -314,6 +375,9 @@ void run_task_effects(State& s, int p, const TaskEffects& e, Chance& ch) {
   for (int i = 0; i < slot.n_rewards; ++i) {
     EffectKind k = slot.rewards[i].reward == Reward::kRewardConservation ? EffectKind::kEffConservation : EffectKind::kEffReputation;
     gain(s, p, k, slot.rewards[i].amount);
+  }
+  if (pj.proj_category == ProjCategory::kProjPlan) {
+    mw::resolve_plan_slot_bonus(s, p, e.project, e.position - 1, ch);
   }
   if (pj.proj_category == ProjCategory::kProjRelease) sr::release_bonus(s, p);
 }
@@ -327,25 +391,44 @@ void association_apply(State& s, int fi, const Option& o, Chance& ch) {
     pop(s, fi);
     return;
   }
+  if (o.head == Head::assoc_det) {
+    pop(s, fi);
+    offer_extra_action(s, p, (1u << kNumActions) - 1, -1, false);
+    return;
+  }
   bool side2 = f.d[fd::assoc_side2];
   TaskEffects effects;
   bool donate = o.head == Head::donate;
+  bool assoc_draw = o.head == Head::assoc_draw;
+  bool a3_excess = false;
   if (donate) {
-    pl.money -= donation_cost(s);
+    pl.money -= donation_cost(s, p, f.d[fd::assoc_strength] > 0);
     ++s.donations;
+    ++pl.donations_made;
+    f.d[fd::assoc_donated] = 1;
+  } else if (assoc_draw) {
     f.d[fd::assoc_donated] = 1;
   } else {
     int task = task_of(o.head);
-    pl.workers_out[task] += workers_needed(pl, task);
-    f.d[fd::assoc_remaining] -= sr::task_value(pl, task);
+    int cost = 0;
+    int need_w = task_workers_required(s, p, task, f.d[fd::assoc_remaining], side2, &cost);
+    if (need_w < 0) engine_error("act_association: insufficient workers/strength");
+    pl.workers_out[task] += need_w;
+    f.d[fd::assoc_remaining] -= cost;
     f.d[fd::assoc_used] |= 1 << task;
+    if (s.marine_worlds && !side2 && action_variant(s, p, kAssociation) == 3 && f.d[fd::assoc_remaining] > 0) {
+      a3_excess = true;
+    }
     effects = task_effects(s, p, o);
   }
   auto run = [&] {
     if (donate) {
       gain(s, p, EffectKind::kEffConservation, 1);
+    } else if (assoc_draw) {
+      gain(s, p, EffectKind::kEffCard, 1);
     } else {
       run_task_effects(s, p, effects, ch);
+      if (a3_excess) gain(s, p, EffectKind::kEffXtoken, 1);
     }
   };
   if (!side2) {
@@ -362,7 +445,11 @@ void association_apply(State& s, int fi, const Option& o, Chance& ch) {
 
 int project_icon_count(const Player& pl, ProjIcon icon) { return project_count(pl, icon); }
 
-int next_donation_cost(const State& s) { return donation_cost(s); }
+int next_donation_cost(const State& s) {
+  const bool pub_only = s.stack_n > 0 && s.top().kind == FrameKind::act_association &&
+                        s.top().d[fd::assoc_strength] == 0;
+  return donation_cost(s, s.current, !pub_only);
+}
 
 int project_strength_needed(const Player& pl) { return sr::task_value(pl, kTaskProject); }
 

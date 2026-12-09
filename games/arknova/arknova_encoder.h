@@ -63,38 +63,38 @@ namespace board_ai::arknova {
 // the discard pile and for the unseen cards. Each column is the pool's count (or sum) over the
 // count (or sum) among all regular cards of the game.
 #define ARKNOVA_POOL_FEATURES(X, pool)                                                             \
-  X(pool##_type, 3) X(pool##_animal_size, 5) X(pool##_icons, 15) X(pool##_sponsor_level, 4)        \
-  X(pool##_project_category, 4) X(pool##_appeal, 1) X(pool##_conservation, 1)
+  X(pool##_type, 3) X(pool##_animal_size, 5) X(pool##_icons, 16) X(pool##_sponsor_level, 4)        \
+  X(pool##_project_category, 5) X(pool##_appeal, 1) X(pool##_conservation, 1)
 
 #define ARKNOVA_GLOBAL_FEATURES(X)                                                                 \
   X(break_pos, 1) X(break_by, 2) X(deck, 1) X(discard, 1) X(final_deck, 1) X(donations, 1)         \
   X(donation_cost, 1) X(end_by, 2) X(final_turns, 1) X(final_card_discarded, 1) X(my_turn, 1)      \
-  X(partner_zoo_available, 5) X(university_available, 3) X(bonus_tiles, 18) X(base_pile, 1)        \
-  X(stack_depth, 1) X(pending, 51) X(pending_opponent, 1) X(after_clever, 1) X(after_boost, 1)     \
+  X(partner_zoo_available, 5) X(university_available, 9) X(bonus_tiles, 32) X(base_pile, 1)        \
+  X(stack_depth, 1) X(pending, 68) X(pending_opponent, 1) X(after_clever, 1) X(after_boost, 1)     \
   X(after_extra_action, 1) X(after_mark, 1) ARKNOVA_POOL_FEATURES(X, discard) ARKNOVA_POOL_FEATURES(X, unseen)      \
-  X(unseen_final, 11) X(trade_used, 1)
+  X(unseen_final, 17) X(trade_used, 1)
 
 // What a map reward gives (a placement bonus, a left-edge token, a side-panel slot): per
 // EffectKind its amount, money / 10, an enclosure's size / 5, anything else / 3.
 #define ARKNOVA_EFFECT_WIDTH 30
 
 #define ARKNOVA_DECISION_FEATURES(X)                                                               \
-  X(frame, 51) X(to_move, 1) X(prefix_len, 1) X(turn_action, 5) X(turn_strength, 1)                \
+  X(frame, 68) X(to_move, 1) X(prefix_len, 1) X(turn_action, 5) X(turn_strength, 1)                \
   X(turn_xtoken, 1) X(turn_depth, 1) X(turn_borrowed, 1) X(budget, 1) X(remaining, 1)              \
   X(done_count, 1) X(side2, 1) X(discard_after, 1) X(may_snap, 1) X(normal_done, 1)                \
   X(engineer_used, 1) X(animals_phase, 3) X(all_small, 1) X(tasks_used, 4) X(donated, 1)           \
   X(optional, 1) X(extra_actions, 5) X(extra_from_opponent, 1) X(boost_action, 5)                  \
-  X(tile_space, 2) X(can_replenish, 1) X(replenish_between, 1) X(only_one, 1) X(built, 11)         \
-  X(offered, 11) X(list_len, 1) X(chosen_verb, 3) X(chosen_type, 11) X(chosen_position, 3)         \
+  X(tile_space, 2) X(can_replenish, 1) X(replenish_between, 1) X(only_one, 1) X(built, 13)         \
+  X(offered, 13) X(list_len, 1) X(chosen_verb, 4) X(chosen_type, 13) X(chosen_position, 3)         \
   X(chosen_map_token, 7) X(chosen_harbor, 1)
 
 #define ARKNOVA_PLAYER_FEATURES(X)                                                                 \
   X(me, 1) X(opponent, 1) X(to_move, 1) X(appeal, 1) X(money, 1) X(conservation, 1)                \
   X(reputation, 1) X(xtokens, 1) X(workers, 1) X(active_workers, 1) X(workers_out, 4)              \
   X(hand_size, 1) X(hand_limit, 1) X(zoo_cards, 1) X(tucked, 1) X(final_cards, 1)                  \
-  X(partner_zoos, 5) X(universities, 3) X(map_tokens, 7) X(icons, 15) X(victory_points, 1)         \
-  X(poisoned, 1) X(covered_cells, 1) X(buildings, 7) X(kiosk_income, 1) X(appeal_income, 1)       \
-  X(display_range, 1) X(placeable, 11) X(next_partner_zoo, ARKNOVA_EFFECT_WIDTH)                    \
+  X(partner_zoos, 5) X(universities, 9) X(map_tokens, 7) X(icons, 16) X(victory_points, 1)         \
+  X(poisoned, 1) X(covered_cells, 1) X(buildings, 9) X(kiosk_income, 1) X(appeal_income, 1)       \
+  X(display_range, 1) X(placeable, 13) X(next_partner_zoo, ARKNOVA_EFFECT_WIDTH)                    \
   X(next_university, ARKNOVA_EFFECT_WIDTH) X(next_worker, ARKNOVA_EFFECT_WIDTH) X(map_income, 1)    \
   X(can_trade, 1) X(ignore_conditions, 1) X(sponsor_discount, 1) X(group_left, 1)                 \
   X(endgame_final, 1) X(endgame_cards, 1) X(endgame_appeal, 1) X(projected_vp, 1)                 \
@@ -119,15 +119,15 @@ namespace board_ai::arknova {
   X(unknown, 1) X(my_zoo, 1) X(opp_zoo, 1) X(my_final, 1) X(pending, 1)                            \
   X(type, 3) X(cost, 1) X(money_now, 1) X(affordable, 1) X(size, 1) X(appeal, 1)                   \
   X(conservation, 1) X(reputation, 1) X(level, 1) X(rock, 1) X(water, 1) X(no_standard, 1)         \
-  X(special, 6) X(tags, 15) X(req, 20) X(unmet, 1) X(req_ok, 1) X(has_place, 1) X(ability, 44)     \
+  X(special, 8) X(tags, 16) X(req, 23) X(unmet, 1) X(req_ok, 1) X(has_place, 1) X(ability, 58)     \
   X(effect, 5) X(building, 6) X(scoring, 8) X(yield, 2) X(tokens, 1) X(immediate, 6)               \
-  X(income, 4) X(trigger_icon, 15) X(trigger_any, 1) X(trigger_gain, 8) X(strength_short, 1)       \
+  X(income, 4) X(trigger_icon, 16) X(trigger_any, 1) X(trigger_gain, 8) X(strength_short, 1)       \
   X(opp_in_range, 1) X(opp_money_now, 1) X(opp_affordable, 1) X(opp_req_ok, 1) X(opp_has_place, 1) \
   X(opp_strength_short, 1) X(marked_me, 1) X(marked_opp, 1) X(rescued, 1)
 
 #define ARKNOVA_PROJECT_FEATURES(X)                                                                \
   ARKNOVA_LOCATION_FEATURES(X)                                                                     \
-  X(in_play, 1) X(category, 4) X(icon, 19) X(level_required, 3) X(level_size_min, 3) X(level_size_max, 3)        \
+  X(in_play, 1) X(category, 5) X(icon, 20) X(level_required, 3) X(level_size_min, 3) X(level_size_max, 3)        \
   X(level_conservation, 3) X(level_reputation, 3) X(play_bonus, 4) X(occupied_free, 3)             \
   X(occupied_me, 3) X(occupied_opp, 3) X(occupied_blocked, 3) X(can_me, 3) X(can_opp, 3)           \
   X(count_me, 1) X(count_opp, 1) X(affordable, 1) X(strength_short, 1)
@@ -136,15 +136,15 @@ namespace board_ai::arknova {
 // the effect rather than of the map: the rule cells themselves are landmarks.
 #define ARKNOVA_CELL_FEATURES(X)                                                                   \
   X(terrain, 3) X(build2_only, 1) X(border, 1) X(bonus, ARKNOVA_EFFECT_WIDTH) X(covered, 1)        \
-  X(adjacent, 1) X(buildable, 1) X(kind, 7) X(anchor, 1) X(anchor_dq, 1) X(anchor_dr, 1)           \
+  X(adjacent, 1) X(buildable, 1) X(kind, 9) X(anchor, 1) X(anchor_dq, 1) X(anchor_dr, 1)           \
   X(rock_neighbors, 1) X(water_neighbors, 1) X(kiosk_income, 1) X(kiosks_adjacent, 1)              \
   X(landmark, 1) X(fill_appeal, 1) X(extra_capacity, 1) X(break_money, 1) X(unlocks_trade, 1)      \
   X(unlocks_condition, 1) X(cover_draw_sponsor, 1) X(group, 1) X(group_kiosk_income, 1)            \
-  X(group_sponsor_discount, 1) X(opp_kind, 7) X(opp_adjacent, 1) X(continent_area, 5)              \
+  X(group_sponsor_discount, 1) X(opp_kind, 9) X(opp_adjacent, 1) X(continent_area, 5)              \
   X(marker_left, 1) X(quarter, 4) X(quarter_covered, 1)
 
 #define ARKNOVA_ENCLOSURE_FEATURES(X)                                                              \
-  X(mine, 1) X(opponent, 1) X(kind, 7) X(size, 1) X(capacity, 1) X(occupied, 1) X(used, 1)         \
+  X(mine, 1) X(opponent, 1) X(kind, 9) X(size, 1) X(capacity, 1) X(occupied, 1) X(used, 1)         \
   X(free, 1) X(rock, 1) X(water, 1) X(kiosks_adjacent, 1) X(animals, 1) X(target, 1)
 
 // One per left-edge token of the map (taken when supporting a project; map_token:<index> atoms).

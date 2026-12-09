@@ -167,11 +167,15 @@ std::vector<ShapePosition> compute_positions(const ShapeKey& base, const MapDef&
       ShapePosition p;
       p.cells = fs;
       p.plain = (fs & md.buildable) == fs;
+      p.all_water = true;
+      p.non_plain = 0;
       CellMask near = neighbor_mask(fs);
       for (int c = 0; c < kMapCells; ++c) {
         if (fs >> c & 1) {
           p.has_build2 |= md.cells[c].build2_only;
           p.on_border += m.cells[c].border;
+          if (md.cells[c].terrain != Terrain::kPlain) ++p.non_plain;
+          if (md.cells[c].terrain != Terrain::kWater) p.all_water = false;
         }
         if (near >> c & 1) {
           p.rock += md.cells[c].terrain == Terrain::kRock;
@@ -213,6 +217,8 @@ const ShapeTables& shape_tables() {
     put(BuildingKind::kPettingZoo, 3, make_shape({{0, 0}, {1, -1}, {2, -1}}));
     put(BuildingKind::kReptileHouse, 5, make_shape({{0, 0}, {-1, 0}, {-1, 1}, {1, -1}, {1, 0}}));
     put(BuildingKind::kAviary, 5, make_shape({{0, 0}, {-1, 0}, {1, -1}, {-1, 1}, {0, 1}}));
+    put(BuildingKind::kSmallAquarium, 2, make_shape({{0, 0}, {0, 1}}));
+    put(BuildingKind::kLargeAquarium, 5, make_shape({{0, 0}, {1, -2}, {1, -1}, {1, 0}, {1, 1}}));
     auto add = [&](const Shape& s) {
       ShapeKey k = shape_key(s);
       if (t.positions.count(k)) return;
@@ -340,7 +346,8 @@ CellMask Zoo::covered() const {
 std::vector<CellMask> Zoo::legal_placements(const PlacementQuery& q) const {
   int need_rock = q.any_terrain ? 0 : q.need_rock;
   int need_water = q.any_terrain ? 0 : q.need_water;
-  if (is_special(q.kind) && count(q.kind)) return {};
+  if (is_aquarium_kind(q.kind) && !q.any_terrain) need_water = std::max(need_water, 1);
+  if (is_special(q.kind) && !q.ignore_unique_limit && count(q.kind)) return {};
   const Shape& base = q.shape ? *q.shape : standard_shape(q.kind, q.size);
   CellMask owned = covered();
   CellMask occupied_adj = neighbor_mask(owned);
@@ -353,7 +360,12 @@ std::vector<CellMask> Zoo::legal_placements(const PlacementQuery& q) const {
   bool first = n_buildings == 0;
   std::vector<CellMask> found;
   for (const ShapePosition& p : shape_positions(base, map)) {
-    if ((!p.plain && !q.any_terrain) || (p.has_build2 && !q.build2) || p.on_border < q.min_border) continue;
+    if (q.water_only) {
+      if (!p.all_water) continue;
+    } else if (!p.plain && !q.any_terrain) {
+      if (!(q.allow_one_terrain && p.non_plain == 1)) continue;
+    }
+    if ((p.has_build2 && !q.build2) || p.on_border < q.min_border) continue;
     if (need_rock > p.rock || need_water > p.water) continue;
     if (p.cells & owned) continue;
     if (first) {

@@ -1,0 +1,95 @@
+{
+  "network": {
+    "type": "token_transformer",
+    "d_model": 192,
+    "num_layers": 6,
+    "num_heads": 6,
+    "ffn_dim": 384,
+    "attention": "fused",
+    "value_pool": "type_pool",
+    "anchor_embedding": false,
+    "relative_position_radius": 6
+  },
+  "training": {
+    "algorithm": "klent",
+    "klent": {
+      "alpha": 0.05,
+      "beta": 1.0,
+      "epochs": 4,
+      "minibatch_size": 1024,
+      "q_loss_weight": 1.0,
+      "value_loss_weight": 0.5,
+      "zero_init_q": true,
+      "cpo": {
+        "num_followers": 4,
+        "kl_to_leader": 0.5,
+        "leader_episode_ratio": 0.3,
+        "matchup_mode": "vs_leader",
+        "follower_self_ratio": 0.0,
+        "off_policy_weight": 1.0,
+        "is_clip": 2.0,
+        "follower_loss_weight": 1.0,
+        "follower_on_leader_weight": 0.25,
+        "follower_alpha_min_scale": 0.5,
+        "follower_alpha_max_scale": 2.0,
+        "diversity_coef": 0.02,
+        "init_noise_std": 0.02
+      }
+    },
+    "steps": 4000,
+    "episodes_per_step": 640,
+    "batch_size": 1024,
+    "learning_rate": 0.0002,
+    "lr_schedule": {
+      "type": "cosine",
+      "lr_min": 1e-05,
+      "warmup_steps": 30
+    },
+    "grad_clip_norm": 1.0,
+    "weight_decay": 0.0001,
+    "train_batches_per_step": 1,
+    "replay_buffer_size": 100000,
+    "score_head": {
+      "loss_weight": 0.5,
+      "scale": 50.0
+    },
+    "ema": {
+      "decay": 0.99
+    },
+    "opponent_pool_enabled": true,
+    "opponent_pool_self_ratio": 0.75,
+    "opponent_pool_size": 20,
+    "inference_precision": "fp16",
+    "eval_benchmarks": [
+      "heuristic_free"
+    ],
+    "eval_heuristic": "rule_v1",
+    "selfplay_concurrency": {
+      "enabled": true,
+      "leaf_batch_size": 1,
+      "opponent_pool_max_distinct": 2,
+      "evaluator": {
+        "batch_size": 512,
+        "batch_timeout_us": 40,
+        "max_queue_size": 32768,
+        "intra_op_num_threads": 1,
+        "num_inference_threads": 4,
+        "providers": []
+      }
+    }
+  },
+  "heuristic_guidance": {
+    "name": "rule_v1",
+    "initial_ratio": 0.0,
+    "hold_steps": 0,
+    "steps": 0,
+    "temperature": 0.0
+  },
+  "runtime": {
+    "workers": 128,
+    "eval_every": 50,
+    "eval_games": 60,
+    "save_every": 50,
+    "seed": 20261208
+  }
+}

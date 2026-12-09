@@ -22,7 +22,9 @@ DinoBoard 的立项动机是一条具体的工程判断：
   命令行里基本看不出来，**人类对战是唯一可靠的发现渠道**。LLM 改
   了某个 reward shaping、encoder 字段、tracker 加权——metric 看起
   来正常甚至更好，但棋风变诡异——人类对战 30 秒能感觉到不对，
-  metric 一周都不会触发警报。所以 web 前端是**强制**而非可选项。
+  metric 一周都不会触发警报。所以人类实战验收必不可少——框架**建议**配备
+  内置 web 前端；如果已通过 API 接入外部测试平台，也可以依托外部平台完成
+  实战验收，不必强制写内置前端。
 
 派生出的三条 mechanism：
 
@@ -31,8 +33,8 @@ DinoBoard 的立项动机是一条具体的工程判断：
 2. **GT 与 AI session 物理分离**（§3）——AI 决策路径（belief tracker
    / encoder / MCTS）的接口签名里就没有 `IGameState*` truth，物理上
    拿不到、不需要 reviewer 检查。
-3. **强制 web 前端 + 复盘工具**（§4）——人类对战是 AI 行为可信度的
-   最终判据，命令行 metric 永远不能替代。
+3. **建议 web 前端 + 复盘工具（或 API 接入外部测试平台）**（§4）——
+   人类对战是 AI 行为可信度的最终判据，命令行 metric 永远不能替代。
 
 这三条都是 **mechanism 服务于 motivation**——不是各自独立的设计偏
 好。后续章节论证每条 mechanism 解决什么具体 silent bug 模式、代价
@@ -95,16 +97,13 @@ std::shared_ptr<Observer> obs = game.MakeObserver(
 - belief sample 由作者写 `ResampleFromInfostate`——这个方法是 `State`
   的成员，作者**有能力**读真值，契约要求只用 info-set 信息（contractual，
   非 structural）。
-- 适用范围远比 DinoBoard 宽。对照
-  [FEATURES_OVERVIEW.md §框架局限性](../FEATURES_OVERVIEW.md)，
-  OpenSpiel 直接 cover 而 DinoBoard 不 cover 的形态包括：需要混合
-  策略均衡的扑克类（CFR / Deep CFR / NFSP，自带 `kuhn_poker` /
-  `leduc_poker` / `universal_poker`）、动作空间组合爆炸的斗地主类
-  （自带 `dou_dizhu`）、合作 / 非零和博弈（自带 `hanabi` /
-  `bargaining` / `negotiation`）、单人游戏（自带 `solitaire` /
-  `twenty_forty_eight`）、长历史依赖（`hanabi`）、非传递循环 / 对
-  手池训练（PSRO）；以及因子化观察随机博弈（FOSG）/ 不完美回忆这
-  些形态化博弈论假设。
+- 算法与博弈论研究覆盖面远比 DinoBoard 宽。OpenSpiel 原生自带
+  CFR / Deep CFR / NFSP / PSRO 等均衡求解与群体算法，直接 cover 扑克类
+  精确混合均衡（`kuhn_poker` / `leduc_poker` / `universal_poker`）、
+  一般和谈判博弈（`bargaining` / `negotiation`）以及因子化观察随机博弈
+  （FOSG）/ 不完美回忆等形态化博弈论研究场景；DinoBoard 则聚焦于可写成
+  上帝视角 `viz` 的通用桌游自弈与搜索（其结构性边界见
+  [FEATURES_OVERVIEW.md §框架局限性](../FEATURES_OVERVIEW.md)）。
 
 OpenSpiel 是 game AI 圈的事实标准，覆盖最广、活跃度最高、是审稿人
 认得的 benchmark 平台。DinoBoard 在适用范围、算法广度、社区支撑、
@@ -326,7 +325,7 @@ LLM 协助开发，contractual safety 的可信度大幅下降，把契约从作
 
 GT/AI 分离不是免费的：
 
-- **per-seat session 是 N 倍内存**——每个 seat 一份 state。在 8 款
+- **per-seat session 是 N 倍内存**——每个 seat 一份 state。在常见
   桌游 roster 里 state 不大、可接受；在状态极大的游戏里这条成本不
   能忽略。
 - **接口契约更严**——`do_action_fast` 不能依赖外部 history，所有
@@ -352,12 +351,11 @@ action——**不能依赖外部 history buffer**。任何 rules / viz 用得到
 法官有没有私下告知某玩家牌面。这种"viz 嵌套在 hidden 上"的高阶
 不确定性既不能写成确定的 base viz、也不能写成 `do_action_fast` 里
 的 deterministic reveal。这是范式硬冲突，不是补 helper 能解决的，
-详见 [FEATURES_OVERVIEW.md §框架局限性](../FEATURES_OVERVIEW.md)
-第 5 条。
+详见 [FEATURES_OVERVIEW.md §框架局限性](../FEATURES_OVERVIEW.md)。
 
 ---
 
-## 4. 强制 web 前端
+## 4. 建议 web 前端（或 API 接入外部测试平台）
 
 第三条 mechanism。motivation 不是"用户体验"，是 **AI 行为可信度**。
 
@@ -387,25 +385,26 @@ encoder 字段顺序、可能是 tracker 的加权策略——跑训练，metric
 发现这些 bug 唯一可靠的方式是**人类对战 + 复盘**。命令行 dashboard
 做不到。
 
-### 4.2 web 前端不是 nice-to-have
+### 4.2 建议内置 web 前端，但允许通过 API 接入外部测试平台替代
 
-DinoBoard 把 web 前端列为强制项——每款游戏接进来的同时必须有可玩
-前端、可视化的 AI 决策、回放工具（设计原则见 `/web-dev` skill）。
-列出硬性原则（spatial anchoring / 动画过渡 / current player indicator
-/ heavy compute 不锁主线程）。这些不是 UI 美学要求，是确保人类对
-战时能看清 AI 在做什么——AI 行为不对劲时第一时间能定位到哪一手。
+DinoBoard 将内置 web 前端列为**建议项**而非强制项：对没有现成外部对战
+界面的游戏，推荐配齐可玩前端、可视化 AI 决策与回放工具（设计原则见
+`/web-dev` skill；spatial anchoring / 动画过渡 / current player indicator
+/ heavy compute 不锁主线程等原则本质上是为了让人类在实战中看清 AI 的
+每一步决策）。
 
-### 4.3 这条对自审型开发者过分
+另一方面，当游戏本身 UI 极重、且已有成熟的外部测试平台可通过 `GameSession`
+API 直接接入对战与复盘时，重复造一套前端并不划算——事实上目前仓库中的
+多款中重策游戏（如 Ark Nova、Brass: Birmingham、Forest Shuffle）均未内置
+前端，而是通过 API 接入外部平台完成人类实战验收。
 
-如果你不用 LLM 协助、自己每行代码都看、能审 reward shaping / encoder
-/ tracker 加权——你不需要强制 web 前端。你 review 代码时就能抓住
-"feature 编码错了"、"rotation 搞错了"这种 bug。命令行 metric 加
-单元测试足够。
+### 4.3 适用边界
 
-DinoBoard 把 web 列为强制项是为 vibe coding 场景做的 trade——单维
-护者 + LLM 协助 + 没有 reviewer，web 对战是最后一道防线。这条 trade
-对**不在这个场景里的人**是过度投资。alpha-zero-general / OpenSpiel
-都没有强制前端，他们的目标用户不需要这道防线。
+真正不可替代的是**人类实战对战验收**，而不是"必须自建前端"。如果你不用
+LLM 协助、自己逐行审阅 reward shaping / encoder / tracker，命令行 metric
+加单元测试往往已经够用；而在 vibe coding 场景下（单维护者 + LLM 协助 +
+没有人工 reviewer），无论是内置 web 前端还是 API 接入外部测试平台，都应
+保留人类亲手对局这道防线。
 
 ---
 
@@ -417,9 +416,9 @@ DinoBoard 把 web 列为强制项是为 vibe coding 场景做的 trade——单�
 - **只做一款游戏** — 抽象成本要 3+ 款游戏才摊得回来，单游戏用 KataGo / alpha-zero-general 更划算
 - **做研究** — DinoBoard 不是学术 benchmark，选 OpenSpiel
 - **完全公开信息博弈**（围棋、国象）— viz/GT分离都是空抽象，OpenSpiel 直接够用
-- **范式硬冲突** — 精确混合均衡 / 动作爆炸 / 合作博弈 / 单人游戏 / 闭眼环节（详见 [FEATURES_OVERVIEW.md](../FEATURES_OVERVIEW.md)）
+- **结构性矛盾** — 精确混合均衡 / 闭眼环节（详见 [FEATURES_OVERVIEW.md](../FEATURES_OVERVIEW.md)）
 
-DinoBoard 的目标受众很窄：LLM 协助开发 / 3+ 款隐藏信息桌游 / 需要 web 前端闭环。
+DinoBoard 的目标受众很窄：LLM 协助开发 / 3+ 款隐藏信息桌游 / 需要人类对战验收闭环（内置 web 前端或 API 接入外部平台）。
 
 | 框架 | 游戏类型 | 隐藏信息? | Web 前端? | 状态 |
 |---|---|---|---|---|
@@ -430,7 +429,7 @@ DinoBoard 的目标受众很窄：LLM 协助开发 / 3+ 款隐藏信息桌游 / 
 | alpha-zero-general | 完全信息博弈 | ✗ | 无 | 最后更新 2025-01 |
 | KataGo / Leela Chess Zero | Go / Chess 单游戏 | ✗ | 有 | 活跃 |
 | OpenSpiel | 通用博弈 | ✓ | 无 | 活跃 |
-| **DinoBoard** | 通用博弈（适用范围内） | ✓ | 强制 | 活跃 |
+| **DinoBoard** | 通用博弈（适用范围内） | ✓ | 建议（可用外部 API 替代） | 活跃 |
 
 ### 5.1 通用 RL 框架（SB3 / Tianshou / RLlib）
 
@@ -471,7 +470,7 @@ Go / Chess 单游戏 SOTA。代码深度优化、社区活跃、有可玩前端�
 
 Game AI 圈事实标准，覆盖最广。算法库完整（AlphaZero / ISMCTS / CFR / Deep CFR / NFSP / PSRO / DQN）。
 
-与 DinoBoard 的核心差异只有三条（§1-§3 已详述）：viz 事实在 observer 代码内 vs state 字段上；GT/AI 分离靠契约 vs 靠接口签名；没有 web 前端。算法层面两边等价（SO-ISMCTS + DAG），selection 差异是 UCB1 vs PUCT+UCT2。
+与 DinoBoard 的核心差异只有三条（§1-§3 已详述）：viz 事实在 observer 代码内 vs state 字段上；GT/AI 分离靠契约 vs 靠接口签名；没有内置 web 前端。算法层面两边等价（SO-ISMCTS + DAG），selection 差异是 UCB1 vs PUCT+UCT2。
 
 对熟练作者，差异接近零。对 LLM 写代码，DinoBoard 的结构性防线比契约性防线更可靠。
 
@@ -479,7 +478,7 @@ Game AI 圈事实标准，覆盖最广。算法库完整（AlphaZero / ISMCTS / 
 
 ## 6. 总结
 
-DinoBoard 把隐藏信息桌游的可见性契约从"作者小心写对"提到"接口结构上没有写错的位置"，并强制每款游戏带 web 前端——训练指标骗不过人类 30 秒的试玩。
+DinoBoard 把隐藏信息桌游的可见性契约从"作者小心写对"提到"接口结构上没有写错的位置"，并建议通过内置 web 前端或外部测试平台 API 做人类实战验收——训练指标骗不过人类 30 秒的试玩。
 
 在 LLM 协助开发的场景下，这条 trade 是正价值：
 

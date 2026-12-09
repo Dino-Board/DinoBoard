@@ -34,12 +34,18 @@ int hex_distance(int a, int b);
 inline int popcount(CellMask m) { return __builtin_popcountll(m); }
 
 enum class BuildingKind : std::uint8_t {
-  kEnclosure, kKiosk, kPavilion, kPettingZoo, kReptileHouse, kAviary, kUnique, kNumKinds
+  kEnclosure, kKiosk, kPavilion, kPettingZoo, kReptileHouse, kAviary, kUnique,
+  kSmallAquarium, kLargeAquarium, kNumKinds
 };
 constexpr const char* kBuildingKindNames[] = {"enclosure", "kiosk", "pavilion", "petting_zoo",
-                                              "reptile_house", "aviary", "unique"};
+                                              "reptile_house", "aviary", "unique",
+                                              "small_aquarium", "large_aquarium"};
 inline bool is_special(BuildingKind k) {
-  return k == BuildingKind::kPettingZoo || k == BuildingKind::kReptileHouse || k == BuildingKind::kAviary;
+  return k == BuildingKind::kPettingZoo || k == BuildingKind::kReptileHouse || k == BuildingKind::kAviary ||
+         k == BuildingKind::kSmallAquarium || k == BuildingKind::kLargeAquarium;
+}
+inline bool is_aquarium_kind(BuildingKind k) {
+  return k == BuildingKind::kSmallAquarium || k == BuildingKind::kLargeAquarium;
 }
 
 // ---- zoo maps (map_rules.py: the special rule of each map reads its rule_cells) -------------
@@ -136,6 +142,8 @@ Shape card_shape(CardIdx sponsor);
 struct ShapePosition {
   CellMask cells = 0;
   bool plain = false;
+  bool all_water = false;
+  std::int8_t non_plain = 0;  // rock + water cells covered by this position
   bool has_build2 = false;
   std::int8_t on_border = 0;
   std::int8_t rock = 0;   // rock cells adjacent to the position
@@ -171,7 +179,14 @@ struct PlacementQuery {
   int need_rock = 0, need_water = 0, min_border = 0;
   bool adjacent = true;
   bool any_terrain = false;
+  bool water_only = false;          // Underwater Tunnel: must cover water spaces only
+  bool allow_one_terrain = false;   // Build 4: may cover up to 1 rock or water space
+  bool ignore_unique_limit = false; // Reconstruction: allow placing back an existing special building
 };
+inline bool is_aquarium(BuildingKind k) { return is_aquarium_kind(k); }
+inline bool is_aquarium(const Building& b) {
+  return is_aquarium_kind(b.kind) || (b.kind == BuildingKind::kUnique && b.name != kNoCard && card(b.name).id == 279);
+}
 
 struct Zoo {
   std::int8_t map = 0;  // map_def index

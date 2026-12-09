@@ -56,8 +56,8 @@ def resolve_web_profile(game_id: str, profile_name: str) -> dict:
             merged.update(web_cfg[profile_name])
     return {
         "simulations": int(merged.get("simulations", 100)),
-        "world_cap": int(merged.get("world_cap", 64)),
-        "c_puct": float(merged.get("c_puct", 1.5)),
+        "world_cap": int(merged.get("world_cap", 0)),
+        "c_puct": float(merged.get("c_puct", 1.4)),
         "fpu_reduction": merged.get("fpu_reduction", None),
         "temperature": float(merged.get("temperature", 0.0)),
         "opponent_selection": str(merged.get("opponent_selection", "puct")),

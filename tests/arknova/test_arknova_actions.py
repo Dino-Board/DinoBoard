@@ -255,7 +255,7 @@ def test_setup_discards_can_be_named_in_any_order():
 
 def _pack_deck_index(pack):
     """Index of the deck size in the packed public vector (the layout of ArknovaState::pack_public)."""
-    i = 4                       # after the version, the map, the harbour flag and the promos flag
+    i = 21                      # after version, header flags (12), partner_zoo_supply (5), base_uni_supply (3)
     for _ in range(2):
         i += 7 + 5 + 4          # track values, action card slots, workers per task
         i += 1 + pack[i]        # partner zoos
@@ -274,10 +274,11 @@ def _pack_deck_index(pack):
         i += 1                  # continent markers
         i += 1 + pack[i]        # rescued animals
         i += 4                  # stored cards, concealed slots, covered areas, hand boost
+        i += 5 + 6 + 3 + 3      # MW: action_variant (5), flags (6), draft_pool (3), draft_kept (3)
     return i + 1                # after the player to move
 
 
-FRAME_INTS = 2 + 32  # kind, player, kFrameData values
+FRAME_INTS = 2 + 48  # kind, player, kFrameData values
 
 
 def _hunter_position(max_seed=40):
@@ -310,7 +311,7 @@ def test_public_list_longer_than_twelve_cards():
         located |= own["hand"] | set(own["final"]) | set(own["tucked"]) | {c for f in own["private"] for c in f}
         located |= {idx[c] for c in core["players"][q]["zoo_cards"]}
     in_deck = [c for c in range(len(table)) if c not in located and table[c]["type"] != "endgame"
-               and table[c]["id"] not in BGA_PROMOS]
+               and table[c]["id"] not in BGA_PROMOS and not table[c]["marine_world"]]
     assert len(in_deck) == len(core["deck"])
     animals = [c for c in in_deck if table[c]["type"] == "animal"]
     others = [c for c in in_deck if table[c]["type"] != "animal"]
@@ -320,7 +321,7 @@ def test_public_list_longer_than_twelve_cards():
 
     obs = truth.extract_initial_observation(p)
     pack = obs["public_snapshot"]["public"][1]
-    assert pack[0] == 0xA48, "the packed public state changed: update _pack_deck_index"
+    assert pack[0] == 0xA49, "the packed public state changed: update _pack_deck_index"
     deck_at = _pack_deck_index(pack)
     assert pack[deck_at] == len(core["deck"])
     n_prefix = len(truth.get_state_dict()["prefix"].split())

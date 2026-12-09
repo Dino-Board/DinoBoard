@@ -62,7 +62,7 @@ def test_dominance_offers_only_the_primates_project():
     table, idx = cards(), card_index()
     dominance = next(c["id_str"] for c in table if "DOMINANCE" in c["abilities"])
     ck = checks.Checker()
-    episode = checks.Episode(0, "greedy")
+    episode = checks.Episode(34, "greedy")
     found = 0
     for n, sample, me, state, core, legal in episode.steps():
         toks = decode(sample["features"])
@@ -93,8 +93,9 @@ def test_discard_and_unseen_pools_account_for_every_card():
     every one of those is unseen."""
     table, idx = cards(), card_index()
     types = ("animal", "sponsor", "project")
-    in_game = [c["id"] not in BGA_PROMOS for c in table]
+    in_game = [c["id"] not in BGA_PROMOS and not c["marine_world"] for c in table]
     totals = np.array([sum(c["type"] == t for c, used in zip(table, in_game) if used) for t in types])
+    pool_totals = np.array([sum(c["type"] == t for c in table if c["id"] not in BGA_PROMOS) for t in types])
     regular = {i for i, c in enumerate(table) if c["type"] != "endgame" and in_game[i]}
     episode = checks.Episode(6, "greedy")
     previous, grew = None, 0
@@ -119,9 +120,9 @@ def test_discard_and_unseen_pools_account_for_every_card():
         counts = collections.Counter(discard + visible + unseen)
         assert set(counts) == regular and set(counts.values()) == {1}, f"decision {n}: a card in two places"
         by_type = lambda cs: np.array([sum(table[c]["type"] == t for c in cs) for t in types])  # noqa: E731
-        from_encoder = np.rint((g["discard_type"] + g["unseen_type"]) * totals).astype(int)
+        from_encoder = np.rint((g["discard_type"] + g["unseen_type"]) * pool_totals).astype(int)
         assert (from_encoder + by_type(visible) == totals).all(), f"decision {n}"
-        assert (np.rint(g["unseen_type"] * totals) == by_type(unseen)).all()
+        assert (np.rint(g["unseen_type"] * pool_totals) == by_type(unseen)).all()
         # The truth: the deck and the opponent's hidden regular cards are the unseen pool.
         hidden = ((own[opp]["hand"] - tracker.shown(opp)) | set(own[opp]["tucked"]) | set(own[opp]["stored"]) |
                   {c for fr in own[opp]["private"] for c in fr}) - tracker.maybe[opp]

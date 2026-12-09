@@ -218,10 +218,11 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
     ck.eq(g, "my_turn", core["current"] == me)
     ck.eq(g, "partner_zoo_available", [c in core["partner_zoos_available"] for c in e["continents"]])
     ck.eq(g, "university_available", [u in core["universities_available"] for u in e["universities"]])
-    tiles = [0.0] * 18
+    n_tiles = len(e["bonus_tiles"])
+    tiles = [0.0] * (2 * n_tiles)
     for sp, space in enumerate(("5", "8")):
         for name in core["bonus_tiles"][space]:
-            tiles[sp * 9 + e["bonus_tiles"].index(name)] = 1.0
+            tiles[sp * n_tiles + e["bonus_tiles"].index(name)] = 1.0
     ck.eq(g, "bonus_tiles", tiles)
     ck.eq(g, "base_pile", len(core["base_project_deck"]) / 10)
     ck.eq(g, "stack_depth", min(len(stack), 10) / 10)
@@ -249,7 +250,7 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
     kind, data, mover = top["kind"], top["data"], top["player"]
     ck.eq(d, "frame", onehot(len(e["frames"]), e["frames"].index(kind)))
     ck.eq(d, "to_move", state_dict["current_player"] == me)
-    ck.eq(d, "prefix_len", len(prefix) / 6)
+    ck.eq(d, "prefix_len", len(prefix) / 8)
     turn = core["turn"]
     ck.eq(d, "turn_action", onehot(5, ACTIONS.index(turn["action"])) if turn else [0] * 5)
     ck.eq(d, "turn_strength", turn.get("strength", 0) / 10 if turn else 0)
@@ -265,7 +266,7 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
     exp = dict(budget=0, remaining=0, done_count=0, side2=0, discard_after=0, may_snap=0, normal_done=0,
                engineer_used=0, animals_phase=[0] * 3, all_small=0, tasks_used=[0] * 4, donated=0, optional=0,
                extra_actions=[0] * 5, extra_from_opponent=0, boost_action=[0] * 5, tile_space=[0, 0],
-               can_replenish=0, replenish_between=0, only_one=0, built=[0] * 11, offered=[0] * 11, list_len=0)
+               can_replenish=0, replenish_between=0, only_one=0, built=[0] * len(BUILDING_TYPES), offered=[0] * len(BUILDING_TYPES), list_len=0)
     if kind == "act_cards":
         exp.update(remaining=(data["draw"] - data["drawn"]) / 5, done_count=data["drawn"] / 5, side2=data["upgraded"],
                    discard_after=data["discard"], may_snap=data["may_snap"] and data["drawn"] == 0)
@@ -309,14 +310,14 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
             exp["offered"][building_type(k, size)] = 1
     for name, value in exp.items():
         ck.eq(d, name, value)
-    chosen = dict(chosen_verb=[0] * 3, chosen_type=[0] * 11, chosen_position=[0] * 3, chosen_map_token=[0] * 7,
+    chosen = dict(chosen_verb=[0] * 4, chosen_type=[0] * len(BUILDING_TYPES), chosen_position=[0] * 3, chosen_map_token=[0] * 7,
                   chosen_harbor=0)
     for atom in prefix:
         head, _, arg = atom.partition(":")
         if head == "harbor":
             chosen["chosen_harbor"] = 1
-        elif head in ("build", "engineer", "place"):
-            chosen["chosen_verb"][("build", "engineer", "place").index(head)] = 1
+        elif head in ("build", "engineer", "place", "build_extra"):
+            chosen["chosen_verb"][("build", "engineer", "place", "build_extra").index(head)] = 1
             chosen["chosen_type"][BUILDING_TYPES.index(arg)] = 1
         elif head == "position":
             chosen["chosen_position"][int(arg) - 1] = 1
@@ -604,7 +605,7 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
         ck.eq(tok, "group_kiosk_income", rule == "icecream" and qr in special)
         ck.eq(tok, "group_sponsor_discount", rule == "hollywood" and qr in special)
         ob = opp_covered.get(qr)
-        ck.eq(tok, "opp_kind", onehot(7, e["building_kinds"].index(ob["kind"])) if ob else [0] * 7)
+        ck.eq(tok, "opp_kind", onehot(len(e["building_kinds"]), e["building_kinds"].index(ob["kind"])) if ob else [0] * len(e["building_kinds"]))
         ck.eq(tok, "opp_adjacent", qr in opp_near)
         ck.eq(tok, "covered", qr in covered)
         ck.eq(tok, "adjacent", qr in near)
@@ -612,7 +613,7 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
         ck.eq(tok, "buildable", qr not in covered and free_terrain and (not cell["build2"] or "build" in mine["upgraded"]))
         b = covered.get(qr)
         low = min(building_cells(b)) if b else qr
-        ck.eq(tok, "kind", onehot(7, e["building_kinds"].index(b["kind"])) if b else [0] * 7)
+        ck.eq(tok, "kind", onehot(len(e["building_kinds"]), e["building_kinds"].index(b["kind"])) if b else [0] * len(e["building_kinds"]))
         ck.eq(tok, "anchor", b is not None and low == qr)
         ck.eq(tok, "anchor_dq", (low[0] - qr[0]) / 4)
         ck.eq(tok, "anchor_dr", (low[1] - qr[1]) / 4)
@@ -644,7 +645,7 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
         capacity = b["size"] + b["extra_size"] if standard else b["size"]
         ck.eq(tok, "mine", p == me)
         ck.eq(tok, "opponent", p == opp)
-        ck.eq(tok, "kind", onehot(7, e["building_kinds"].index(b["kind"])))
+        ck.eq(tok, "kind", onehot(len(e["building_kinds"]), e["building_kinds"].index(b["kind"])))
         ck.eq(tok, "size", b["size"] / 5)
         ck.eq(tok, "capacity", capacity / 5)
         ck.eq(tok, "occupied", standard and b["occupied"])
@@ -712,8 +713,8 @@ def check_card(ck, t, loc, display_i, take, discard, *, me, core, prefix, top):
         ck.eq(t, "rescued", owner is not None and c["id_str"] in owner["map_pack"]["rescued"])
     folder = display_i + 1 if display_i >= 0 else 0
     if c["type"] == "project":
-        ck.eq(t, "category", onehot(4, e["proj_categories"].index(c["proj_category"])))
-        ck.eq(t, "icon", onehot(19, e["proj_icons"].index(c["proj_icon"])))
+        ck.eq(t, "category", onehot(len(e["proj_categories"]), e["proj_categories"].index(c["proj_category"])))
+        ck.eq(t, "icon", onehot(len(e["proj_icons"]), e["proj_icons"].index(c["proj_icon"])))
         slots = c["slots"]
         ck.eq(t, "level_required", [max(s["required"], 0) / 8 for s in slots])
         ck.eq(t, "level_size_min", [max(s["size_min"], 0) / 5 for s in slots])
@@ -746,7 +747,7 @@ def check_card(ck, t, loc, display_i, take, discard, *, me, core, prefix, top):
     ck.eq(t, "rock", c["enc_rock"] / 2)
     ck.eq(t, "water", c["enc_water"] / 2)
     ck.eq(t, "no_standard", animal and c["enc_standard"] < 0)
-    special = [0.0] * 6
+    special = [0.0] * (2 * len(e["special"]))
     for k, name in enumerate(e["special"]):
         if name in c["special"]:
             special[2 * k], special[2 * k + 1] = 1.0, c["special"][name] / 5
@@ -758,7 +759,7 @@ def check_card(ck, t, loc, display_i, take, discard, *, me, core, prefix, top):
         req.append(0 if not n else c["min_reputation"] / 15 if name == "kReqReputation"
                    else c["max_appeal"] / 50 if name == "kReqAppeal" else n / 2)
     ck.eq(t, "req", req)
-    ability = [0.0] * 44
+    ability = [0.0] * len(e["keywords"])
     for kw, value in c["abilities"].items():
         if isinstance(value, str):  # Iconic Animal of a continent: the card's own continent icon
             assert kw == "ICONIC_ANIMAL" and c["tags"][value] > 0
@@ -811,7 +812,7 @@ def check_card(ck, t, loc, display_i, take, discard, *, me, core, prefix, top):
     else:
         ck.eq(t, "yield", [0, 0])
     if not sponsor:
-        for name, width in (("immediate", 6), ("income", 4), ("trigger_icon", 15), ("trigger_any", 1),
+        for name, width in (("immediate", 6), ("income", 4), ("trigger_icon", len(e["icons"])), ("trigger_any", 1),
                             ("trigger_gain", 8)):
             ck.eq(t, name, [0] * width if width > 1 else 0)
         return

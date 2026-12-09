@@ -116,6 +116,7 @@ std::vector<double> normalize_zero_sum_vec(const std::vector<float>& vals, int n
 void register_builtin_tree_searches();
 void register_exact_bag_search();
 void register_rollout_search();
+void register_turn_beam_search();
 
 }  // namespace detail
 

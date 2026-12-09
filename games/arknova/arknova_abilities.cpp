@@ -532,6 +532,29 @@ void resolve_keyword(State& s, int p, Keyword k, int value, Chance& ch) {
       }
       return;
     }
+    // Marine Worlds keywords
+    case Keyword::kADAPT: gain(s, p, EffectKind::kEffAdapt, value > 0 ? value : 1); return;
+    case Keyword::kCAMOUFLAGE:
+      me.camouflage_left = static_cast<std::int8_t>(me.camouflage_left + (value > 0 ? value : 1));
+      return;
+    case Keyword::kCUT_DOWN: gain(s, p, EffectKind::kEffCutDown, 1); return;
+    case Keyword::kEXTRA_SHIFT: gain(s, p, EffectKind::kEffExtraShift, value > 0 ? value : 1); return;
+    case Keyword::kGLIDE: mw::push_glide(s, p, value > 0 ? value : 2); return;
+    case Keyword::kHELPFUL: return;  // Reef Dweller with no own Reef effect; triggers others via push_reef_triggers
+    case Keyword::kMARK: gain(s, p, EffectKind::kEffMark, value > 0 ? value : 1); return;
+    case Keyword::kMARKETING: gain(s, p, EffectKind::kEffSponsorForMoney, 1); return;
+    case Keyword::kMONKEY_GANG: mw::reveal_until_icon_tuck_bottom(s, p, kIcon_primate, ch); return;
+    case Keyword::kSCUBA_DIVE: mw::push_scuba_dive(s, p, value > 0 ? value : 3, ch); return;
+    case Keyword::kSEA_ANIMAL_MAGNET:
+      for (int i = 0; i < kDisplaySize; ++i) {
+        if (s.display[i] != kNoCard && is_animal(s.display[i]) && card(s.display[i]).tags[kIcon_sea_animal]) {
+          to_hand(s, p, take_from_display(s, i), true);
+        }
+      }
+      return;
+    case Keyword::kSHARK_ATTACK: gain(s, p, EffectKind::kEffSharkAttack, value > 0 ? value : 1); return;
+    case Keyword::kSYMBIOSIS: mw::push_symbiosis(s, p, kNoCard); return;
+    case Keyword::kTRADE: push(s, FrameKind::ab_trade, p); return;
     case Keyword::kNone: break;
   }
   engine_error(std::string("unknown ability ") + keyword_name(k));
@@ -568,12 +591,19 @@ void hunter(State& s, int p, int value, Chance& ch) {
 
 void resolve_abilities(State& s, int p, CardIdx c, Chance& ch) {
   const CardDef& d = card(c);
+  if (s.marine_worlds && d.reef != ReefKind::kReefNone) {
+    mw::push_reef_triggers(s, p, c);
+  }
   for (int i = d.n_abilities - 1; i >= 0; --i) {
     FeedCause cause([&] {
       return "[\"ability\"," + json_string(card_id_string(c)) + "," + json_string(keyword_name(d.abilities[i].keyword)) +
              "]";
     });
-    resolve_keyword(s, p, d.abilities[i].keyword, d.abilities[i].value, ch);
+    if (d.abilities[i].keyword == Keyword::kSYMBIOSIS) {
+      mw::push_symbiosis(s, p, c);
+    } else {
+      resolve_keyword(s, p, d.abilities[i].keyword, d.abilities[i].value, ch);
+    }
   }
 }
 

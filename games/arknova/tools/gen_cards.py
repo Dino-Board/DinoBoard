@@ -2,12 +2,10 @@
 
 Usage: python games/arknova/tools/gen_cards.py <path to ark-nova-ai>/data/cards.json
 
-The input is the card list that ark-nova-ai's tools/build_cards.py builds from the fan-made card
-site (Ender-Wiggin2019/Next-Ark-Nova-Cards) plus its hand-transcribed overrides. The base-game
-cards are emitted in printed-id order, then the promos BGA deals with them (BGA_PROMOS); a card's
-index in the table is its CardIdx. Every field
-the C++ engine reads is checked here, so an unknown value fails generation instead of silently
-becoming a default.
+The base-game cards are emitted first in printed-id order, then the promos BGA deals with them
+(BGA_PROMOS: 274, 281), then all Marine Worlds cards (012..017, 133..139, 265..273, 275..280,
+529..560) so every base card keeps its exact CardIdx. Every field the C++ engine reads is checked
+here, so an unknown value fails generation instead of silently becoming a default.
 """
 import json
 import sys
@@ -17,12 +15,16 @@ OUT = Path(__file__).resolve().parent.parent / "arknova_cards_data.inc"
 
 TYPES = {"endgame": "kEndgame", "project": "kProject", "sponsor": "kSponsor", "animal": "kAnimal"}
 ICONS = ["bird", "herbivore", "predator", "primate", "reptile", "bear", "pet",
-         "africa", "americas", "asia", "australia", "europe", "science", "water", "rock"]
+         "africa", "americas", "asia", "australia", "europe", "science", "water", "rock", "sea_animal"]
+TAG_ALIAS = {"seaAnimal": "sea_animal"}
 CONTINENTS = ["africa", "americas", "asia", "australia", "europe"]
 REQ_EXTRA = {"Partner Zoo": "kReqPartnerZoo", "animalsII": "kReqAnimalsII", "sponsorsII": "kReqSponsorsII",
-             "appeal": "kReqAppeal", "reputation": "kReqReputation"}
-SPECIAL = {"Reptile House": "kReptileHouse", "Large Bird Aviary": "kAviary", "Petting Zoo": "kPettingZoo"}
-PROJECT_CATEGORY = {"base": "kProjBase", "release": "kProjRelease", "breed": "kProjBreed", "normal": "kProjNormal"}
+             "appeal": "kReqAppeal", "reputation": "kReqReputation",
+             "university": "kReqUniversity", "kiosk": "kReqKiosk"}
+SPECIAL = {"Reptile House": "kReptileHouse", "Large Bird Aviary": "kAviary",
+           "Petting Zoo": "kPettingZoo", "Aquarium": "kAquarium"}
+PROJECT_CATEGORY = {"base": "kProjBase", "release": "kProjRelease", "breed": "kProjBreed",
+                    "normal": "kProjNormal", "plan": "kProjPlan"}
 PROJECT_ICON = {**{i: f"kPIcon_{i}" for i in ICONS}, "all-animals": "kPIconAllAnimals",
                 "all-continents": "kPIconAllContinents", "animal-size-2": "kPIconAnimalSize2",
                 "animal-size-4": "kPIconAnimalSize4"}
@@ -31,15 +33,102 @@ REWARD_REQ = {None: "kRReqNone", "release": "kRReqRelease", "all-animals": "kRRe
               "water": "kRReqWater", "rock": "kRReqRock", "science": "kRReqScience",
               "animal-size-2": "kRReqAnimalSize2",
               **{i: f"kRReq_{i}" for i in ICONS if i not in ("water", "rock", "science")}}
-PLAY_BONUS = {"reputation": "kEffReputation"}
-KEYWORDS = sorted({"ACTION_ASSOCIATION", "ACTION_BUILDING", "ACTION_CARDS", "ACTION_SPONSORS", "ASSERTION",
-                   "BOOST_ANIMAL", "BOOST_ASSOCIATION", "BOOST_BUILDING", "BOOST_CARD", "BOOST_SPONSORS",
-                   "CLEVER", "CONSTRICTION", "DETERMINATION", "DIGGING", "DOMINANCE", "FLOCK_ANIMAL",
-                   "FULL_THROATED", "HUNTER", "HYPNOSIS", "ICONIC_ANIMAL", "INVENTIVE", "INVENTIVE_BEAR",
-                   "INVENTIVE_PRIMARY", "JUMPING", "MULTIPLIER_ASSOCIATION", "MULTIPLIER_BUILDING",
-                   "MULTIPLIER_CARD", "MULTIPLIER_SPONSORS", "PACK", "PEACOCKING", "PERCEPTION_4",
-                   "PETTING_ZOO_ANIMAL", "PILFERING_1", "PILFERING_2", "POSTURING", "POUCH", "RESISTANCE",
-                   "SCAVENGING", "SNAPPING_1", "SNAPPING_2", "SPONSOR_MAGNET", "SPRINT", "SUN_BATHING", "VENOM"})
+PLAY_BONUS = {"reputation": "kEffReputation", "kiosk": "kEffKiosk", "clever": "kEffClever"}
+KEYWORDS_BASE = sorted({"ACTION_ASSOCIATION", "ACTION_BUILDING", "ACTION_CARDS", "ACTION_SPONSORS", "ASSERTION",
+                        "BOOST_ANIMAL", "BOOST_ASSOCIATION", "BOOST_BUILDING", "BOOST_CARD", "BOOST_SPONSORS",
+                        "CLEVER", "CONSTRICTION", "DETERMINATION", "DIGGING", "DOMINANCE", "FLOCK_ANIMAL",
+                        "FULL_THROATED", "HUNTER", "HYPNOSIS", "ICONIC_ANIMAL", "INVENTIVE", "INVENTIVE_BEAR",
+                        "INVENTIVE_PRIMARY", "JUMPING", "MULTIPLIER_ASSOCIATION", "MULTIPLIER_BUILDING",
+                        "MULTIPLIER_CARD", "MULTIPLIER_SPONSORS", "PACK", "PEACOCKING", "PERCEPTION_4",
+                        "PETTING_ZOO_ANIMAL", "PILFERING_1", "PILFERING_2", "POSTURING", "POUCH", "RESISTANCE",
+                        "SCAVENGING", "SNAPPING_1", "SNAPPING_2", "SPONSOR_MAGNET", "SPRINT", "SUN_BATHING", "VENOM"})
+KEYWORDS_MW = ["ADAPT", "CAMOUFLAGE", "CUT_DOWN", "EXTRA_SHIFT", "GLIDE", "HELPFUL", "MARK", "MARKETING",
+               "MONKEY_GANG", "SCUBA_DIVE", "SEA_ANIMAL_MAGNET", "SHARK_ATTACK", "SYMBIOSIS", "TRADE"]
+KEYWORDS = KEYWORDS_BASE + KEYWORDS_MW
+
+# Reef Dweller effects for Marine Worlds animals (529..544, excluding 532 Zooplankton).
+MW_REEF = {
+    "529": "kReefMark",
+    "530": "kReefAppeal2",
+    "531": "kReefTrade",
+    "533": "kReefPosturing1",
+    "534": "kReefMoney3",
+    "535": "kReefHelpful",
+    "536": "kReefBoostSponsors",
+    "537": "kReefDraw1",
+    "538": "kReefInventive1",
+    "539": "kReefClever",
+    "540": "kReefReputation1",
+    "541": "kReefDigging1",
+    "542": "kReefExtraShift",
+    "543": "kReefConservation1",
+    "544": "kReefSharkAttack1",
+}
+
+# Non-Reef animal abilities for Marine Worlds animals (verified against BGA cardsData.js + official glossary).
+MW_ABILITIES_OVERRIDE = {
+    "529": [],
+    "530": [],
+    "531": [],
+    "533": [],
+    "534": [{"keyword": "VENOM", "value": 1}],
+    "535": [{"keyword": "SYMBIOSIS", "value": None}],
+    "536": [],
+    "537": [{"keyword": "CONSTRICTION", "value": None}],
+    "538": [{"keyword": "VENOM", "value": 1}],
+    "539": [],
+    "540": [{"keyword": "VENOM", "value": 1}],
+    "541": [],
+    "542": [],
+    "543": [{"keyword": "GLIDE", "value": 3}],
+    "544": [],
+}
+
+MW_WAVE_IDS = frozenset([str(n) for n in range(529, 555)] + ["266", "270", "277", "279"])
+
+# Exact shapes decoded from BGA arknova.css polygons (validated 20/20 on all base unique buildings).
+MW_BUILDINGS = {
+    "271": {"shape": [[-1, 1], [0, 0], [1, 0], [2, -2], [2, -1]], "size": 5, "rock": 0, "water": 0,
+            "min_border": 0, "needs_adjacency": True},
+    "278": {"shape": [[-1, 0], [0, 0], [1, -1], [1, 0], [2, -2]], "size": 5, "rock": 1, "water": 1,
+            "min_border": 0, "needs_adjacency": True},
+    "279": {"shape": [[0, 0], [0, 1]], "size": 2, "rock": 0, "water": 0,
+            "min_border": 0, "needs_adjacency": True},
+}
+
+# Marine Worlds Conservation Projects (not present in ark-nova-ai data/cards.json; verified from BGA cardsData.js).
+MW_PROJECTS = [
+    {
+        "id": "133", "type": "project", "name": "Sea Animals", "source": "marine_world", "base_game": False,
+        "category": "base", "icon": "sea_animal",
+        "slots": [
+            {"position": 1, "required": 5, "rewards": [{"reward": "conservation", "amount": 5, "requirement": "sea_animal"}]},
+            {"position": 2, "required": 4, "rewards": [{"reward": "conservation", "amount": 4, "requirement": "sea_animal"}]},
+            {"position": 3, "required": 2, "rewards": [{"reward": "conservation", "amount": 2, "requirement": "sea_animal"}]},
+        ],
+        "play_bonus": [],
+    },
+    *[
+        {
+            "id": str(pid), "type": "project", "name": name, "source": "marine_world", "base_game": False,
+            "category": "plan", "icon": icon,
+            "slots": [
+                {"position": 1, "required": 2, "rewards": [{"reward": "conservation", "amount": 2, "requirement": icon}]},
+                {"position": 2, "required": 2, "rewards": [{"reward": "conservation", "amount": 2, "requirement": icon}]},
+                {"position": 3, "required": 2, "rewards": [{"reward": "conservation", "amount": 2, "requirement": icon}]},
+            ],
+            "play_bonus": pbonus,
+        }
+        for pid, name, icon, pbonus in [
+            (134, "Predator Management Plan", "predator", []),
+            (135, "Bird Management Plan", "bird", []),
+            (136, "Reptile Management Plan", "reptile", []),
+            (137, "Herbivore Management Plan", "herbivore", []),
+            (138, "Sea Animal Management Plan", "sea_animal", [("reputation", 1)]),
+            (139, "Primate Management Plan", "primate", [("clever", 1)]),
+        ]
+    ],
+]
 
 
 def need(cond, msg):
@@ -52,16 +141,58 @@ def i8(v, what):
     return v
 
 
+def normalize_mw_card(c):
+    """Apply verified BGA & official Marine Worlds glossary overrides to a marine_world card."""
+    c = json.loads(json.dumps(c))  # deep copy
+    cid = str(c["id"])
+    c["marine_world"] = True
+    c["wave"] = cid in MW_WAVE_IDS
+    if cid in MW_REEF:
+        c["reef"] = MW_REEF[cid]
+    if cid in MW_ABILITIES_OVERRIDE:
+        c["abilities"] = MW_ABILITIES_OVERRIDE[cid]
+    if cid in MW_BUILDINGS:
+        c["building"] = MW_BUILDINGS[cid]
+    # Normalize continent tags -> continents list (ark-nova-ai cards.json puts continents in tags for MW cards)
+    conts = list(c.get("continents") or [])
+    for t in c.get("tags") or []:
+        if t in CONTINENTS and t not in conts:
+            conts.append(t)
+    c["continents"] = conts
+    # Fix known cards.json discrepancies verified against BGA cardsData.js + official glossary:
+    if cid == "265":  # Franchise Business: 0 immediate appeal
+        c["appeal"] = 0
+    elif cid == "267":  # Farm Cat: max 25 appeal condition
+        c["max_appeal"] = 25
+    elif cid == "275":  # Horse Whisperer: min reputation 6
+        c["min_reputation"] = 6
+    elif cid == "278":  # Amazon House: 4 appeal, 2 CP, 1 rep, min reputation 6
+        c["appeal"] = 4
+        c["conservation"] = 2
+        c["reputation"] = 1
+        c["min_reputation"] = 6
+    elif cid == "550":  # Compass Jellyfish: reputation_3 -> requirement reputation, min_reputation=3
+        c["requirements"] = ["reputation" if r == "reputation_3" else r for r in (c.get("requirements") or [])]
+        c["min_reputation"] = 3
+    return c
+
+
 def emit_card(c, i):
-    cid = c["id"]
+    cid = str(c["id"])
     t = f"c[{i}]"
     out = [f"  // {cid} {c['name']}",
            f"  {t}.id = {int(cid)}; {t}.type = CardType::{TYPES[c['type']]}; {t}.name = {json.dumps(c['name'])};"]
     for key in ("cost", "size", "appeal", "conservation", "reputation", "level"):
-        if key in c:
+        if key in c and c[key] is not None:
             out.append(f"  {t}.{key} = {i8(c[key], f'{cid}.{key}')};")
     if "human" in c:
         out.append(f"  {t}.human = {'true' if c['human'] else 'false'};")
+    if c.get("marine_world"):
+        out.append(f"  {t}.marine_world = true;")
+    if c.get("wave"):
+        out.append(f"  {t}.wave = true;")
+    if c.get("reef"):
+        out.append(f"  {t}.reef = ReefKind::{c['reef']};")
     enc = c.get("enclosure")
     if enc is not None:
         if enc.get("standard_size") is not None:
@@ -76,18 +207,20 @@ def emit_card(c, i):
             out.append(f"  {t}.special[{k}] = {{SpecialKind::{SPECIAL[s['type']]}, {i8(s['size'], cid)}}};")
         if enc.get("special"):
             out.append(f"  {t}.n_special = {len(enc['special'])};")
-    for tag in c.get("tags", []):
-        need(tag in ICONS, f"{cid}: unknown tag {tag!r}")
+    for raw_tag in c.get("tags", []):
+        tag = TAG_ALIAS.get(raw_tag, raw_tag)
+        need(tag in ICONS, f"{cid}: unknown tag {raw_tag!r}")
         out.append(f"  ++{t}.tags[kIcon_{tag}];")
     for cont in c.get("continents", []):
         need(cont in CONTINENTS, f"{cid}: unknown continent {cont!r}")
         out.append(f"  {t}.continents |= 1u << kCont_{cont};")
         out.append(f"  ++{t}.continent_icons[kCont_{cont}];")
-    for r in c.get("requirements", []):
+    for raw_r in c.get("requirements", []):
+        r = TAG_ALIAS.get(raw_r, raw_r)
         if r in REQ_EXTRA:
             out.append(f"  ++{t}.req[{REQ_EXTRA[r]}];")
         else:
-            need(r in ICONS, f"{cid}: unknown requirement {r!r}")
+            need(r in ICONS, f"{cid}: unknown requirement {raw_r!r}")
             out.append(f"  ++{t}.req[kIcon_{r}];")
     if "min_reputation" in c:
         out.append(f"  {t}.min_reputation = {i8(c['min_reputation'], cid)};")
@@ -164,6 +297,11 @@ def main():
                      for c in data["cards"] if c["id"] in BGA_PROMOS), key=lambda c: int(c["id"]))
     need(len(promos) == len(BGA_PROMOS), f"promo cards missing from the input: {sorted(BGA_PROMOS)}")
     cards += promos
+    # Marine Worlds cards (excluding 274 which is already emitted in promos above).
+    mw_raw = [c for c in data["cards"] if c.get("source") == "marine_world" and str(c["id"]) not in BGA_PROMOS]
+    mw_cards = sorted([normalize_mw_card(c) for c in mw_raw] + [normalize_mw_card(p) for p in MW_PROJECTS],
+                      key=lambda c: int(c["id"]))
+    cards += mw_cards
     lines = ["// Generated by games/arknova/tools/gen_cards.py from ark-nova-ai data/cards.json. Do not edit.",
              f"// Source: {data['source']}" if isinstance(data.get("source"), str) else "// Source: see gen_cards.py",
              f"constexpr int kNumCards = {len(cards)};",
@@ -173,7 +311,7 @@ def main():
     lines.append("}")
     lines.append("constexpr const char* kKeywordNames[] = {" + ", ".join(json.dumps(k) for k in KEYWORDS) + "};")
     OUT.write_text("\n".join(lines) + "\n")
-    print(f"wrote {OUT} ({len(cards)} cards)")
+    print(f"wrote {OUT} ({len(cards)} cards: {len(cards)-len(mw_cards)} base+promo, {len(mw_cards)} Marine Worlds)")
 
 
 if __name__ == "__main__":

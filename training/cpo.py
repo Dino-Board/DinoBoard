@@ -1,0 +1,535 @@
+"""Coupled Policy Optimization (CPO) shared primitives for KLENT and PPO.
+
+Adapts CPO (Shitanda et al., ICLR 2026, "Rethinking Policy Diversity in Ensemble
+Policy Gradient in Large-Scale Reinforcement Learning", arXiv:2603.01741) to
+DinoBoard's discrete-action two-player/multiplayer board game selfplay:
+
+- Leader + K Followers share one trunk (`net`, either MLP `PVNet` or
+  `TokenTransformerPVNet` fixed/variable token), while each Follower has its own
+  agent-specific FiLM conditioning vector + lightweight policy head + Q/V head.
+  For `TokenTransformerPVNet`, every Follower reuses `net.project_action_head`
+  so card / hex-cell pointer heads stay 100% permutation-equivariant and only
+  ONE trunk forward pass is needed per state batch.
+- Exploits DinoBoard's discrete legal action space:
+  * Exact analytical Follower-to-Leader KL coupling (zero AWAC exp-clipping variance).
+  * Exact differentiable Jensen-Shannon divergence I(A; Y | S) diversity bonus
+    (replaces the 4-layer MLP discriminator from Appendix A.4 with zero extra net).
+  * Exact normalized ESS Rate (Eq. 5) and Mean IS Ratio Deviation (Table 2) metrics.
+- Zero C++ selfplay engine changes: each Follower exports a standard `(features) ->
+  (logits, value)` ONNX wrapper consumed directly by C++ `policy_sampling`, with
+  board-game-native matchup modes (`vs_leader`, `mirror`, `mixed`).
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from .model import TokenTransformerPVNet
+
+_CPO_KEYS = {
+    "num_followers",
+    "kl_to_leader",
+    "leader_episode_ratio",
+    "matchup_mode",
+    "follower_self_ratio",
+    "off_policy_weight",
+    "is_clip",
+    "follower_loss_weight",
+    "follower_on_leader_weight",
+    "follower_alpha_min_scale",
+    "follower_alpha_max_scale",
+    "diversity_coef",
+    "init_noise_std",
+}
+
+_VALID_MATCHUP_MODES = ("vs_leader", "mirror", "mixed")
+
+
+@dataclass(frozen=True)
+class CpoConfig:
+    num_followers: int
+    kl_to_leader: float
+    leader_episode_ratio: float
+    matchup_mode: str  # "vs_leader" | "mirror" | "mixed"
+    follower_self_ratio: float
+    off_policy_weight: float
+    is_clip: float
+    follower_loss_weight: float
+    follower_on_leader_weight: float
+    follower_alpha_min_scale: float
+    follower_alpha_max_scale: float
+    diversity_coef: float
+    init_noise_std: float
+
+    def follower_scales(self) -> list[float]:
+        """Linearly spaced per-follower exploration multipliers in [min, max]."""
+        k = self.num_followers
+        if k == 1:
+            return [0.5 * (self.follower_alpha_min_scale + self.follower_alpha_max_scale)]
+        lo = self.follower_alpha_min_scale
+        hi = self.follower_alpha_max_scale
+        return [lo + (hi - lo) * i / (k - 1) for i in range(k)]
+
+
+def parse_cpo_config(block: Any, *, parent_path: str) -> CpoConfig | None:
+    """Strictly parse an optional `cpo` dict inside `training.klent` or `training.ppo`."""
+    if block is None:
+        return None
+    if not isinstance(block, dict) or set(block) != _CPO_KEYS:
+        raise ValueError(
+            f"{parent_path}.cpo must be an object with exactly {sorted(_CPO_KEYS)}, got {block!r}"
+        )
+    if isinstance(block["num_followers"], bool):
+        raise ValueError(f"{parent_path}.cpo.num_followers must be int >= 1")
+    cfg = CpoConfig(
+        num_followers=int(block["num_followers"]),
+        kl_to_leader=float(block["kl_to_leader"]),
+        leader_episode_ratio=float(block["leader_episode_ratio"]),
+        matchup_mode=str(block["matchup_mode"]),
+        follower_self_ratio=float(block["follower_self_ratio"]),
+        off_policy_weight=float(block["off_policy_weight"]),
+        is_clip=float(block["is_clip"]),
+        follower_loss_weight=float(block["follower_loss_weight"]),
+        follower_on_leader_weight=float(block["follower_on_leader_weight"]),
+        follower_alpha_min_scale=float(block["follower_alpha_min_scale"]),
+        follower_alpha_max_scale=float(block["follower_alpha_max_scale"]),
+        diversity_coef=float(block["diversity_coef"]),
+        init_noise_std=float(block["init_noise_std"]),
+    )
+    if cfg.num_followers < 1:
+        raise ValueError(f"{parent_path}.cpo.num_followers must be >= 1, got {cfg.num_followers}")
+    if not (math.isfinite(cfg.kl_to_leader) and cfg.kl_to_leader > 0.0):
+        raise ValueError(f"{parent_path}.cpo.kl_to_leader must be finite > 0, got {cfg.kl_to_leader}")
+    if not (math.isfinite(cfg.leader_episode_ratio) and 0.0 < cfg.leader_episode_ratio < 1.0):
+        raise ValueError(
+            f"{parent_path}.cpo.leader_episode_ratio must be in (0, 1), got {cfg.leader_episode_ratio}"
+        )
+    if cfg.matchup_mode not in _VALID_MATCHUP_MODES:
+        raise ValueError(
+            f"{parent_path}.cpo.matchup_mode must be one of {_VALID_MATCHUP_MODES}, got {cfg.matchup_mode!r}"
+        )
+    if not (math.isfinite(cfg.follower_self_ratio) and 0.0 <= cfg.follower_self_ratio <= 1.0):
+        raise ValueError(
+            f"{parent_path}.cpo.follower_self_ratio must be in [0, 1], got {cfg.follower_self_ratio}"
+        )
+    if cfg.matchup_mode == "vs_leader" and cfg.follower_self_ratio != 0.0:
+        raise ValueError(
+            f"{parent_path}.cpo.follower_self_ratio must be 0.0 when matchup_mode='vs_leader', "
+            f"got {cfg.follower_self_ratio}"
+        )
+    if cfg.matchup_mode == "mirror" and cfg.follower_self_ratio != 1.0:
+        raise ValueError(
+            f"{parent_path}.cpo.follower_self_ratio must be 1.0 when matchup_mode='mirror', "
+            f"got {cfg.follower_self_ratio}"
+        )
+    if cfg.matchup_mode == "mixed" and not (0.0 < cfg.follower_self_ratio < 1.0):
+        raise ValueError(
+            f"{parent_path}.cpo.follower_self_ratio must be in (0, 1) when matchup_mode='mixed', "
+            f"got {cfg.follower_self_ratio}"
+        )
+    for name in ("off_policy_weight", "follower_on_leader_weight", "diversity_coef", "init_noise_std"):
+        v = getattr(cfg, name)
+        if not (math.isfinite(v) and v >= 0.0):
+            raise ValueError(f"{parent_path}.cpo.{name} must be finite >= 0, got {v}")
+    if not (math.isfinite(cfg.is_clip) and cfg.is_clip >= 1.0):
+        raise ValueError(f"{parent_path}.cpo.is_clip must be finite >= 1.0, got {cfg.is_clip}")
+    if not (math.isfinite(cfg.follower_loss_weight) and cfg.follower_loss_weight > 0.0):
+        raise ValueError(
+            f"{parent_path}.cpo.follower_loss_weight must be finite > 0, got {cfg.follower_loss_weight}"
+        )
+    if not (math.isfinite(cfg.follower_alpha_min_scale) and cfg.follower_alpha_min_scale > 0.0):
+        raise ValueError(
+            f"{parent_path}.cpo.follower_alpha_min_scale must be finite > 0, got {cfg.follower_alpha_min_scale}"
+        )
+    if not (math.isfinite(cfg.follower_alpha_max_scale) and cfg.follower_alpha_max_scale >= cfg.follower_alpha_min_scale):
+        raise ValueError(
+            f"{parent_path}.cpo.follower_alpha_max_scale must be >= follower_alpha_min_scale, "
+            f"got {cfg.follower_alpha_max_scale} < {cfg.follower_alpha_min_scale}"
+        )
+    return cfg
+
+
+def split_cpo_episodes(total_episodes: int, cpo_cfg: CpoConfig) -> tuple[int, list[int]]:
+    """Split `total_episodes` into `(leader_episodes, [f0_eps, ..., f_{K-1}_eps])`.
+
+    Guarantees at least 1 episode for Leader and each Follower when
+    `total_episodes >= 1 + num_followers`.
+    """
+    k = cpo_cfg.num_followers
+    if total_episodes < 1 + k:
+        raise ValueError(
+            f"CPO needs episodes_per_step >= 1 + num_followers ({1 + k}), got {total_episodes}"
+        )
+    n_leader = max(1, min(total_episodes - k, int(round(total_episodes * cpo_cfg.leader_episode_ratio))))
+    rem = total_episodes - n_leader
+    base, extra = divmod(rem, k)
+    f_counts = [base + (1 if i < extra else 0) for i in range(k)]
+    return n_leader, f_counts
+
+
+class CpoFollowerHeads(nn.Module):
+    """K Follower heads conditioned on agent-specific FiLM embeddings over `net`'s shared trunk.
+
+    - `with_q_heads=True` (KLENT): each Follower has a policy head + tanh Q(s, a) head.
+    - `with_q_heads=False` (PPO):  each Follower has a policy head + state-value V(s) head.
+
+    Policy heads are initialized by cloning Leader's current policy head + small
+    symmetry-breaking noise `init_noise_std`, so Followers begin inside Leader's
+    KL neighborhood (ESS ~ 1.0) while breaking clone symmetry from step 1.
+    """
+
+    def __init__(
+        self,
+        net: nn.Module,
+        *,
+        num_followers: int,
+        action_space: int,
+        num_players: int,
+        with_q_heads: bool,
+        zero_init_q: bool = True,
+        init_noise_std: float = 0.02,
+    ):
+        super().__init__()
+        self.num_followers = int(num_followers)
+        self.action_space = int(action_space)
+        self.num_players = int(num_players)
+        self.with_q_heads = bool(with_q_heads)
+        self.is_token_transformer = isinstance(net, TokenTransformerPVNet)
+        d_model = int(net.embedding_dim)
+        self.d_model = d_model
+
+        # Agent-specific FiLM conditioning vectors: h_i = h * (1 + scale_i) + shift_i.
+        # Applying the same per-channel FiLM across all tokens preserves exact
+        # permutation equivariance for TokenTransformerPVNet.
+        self.film_scale = nn.Parameter(torch.zeros(self.num_followers, d_model))
+        self.film_shift = nn.Parameter(torch.zeros(self.num_followers, d_model))
+        if init_noise_std > 0.0:
+            with torch.no_grad():
+                nn.init.normal_(self.film_scale, 0.0, init_noise_std)
+                nn.init.normal_(self.film_shift, 0.0, init_noise_std)
+
+        if self.is_token_transformer:
+            num_ptr_heads = int(net.pointer_head.out_features)
+            self.policy_pointer_heads = nn.ModuleList([
+                nn.Linear(d_model, num_ptr_heads) for _ in range(self.num_followers)
+            ])
+            self.policy_global_heads = nn.ModuleList([
+                nn.Linear(d_model, self.action_space) for _ in range(self.num_followers)
+            ])
+            with torch.no_grad():
+                for i in range(self.num_followers):
+                    self.policy_pointer_heads[i].weight.copy_(net.pointer_head.weight)
+                    self.policy_pointer_heads[i].bias.copy_(net.pointer_head.bias)
+                    self.policy_global_heads[i].weight.copy_(net.global_policy.weight)
+                    self.policy_global_heads[i].bias.copy_(net.global_policy.bias)
+                    if init_noise_std > 0.0:
+                        self.policy_pointer_heads[i].weight.add_(
+                            torch.randn_like(self.policy_pointer_heads[i].weight) * init_noise_std
+                        )
+                        self.policy_global_heads[i].weight.add_(
+                            torch.randn_like(self.policy_global_heads[i].weight) * init_noise_std
+                        )
+            if self.with_q_heads:
+                self.q_pointer_heads = nn.ModuleList([
+                    nn.Linear(d_model, num_ptr_heads) for _ in range(self.num_followers)
+                ])
+                self.q_global_heads = nn.ModuleList([
+                    nn.Linear(d_model, self.action_space) for _ in range(self.num_followers)
+                ])
+                if zero_init_q:
+                    for i in range(self.num_followers):
+                        nn.init.zeros_(self.q_pointer_heads[i].weight)
+                        nn.init.zeros_(self.q_pointer_heads[i].bias)
+                        nn.init.zeros_(self.q_global_heads[i].weight)
+                        nn.init.zeros_(self.q_global_heads[i].bias)
+            else:
+                self.value_heads = nn.ModuleList([
+                    nn.Linear(d_model, self.num_players) for _ in range(self.num_followers)
+                ])
+                with torch.no_grad():
+                    for i in range(self.num_followers):
+                        if isinstance(net.value_head, nn.Linear):
+                            self.value_heads[i].weight.copy_(net.value_head.weight)
+                            self.value_heads[i].bias.copy_(net.value_head.bias)
+        else:
+            self.policy_heads = nn.ModuleList([
+                nn.Linear(d_model, self.action_space) for _ in range(self.num_followers)
+            ])
+            with torch.no_grad():
+                leader_ph = getattr(net, "policy_head", None)
+                for i in range(self.num_followers):
+                    if isinstance(leader_ph, nn.Linear) and leader_ph.in_features == d_model:
+                        self.policy_heads[i].weight.copy_(leader_ph.weight)
+                        self.policy_heads[i].bias.copy_(leader_ph.bias)
+                    if init_noise_std > 0.0:
+                        self.policy_heads[i].weight.add_(
+                            torch.randn_like(self.policy_heads[i].weight) * init_noise_std
+                        )
+            if self.with_q_heads:
+                self.q_heads = nn.ModuleList([
+                    nn.Linear(d_model, self.action_space) for _ in range(self.num_followers)
+                ])
+                if zero_init_q:
+                    for i in range(self.num_followers):
+                        nn.init.zeros_(self.q_heads[i].weight)
+                        nn.init.zeros_(self.q_heads[i].bias)
+            else:
+                self.value_heads = nn.ModuleList([
+                    nn.Linear(d_model, self.num_players) for _ in range(self.num_followers)
+                ])
+                with torch.no_grad():
+                    leader_vh = getattr(net, "value_head", None)
+                    for i in range(self.num_followers):
+                        if isinstance(leader_vh, nn.Linear) and leader_vh.in_features == d_model:
+                            self.value_heads[i].weight.copy_(leader_vh.weight)
+                            self.value_heads[i].bias.copy_(leader_vh.bias)
+
+    def _modulate_tokens(
+        self, h: torch.Tensor, g: torch.Tensor, idx: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        scale = 1.0 + self.film_scale[idx]
+        shift = self.film_shift[idx]
+        return h * scale.view(1, 1, -1) + shift.view(1, 1, -1), g * scale.view(1, -1) + shift.view(1, -1)
+
+    def _modulate_emb(self, emb: torch.Tensor, idx: int) -> torch.Tensor:
+        scale = 1.0 + self.film_scale[idx]
+        shift = self.film_shift[idx]
+        return emb * scale.view(1, -1) + shift.view(1, -1)
+
+    def forward_single_follower_klent(
+        self, net: nn.Module, x: torch.Tensor, idx: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return `(leader_logits, leader_value, follower_logits, follower_q)` for follower `idx`."""
+        assert self.with_q_heads, "CpoFollowerHeads was built without Q heads"
+        if self.is_token_transformer:
+            h, g, n, anchor = net.forward_tokens(x)
+            l_logits = net.project_action_head(h, g, n, anchor, net.pointer_head, net.global_policy)
+            l_value = net.value_head(g)
+            h_i, g_i = self._modulate_tokens(h, g, idx)
+            f_logits = net.project_action_head(
+                h_i, g_i, n, anchor, self.policy_pointer_heads[idx], self.policy_global_heads[idx]
+            )
+            f_q = torch.tanh(net.project_action_head(
+                h_i, g_i, n, anchor, self.q_pointer_heads[idx], self.q_global_heads[idx]
+            ))
+            return l_logits, l_value, f_logits, f_q
+        l_logits, l_value, emb = net.forward_with_embedding(x)
+        emb_i = self._modulate_emb(emb, idx)
+        return l_logits, l_value, self.policy_heads[idx](emb_i), torch.tanh(self.q_heads[idx](emb_i))
+
+    def forward_single_follower_ppo(
+        self, net: nn.Module, x: torch.Tensor, idx: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return `(follower_logits, follower_value)` for follower `idx`."""
+        assert not self.with_q_heads, "CpoFollowerHeads was built with Q heads (KLENT mode)"
+        if self.is_token_transformer:
+            h, g, n, anchor = net.forward_tokens(x)
+            h_i, g_i = self._modulate_tokens(h, g, idx)
+            f_logits = net.project_action_head(
+                h_i, g_i, n, anchor, self.policy_pointer_heads[idx], self.policy_global_heads[idx]
+            )
+            f_val = torch.tanh(self.value_heads[idx](g_i))
+            return f_logits, f_val
+        _, _, emb = net.forward_with_embedding(x)
+        emb_i = self._modulate_emb(emb, idx)
+        return self.policy_heads[idx](emb_i), torch.tanh(self.value_heads[idx](emb_i))
+
+    def forward_all_klent(
+        self, net: nn.Module, q_head: nn.Module, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple]:
+        """Single-trunk-pass forward returning Leader + all K Followers for KLENT+CPO.
+
+        Returns `(l_logits[B,A], l_value[B,P], emb[B,D], l_q[B,A], f_logits[B,K,A], f_q[B,K,A], trunk_cache)`.
+        """
+        assert self.with_q_heads
+        if self.is_token_transformer:
+            h, g, n, anchor = net.forward_tokens(x)
+            l_logits = net.project_action_head(h, g, n, anchor, net.pointer_head, net.global_policy)
+            l_value = net.value_head(g)
+            l_q = torch.tanh(net.project_action_head(h, g, n, anchor, q_head.pointer_head, q_head.global_head))
+            fl_list = []
+            fq_list = []
+            for i in range(self.num_followers):
+                h_i, g_i = self._modulate_tokens(h, g, i)
+                fl_list.append(net.project_action_head(
+                    h_i, g_i, n, anchor, self.policy_pointer_heads[i], self.policy_global_heads[i]
+                ))
+                fq_list.append(torch.tanh(net.project_action_head(
+                    h_i, g_i, n, anchor, self.q_pointer_heads[i], self.q_global_heads[i]
+                )))
+            return (
+                l_logits, l_value, g, l_q,
+                torch.stack(fl_list, dim=1), torch.stack(fq_list, dim=1),
+                (h, g, n, anchor),
+            )
+        l_logits, l_value, emb = net.forward_with_embedding(x)
+        l_q = torch.tanh(q_head.head(emb))
+        fl_list = []
+        fq_list = []
+        for i in range(self.num_followers):
+            emb_i = self._modulate_emb(emb, i)
+            fl_list.append(self.policy_heads[i](emb_i))
+            fq_list.append(torch.tanh(self.q_heads[i](emb_i)))
+        return (
+            l_logits, l_value, emb, l_q,
+            torch.stack(fl_list, dim=1), torch.stack(fq_list, dim=1),
+            (emb,),
+        )
+
+    def forward_all_ppo(
+        self, net: nn.Module, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple]:
+        """Single-trunk-pass forward returning Leader + all K Followers for PPO+CPO.
+
+        Returns `(l_logits[B,A], l_value[B,P], emb[B,D], f_logits[B,K,A], f_values[B,K,P], trunk_cache)`.
+        """
+        assert not self.with_q_heads
+        if self.is_token_transformer:
+            h, g, n, anchor = net.forward_tokens(x)
+            l_logits = net.project_action_head(h, g, n, anchor, net.pointer_head, net.global_policy)
+            l_value = net.value_head(g)
+            fl_list = []
+            fv_list = []
+            for i in range(self.num_followers):
+                h_i, g_i = self._modulate_tokens(h, g, i)
+                fl_list.append(net.project_action_head(
+                    h_i, g_i, n, anchor, self.policy_pointer_heads[i], self.policy_global_heads[i]
+                ))
+                fv_list.append(torch.tanh(self.value_heads[i](g_i)))
+            return (
+                l_logits, l_value, g,
+                torch.stack(fl_list, dim=1), torch.stack(fv_list, dim=1),
+                (h, g, n, anchor),
+            )
+        l_logits, l_value, emb = net.forward_with_embedding(x)
+        fl_list = []
+        fv_list = []
+        for i in range(self.num_followers):
+            emb_i = self._modulate_emb(emb, i)
+            fl_list.append(self.policy_heads[i](emb_i))
+            fv_list.append(torch.tanh(self.value_heads[i](emb_i)))
+        return (
+            l_logits, l_value, emb,
+            torch.stack(fl_list, dim=1), torch.stack(fv_list, dim=1),
+            (emb,),
+        )
+
+    def forward_follower_logits_detached_trunk(
+        self, net: nn.Module, trunk_cache: tuple
+    ) -> torch.Tensor:
+        """Re-project Follower policy logits with detached trunk features for pure
+        head-level JSD diversity repulsion (never distorts the shared Leader trunk)."""
+        if self.is_token_transformer:
+            h, g, n, anchor = trunk_cache
+            hd = h.detach()
+            gd = g.detach()
+            fl_list = []
+            for i in range(self.num_followers):
+                h_i, g_i = self._modulate_tokens(hd, gd, i)
+                fl_list.append(net.project_action_head(
+                    h_i, g_i, n, anchor, self.policy_pointer_heads[i], self.policy_global_heads[i]
+                ))
+            return torch.stack(fl_list, dim=1)
+        (emb,) = trunk_cache
+        ed = emb.detach()
+        return torch.stack([self.policy_heads[i](self._modulate_emb(ed, i)) for i in range(self.num_followers)], dim=1)
+
+
+class KlentCpoFollowerSelfplayWrapper(nn.Module):
+    """ONNX wrapper for Follower `i` in KLENT+CPO.
+
+    Emits `(improved_logits_Fi, leader_value)` where:
+        improved_logits_Fi = (beta * logits_Fi + kl_to_leader * logits_L + Q_Fi)
+                             / (alpha_i + beta + kl_to_leader)
+    Over any legal action mask, softmax(improved_logits_Fi) is algebraically
+    identical to the exact KL-coupled closed-form solution.
+    """
+
+    def __init__(
+        self,
+        net: nn.Module,
+        cpo_heads: CpoFollowerHeads,
+        follower_idx: int,
+        alpha_i: float,
+        beta: float,
+        kl_to_leader: float,
+    ):
+        super().__init__()
+        self.net = net
+        self.cpo_heads = cpo_heads
+        self.follower_idx = int(follower_idx)
+        self.alpha_i = float(alpha_i)
+        self.beta = float(beta)
+        self.kl_to_leader = float(kl_to_leader)
+
+    @property
+    def variable_tokens(self) -> bool:
+        return bool(getattr(self.net, "variable_tokens", False))
+
+    @property
+    def token_dim(self) -> int:
+        return int(getattr(self.net, "token_dim", 0))
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        l_logits, l_value, f_logits, f_q = self.cpo_heads.forward_single_follower_klent(
+            self.net, x, self.follower_idx
+        )
+        denom = self.alpha_i + self.beta + self.kl_to_leader + 1e-12
+        improved = (self.beta * f_logits + self.kl_to_leader * l_logits + f_q) / denom
+        return improved, l_value
+
+
+class PpoCpoFollowerSelfplayWrapper(nn.Module):
+    """ONNX wrapper for Follower `i` in PPO+CPO emitting `(logits_Fi, value_Fi)`."""
+
+    def __init__(self, net: nn.Module, cpo_heads: CpoFollowerHeads, follower_idx: int):
+        super().__init__()
+        self.net = net
+        self.cpo_heads = cpo_heads
+        self.follower_idx = int(follower_idx)
+
+    @property
+    def variable_tokens(self) -> bool:
+        return bool(getattr(self.net, "variable_tokens", False))
+
+    @property
+    def token_dim(self) -> int:
+        return int(getattr(self.net, "token_dim", 0))
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.cpo_heads.forward_single_follower_ppo(self.net, x, self.follower_idx)
+
+
+def compute_ess_and_is_dev(is_ratios: torch.Tensor) -> tuple[float, float]:
+    """Compute normalized ESS Rate in (0, 1] (CPO Eq. 5) and Mean |1 - r| (Table 2)."""
+    if is_ratios.numel() == 0:
+        return 1.0, 0.0
+    w = is_ratios.double().clamp_min(0.0)
+    s = float(w.sum().item())
+    n = w.numel()
+    if s <= 1e-12:
+        ess_rate = 0.0
+    else:
+        w_norm = w / s
+        ess = 1.0 / max(float((w_norm * w_norm).sum().item()), 1e-18)
+        ess_rate = min(1.0, ess / n)
+    is_dev = float((w - 1.0).abs().mean().item())
+    return ess_rate, is_dev
+
+
+def compute_discrete_jsd(f_logits: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    """Exact differentiable JSD = I(A; Y | S) across K followers `[B, K, A] -> [B]`."""
+    m = mask.unsqueeze(1)  # [B, 1, A]
+    log_p = F.log_softmax(f_logits.masked_fill(~m, -1e9), dim=-1)
+    p = log_p.exp()
+    zero = torch.zeros_like(p)
+    h_each = -torch.where(m, p * log_p, zero).sum(dim=-1)  # [B, K]
+    p_bar = p.mean(dim=1)  # [B, A]
+    log_p_bar = torch.log(p_bar.clamp_min(1e-12))
+    h_bar = -torch.where(mask, p_bar * log_p_bar, torch.zeros_like(p_bar)).sum(dim=-1)  # [B]
+    return (h_bar - h_each.mean(dim=1)).clamp_min(0.0)

@@ -22,6 +22,7 @@ add_library(dinoboard_search STATIC
     search/search_algorithm.cpp
     search/exact_bag_search.cpp
     search/rollout_search.cpp
+    search/turn_beam_search.cpp
     search/tail_solver.cpp
 )
 target_link_libraries(dinoboard_search PUBLIC dinoboard_core)

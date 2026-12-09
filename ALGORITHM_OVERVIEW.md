@@ -346,12 +346,11 @@ Love Letter 的 `drawn_card` 和 2 人局的 `hand`）。可见性模式依赖�
 `serialize/apply_public_snapshot`，perspective-private 部分由
 `pack_init_payload` ↔ `tracker.init` 承担。
 
-### 协议字段限制
+### 观察模式语义
 
-`CreateSessionRequest` 不接受 `simulations` / `temperature` /
-`opponent_selection` 入参——AI 强度 server-controlled。`decide()` 不改 session
-状态——只跑 search 返 action_id，GT 收到后 commit + 抽真随机 + 走 observe
-回灌给 AI session。
+`GameSession.get_ai_action()` 不改 session 状态——只跑 search 返 `action_id`，
+GT 收到后 commit + 抽真随机 + 走 `apply_observation` 回灌给 AI session。
+Web 与外部接入的搜索参数统一由 `mcts.json` / `web.json` profile 控制。
 
 ### 游戏接入协议
 
