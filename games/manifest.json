@@ -226,6 +226,7 @@
         "arknova_action_sponsors.cpp",
         "arknova_abilities.cpp",
         "arknova_card_effects.cpp",
+        "arknova_marine_worlds.cpp",
         "arknova_json.cpp",
         "arknova_state.cpp",
         "arknova_actions.cpp",

@@ -3,6 +3,7 @@ add_library(game_arknova STATIC
     arknova_map.cpp
     arknova_map_rules.cpp
     arknova_map_packs.cpp
+    arknova_marine_worlds.cpp
     arknova_engine.cpp
     arknova_effects.cpp
     arknova_action_cards_build.cpp

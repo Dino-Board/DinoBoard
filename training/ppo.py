@@ -4,15 +4,15 @@ Selfplay runs with the engine's `policy_sampling` switch: every ply samples
 its move from the network policy without search and records log pi(a) and
 V(s) of the sampling network. Each step trains on that step's episodes only:
 
-- advantages: GAE over each seat's own decision sequence, reward = the seat's
-  terminal value at its last decision, gamma = 1;
+- advantages: pure Monte Carlo (z - V(s_t)) over each seat's decisions,
+  reward = the seat's terminal outcome z (no GAE/lambda bootstrapping);
 - policy: clipped surrogate (Schulman et al. 2017) plus an entropy bonus and a
   reverse-KL penalty KL(pi || magnet) whose coefficient decays geometrically
   from `magnet.coef_initial` to `magnet.coef_final` over the PPO steps
   (Ataraxos' damped self-play: strong regularization early, weak late). The
   magnet is the network as it was at the first PPO step ("init", i.e. the
   heuristic-cloned start) or the uniform policy over legal moves;
-- value: MSE to the lambda-returns, seat-rotated like the AlphaZero target
+- value: MSE to the pure terminal outcome z, seat-rotated like the AlphaZero target
   (mover first, other seats share the negated return).
 
 Steps that still play heuristic-guided moves are supervised (the pipeline's
@@ -48,6 +48,13 @@ import numpy as np
 import torch
 
 from .config import parse_algorithm
+from .cpo import (
+    CpoConfig,
+    CpoFollowerHeads,
+    compute_discrete_jsd,
+    compute_ess_and_is_dev,
+    parse_cpo_config,
+)
 from .model import padded_token_count
 from .on_policy_runtime import (
     DEFAULT_VAR_TOKEN_MICROBATCH_CAP as _VAR_TOKEN_MICROBATCH_CAP,
@@ -60,9 +67,10 @@ from .on_policy_runtime import (
 )
 
 _PPO_KEYS = {
-    "clip", "epochs", "minibatch_size", "gae_lambda", "value_loss_weight",
+    "clip", "epochs", "minibatch_size", "value_loss_weight",
     "entropy_coef", "magnet", "policy_temperature", "target_kl",
 }
+_PPO_OPTIONAL_KEYS = {"cpo"}
 _MAGNET_KEYS = {"policy", "coef_initial", "coef_final"}
 
 # Upper bound on flat token buffer size kept resident on each training GPU per
@@ -111,7 +119,6 @@ class PpoConfig:
     clip: float
     epochs: int
     minibatch_size: int
-    gae_lambda: float
     value_loss_weight: float
     entropy_coef: float
     magnet_policy: str  # "init" | "uniform"
@@ -121,29 +128,43 @@ class PpoConfig:
     # Stop the epoch loop early once the mean approximate KL to the behavior
     # policy exceeds this (0 = never).
     target_kl: float
+    cpo: CpoConfig | None = None
 
 
 def parse_ppo_config(train_cfg: dict) -> PpoConfig | None:
     """`training.algorithm` = "alphazero" (default), "ppo", or "klent"; "ppo"
-    needs a `training.ppo` block with exactly the _PPO_KEYS."""
+    needs a `training.ppo` block with _PPO_KEYS (plus optional `cpo` block)."""
     algorithm = parse_algorithm(train_cfg)
     if algorithm != "ppo":
         if "ppo" in train_cfg:
             raise ValueError("training.ppo is set but training.algorithm is not 'ppo'")
         return None
     block = train_cfg["ppo"]
-    if not isinstance(block, dict) or set(block) != _PPO_KEYS:
-        raise ValueError(f"training.ppo must have exactly {sorted(_PPO_KEYS)}, got {block!r}")
+    if isinstance(block, dict) and "gae_lambda" in block:
+        raise ValueError(
+            "training.ppo.gae_lambda has been removed: PPO supervises pure terminal z "
+            "without GAE/lambda bootstrapping. Remove 'gae_lambda' from training.ppo."
+        )
+    if not isinstance(block, dict):
+        raise ValueError(f"training.ppo must be an object, got {block!r}")
+    keys = set(block)
+    missing = _PPO_KEYS - keys
+    extra = keys - (_PPO_KEYS | _PPO_OPTIONAL_KEYS)
+    if missing or extra:
+        raise ValueError(
+            f"training.ppo requires {sorted(_PPO_KEYS)} (optional {sorted(_PPO_OPTIONAL_KEYS)}), "
+            f"missing={sorted(missing)}, extra={sorted(extra)}"
+        )
     magnet = block["magnet"]
     if not isinstance(magnet, dict) or set(magnet) != _MAGNET_KEYS:
         raise ValueError(f"training.ppo.magnet must have exactly {sorted(_MAGNET_KEYS)}, got {magnet!r}")
     if magnet["policy"] not in ("init", "uniform"):
         raise ValueError(f"training.ppo.magnet.policy must be 'init' or 'uniform', got {magnet['policy']!r}")
+    cpo_cfg = parse_cpo_config(block.get("cpo"), parent_path="training.ppo")
     cfg = PpoConfig(
         clip=float(block["clip"]),
         epochs=int(block["epochs"]),
         minibatch_size=int(block["minibatch_size"]),
-        gae_lambda=float(block["gae_lambda"]),
         value_loss_weight=float(block["value_loss_weight"]),
         entropy_coef=float(block["entropy_coef"]),
         magnet_policy=str(magnet["policy"]),
@@ -151,13 +172,12 @@ def parse_ppo_config(train_cfg: dict) -> PpoConfig | None:
         magnet_coef_final=float(magnet["coef_final"]),
         policy_temperature=float(block["policy_temperature"]),
         target_kl=float(block["target_kl"]),
+        cpo=cpo_cfg,
     )
     if not 0.0 < cfg.clip < 1.0:
         raise ValueError(f"training.ppo.clip must be in (0, 1), got {cfg.clip}")
     if cfg.epochs < 1 or cfg.minibatch_size < 1:
         raise ValueError("training.ppo.epochs and minibatch_size must be >= 1")
-    if not 0.0 <= cfg.gae_lambda <= 1.0:
-        raise ValueError(f"training.ppo.gae_lambda must be in [0, 1], got {cfg.gae_lambda}")
     for name in ("value_loss_weight", "entropy_coef", "target_kl"):
         v = getattr(cfg, name)
         if not (math.isfinite(v) and v >= 0.0):
@@ -171,20 +191,12 @@ def parse_ppo_config(train_cfg: dict) -> PpoConfig | None:
     return cfg
 
 
-def gae_targets(values: list[float], final_reward: float, lam: float) -> tuple[list[float], list[float]]:
-    """GAE with gamma = 1 over one seat's decisions: rewards are 0 except
-    `final_reward` after the last decision, the value after it is 0.
-    Returns (advantages, lambda-returns = advantages + values)."""
-    n = len(values)
-    adv = [0.0] * n
-    running = 0.0
-    for t in range(n - 1, -1, -1):
-        next_v = values[t + 1] if t + 1 < n else 0.0
-        reward = final_reward if t == n - 1 else 0.0
-        delta = reward + next_v - values[t]
-        running = delta + lam * running
-        adv[t] = running
-    return adv, [a + v for a, v in zip(adv, values)]
+def mc_targets(values: list[float], final_reward: float) -> tuple[list[float], list[float]]:
+    """Pure Monte Carlo terminal-z targets (no GAE/lambda bootstrapping).
+    Returns (advantages = z - values, returns = [z, ..., z])."""
+    ret = [final_reward] * len(values)
+    adv = [final_reward - v for v in values]
+    return adv, ret
 
 
 def magnet_coef(cfg: PpoConfig, step: int, start_step: int, total_steps: int) -> float:
@@ -231,7 +243,7 @@ class PpoTrainer:
         self.magnet_net: torch.nn.Module | None = None
         self.start_step: int | None = None
         self._mgpu: _MultiGpuReplicas | None = None
-        self._mgpu_net_id: int | None = None
+        self._mgpu_net_id: tuple[int, int] | None = None
         self._prefetch_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
 
     def close(self) -> None:
@@ -283,7 +295,7 @@ class PpoTrainer:
             score = None
             for seat, seq in by_seat.items():
                 values = [float(s["behavior_value"]) for s in seq]
-                adv, ret = gae_targets(values, float(z[seat]), self.cfg.gae_lambda)
+                adv, ret = mc_targets(values, float(z[seat]))
                 if self.score_targets is not None:
                     score = self.score_targets(ep, seat)
                 for s, a, g in zip(seq, adv, ret):
@@ -293,14 +305,18 @@ class PpoTrainer:
                                  float(s["behavior_logp"]), a, value_target, score))
         return rows
 
-    def _ensure_mgpu(self, net: torch.nn.Module) -> _MultiGpuReplicas | None:
+    def _ensure_mgpu(
+        self, net: torch.nn.Module, cpo_heads: CpoFollowerHeads | None = None
+    ) -> _MultiGpuReplicas | None:
         if len(self.devices) <= 1 or self.device.type != "cuda":
             return None
-        if self._mgpu is None or self._mgpu_net_id != id(net):
+        key = (id(net), id(cpo_heads) if cpo_heads is not None else 0)
+        if self._mgpu is None or self._mgpu_net_id != key:
             if self._mgpu is not None:
                 self._mgpu.close()
-            self._mgpu = _MultiGpuReplicas(self.devices, net, [self.score_head])
-            self._mgpu_net_id = id(net)
+            aux = [self.score_head] if cpo_heads is None else [self.score_head, cpo_heads]
+            self._mgpu = _MultiGpuReplicas(self.devices, net, aux)
+            self._mgpu_net_id = key
         return self._mgpu
 
     def _plan_microbatches(
@@ -680,9 +696,18 @@ class PpoTrainer:
 
     def update(self, net: torch.nn.Module, optimizer: torch.optim.Optimizer,
                episodes: list[dict[str, Any]], step: int, total_steps: int,
-               grad_clip_norm: float) -> dict[str, float]:
+               grad_clip_norm: float,
+               ema_update_fn: Callable[[], None] | None = None,
+               cpo_heads: CpoFollowerHeads | None = None) -> dict[str, float]:
         if self.start_step is None:
             self._begin(net, step)
+        if self.cfg.cpo is not None:
+            if cpo_heads is None:
+                raise ValueError("PPO+CPO requires cpo_heads to be passed to PpoTrainer.update")
+            return self._update_cpo(
+                net, cpo_heads, optimizer, episodes, step, total_steps, grad_clip_norm,
+                ema_update_fn=ema_update_fn,
+            )
         cfg = self.cfg
         coef_m = magnet_coef(cfg, step, self.start_step, total_steps)
         rows = self.build_rows(episodes)
@@ -880,5 +905,578 @@ class PpoTrainer:
             "explained_var": explained,
             "minibatches": float(batches),
             "stopped_early": float(stopped_early),
+        })
+        return out
+
+    def _eval_cpo_on_device(
+        self,
+        dev: torch.device,
+        net: torch.nn.Module,
+        cpo_heads: CpoFollowerHeads,
+        chunks: list[tuple[np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+        inv_t: float,
+    ) -> tuple[list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]], dict[str, float]]:
+        non_blocking = dev.type == "cuda"
+        use_amp = self.use_amp and dev.type == "cuda"
+        outputs: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+        stats = {"cpo_kl_fl_sum": 0.0, "cpo_kl_fl_cnt": 0.0, "cpo_jsd_sum": 0.0}
+
+        def _run() -> None:
+            with torch.no_grad():
+                for idx_np, feats_cpu, mask_cpu, actions_cpu, beh_cpu in chunks:
+                    feats = feats_cpu.to(dev, non_blocking=non_blocking)
+                    if feats.dtype != torch.float32:
+                        feats = feats.float()
+                    mask = mask_cpu.to(dev, non_blocking=non_blocking)
+                    actions = actions_cpu.to(dev, non_blocking=non_blocking)
+                    beh = beh_cpu.to(dev, non_blocking=non_blocking)
+
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                        l_logits, l_val, _, f_logits, f_vals, _ = cpo_heads.forward_all_ppo(net, feats)
+
+                    l_logits = (l_logits.float() * inv_t).masked_fill(~mask, -1e9)
+                    l_logp = torch.log_softmax(l_logits, dim=-1)
+                    l_val0 = l_val.float()[:, 0]
+
+                    mask_f = mask.unsqueeze(1)
+                    f_logits_s = (f_logits.float() * inv_t).masked_fill(~mask_f, -1e9)
+                    f_logp = torch.log_softmax(f_logits_s, dim=-1)
+                    f_val0 = f_vals.float()[:, :, 0]  # [B, K]
+
+                    b_size = feats.shape[0]
+                    ar = torch.arange(b_size, device=dev)
+                    l_taken_logp = l_logp[ar, actions]
+                    beh_logp = l_taken_logp.clone()
+                    f_v_own = l_val0.clone()
+                    is_ratios = torch.ones(b_size, device=dev, dtype=torch.float32)
+
+                    f_rows_mask = beh >= 0
+                    if f_rows_mask.any():
+                        f_rows = ar[f_rows_mask]
+                        f_ids = beh[f_rows_mask]
+                        f_acts = actions[f_rows_mask]
+                        f_taken_lp = f_logp[f_rows, f_ids, f_acts]
+                        beh_logp[f_rows_mask] = f_taken_lp
+                        f_v_own[f_rows_mask] = f_val0[f_rows, f_ids]
+                        is_ratios[f_rows_mask] = torch.exp(
+                            (l_taken_logp[f_rows_mask] - f_taken_lp).clamp(-20.0, 20.0)
+                        )
+
+                        m_sub = mask[f_rows]
+                        lpf_sub = f_logp[f_rows, f_ids]
+                        pf_sub = lpf_sub.exp()
+                        lpl_sub = l_logp[f_rows]
+                        kl_fl = torch.where(m_sub, pf_sub * (lpf_sub - lpl_sub), torch.zeros_like(pf_sub)).sum(dim=-1)
+                        stats["cpo_kl_fl_sum"] += kl_fl.sum().item()
+                        stats["cpo_kl_fl_cnt"] += float(f_rows.numel())
+
+                    stats["cpo_jsd_sum"] += compute_discrete_jsd(f_logits.float() * inv_t, mask).sum().item()
+                    outputs.append((
+                        idx_np,
+                        l_val0.cpu().numpy(),
+                        f_v_own.cpu().numpy(),
+                        beh_logp.cpu().numpy(),
+                        is_ratios.cpu().numpy(),
+                    ))
+
+        if dev.type == "cuda":
+            with torch.cuda.device(dev):
+                _run()
+        else:
+            _run()
+        return outputs, stats
+
+    def _run_cpo_microbatches(
+        self,
+        dev: torch.device,
+        net: torch.nn.Module,
+        score_head: torch.nn.Module | None,
+        cpo_heads: CpoFollowerHeads,
+        magnet_net: torch.nn.Module | None,
+        microbatches: list[tuple],
+        logical_m: int,
+        leader_w_sum: float,
+        leader_val_w_sum: float,
+        f_own_counts: list[float],
+        n_lead_mb: float,
+        adv_l_mean: float,
+        adv_l_std: float,
+        adv_f_mean: float,
+        adv_f_std: float,
+        coef_m: float,
+        inv_t: float,
+    ) -> dict[str, float]:
+        cfg = self.cfg
+        cpo = cfg.cpo
+        assert cpo is not None
+        k_followers = cpo.num_followers
+        use_amp = self.use_amp and dev.type == "cuda"
+        non_blocking = dev.type == "cuda"
+        run_init_magnet = cfg.magnet_policy == "init" and coef_m > 0.0 and magnet_net is not None
+        ent_scales = torch.tensor(cpo.follower_scales(), device=dev, dtype=torch.float32)  # [K]
+        active_f_own = max(1, sum(1 for c in f_own_counts if c > 0.0))
+        f_own_den = torch.tensor(
+            [c if c > 0.0 else 1.0 for c in f_own_counts], device=dev, dtype=torch.float32
+        )
+
+        acc = {
+            "policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0,
+            "magnet_kl": 0.0, "approx_kl": 0.0, "clip_frac": 0.0,
+            "score_loss": 0.0, "cpo_f_loss": 0.0,
+            "on_kl_sum": 0.0, "on_kl_cnt": 0.0,
+        }
+
+        def _run() -> None:
+            for (m_size, feats_cpu, mask_cpu, action_cpu, beh_logp_cpu,
+                 adv_l_cpu, adv_f_cpu, vt_cpu, score_cpu, lc_cpu,
+                 beh_cpu, w_l_pol_cpu, w_l_val_cpu) in microbatches:
+                feats = feats_cpu.to(dev, non_blocking=non_blocking)
+                if feats.dtype != torch.float32:
+                    feats = feats.float()
+                mask = mask_cpu.to(dev, non_blocking=non_blocking)
+                action = action_cpu.to(dev, non_blocking=non_blocking)
+                beh_logp = beh_logp_cpu.to(dev, non_blocking=non_blocking)
+                adv_l = (adv_l_cpu.to(dev, non_blocking=non_blocking) - adv_l_mean) / adv_l_std
+                adv_f = (adv_f_cpu.to(dev, non_blocking=non_blocking) - adv_f_mean) / adv_f_std
+                vt = vt_cpu.to(dev, non_blocking=non_blocking)
+                score_t = score_cpu.to(dev, non_blocking=non_blocking) if score_cpu is not None else None
+                lc = lc_cpu.to(dev, non_blocking=non_blocking)
+                beh = beh_cpu.to(dev, non_blocking=non_blocking)
+                w_l_pol = w_l_pol_cpu.to(dev, non_blocking=non_blocking)
+                w_l_val = w_l_val_cpu.to(dev, non_blocking=non_blocking)
+
+                with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    l_logits_raw, l_val_raw, emb, f_logits_raw, f_vals_raw, trunk_cache = (
+                        cpo_heads.forward_all_ppo(net, feats)
+                    )
+                    score_pred_raw = score_head(emb) if score_head is not None else None
+
+                l_logits = (l_logits_raw.float() * inv_t).masked_fill(~mask, -1e9)
+                l_logp_all = torch.log_softmax(l_logits, dim=-1)
+                l_probs = l_logp_all.exp()
+                l_val = l_val_raw.float()
+
+                # --- Leader PPO surrogate (on-policy + off-policy IS, CPO Eq. 2) ---
+                l_logp = l_logp_all.gather(1, action.unsqueeze(1)).squeeze(1)
+                ratio_l = torch.exp((l_logp - beh_logp).clamp(-20.0, 20.0))
+                surr_l = torch.min(
+                    ratio_l * adv_l,
+                    ratio_l.clamp(1.0 - cfg.clip, 1.0 + cfg.clip) * adv_l,
+                )
+                policy_loss_l = -(w_l_pol * surr_l).sum() / leader_w_sum
+                plogp_l = torch.where(mask, l_probs * l_logp_all, torch.zeros_like(l_probs))
+                entropy_l = -(w_l_pol * plogp_l.sum(dim=-1)).sum() / leader_w_sum
+
+                if run_init_magnet:
+                    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_amp):
+                        m_logits_raw, _ = magnet_net(feats)
+                    m_logp = torch.log_softmax((m_logits_raw.float() * inv_t).masked_fill(~mask, -1e9), dim=-1)
+                    kl_m_row = torch.where(mask, l_probs * (l_logp_all - m_logp), torch.zeros_like(l_probs)).sum(dim=-1)
+                    magnet_kl = (w_l_pol * kl_m_row).sum() / leader_w_sum
+                elif cfg.magnet_policy == "uniform":
+                    magnet_kl = (w_l_pol * (plogp_l.sum(dim=-1) + torch.log(lc))).sum() / leader_w_sum
+                else:
+                    magnet_kl = l_logits.new_zeros(())
+
+                v_l_row = ((l_val - vt) ** 2).mean(dim=-1)
+                value_loss_l = (w_l_val * v_l_row).sum() / leader_val_w_sum
+                loss = (
+                    policy_loss_l + cfg.value_loss_weight * value_loss_l
+                    - cfg.entropy_coef * entropy_l + coef_m * magnet_kl
+                )
+                if score_pred_raw is not None and score_t is not None:
+                    sc_row = ((score_pred_raw.float() - score_t) ** 2).mean(dim=-1)
+                    score_loss = (w_l_val * sc_row).sum() / leader_val_w_sum
+                    loss = loss + self.score_loss_weight * score_loss
+                else:
+                    score_loss = l_logits.new_zeros(())
+
+                # --- Followers PPO + discrete KL coupling to Leader ---
+                mask_f = mask.unsqueeze(1)  # [B, 1, A]
+                f_logits = (f_logits_raw.float() * inv_t).masked_fill(~mask_f, -1e9)
+                f_logp_all = torch.log_softmax(f_logits, dim=-1)
+                f_probs = f_logp_all.exp()
+                f_vals = f_vals_raw.float()
+
+                act_exp = action.view(-1, 1, 1).expand(-1, k_followers, 1)
+                f_logp_taken = f_logp_all.gather(2, act_exp).squeeze(2)  # [B, K]
+                ratio_f = torch.exp((f_logp_taken - beh_logp.unsqueeze(1)).clamp(-20.0, 20.0))
+                adv_f_exp = adv_f.unsqueeze(1)
+                surr_f = torch.min(
+                    ratio_f * adv_f_exp,
+                    ratio_f.clamp(1.0 - cfg.clip, 1.0 + cfg.clip) * adv_f_exp,
+                )
+                f_v_err = ((f_vals - vt.unsqueeze(1)) ** 2).mean(dim=-1)  # [B, K]
+
+                # Reverse KL on Follower own states: D_KL(pi_F || pi_L.detach())
+                l_logp_det = l_logp_all.detach().unsqueeze(1)
+                l_probs_det = l_probs.detach().unsqueeze(1)
+                kl_f_to_l = torch.where(
+                    mask_f, f_probs * (f_logp_all - l_logp_det), torch.zeros_like(f_probs)
+                ).sum(dim=-1)  # [B, K]
+                ent_f = -torch.where(
+                    mask_f, f_probs * f_logp_all, torch.zeros_like(f_probs)
+                ).sum(dim=-1)  # [B, K]
+
+                k_ids = torch.arange(k_followers, device=dev).unsqueeze(0)
+                own_mask = (beh.unsqueeze(1) == k_ids).float()  # [B, K]
+                f_own_row = (
+                    -surr_f
+                    + cfg.value_loss_weight * f_v_err
+                    + cpo.kl_to_leader * kl_f_to_l
+                    - (cfg.entropy_coef * ent_scales.unsqueeze(0)) * ent_f
+                )
+                f_loss = ((own_mask * f_own_row).sum(dim=0) / f_own_den).sum() / active_f_own
+
+                # Forward KL on Leader states: D_KL(pi_L.detach() || pi_F) (CPO Eq. 10 counterpart)
+                if cpo.follower_on_leader_weight > 0.0 and n_lead_mb > 0.0:
+                    on_leader = (beh == -1).float().unsqueeze(1)  # [B, 1]
+                    kl_l_to_f = torch.where(
+                        mask_f, l_probs_det * (l_logp_det - f_logp_all), torch.zeros_like(f_probs)
+                    ).sum(dim=-1)  # [B, K]
+                    f_on_lead_loss = (on_leader * kl_l_to_f).sum() / (n_lead_mb * k_followers)
+                    f_loss = f_loss + cpo.follower_on_leader_weight * cpo.kl_to_leader * f_on_lead_loss
+
+                loss = loss + cpo.follower_loss_weight * f_loss
+
+                # Optional exact discrete JSD diversity bonus (trunk-detached).
+                if cpo.diversity_coef > 0.0 and k_followers >= 2:
+                    f_logits_det = cpo_heads.forward_follower_logits_detached_trunk(net, trunk_cache).float() * inv_t
+                    jsd_bonus = compute_discrete_jsd(f_logits_det, mask).sum() / logical_m
+                    loss = loss - cpo.diversity_coef * jsd_bonus
+
+                loss.backward()
+
+                with torch.no_grad():
+                    on_l_mask = beh == -1
+                    if on_l_mask.any():
+                        acc["on_kl_sum"] += (beh_logp[on_l_mask] - l_logp[on_l_mask]).sum().item()
+                        acc["on_kl_cnt"] += float(on_l_mask.sum().item())
+                    acc["policy_loss"] += policy_loss_l.item()
+                    acc["value_loss"] += value_loss_l.item()
+                    acc["entropy"] += entropy_l.item()
+                    acc["magnet_kl"] += magnet_kl.item()
+                    acc["approx_kl"] += (w_l_pol * (beh_logp - l_logp)).sum().item() / leader_w_sum
+                    acc["clip_frac"] += (w_l_pol * ((ratio_l - 1.0).abs() > cfg.clip).float()).sum().item() / leader_w_sum
+                    acc["score_loss"] += score_loss.item()
+                    acc["cpo_f_loss"] += f_loss.item()
+
+        if dev.type == "cuda":
+            with torch.cuda.device(dev):
+                _run()
+        else:
+            _run()
+        return acc
+
+    def _update_cpo(
+        self,
+        net: torch.nn.Module,
+        cpo_heads: CpoFollowerHeads,
+        optimizer: torch.optim.Optimizer,
+        episodes: list[dict[str, Any]],
+        step: int,
+        total_steps: int,
+        grad_clip_norm: float,
+        ema_update_fn: Callable[[], None] | None = None,
+    ) -> dict[str, float]:
+        cfg = self.cfg
+        cpo = cfg.cpo
+        assert cpo is not None
+        assert self.start_step is not None
+        k_followers = cpo.num_followers
+        coef_m = magnet_coef(cfg, step, self.start_step, total_steps)
+        inv_t = 1.0 / cfg.policy_temperature
+
+        # Collect kept decisions with behavior agent id (-1=Leader, 0..K-1=Follower).
+        raw_feats_list: list = []
+        masks_list: list = []
+        actions_list: list[int] = []
+        z_list: list[float] = []
+        vt_list: list[list[float]] = []
+        scores_list: list[list[float]] = []
+        beh_list: list[int] = []
+        f_vs_l_wins = 0.0
+        f_vs_l_games = 0
+
+        for ep in episodes:
+            cpo_aid = int(ep.get("cpo_agent_id", -1))
+            if cpo_aid >= k_followers or cpo_aid < -1:
+                raise ValueError(f"Invalid ep['cpo_agent_id']={cpo_aid} for num_followers={k_followers}")
+            opp_is_leader = bool(ep.get("cpo_opp_is_leader", False))
+            latest_seat = ep["latest_seat"]
+            z_all = ep["terminal_z_values"]
+            if len(z_all) != self.num_players:
+                raise ValueError(f"episode terminal_z_values has {len(z_all)} entries, expected {self.num_players}")
+
+            if cpo_aid >= 0 and opp_is_leader and latest_seat is not None:
+                z_f = float(z_all[int(latest_seat)])
+                f_vs_l_wins += 0.5 * (z_f + 1.0)
+                f_vs_l_games += 1
+
+            score_cache: dict[int, list[float]] = {}
+            for s in ep["samples"]:
+                if s.get("opening_exploration", False) or s.get("midgame_start", False):
+                    continue
+                if not s.get("policy_sampled", False):
+                    raise ValueError(
+                        "PPO+CPO step got a sample that was not policy_sampled "
+                        "(heuristic-guided or searched); PPO steps need guidance ratio 0"
+                    )
+                p = int(s["player"])
+                if cpo_aid == -1:
+                    if latest_seat is not None and p != latest_seat:
+                        continue
+                    beh_id = -1
+                else:
+                    if latest_seat is None or p == latest_seat:
+                        beh_id = cpo_aid
+                    elif opp_is_leader:
+                        beh_id = -1
+                    else:
+                        continue
+                g = float(z_all[p])
+                other = -g / max(1, self.num_players - 1)
+                raw_feats_list.append(s["features"])
+                masks_list.append(s["legal_mask"])
+                actions_list.append(int(s["action_id"]))
+                z_list.append(g)
+                vt_list.append([g] + [other] * (self.num_players - 1))
+                beh_list.append(beh_id)
+                if self.score_head is not None and self.score_targets is not None:
+                    if p not in score_cache:
+                        score_cache[p] = self.score_targets(ep, p)
+                    scores_list.append(score_cache[p])
+
+        n = len(actions_list)
+        if n == 0:
+            raise ValueError(f"PPO+CPO step {step}: no decisions to train on")
+
+        if self.variable_token_dim > 0:
+            raw_feats: list | None = raw_feats_list
+            lengths: np.ndarray | None = np.fromiter((len(f) for f in raw_feats_list), dtype=np.int32, count=n)
+            feats_fixed: torch.Tensor | None = None
+        else:
+            raw_feats = None
+            lengths = None
+            feats_fixed = self.features_to_tensor(raw_feats_list)
+
+        mask_all = _stack_bool_masks(masks_list)
+        action_all = torch.as_tensor(actions_list, dtype=torch.long)
+        z_all_t = torch.as_tensor(z_list, dtype=torch.float32)
+        vt_all = torch.as_tensor(vt_list, dtype=torch.float32)
+        beh_all = torch.as_tensor(beh_list, dtype=torch.long)
+        score_all = torch.as_tensor(scores_list, dtype=torch.float32) if self.score_head is not None else None
+        lc_all = mask_all.sum(dim=-1).clamp_min(1).float()
+
+        mgpu = self._ensure_mgpu(net, cpo_heads)
+        num_devices = len(self.devices) if mgpu is not None else 1
+        if mgpu is not None:
+            mgpu.sync_all_from_master()
+            mgpu.set_eval()
+            if cfg.magnet_policy == "init" and coef_m > 0.0 and self.magnet_net is not None:
+                mgpu.ensure_magnets(self.magnet_net)
+            master_params = mgpu.param_lists[0]
+        else:
+            net.eval()
+            cpo_heads.eval()
+            master_params = (
+                list(net.parameters()) + list(cpo_heads.parameters())
+                + (list(self.score_head.parameters()) if self.score_head is not None else [])
+            )
+
+        # Step 1: pre-update forward to compute exact Leader V_L(s), Follower V_F(s),
+        # behavior log-probs, IS ratios, ESS, and KL/JSD diagnostics (CPO Alg. 1).
+        all_idx_np = np.arange(n, dtype=np.int64)
+        infer_cap = max(cfg.minibatch_size, self.microbatch_cap) if lengths is None else self.microbatch_cap
+        per_gpu_eval_idx = _plan_microbatches_shared(
+            all_idx_np, lengths, num_devices, infer_cap, self.variable_token_dim
+        )
+        per_gpu_eval_chunks: list[list[tuple]] = [[] for _ in range(num_devices)]
+        for dev_i, idx_list in enumerate(per_gpu_eval_idx):
+            for c_idx in idx_list:
+                c_t = torch.from_numpy(c_idx)
+                f_cpu = (
+                    _pack_variable_feats(raw_feats, c_idx, self.variable_token_dim)
+                    if raw_feats is not None else feats_fixed[c_t]
+                )
+                per_gpu_eval_chunks[dev_i].append((c_idx, f_cpu, mask_all[c_t], action_all[c_t], beh_all[c_t]))
+
+        v_l_np = np.empty(n, dtype=np.float64)
+        v_f_np = np.empty(n, dtype=np.float64)
+        beh_logp_np = np.empty(n, dtype=np.float64)
+        is_ratio_np = np.ones(n, dtype=np.float64)
+        eval_stats = {"cpo_kl_fl_sum": 0.0, "cpo_kl_fl_cnt": 0.0, "cpo_jsd_sum": 0.0}
+
+        if mgpu is None:
+            outs, st = self._eval_cpo_on_device(self.device, net, cpo_heads, per_gpu_eval_chunks[0], inv_t)
+            eval_results = [(outs, st)]
+        else:
+            futs = [
+                mgpu.pool.submit(
+                    self._eval_cpo_on_device,
+                    mgpu.devices[i], mgpu.nets[i], mgpu.aux_replicas[1][i],
+                    per_gpu_eval_chunks[i], inv_t,
+                )
+                for i in range(num_devices)
+                if per_gpu_eval_chunks[i]
+            ]
+            eval_results = [f.result() for f in futs]
+
+        for outs, st in eval_results:
+            for k, v in st.items():
+                eval_stats[k] += v
+            for c_idx, vl, vf, blp, isr in outs:
+                v_l_np[c_idx] = vl
+                v_f_np[c_idx] = vf
+                beh_logp_np[c_idx] = blp
+                is_ratio_np[c_idx] = isr
+
+        v_l_t = torch.as_tensor(v_l_np, dtype=torch.float32)
+        v_f_t = torch.as_tensor(v_f_np, dtype=torch.float32)
+        beh_logp_all = torch.as_tensor(beh_logp_np, dtype=torch.float32)
+        is_ratio_t = torch.as_tensor(is_ratio_np, dtype=torch.float32)
+        adv_l_all = z_all_t - v_l_t
+        adv_f_all = z_all_t - v_f_t
+
+        follower_rows = beh_all >= 0
+        cpo_ess, cpo_is_dev = compute_ess_and_is_dev(is_ratio_t[follower_rows])
+        w_l_pol_all = torch.where(
+            follower_rows,
+            torch.full_like(is_ratio_t, cpo.off_policy_weight),
+            torch.ones_like(is_ratio_t),
+        )
+        w_l_val_all = torch.where(
+            follower_rows,
+            cpo.off_policy_weight * is_ratio_t.clamp(0.0, cpo.is_clip),
+            torch.ones_like(is_ratio_t),
+        )
+
+        # Step 2: multi-epoch PPO+CPO optimization.
+        if mgpu is not None:
+            mgpu.set_train()
+        else:
+            net.train()
+            cpo_heads.train()
+            if self.score_head is not None:
+                self.score_head.train()
+
+        totals: dict[str, float] = defaultdict(float)
+        batches = 0
+        stopped_early = False
+
+        for _epoch in range(cfg.epochs):
+            perm_np = torch.randperm(n).numpy()
+            epoch_kl = 0.0
+            epoch_batches = 0
+            for b0 in range(0, n, cfg.minibatch_size):
+                mb_idx_np = perm_np[b0:b0 + cfg.minibatch_size]
+                logical_m = len(mb_idx_np)
+                mb_t = torch.from_numpy(mb_idx_np)
+                beh_mb = beh_all[mb_t]
+                leader_w_sum = max(float(w_l_pol_all[mb_t].sum().item()), 1e-8)
+                leader_val_w_sum = max(float(w_l_val_all[mb_t].sum().item()), 1e-8)
+                n_lead_mb = float((beh_mb == -1).sum().item())
+                f_own_counts = [float((beh_mb == i).sum().item()) for i in range(k_followers)]
+
+                adv_l_mb = adv_l_all[mb_t]
+                adv_l_mean = float(adv_l_mb.mean().item())
+                adv_l_std = float(adv_l_mb.std(unbiased=False).item()) + 1e-8
+                f_mb_mask = beh_mb >= 0
+                if f_mb_mask.any():
+                    adv_f_sub = adv_f_all[mb_t][f_mb_mask]
+                    adv_f_mean = float(adv_f_sub.mean().item())
+                    adv_f_std = float(adv_f_sub.std(unbiased=False).item()) + 1e-8
+                else:
+                    adv_f_mean, adv_f_std = 0.0, 1.0
+
+                per_gpu_idx = self._plan_microbatches(mb_idx_np, lengths, num_devices)
+                per_gpu_batches: list[list[tuple]] = [[] for _ in range(num_devices)]
+                for dev_i, idx_list in enumerate(per_gpu_idx):
+                    for c_idx in idx_list:
+                        c_t = torch.from_numpy(c_idx)
+                        f_cpu = (
+                            _pack_variable_feats(raw_feats, c_idx, self.variable_token_dim)
+                            if raw_feats is not None else feats_fixed[c_t]
+                        )
+                        per_gpu_batches[dev_i].append((
+                            len(c_idx), f_cpu, mask_all[c_t], action_all[c_t],
+                            beh_logp_all[c_t], adv_l_all[c_t], adv_f_all[c_t],
+                            vt_all[c_t], score_all[c_t] if score_all is not None else None,
+                            lc_all[c_t], beh_all[c_t], w_l_pol_all[c_t], w_l_val_all[c_t],
+                        ))
+
+                if mgpu is None:
+                    optimizer.zero_grad(set_to_none=True)
+                    mb_acc = self._run_cpo_microbatches(
+                        self.device, net, self.score_head, cpo_heads, self.magnet_net,
+                        per_gpu_batches[0], logical_m, leader_w_sum, leader_val_w_sum,
+                        f_own_counts, n_lead_mb, adv_l_mean, adv_l_std, adv_f_mean, adv_f_std,
+                        coef_m, inv_t,
+                    )
+                else:
+                    active_gpus = [i for i in range(num_devices) if per_gpu_batches[i]]
+                    for i in active_gpus:
+                        with torch.cuda.device(mgpu.devices[i]):
+                            for p in mgpu.param_lists[i]:
+                                p.grad = None
+                    futs = [
+                        mgpu.pool.submit(
+                            self._run_cpo_microbatches,
+                            mgpu.devices[i], mgpu.nets[i], mgpu.aux_replicas[0][i],
+                            mgpu.aux_replicas[1][i], mgpu.magnets[i],
+                            per_gpu_batches[i], logical_m, leader_w_sum, leader_val_w_sum,
+                            f_own_counts, n_lead_mb, adv_l_mean, adv_l_std, adv_f_mean, adv_f_std,
+                            coef_m, inv_t,
+                        )
+                        for i in active_gpus
+                    ]
+                    mb_acc = defaultdict(float)
+                    for f in futs:
+                        st = f.result()
+                        for k, v in st.items():
+                            mb_acc[k] += v
+                    mgpu.reduce_grads_to_master(len(active_gpus))
+
+                if grad_clip_norm > 0:
+                    torch.nn.utils.clip_grad_norm_(master_params, grad_clip_norm)
+                optimizer.step()
+                if ema_update_fn is not None:
+                    ema_update_fn()
+                if mgpu is not None:
+                    mgpu.broadcast_params_from_master()
+
+                for k in ("policy_loss", "value_loss", "entropy", "magnet_kl", "approx_kl", "clip_frac", "cpo_f_loss"):
+                    totals[k] += mb_acc[k]
+                if self.score_head is not None:
+                    totals["score_loss"] += mb_acc["score_loss"]
+                batches += 1
+                # Use on-policy Leader KL for target_kl early stopping when available.
+                mb_on_kl = (
+                    mb_acc["on_kl_sum"] / mb_acc["on_kl_cnt"]
+                    if mb_acc["on_kl_cnt"] > 0.0 else mb_acc["approx_kl"]
+                )
+                epoch_kl += mb_on_kl
+                epoch_batches += 1
+
+            if cfg.target_kl > 0.0 and epoch_kl / max(1, epoch_batches) > cfg.target_kl:
+                stopped_early = True
+                break
+
+        with torch.no_grad():
+            var_r = z_all_t.var(unbiased=False).item()
+            explained = 1.0 - (z_all_t - v_l_t).var(unbiased=False).item() / var_r if var_r > 0 else 0.0
+        out = {k: v / max(1, batches) for k, v in totals.items()}
+        kl_fl_cnt = eval_stats["cpo_kl_fl_cnt"]
+        out.update({
+            "samples": float(n),
+            "magnet_coef": coef_m,
+            "explained_var": explained,
+            "minibatches": float(batches),
+            "stopped_early": float(stopped_early),
+            "cpo_ess": cpo_ess,
+            "cpo_is_dev": cpo_is_dev,
+            "cpo_kl_fl": eval_stats["cpo_kl_fl_sum"] / kl_fl_cnt if kl_fl_cnt > 0 else 0.0,
+            "cpo_jsd": eval_stats["cpo_jsd_sum"] / n,
+            "cpo_f_winrate": f_vs_l_wins / f_vs_l_games if f_vs_l_games > 0 else 0.5,
         })
         return out

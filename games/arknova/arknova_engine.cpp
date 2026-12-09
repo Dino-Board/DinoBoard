@@ -73,6 +73,7 @@ Registry& registry() {
     register_ability_frames();
     register_sponsor_effect_frames();
     register_map_pack_frames();
+    register_marine_worlds_frames();
     Registry& r = registry_storage();
     for (int k = 0; k < static_cast<int>(FrameKind::kNumFrameKinds); ++k) {
       FrameKind kind = static_cast<FrameKind>(k);
@@ -141,7 +142,9 @@ int Player::active_workers() const {
   return workers - out;
 }
 
-int Player::hand_limit() const { return has_university(kUniHand) ? kHandLimitUniversity : kHandLimit; }
+int Player::hand_limit() const {
+  return (has_university(kUniHand) ? kHandLimitUniversity : kHandLimit) + (hand_plus1 ? 1 : 0);
+}
 
 int Player::projects_supported() const {
   int n = 0;
@@ -153,8 +156,21 @@ bool Player::has_university(University u) const {
   return std::find(universities, universities + n_universities, u) != universities + n_universities;
 }
 
+bool Player::has_new_university() const {
+  for (int i = 0; i < n_universities; ++i) {
+    if (is_new_university(universities[i])) return true;
+  }
+  return false;
+}
+
 bool Player::has_partner_zoo(int continent) const {
   return std::find(partner_zoos, partner_zoos + n_partner_zoos, continent) != partner_zoos + n_partner_zoos;
+}
+
+int Player::partner_zoo_count(int continent) const {
+  int n = 0;
+  for (int i = 0; i < n_partner_zoos; ++i) n += (partner_zoos[i] == continent);
+  return n;
 }
 
 bool Player::in_zoo(CardIdx c) const {
@@ -210,15 +226,17 @@ void rng_shuffle(std::vector<T>& v, std::mt19937_64& rng) {
 
 }  // namespace
 
-void new_game(State& s, std::mt19937_64& rng, int map) {
+void new_game(State& s, std::mt19937_64& rng, int map, bool marine_worlds) {
   registry();
   s = State{};
   if (map < 0 || map >= num_maps()) engine_error("new_game: bad map");
   s.map = static_cast<std::int8_t>(map);
+  s.marine_worlds = marine_worlds;
   for (int i = 0; i < kPlayers; ++i) {
     std::vector<int> others = {kBuild, kCards, kAssociation, kSponsors};
     rng_shuffle(others, rng);
     Player& pl = s.players[i];
+    pl.marine_worlds = marine_worlds;
     pl.zoo.map = s.map;
     const MapDef& md = map_def(map);
     for (int b = 0; b < md.n_prebuilt; ++b) {
@@ -231,13 +249,15 @@ void new_game(State& s, std::mt19937_64& rng, int map) {
   }
   std::vector<CardIdx> endgame, base;
   for (int c = 0; c < num_cards(); ++c) {
-    const CardDef& d = card(static_cast<CardIdx>(c));
+    const auto ci = static_cast<CardIdx>(c);
+    if (!mw::card_in_game(s, ci)) continue;
+    const CardDef& d = card(ci);
     if (d.type == CardType::kEndgame) {
-      endgame.push_back(static_cast<CardIdx>(c));
+      endgame.push_back(ci);
     } else if (d.type == CardType::kProject && d.proj_category == ProjCategory::kProjBase) {
-      base.push_back(static_cast<CardIdx>(c));
-    } else if (!is_bga_promo(static_cast<CardIdx>(c))) {
-      s.deck.push_back(static_cast<CardIdx>(c));
+      base.push_back(ci);
+    } else {
+      s.deck.push_back(ci);
     }
   }
   rng_shuffle(s.deck, rng);
@@ -258,15 +278,25 @@ void new_game(State& s, std::mt19937_64& rng, int map) {
   }
   s.base_project_deck.assign(base.begin() + kBaseProjects, base.end());
   s.partner_zoos_available = (1u << kNumContinents) - 1;
-  s.universities_available = (1u << kNumUniversities) - 1;
+  s.universities_available = (1u << kBaseUniversities) - 1;
+  s.generic_uni_available = marine_worlds;
+  s.new_unis_available = marine_worlds ? static_cast<std::uint8_t>((1u << kNumNewUniversities) - 1) : 0;
   std::vector<int> tiles;
-  for (int t = 0; t < kNumBonusTiles; ++t) tiles.push_back(t);
+  if (marine_worlds) {
+    // MW bonus tile pool: base tiles except yellow kTileSponsor, plus the 7 MW tiles (15 total).
+    for (int t = 0; t < kNumBonusTiles; ++t) {
+      if (t != kTileSponsor) tiles.push_back(t);
+    }
+  } else {
+    for (int t = 0; t < kBaseBonusTiles; ++t) tiles.push_back(t);
+  }
   rng_shuffle(tiles, rng);
   for (int sp = 0; sp < 2; ++sp) {
     s.n_bonus_tiles[sp] = 2;
     s.bonus_tiles[sp][0] = static_cast<std::int8_t>(tiles[2 * sp]);
     s.bonus_tiles[sp][1] = static_cast<std::int8_t>(tiles[2 * sp + 1]);
   }
+  s.rep_bonus_tile = marine_worlds ? static_cast<std::int8_t>(tiles[4]) : std::int8_t{-1};
   push(s, FrameKind::turn, 0);
   for (int p = kPlayers - 1; p >= 0; --p) {
     Player& pl = s.players[p];
@@ -281,6 +311,7 @@ void new_game(State& s, std::mt19937_64& rng, int map) {
     lagoon_setup(s, p);
     push(s, FrameKind::setup_keep, p);
   }
+  if (marine_worlds) mw::start_draft(s, rng);
 }
 
 namespace {
@@ -462,11 +493,24 @@ void turn_end(State& s, int fi, Chance& ch) {
       return;
     }
     frame(s, fi).d[fd::phase] = 1;
+    // MW Sponsors 2: if any money was gained during this Sponsors action, gain +3 (I) or +5 (II).
+    if (s.marine_worlds && action == kSponsors && !s.turn().xtoken && action_variant(s, p, kSponsors) == 2 &&
+        s.sponsors2_money_gained) {
+      s.sponsors2_money_gained = false;
+      gain(s, p, EffectKind::kEffMoney, is_upgraded(s, p, kSponsors) ? 5 : 3);
+    }
     move_to_slot_one(pl, action);
     push_after_frames(s);
     return;
   }
   pop(s, fi);
+  pl.camouflage_left = 0;
+  pl.landscape_xtoken_used = false;
+  s.sponsors2_money_gained = false;
+  s.sponsors3_discount = 0;
+  s.ignore3_active = false;
+  s.wild_icon_active = false;
+  s.build4_terrain_used = false;
   refill_display(s, ch);
   s.turn_depth = 0;
   check_end(s, false);
@@ -576,6 +620,11 @@ void extra_end(State& s, int fi, Chance&) {
       return;
     }
     f.d[fd::phase] = 1;
+    if (s.marine_worlds && action == kSponsors && !s.turn().xtoken && action_variant(s, p, kSponsors) == 2 &&
+        s.sponsors2_money_gained) {
+      s.sponsors2_money_gained = false;
+      gain(s, p, EffectKind::kEffMoney, is_upgraded(s, p, kSponsors) ? 5 : 3);
+    }
     move_to_slot_one(s.players[owner], action);
     s.borrowed_action = -1;
     s.borrowed_upgraded = false;
@@ -622,9 +671,25 @@ void break_auto(State& s, int fi, Chance& ch) {
     for (Player& pl : s.players) {
       std::fill(std::begin(pl.workers_out), std::end(pl.workers_out), 0);
       std::fill(std::begin(pl.n_action_tokens), std::end(pl.n_action_tokens), 0);
+      pl.landscape_xtoken_used = false;
     }
-    s.partner_zoos_available = (1u << kNumContinents) - 1;
-    s.universities_available = (1u << kNumUniversities) - 1;
+    for (int c = 0; c < kNumContinents; ++c) {
+      if (!((s.partner_zoos_available >> c) & 1)) {
+        if (!s.marine_worlds || s.partner_zoo_supply[c] > 0) {
+          s.partner_zoos_available |= static_cast<std::uint8_t>(1u << c);
+          if (s.marine_worlds) --s.partner_zoo_supply[c];
+        }
+      }
+    }
+    for (int u = 0; u < kBaseUniversities; ++u) {
+      if (!((s.universities_available >> u) & 1)) {
+        if (!s.marine_worlds || s.base_uni_supply[u] > 0) {
+          s.universities_available |= static_cast<std::uint8_t>(1u << u);
+          if (s.marine_worlds) --s.base_uni_supply[u];
+        }
+      }
+    }
+    if (s.marine_worlds) s.generic_uni_available = true;
     for (int index = 0; index < 2; ++index) {
       if (s.display[index] != kNoCard) discard_from_display(s, index);
     }
@@ -757,6 +822,7 @@ std::vector<Option> legal_options(State& s) {
   std::vector<Option> out = frame_options(s);
   harbor_options(s, out);
   map_pack_turn_options(s, out);
+  mw::turn_options(s, out);
   return out;
 }
 
@@ -824,6 +890,8 @@ void step(State& s, const Option& option, Chance& ch) {
     harbor_apply(s, option);
   } else if (is_map_pack_turn_option(option)) {
     map_pack_turn_apply(s, option);
+  } else if (mw::is_turn_option(option)) {
+    mw::turn_apply(s, option, ch);
   } else {
     registry().apply[static_cast<int>(s.stack[fi].kind)](s, fi, option, ch);
   }

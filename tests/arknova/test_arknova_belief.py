@@ -25,7 +25,7 @@ from conftest import get_test_model
 
 GAME = "arknova"
 ROOT = Path(__file__).resolve().parents[2]
-CLASSES = 240
+CLASSES = 304
 # Belief feature blocks (ArknovaBeliefFeatureExtractor), CLASSES wide each, then the scalars.
 UNSEEN, OPP_KNOWN, OPP_MAYBE = 0, 1, 2
 SCALARS = 5 * CLASSES

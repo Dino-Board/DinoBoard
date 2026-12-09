@@ -97,6 +97,7 @@ sources = [
     "engine/search/search_algorithm.cpp",
     "engine/search/exact_bag_search.cpp",
     "engine/search/rollout_search.cpp",
+    "engine/search/turn_beam_search.cpp",
     "engine/search/tail_solver.cpp",
     "engine/infer/onnx_policy_value_evaluator.cpp",
     "engine/infer/onnx_belief_evaluator.cpp",

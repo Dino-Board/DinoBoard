@@ -7,7 +7,7 @@
 ## 核心组件
 
 一个完整的游戏 = `state.cpp` + `rules.cpp` + `net_adapter.cpp` +
-`register.cpp` + 一组 `config/*.json` + `web/`。
+`register.cpp` + 一组 `config/*.json`（以及建议配套的 `web/`）。
 
 | 文件 | 接口 | 职责 |
 |------|-----|------|
@@ -15,8 +15,8 @@
 | `<game>_rules.cpp` | `IGameRules` | 合法动作、`do_action_fast`（含 viz 维护） |
 | `<game>_net_adapter.cpp` | `IFeatureEncoder` + `IBeliefTracker` | 特征编码（入参锁 masked_state）+ belief tracker（隐藏信息游戏） |
 | `<game>_register.cpp` | `GameBundle` | 组件打包注册 |
-| `config/*.json` | — | game / mcts / train / web / heuristic / 可选 belief |
-| `web/<game>.js` | `createApp(...)` | 玩家交互界面 |
+| `config/*.json` | — | game / mcts / train / heuristic / 可选 web、belief |
+| `web/<game>.js` | `createApp(...)` | 玩家交互界面（建议；通过 API 接入外部测试平台时可选） |
 
 ---
 
@@ -86,9 +86,9 @@ Value head N 维 perspective-relative（`values[0]`=当前玩家）。网络可�
 
 ## Web 前端
 
-常规游戏配备内置可玩的 `web/` 前端——这是验证 AI 行为的最终标尺；超大规模复杂桌游（如 Ark Nova）或新建引擎阶段也可通过外部前端适配脚本或 `GameSession` API 进行交互验收。
+内置可玩的 `web/` 前端为**建议配置**（非强制）——人类实战对局是验证 AI 行为可信度的最终标尺。若游戏已通过 `GameSession` API 接入外部测试平台（目前多款中重策游戏如 Ark Nova、Brass: Birmingham、Forest Shuffle 均无内置前端），可直接依托外部平台完成对战验收，无需重复开发前端。
 
-设计原则：自然交互（不要每动作一按钮）、空间锚定、动作动画、视觉可辨。
+设计原则（编写内置前端时）：自然交互（不要每动作一按钮）、空间锚定、动作动画、视觉可辨。
 
 ---
 
@@ -100,10 +100,7 @@ Value head N 维 perspective-relative（`values[0]`=当前玩家）。网络可�
 
 ## 框架局限性
 
-### 范式硬冲突（不可解）
+### 结构性矛盾（范式硬冲突）
 
-1. **精确混合均衡**（德州扑克）— AlphaZero 训确定性策略，无法收敛精确 Nash。近似混合（Coup / Liar's Dice 的 bluff）在框架范围内
-2. **动作空间爆炸**（斗地主 27k+、万智牌 C(N,K)）— 固定 action_space 不适用，需分层/自回归解码
-3. **合作博弈**（Hanabi）— self-play 会收敛到只对训练自己有效的私有约定，zero-shot coordination 问题
-4. **单人游戏**（纸牌接龙、2048）— 无对手 → 无胜负信号 → 训练起不来
-5. **闭眼环节**（狼人杀夜晚）— viz 是 god-view 函数，不支持"不知道对手是否获得了信息"的高阶不确定性
+1. **精确混合均衡**（德州扑克）— AlphaZero / ISMCTS 训确定性策略，无法收敛精确 Nash 混合均衡；近似混合（Coup / Liar's Dice 的 bluff）在框架范围内
+2. **闭眼环节**（狼人杀夜晚）— `viz` 是上帝视角下的确定性规则函数，无法表达"不知道对手是否获得了信息"的高阶不确定性

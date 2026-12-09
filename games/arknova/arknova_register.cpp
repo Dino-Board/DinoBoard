@@ -92,10 +92,10 @@ std::vector<std::pair<std::string, std::vector<ActionId>>> ark_nova_ai_options(c
 // them) and its state layout (state_to_json).
 class ArknovaHost final : public board_ai::IExternalHost {
  public:
-  ArknovaHost(std::uint64_t seed, const std::string& map_key) : rng_(seed) {
+  ArknovaHost(std::uint64_t seed, const std::string& map_key, bool marine_worlds = false) : rng_(seed) {
     const int map = map_by_key(map_key);
     if (map < 0) throw std::runtime_error("arknova host: unknown map '" + map_key + "'");
-    new_game(core_, rng_, map);
+    new_game(core_, rng_, map, marine_worlds);
   }
   std::unique_ptr<board_ai::IExternalHost> clone() const override { return std::make_unique<ArknovaHost>(*this); }
   bool is_terminal() const override { return core_.over; }
@@ -135,7 +135,8 @@ board_ai::GameBundle make_arknova(const std::string& game_id, std::uint64_t seed
   board_ai::GameBundle b;
   b.game_id = game_id;
   auto s = std::make_unique<ArknovaState>();
-  s->bga_maps_only = game_id == "arknova_bga";
+  s->bga_maps_only = (game_id == "arknova_bga" || game_id == "arknova_mw");
+  s->marine_worlds = (game_id == "arknova_mw");
   s->reset_with_seed(seed);
   b.state = std::move(s);
   b.rules = std::make_unique<ArknovaRules>();
@@ -192,8 +193,9 @@ board_ai::GameBundle make_arknova(const std::string& game_id, std::uint64_t seed
   b.external_option_lister = ark_nova_ai_options;
   b.external_rules_switch = [](bool enabled) { g_upstream_rules = enabled; };
   b.forced_hold_switch = [](bool enabled) { g_hold_forced = enabled; };
-  b.external_host_factory = [](std::uint64_t seed, const std::string& map_key) -> std::unique_ptr<board_ai::IExternalHost> {
-    return std::make_unique<ArknovaHost>(seed, map_key);
+  const bool is_mw = (game_id == "arknova_mw");
+  b.external_host_factory = [is_mw](std::uint64_t seed, const std::string& map_key) -> std::unique_ptr<board_ai::IExternalHost> {
+    return std::make_unique<ArknovaHost>(seed, map_key, is_mw);
   };
   b.external_rules_query = rules_answer;
   return b;
@@ -202,5 +204,7 @@ board_ai::GameBundle make_arknova(const std::string& game_id, std::uint64_t seed
 board_ai::GameRegistrar reg_arknova("arknova", [](std::uint64_t seed) { return make_arknova("arknova", seed); });
 // The same game dealt only on Board Game Arena's maps (training for play there).
 board_ai::GameRegistrar reg_arknova_bga("arknova_bga", [](std::uint64_t seed) { return make_arknova("arknova_bga", seed); });
+// Ark Nova with Marine Worlds expansion on Board Game Arena's maps.
+board_ai::GameRegistrar reg_arknova_mw("arknova_mw", [](std::uint64_t seed) { return make_arknova("arknova_mw", seed); });
 
 }  // namespace

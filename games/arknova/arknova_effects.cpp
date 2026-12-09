@@ -110,23 +110,38 @@ void discard_from_display(State& s, int index) {
 }
 
 void refill_display(State& s, Chance& ch) {
-  CardIdx kept[kDisplaySize];
-  std::int8_t marks[kDisplaySize];
-  int n = 0;
-  for (int i = 0; i < kDisplaySize; ++i) {
-    if (s.display[i] == kNoCard) continue;
-    marks[n] = s.display_mark[i];
-    kept[n++] = s.display[i];
-  }
-  const int old = n;
-  while (n < kDisplaySize) {
-    CardIdx c = draw_from_deck(s, ch);
-    if (c == kNoCard) break;
-    kept[n++] = c;
-  }
-  for (int i = 0; i < kDisplaySize; ++i) {
-    s.display[i] = i < n ? kept[i] : kNoCard;
-    s.display_mark[i] = i < old ? marks[i] : std::int8_t{-1};
+  // Marine Worlds Wave icon: each newly added card with a Wave icon discards the leftmost
+  // card (folder 1) and replenishes again (repeating if another Wave card is revealed).
+  for (int guard = 0; guard < 64; ++guard) {
+    CardIdx kept[kDisplaySize];
+    std::int8_t marks[kDisplaySize];
+    int n = 0;
+    for (int i = 0; i < kDisplaySize; ++i) {
+      if (s.display[i] == kNoCard) continue;
+      marks[n] = s.display_mark[i];
+      kept[n++] = s.display[i];
+    }
+    const int old = n;
+    int waves = 0;
+    while (n < kDisplaySize) {
+      CardIdx c = draw_from_deck(s, ch);
+      if (c == kNoCard) break;
+      if (s.marine_worlds && card(c).wave) ++waves;
+      kept[n++] = c;
+    }
+    for (int i = 0; i < kDisplaySize; ++i) {
+      s.display[i] = i < n ? kept[i] : kNoCard;
+      s.display_mark[i] = i < old ? marks[i] : std::int8_t{-1};
+    }
+    if (waves == 0) break;
+    int discarded = 0;
+    for (int i = 0; i < kDisplaySize && discarded < waves; ++i) {
+      if (s.display[i] != kNoCard) {
+        discard_from_display(s, i);
+        ++discarded;
+      }
+    }
+    if (discarded == 0 || (s.deck.empty() && s.discard.empty())) break;
   }
 }
 
@@ -195,14 +210,26 @@ bool has_venom(const State& s, int p) {
 
 IconCounts icons(const Player& pl) {
   IconCounts counts{};
+  const CardIdx c250 = card_by_id(250);
   for (int i = 0; i < pl.n_zoo_cards; ++i) {
     const auto& ci = card_icons(pl.zoo_cards[i]);
     for (int k = 0; k < kNumIcons; ++k) counts[k] += ci[k];
+    if (pl.marine_worlds && pl.zoo_cards[i] == c250) { ++counts[kIcon_sea_animal]; ++counts[kIcon_water]; }
   }
+  // Small & Large Aquariums each add 1 water icon to the zoo (rulebook p.4).
+  counts[kIcon_water] += static_cast<std::int16_t>(pl.zoo.count(BuildingKind::kSmallAquarium) +
+                                                   pl.zoo.count(BuildingKind::kLargeAquarium));
   for (int i = 0; i < pl.n_partner_zoos; ++i) ++counts[kContinentIcon0 + pl.partner_zoos[i]];
   for (int i = 0; i < pl.n_universities; ++i) {
-    if (pl.universities[i] == kUniScience2) counts[kIcon_science] += 2;
-    if (pl.universities[i] == kUniScienceRep) counts[kIcon_science] += 1;
+    int u = pl.universities[i];
+    if (u == kUniScience2) {
+      counts[kIcon_science] += 2;
+    } else if (u == kUniScienceRep) {
+      counts[kIcon_science] += 1;
+    } else if (is_new_university(u)) {
+      counts[kIcon_science] += 1;
+      counts[new_university_icon(u)] += 1;
+    }
   }
   return counts;
 }
@@ -289,7 +316,11 @@ void gain_reputation(State& s, int p, int amount) {
   Player& pl = s.players[p];
   for (int i = 0; i < amount; ++i) {
     if (pl.reputation >= kReputationMax) {
-      pl.appeal = on_track(pl.appeal + 1, kAppealMax);
+      if (s.marine_worlds && s.rep_bonus_tile >= 0) {
+        push(s, FrameKind::rep_bonus_tile, p);
+      } else {
+        pl.appeal = on_track(pl.appeal + 1, kAppealMax);
+      }
       continue;
     }
     if (pl.reputation >= kReputationCapWithoutCardsII && !is_upgraded(s, p, kCards)) break;
@@ -314,7 +345,12 @@ void gain(State& s, int p, EffectKind kind, int amount) {
   if (amount <= 0) return;
   if (g_feed) feed_gain(p, kind, amount);
   switch (kind) {
-    case EffectKind::kEffMoney: pl.money += amount; break;
+    case EffectKind::kEffMoney:
+      pl.money += amount;
+      if (s.marine_worlds && s.turn_depth > 0 && s.turn().action == kSponsors && !s.turn().xtoken && p == s.current) {
+        s.sponsors2_money_gained = true;
+      }
+      break;
     case EffectKind::kEffAppeal: pl.appeal = on_track(pl.appeal + amount, kAppealMax); break;
     case EffectKind::kEffXtoken: pl.xtokens = static_cast<std::int8_t>(std::min(kMaxXtokens, pl.xtokens + amount)); break;
     case EffectKind::kEffConservation: gain_conservation(s, p, amount); break;
@@ -354,8 +390,12 @@ void gain(State& s, int p, EffectKind kind, int amount) {
     case EffectKind::kEffPartnerZoo: push(s, FrameKind::gain_partner_zoo, p); break;
     case EffectKind::kEffUniversity: push(s, FrameKind::gain_university, p); break;
     case EffectKind::kEffSponsorForMoney: push(s, FrameKind::paid_sponsor, p); break;
-    case EffectKind::kEffSpecialEnclosure:  // Map 5: a free reptile house or aviary, even with Build not upgraded
-      push_free_build(s, p, {{BuildingKind::kReptileHouse, 5}, {BuildingKind::kAviary, 5}});
+    case EffectKind::kEffSpecialEnclosure:  // Map 5: a free reptile house, aviary, or (in MW) large aquarium
+      if (s.marine_worlds) {
+        push_free_build(s, p, {{BuildingKind::kReptileHouse, 5}, {BuildingKind::kAviary, 5}, {BuildingKind::kLargeAquarium, 5}});
+      } else {
+        push_free_build(s, p, {{BuildingKind::kReptileHouse, 5}, {BuildingKind::kAviary, 5}});
+      }
       break;
     case EffectKind::kEffRescue: case EffectKind::kEffStore: case EffectKind::kEffExtraShift:
     case EffectKind::kEffStrength: case EffectKind::kEffMark: case EffectKind::kEffWave:
@@ -412,8 +452,12 @@ void token_income(State& s, int p) {
 bool can_take_partner_zoo(const State& s, int p, int continent) {
   const Player& pl = s.players[p];
   int slot = pl.n_partner_zoos;
-  return (s.partner_zoos_available >> continent & 1) && !pl.has_partner_zoo(continent) && slot < kMaxPartnerZoos &&
-         (slot < 2 || is_upgraded(s, p, kAssociation));
+  if (slot >= kMaxPartnerZoos || (slot >= 2 && !is_upgraded(s, p, kAssociation))) return false;
+  // MW Association 1 (Side I & II): must take from general supply (not board); duplicates allowed!
+  if (s.marine_worlds && action_variant(s, p, kAssociation) == 1) {
+    return s.partner_zoo_supply[continent] > 0;
+  }
+  return ((s.partner_zoos_available >> continent) & 1) && !pl.has_partner_zoo(continent);
 }
 
 namespace {
@@ -433,7 +477,11 @@ void take_partner_zoo(State& s, int p, int continent, Chance& ch) {
   const int pairs = std::min<int>(pl.n_partner_zoos, pl.n_universities);
   IconCounts before = icons(pl);
   pl.partner_zoos[pl.n_partner_zoos++] = static_cast<std::int8_t>(continent);
-  s.partner_zoos_available &= static_cast<std::uint8_t>(~(1u << continent));
+  if (s.marine_worlds && action_variant(s, p, kAssociation) == 1) {
+    if (s.partner_zoo_supply[continent] > 0) --s.partner_zoo_supply[continent];
+  } else {
+    s.partner_zoos_available &= static_cast<std::uint8_t>(~(1u << continent));
+  }
   IconCounts added{};
   added[kContinentIcon0 + continent] = 1;
   icons_played(s, p, added, before, ch);
@@ -443,8 +491,17 @@ void take_partner_zoo(State& s, int p, int continent, Chance& ch) {
 
 bool can_take_university(const State& s, int p, int university) {
   const Player& pl = s.players[p];
-  return (s.universities_available >> university & 1) && !pl.has_university(static_cast<University>(university)) &&
-         pl.n_universities < kNumUniversities;
+  if (pl.n_universities >= kMaxPlayerUniversities) return false;
+  const bool a1_ii = s.marine_worlds && action_variant(s, p, kAssociation) == 1 && is_upgraded(s, p, kAssociation);
+  if (is_new_university(university)) {
+    if (!s.marine_worlds) return false;
+    int idx = university - kBaseUniversities;
+    if (!((s.new_unis_available >> idx) & 1)) return false;
+    if (a1_ii) return true;  // takes from beside board, leaves generic tile on board, duplicates allowed
+    return s.generic_uni_available && !pl.has_new_university();
+  }
+  if (a1_ii) return s.base_uni_supply[university] > 0;
+  return ((s.universities_available >> university) & 1) && !pl.has_university(static_cast<University>(university));
 }
 
 void take_university(State& s, int p, int university, Chance& ch) {
@@ -452,37 +509,70 @@ void take_university(State& s, int p, int university, Chance& ch) {
   int slot = pl.n_universities;
   const int pairs = std::min<int>(pl.n_partner_zoos, pl.n_universities);
   IconCounts before = icons(pl);
+  const bool a1_ii = s.marine_worlds && action_variant(s, p, kAssociation) == 1 && is_upgraded(s, p, kAssociation);
   pl.universities[pl.n_universities++] = static_cast<std::int8_t>(university);
-  s.universities_available &= static_cast<std::uint8_t>(~(1u << university));
   IconCounts added{};
-  if (university == kUniScience2) added[kIcon_science] = 2;
-  if (university == kUniScienceRep) added[kIcon_science] = 1;
+  if (is_new_university(university)) {
+    int idx = university - kBaseUniversities;
+    s.new_unis_available &= static_cast<std::uint8_t>(~(1u << idx));
+    if (!a1_ii) s.generic_uni_available = false;
+    added[kIcon_science] = 1;
+    added[new_university_icon(university)] = 1;
+  } else {
+    if (a1_ii) {
+      if (s.base_uni_supply[university] > 0) --s.base_uni_supply[university];
+    } else {
+      s.universities_available &= static_cast<std::uint8_t>(~(1u << university));
+    }
+    if (university == kUniScience2) added[kIcon_science] = 2;
+    if (university == kUniScienceRep) added[kIcon_science] = 1;
+  }
   icons_played(s, p, added, before, ch);
   apply_effect(s, p, pl.zoo.def().university_slots[slot]);
-  gain(s, p, EffectKind::kEffReputation, university == kUniHand ? 1 : university == kUniScienceRep ? 2 : 0);
+  if (!is_new_university(university)) {
+    gain(s, p, EffectKind::kEffReputation, university == kUniHand ? 1 : university == kUniScienceRep ? 2 : 0);
+  }
   linked_reward(s, p, pairs);
+  if (is_new_university(university)) {
+    mw::reveal_until_icon_tuck_bottom(s, p, new_university_icon(university), ch);
+  }
 }
 
 // ---- buildings --------------------------------------------------------------------
 
 int place_building(State& s, int p, BuildingKind kind, int size, CellMask cells, Chance& ch, CardIdx name) {
   Player& pl = s.players[p];
+  IconCounts before{};
+  const bool aq = is_aquarium(kind);
+  if (aq) before = icons(pl);
   std::vector<PlacementBonus> bonuses;
   int b = pl.zoo.place(kind, size, cells, name, &bonuses);
+  if (aq) {
+    IconCounts added{};
+    added[kIcon_water] = 1;
+    icons_played(s, p, added, before, ch);
+  }
   after_build_hooks(s, p, b, ch);
   map_quarters_changed(s, p, ch);
   if (kind == BuildingKind::kPavilion) {
     FeedCause cause([] { return std::string("[\"build\",\"pavilion\"]"); });
     gain(s, p, EffectKind::kEffAppeal, 1);
+    if (s.marine_worlds && !pl.landscape_xtoken_used && pl.in_zoo(card_by_id(276))) {
+      pl.landscape_xtoken_used = true;
+      gain(s, p, EffectKind::kEffXtoken, 1);
+    }
   }
   if (!pl.full_cover_scored && pl.zoo.def().rule != MapRule::kDrawingBoard && pl.zoo.is_fully_covered()) {
     pl.full_cover_scored = true;
     FeedCause cause([] { return std::string("[\"build\",\"cover\"]"); });
     gain(s, p, EffectKind::kEffAppeal, kFullCoverAppeal);
   }
-  for (auto it = bonuses.rbegin(); it != bonuses.rend(); ++it) {
-    FeedCause cause([&] { return "[\"placement\"," + json_string(kPlacementBonusNames[*it]) + "]"; });
-    apply_effect(s, p, placement_bonus_effect(*it));
+  if (!pl.no_placement_bonuses) {
+    const int reps = (s.marine_worlds && name == card_by_id(271)) ? 2 : 1;
+    for (auto it = bonuses.rbegin(); it != bonuses.rend(); ++it) {
+      FeedCause cause([&] { return "[\"placement\"," + json_string(kPlacementBonusNames[*it]) + "]"; });
+      for (int r = 0; r < reps; ++r) apply_effect(s, p, placement_bonus_effect(*it));
+    }
   }
   return b;
 }
@@ -538,7 +628,7 @@ void tile_options(State& s, int fi, std::vector<Option>& out) {
   for (int i = 0; i < s.n_bonus_tiles[t]; ++i) out.push_back(opt(Head::tile, s.bonus_tiles[t][i]));
 }
 
-void tile_apply(State& s, int fi, const Option& o, Chance&) {
+void tile_apply(State& s, int fi, const Option& o, Chance& ch) {
   int p = frame(s, fi).player;
   int t = tile_space_index(frame(s, fi).d[fd::tile_space]);
   pop(s, fi);
@@ -552,7 +642,7 @@ void tile_apply(State& s, int fi, const Option& o, Chance&) {
   if (i == n) engine_error("conservation_tile: tile not available");
   for (int j = i + 1; j < n; ++j) s.bonus_tiles[t][j - 1] = s.bonus_tiles[t][j];
   --s.n_bonus_tiles[t];
-  apply_effect(s, p, bonus_tile_effect(static_cast<BonusTile>(o.a[0])));
+  mw::award_bonus_tile(s, p, static_cast<BonusTile>(o.a[0]), ch);
 }
 
 void take_card_options(State& s, int fi, std::vector<Option>& out) {
@@ -608,8 +698,12 @@ void free_build_options(State& s, int fi, std::vector<Option>& out) {
 
 void free_build_apply(State& s, int fi, const Option& o, Chance& ch) {
   int p = frame(s, fi).player;
+  int extra_appeal = frame(s, fi).d[fd::left] == 1 ? 1 : 0;
   pop(s, fi);
-  if (o.head == Head::place) place_building(s, p, static_cast<BuildingKind>(o.a[0]), o.a[1], o.cells, ch);
+  if (o.head == Head::place) {
+    place_building(s, p, static_cast<BuildingKind>(o.a[0]), o.a[1], o.cells, ch);
+    if (extra_appeal) gain(s, p, EffectKind::kEffAppeal, extra_appeal);
+  }
 }
 
 void multiplier_options(State& s, int, std::vector<Option>& out) {

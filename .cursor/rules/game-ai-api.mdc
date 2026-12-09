@@ -1,7 +1,7 @@
 ---
-description: "REST AI API — observation-only session lifecycle, endpoints, GameSession wrapper"
+description: "External AI integration — observation-mode GameSession (apply_initial_observation, apply_observation, get_ai_action)"
 globs:
-  - "platform/ai_service/**"
+  - "bindings/py_session.cpp"
 alwaysApply: false
 ---
 

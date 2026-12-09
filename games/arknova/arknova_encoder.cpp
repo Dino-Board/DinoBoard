@@ -19,9 +19,9 @@ namespace {
 using Enc = ArknovaTokenEncoder;
 
 constexpr int kNumFrameKinds = static_cast<int>(FrameKind::kNumFrameKinds);
-constexpr int kNumKeywords = static_cast<int>(Keyword::kVENOM);  // Keyword 1 .. kVENOM
+constexpr int kNumKeywords = static_cast<int>(Keyword::kTRADE);  // Keyword 1 .. kTRADE
 constexpr int kNumProjIcons = static_cast<int>(ProjIcon::kPIconAnimalSize4);
-constexpr int kNumProjCategories = static_cast<int>(ProjCategory::kProjNormal);
+constexpr int kNumProjCategories = static_cast<int>(ProjCategory::kProjPlan);
 constexpr int kNumBuildingKinds = static_cast<int>(BuildingKind::kNumKinds);
 
 // The feature tables' widths against the enums they hold.
@@ -216,7 +216,11 @@ class Writer {
     f[gf::final_card_discarded] = s_.final_card_discarded ? 1.0f : 0.0f;
     f[gf::my_turn] = s_.current == me_ ? 1.0f : 0.0f;
     for (int c = 0; c < kNumContinents; ++c) f[gf::partner_zoo_available + c] = s_.partner_zoos_available >> c & 1;
-    for (int u = 0; u < kNumUniversities; ++u) f[gf::university_available + u] = s_.universities_available >> u & 1;
+    for (int u = 0; u < kNumUniversities; ++u) {
+      f[gf::university_available + u] = is_new_university(u)
+                                            ? ((s_.new_unis_available >> (u - kBaseUniversities) & 1) && s_.generic_uni_available)
+                                            : (s_.universities_available >> u & 1);
+    }
     for (int sp = 0; sp < 2; ++sp) {
       for (int i = 0; i < s_.n_bonus_tiles[sp]; ++i) f[gf::bonus_tiles + sp * kNumBonusTiles + s_.bonus_tiles[sp][i]] = 1.0f;
     }
@@ -353,7 +357,7 @@ class Writer {
         f[df::remaining] = d(fd::pick_count) / 5.0f;
         f[df::list_len] = d(fd::pick_n) / 10.0f;
         break;
-      case FrameKind::ab_hunter: case FrameKind::ab_resist:
+      case FrameKind::ab_hunter: case FrameKind::ab_scuba: case FrameKind::ab_resist:
         f[df::list_len] = d(fd::cards_n) / 10.0f;
         break;
       case FrameKind::ab_project:
@@ -421,7 +425,7 @@ class Writer {
     // The side panel: what the next partner zoo, the next university and the last worker give.
     const MapDef& md = pl.zoo.def();
     if (pl.n_partner_zoos < kMaxPartnerZoos) put_effect(f + pf::next_partner_zoo, md.partner_zoo_slots[pl.n_partner_zoos]);
-    if (pl.n_universities < kNumUniversities) put_effect(f + pf::next_university, md.university_slots[pl.n_universities]);
+    if (pl.n_universities < kMaxPlayerUniversities) put_effect(f + pf::next_university, md.university_slots[pl.n_universities]);
     if (pl.workers < kMaxWorkers) put_effect(f + pf::next_worker, md.worker_slots[pl.workers]);
     // Where the map's special rule stands for this zoo.
     f[pf::map_income] = map_break_money(pl) / 5.0f;
@@ -1054,8 +1058,12 @@ class Writer {
     }
     for (int i = 0; i < d.n_play_bonus; ++i) {
       const Effect& e = d.play_bonus[i];
+      if (e.kind != EffectKind::kEffMoney && e.kind != EffectKind::kEffAppeal &&
+          e.kind != EffectKind::kEffConservation && e.kind != EffectKind::kEffReputation) {
+        continue;
+      }
       const int at = e.kind == EffectKind::kEffMoney ? 0 : e.kind == EffectKind::kEffAppeal ? 1
-                     : e.kind == EffectKind::kEffConservation ? 2 : 3;  // reputation; checked at startup
+                     : e.kind == EffectKind::kEffConservation ? 2 : 3;
       f[jf::play_bonus + at] += e.amount / (at < 2 ? 10.0f : 5.0f);
     }
     if (const ProjectTokens* pt = s_.tokens_of(c)) {
@@ -1137,8 +1145,8 @@ void check_card_table() {
     }
     for (int k = 0; k < d.n_play_bonus; ++k) {
       const EffectKind e = d.play_bonus[k].kind;
-      if (e != EffectKind::kEffMoney && e != EffectKind::kEffAppeal && e != EffectKind::kEffConservation &&
-          e != EffectKind::kEffReputation) {
+      if (d.proj_category != ProjCategory::kProjPlan && e != EffectKind::kEffMoney && e != EffectKind::kEffAppeal &&
+          e != EffectKind::kEffConservation && e != EffectKind::kEffReputation) {
         throw std::logic_error("arknova encoder: play bonus kind without a feature: " + name);
       }
     }
@@ -1316,7 +1324,7 @@ void ArknovaTokenEncoder::encode_features(const IGameState& masked_state, int pe
   if (w.top_) {
     const Frame& f = *w.top_;
     std::vector<int> list;
-    if (f.kind == FrameKind::ab_hunter) {
+    if (f.kind == FrameKind::ab_hunter || f.kind == FrameKind::ab_scuba) {
       for (int j = 0; j < f.d[fd::cards_n]; ++j) list.push_back(f.d[fd::cards_list + j]);
     } else if (f.kind == FrameKind::ab_project) {
       list.assign(s.base_project_deck.begin(), s.base_project_deck.end());

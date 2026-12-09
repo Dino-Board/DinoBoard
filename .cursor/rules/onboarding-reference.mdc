@@ -8,8 +8,8 @@ alwaysApply: false
 ## What This Is
 
 AlphaZero-style self-play framework. C++ engine (MCTS + game logic) with Python training glue.
-Games listed in `games/manifest.json` (tictactoe, quoridor, azul, splendor, loveletter, coup, 6nimmit, liarsdice).
-Stack: C++ engine (pybind11) -> Python training pipeline -> ONNX models -> web frontend.
+Games listed in `games/manifest.json`.
+Stack: C++ engine (pybind11) -> Python training pipeline -> ONNX models -> web frontend (recommended) or external platform API.
 
 ## 5 Hard Rules
 
@@ -48,10 +48,10 @@ Stack: C++ engine (pybind11) -> Python training pipeline -> ONNX models -> web f
 3. Add entry to `games/manifest.json` with capabilities
 4. Create config files: `game.json`, `mcts.json`, `train.json`, `web.json`, `heuristic.json`
 5. Build + run tests until green (`pytest tests/<id>/`)
-6. Build web frontend (`games/<id>/web/`)
+6. (Recommended) Build web frontend (`games/<id>/web/`) — optional if verified via an external test platform over the `GameSession` API
 7. Write API integration doc (`docs/games/<id>_api.md` — action encoding + events + snapshot fields)
 8. Train: `python3 -m training.cli --game <id> --output runs/<dir> --workers N`
-9. Copy trained ONNX to `games/<id>/model/`, verify in web UI
+9. Copy trained ONNX to `games/<id>/model/`, verify in web UI or via external test platform API
 
 ## Baseline Check Commands
 
@@ -85,8 +85,5 @@ python3 -m training.cli --game <game_id> --output runs/<run_dir> --workers <N>
 
 ## Framework Non-Goals
 
-1. **Exact mixed equilibria** (Texas Hold'em) — AlphaZero trains deterministic policies; cannot converge to exact Nash. Approximate mixing (Coup / Liar's Dice bluffs) is within scope.
-2. **Action space explosion** (DouDizhu, Magic: The Gathering) — fixed action_space flat policy head cannot handle; would need hierarchical / autoregressive decoding.
-3. **Cooperative games** (Hanabi) — self-play converges to private conventions that only work against the training partner; zero-shot coordination problem.
-4. **Single-player games** (solitaire, 2048) — no opponent means no win/loss signal; training cannot bootstrap.
-5. **Closed-eye phases** (Werewolf night) — viz is a god-view function; cannot represent "not knowing whether an opponent gained information" (higher-order uncertainty).
+1. **Exact mixed equilibria** (Texas Hold'em) — AlphaZero / ISMCTS trains deterministic policies and cannot converge to exact Nash mixed equilibria. Approximate mixing (Coup / Liar's Dice bluffs) is within scope.
+2. **Closed-eye phases** (Werewolf night) — `viz` is a deterministic god-view function; cannot represent "not knowing whether an opponent gained information" (higher-order uncertainty).

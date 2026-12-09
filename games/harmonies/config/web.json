@@ -1,20 +1,32 @@
 {
   "web_expert": {
     "simulations": 100,
-    "world_cap": 32,
-    "c_puct": 1.6,
-    "fpu_reduction": 0.2,
-    "temperature": 0.0
+    "world_cap": 0,
+    "c_puct": 1.4,
+    "temperature": 0.0,
+    "search": {
+      "algorithm": "gumbel",
+      "gumbel_num_considered": 16,
+      "gumbel_c_visit": 50.0,
+      "gumbel_c_scale": 0.3,
+      "gumbel_rescale_values": false
+    }
   },
   "web_casual": {
     "simulations": 100,
-    "world_cap": 32,
-    "c_puct": 1.6,
-    "fpu_reduction": 0.2,
-    "temperature": 0.0
+    "world_cap": 0,
+    "c_puct": 1.4,
+    "temperature": 0.0,
+    "search": {
+      "algorithm": "gumbel",
+      "gumbel_num_considered": 16,
+      "gumbel_c_visit": 50.0,
+      "gumbel_c_scale": 0.3,
+      "gumbel_rescale_values": false
+    }
   },
   "analysis": {
     "simulations": 100,
-    "world_cap": 32
+    "world_cap": 0
   }
 }

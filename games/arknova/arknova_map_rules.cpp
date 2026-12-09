@@ -98,7 +98,7 @@ int map_outdoor_extra_size(const Player& pl, BuildingKind kind, CellMask cells) 
 void map_after_build(State& s, int p, int building, Chance& ch) {
   Player& pl = s.players[p];
   Building& b = pl.zoo.buildings[building];
-  if (rule_is(pl, MapRule::kHollywood)) {
+  if (rule_is(pl, MapRule::kHollywood) && !pl.no_placement_bonuses) {
     for (int i = popcount(b.cells & pl.zoo.def().rule_cells); i > 0; --i) sr::reveal_until(s, p, is_sponsor, ch);
   }
   if (int extra = map_outdoor_extra_size(pl, b.kind, b.cells); extra > 0) {

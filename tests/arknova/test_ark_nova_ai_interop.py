@@ -1,5 +1,5 @@
 """External-engine interop (GameBundle external_state_loader / external_option_lister /
-external_rules_switch) with ark-nova-ai states, as scripts/arknova_board.py uses it.
+external_rules_switch) with serialized Ark Nova states.
 
 data/ark_nova_ai_states.json holds two states exported from ark-nova-ai (games/arknova/tools/
 diff_test.py export_state) with that engine's option keys: the opening setup keep, and a turn of

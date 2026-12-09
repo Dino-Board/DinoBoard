@@ -214,6 +214,27 @@ void write_card_features(float* f, const ForestShuffleData& d, int persp,
   }
   f[43] = static_cast<float>(copies) / 4.0f;
   f[44] = (tags & kTagMountain) ? 1.0f : ((tags & kTagWoodland) ? -1.0f : 0.0f);
+
+  // Opponent-value & clearing-feed threat features (zero-loss fill in f[45..47])
+  const int opp_p = 1 - persp;
+  const float ov0 = std::clamp(
+      fast_species_value(opp, me, d, opp_p, sp0, ks.tree_sym[0]) / 20.0f, -1.0f, 2.0f);
+  f[45] = ov0;
+  float ov1 = 0.0f;
+  if (ks.type != kCardTree) {
+    const int sp1 = ks.species[1];
+    ov1 = std::clamp(
+        fast_species_value(opp, me, d, opp_p, sp1, ks.tree_sym[1]) / 20.0f, -1.0f, 2.0f);
+  }
+  f[46] = ov1;
+  const float opp_max = std::max(ov0, ov1);
+  if (in_hand) {
+    f[47] = (d.phase == kPhasePay && d.clearing_count + d.pending_pay_left < kClearingLimit)
+                ? opp_max
+                : 0.0f;
+  } else {
+    f[47] = opp_max;
+  }
 }
 
 }  // namespace

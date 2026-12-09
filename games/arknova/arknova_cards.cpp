@@ -124,6 +124,13 @@ Effect bonus_tile_effect(BonusTile t) {
     case kTileCards3: return {EffectKind::kEffCard, 3};
     case kTileMultiplier: return {EffectKind::kEffMultiplier, 1};
     case kTileSponsor: return {EffectKind::kEffSponsorForMoney, 1};
+    case kTileSponsorGray: return {EffectKind::kEffSponsorForMoney, 1};
+    case kTileIgnore3: return {EffectKind::kEffMoney, 0};  // gray one-time tile
+    case kTileExtraShift: return {EffectKind::kEffExtraShift, 1};
+    case kTileWildIcon: return {EffectKind::kEffMoney, 0};  // gray one-time tile
+    case kTilePosturing3: return {EffectKind::kEffKiosk, 3};  // handled specially as 3x Posturing
+    case kTileAdapt3: return {EffectKind::kEffAdapt, 3};
+    case kTileHandPlus1: return {EffectKind::kEffMoney, 0};  // handled specially: Snap 1 + hand limit +1
     default: throw std::invalid_argument("arknova: bad bonus tile");
   }
 }

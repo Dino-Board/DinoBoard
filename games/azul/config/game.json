@@ -1,12 +1,15 @@
 {
   "game_id": "azul",
-  "display_name": "\u82b1\u7816\u7269\u8bed",
+  "display_name": "花砖物语",
   "display_name_en": "Azul",
   "players": {
     "min": 2,
     "max": 4
   },
   "max_game_plies": 160,
+  "web_variants": {
+    "2": "azul_tok"
+  },
   "variants": {
     "azul": {
       "feature_dim": 163,

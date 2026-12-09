@@ -122,7 +122,7 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
     "algorithm": "gumbel",
     "gumbel_num_considered": 16,
     "gumbel_c_visit": 50.0,
-    "gumbel_c_scale": 0.1,
+    "gumbel_c_scale": 1.0,
     "gumbel_rescale_values": false
   },
   "selfplay_concurrency": {
@@ -134,13 +134,14 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 ```
 
 - Gumbel 自弈会在根节点加入 Gumbel 噪声执行 Sequential Halving，并以改进策略 \(\pi_{\text{improved}}\) 作为浮点策略监督目标。
+- **经验规则（`gumbel_c_scale` 训练 vs 推理分化）**：**训练阶段 `gumbel_c_scale` 不要太小**（低模拟数自弈下建议保持 `~1.0`；若降到 `0.5` 或 `0.1`，搜索纠偏信号 `policy_kl` 会大幅缩水，引发网络自锐化 / 熵坍缩与强度回退）。而在**高模拟数推理/部署阶段**，`gumbel_c_scale` 可以调小（甚至 `0.1`），避免 `max_n` 很大时 `(c_visit + max_n) * c_scale` 过度放大早期 Q 噪声。
 - 关键防过拟合/防锁死旋钮（`opening_exploration`、`midgame_start`、指数半衰期温度、shaped Dirichlet 噪声等）详见 `.agents/skills/training/exploration.md` 与 `katago-techniques.md`。
 
 ---
 
 ## 三、配置方式 2：`ppo`（无搜索策略采样 + GAE 裁剪策略梯度）
 
-设 `training.algorithm = "ppo"` 并提供**完整且精确键集**的 `training.ppo` 块（共 8 个键，缺一不可、多一报错；已禁用 `gae_lambda` 自举，统一用纯终局 `z` 监督）。
+设 `training.algorithm = "ppo"` 并提供**完整且精确键集**的 `training.ppo` 块（共 8 个必填键 + 可选的 `cpo` 块，详见 [4.4 节](#44-cpo-耦合多策略扩展trainingklentcpo--trainingppocpo)；已禁用 `gae_lambda` 自举，统一用纯终局 `z` 监督）。
 
 ### 3.1 推荐配置模板（Splendor 实测最优 `nomagnet + Muon`）
 
@@ -240,7 +241,7 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 
 ## 四、配置方式 3：`klent`（解析逆向 KL/熵正则 + 显式 Q 头）
 
-设 `training.algorithm = "klent"` 并提供**完整且精确键集**的 `training.klent` 块（共 7 个键；已禁用 `tau`/`lambda` 自举，统一用纯终局 `z` 监督）。
+设 `training.algorithm = "klent"` 并提供**完整且精确键集**的 `training.klent` 块（共 7 个必填键 + 可选的 `cpo` 块，详见 [4.4 节](#44-cpo-耦合多策略扩展trainingklentcpo--trainingppocpo)；已禁用 `tau`/`lambda` 自举，统一用纯终局 `z` 监督）。
 
 KLENT 在主干上附加一个与 policy head 同构的动作价值头 \(Q_\theta(s, a) \in [-1, 1]\)（`tanh` 输出，默认全零初始化），每步按闭式解析公式构造改进策略：
 
@@ -343,6 +344,79 @@ KLENT 在主干上附加一个与 policy head 同构的动作价值头 \(Q_\thet
    - 必须开启 `selfplay_concurrency.enabled = true`（`leaf_batch_size: 1`）。
    - 不可与 `selfplay_search`、`playout_cap`、`score_breakdown_head`、`symmetry_augmentation`、`tail_solve_enabled` 同时启用（但**支持 `ema`**，会自动同步平滑 `ema_klent_q_head`）。
    - `heuristic_guidance` 同样要求一步退出或设为 `0` 并配合 `--init-from`。
+
+### 4.4 CPO 耦合多策略扩展（`training.klent.cpo` / `training.ppo.cpo`）
+
+`klent` 与 `ppo` 均支持在各自配置块内添加可选的 **`cpo`** 对象（实现见 `training/cpo.py`），将 **CPO（Coupled Policy Optimization，ICLR 2026，[arXiv:2603.01741](https://arxiv.org/abs/2603.01741)）** 的 Leader-Follower 耦合多策略探索机制接入 DinoBoard 离散动作桌游自弈：
+
+- **共享主干 + 置换等变 FiLM 条件头（`CpoFollowerHeads`）**：
+  - 1 个 Leader 与 `K = num_followers` 个 Follower 共享同一主干（`PVNet` 或 `TokenTransformerPVNet` 固定/变长 token 架构）；每个 Follower 持有独立的 per-channel FiLM 缩放/偏移向量与轻量级 policy head + Q/V head，**单次主干前向即可并行算出 Leader 与全部 `K` 个 Follower 输出**，对 `TokenTransformerPVNet` 严格保持指针头置换等变性。
+  - 初始化时克隆 Leader 当前策略头并注入 `init_noise_std` 对称破缺微扰，使 Follower 从第 1 步即位于 Leader 的高 ESS 邻域内。
+- **解析双 KL 耦合与分层探索（`klent` 模式）**：
+  - 每个 Follower \(i\) 获得线性分布的熵系数 \(\alpha_i = \alpha \cdot s_i\)（\(s_i \in [\texttt{follower\_alpha\_min\_scale}, \texttt{follower\_alpha\_max\_scale}]\)），并带逆向 KL 锚定到自身旧策略（\(\beta\)）与 Leader（\(\gamma = \texttt{kl\_to\_leader}\)），其闭式改进策略为：
+    \[
+    \pi'_{F_i}(a \mid s) = \mathrm{softmax}_{\text{legal}}\!\left(\frac{\beta \cdot \text{logits}_{F_i}(s, a) + \gamma \cdot \text{logits}_L(s, a) + Q_{F_i}(s, a)}{\alpha_i + \beta + \gamma}\right)
+    \]
+  - `ppo` 模式下同样为每个 Follower 配置独立探索熵系数（乘以 \(s_i\)），并在策略损失中对 Follower 施加到 Leader 的解析 KL 惩罚 `kl_to_leader * D_KL(pi_{F_i} || stop_grad(pi_L))`。
+- **Leader Off-Policy 数据复用与离散 JSD 多样性**：
+  - Leader 在自身 On-Policy 样本（权重 `1.0`）之外复用 Follower 轨迹：
+    - `klent` 模式下，Leader 的全动作策略蒸馏损失 `policy_loss_l` 按**状态级常数权重** `off_policy_weight` 加权（不乘单动作 IS 比率 \(\rho_t\)，避免无去偏效果的额外方差）；动作/终局相关损失（`q_loss_l`、`value_loss_l`、`score_loss`）使用截断 IS 权重 `off_policy_weight * clip(rho_t, 0, is_clip)`。
+    - `ppo` 模式下，Leader 在 Follower 样本上使用截断重要性比率执行 off-policy 裁剪策略梯度与价值回归。
+  - 若 `diversity_coef > 0`（且 `num_followers >= 2`），在 **detach 共享主干** 的前提下对 Follower 策略头最大化精确离散 Jensen-Shannon 散度 \(I(A; Y \mid S)\)，零额外判别器网络、不改变胜负奖励且不污染 Leader 表征。
+- **ONNX 导出与推理零开销**：
+  - 训练期为每个 Follower 导出 `models/model_cpo_follower_{i}.onnx`，直接复用于 C++ `policy_sampling`（零 C++ 改动，兼容 `ema`、`async_selfplay` ping-pong 槽位及 `--resume` 断点续训）；
+  - 最终部署产物 `models/model_latest.onnx` 仍是纯粹的 Leader `(policy_logits, value)` 模型，**测试期与线上搜索（PUCT / Gumbel / Rollout）零额外参数与延迟开销**。
+
+#### 4.4.1 配置示例
+
+可直接参考仓库现成模板：`games/burgundy/config/train_klent_cpo.json` 与 `games/burgundy/config/train_ppo_cpo.json`。在 `training.klent`（或 `training.ppo`）中加入完整 13 键的 `cpo` 块即可开启：
+
+```json
+"cpo": {
+  "num_followers": 4,
+  "kl_to_leader": 0.5,
+  "leader_episode_ratio": 0.3,
+  "matchup_mode": "vs_leader",
+  "follower_self_ratio": 0.0,
+  "off_policy_weight": 0.5,
+  "is_clip": 2.0,
+  "follower_loss_weight": 1.0,
+  "follower_on_leader_weight": 0.25,
+  "follower_alpha_min_scale": 0.5,
+  "follower_alpha_max_scale": 2.0,
+  "diversity_coef": 0.0,
+  "init_noise_std": 0.02
+}
+```
+
+#### 4.4.2 `cpo` 全部 13 个字段说明（严格键集校验）
+
+| 字段 | 类型 / 约束 | 含义 | 推荐起点 |
+|---|---|---|---|
+| `num_followers` | `int >= 1` | Follower 策略数量 \(K\)（需满足 `episodes_per_step >= 1 + num_followers`） | `3` 或 `4` |
+| `kl_to_leader` | `float > 0` | Follower 向 Leader 耦合的 KL 强度 \(\gamma\)（越大越贴近 Leader、ESS 越高） | KLENT `0.5`；PPO `0.2` |
+| `leader_episode_ratio` | `float in (0, 1)` | 每步总对局中分配给 Leader 自弈/对手池的比例，其余均分给各 Follower | `0.3` |
+| `matchup_mode` | `"vs_leader" \| "mirror" \| "mixed"` | Follower 采样对局模式：`vs_leader`（全打当前 Leader，推荐）、`mirror`（各自镜像）、`mixed`（混合） | **`"vs_leader"`** |
+| `follower_self_ratio` | `float in [0, 1]` | Follower 镜像对局占比（硬约束：`vs_leader` 须为 `0.0`、`mirror` 须为 `1.0`、`mixed` 须在 `(0, 1)`） | `0.0`（配 `vs_leader`） |
+| `off_policy_weight` | `float >= 0` | Leader 复用 Follower 样本的全局权重（`0.0` 即不复用，仅用作探索对手） | `0.5 ~ 1.0` |
+| `is_clip` | `float >= 1.0` | Leader 复用 Follower 样本时的单步 IS 比率 \(\rho_t\) 上界截断 | `2.0` |
+| `follower_loss_weight` | `float > 0` | Follower 总损失相对 Leader 损失的权重 | `1.0` |
+| `follower_on_leader_weight` | `float >= 0` | Follower 在 Leader 轨迹上做策略蒸馏/对齐的附加权重 | `0.25` |
+| `follower_alpha_min_scale` | `float > 0` | 最保守 Follower 相对基础熵系数 \(\alpha\)（或 `entropy_coef`）的倍率下界 | `0.5` |
+| `follower_alpha_max_scale` | `float >= min_scale` | 最激进 Follower 的熵倍率上界（多个 Follower 在 `[min, max]` 间线性插值） | `2.0` |
+| `diversity_coef` | `float >= 0` | 精确离散 JSD 多样性正则系数（`0.0` 关闭；仅在确认 Follower 坍缩时开启） | 首测 `0.0`，消融 `0.02` |
+| `init_noise_std` | `float >= 0` | 初始化 Follower 策略头与 FiLM 向量时的对称破缺高斯微扰标准差 | `0.02` |
+
+#### 4.4.3 CPO 日志指标自检与调参建议
+
+训练日志会在 `klent:` / `ppo:` 之后追加 `cpo:` 诊断段，重点监控：
+
+- **`ess`（Normalized ESS Rate \(\in (0, 1]\)）**：建议维持在 **`0.60 ~ 0.90`**。若持续 `< 0.5`，说明 Follower 偏离 Leader 过远，应调大 `kl_to_leader` 或适当下调 `off_policy_weight`；
+- **`is_dev`（Mean \(|1 - \rho_t|\)）**：衡量 Follower 与 Leader 策略偏离度，配合 `ess` 观察；
+- **`kl_fl`（\(\mathbb{E}[D_{\text{KL}}(\pi'_{F_i} \| \pi'_L)]\)）**：应稳定在合理正值区间，既不爆炸也不完全归零；
+- **`jsd`（Follower 间离散 JSD）**：衡量多 Follower 实际行为分化程度；若 `jsd` 快速趋近 0 说明出现策略坍缩，可拉大 `[follower_alpha_min_scale, follower_alpha_max_scale]` 或启用 `diversity_coef = 0.02`；
+- **`f_wr`（`vs_leader` 模式下 Follower 对当前 Leader 胜率）**：正常在 `0.40 ~ 0.52` 附近波动，说明 Follower 既具探索性又不至于过弱污染样本；
+- **建议优先用 `matchup_mode = "vs_leader"`**：所有 Follower 与 Leader 共享一致的“对手 = Leader”转移分布，避免 `mirror` 模式下双边同时 off-policy 带来的转移分布偏移。
 
 ---
 

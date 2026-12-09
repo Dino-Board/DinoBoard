@@ -16,46 +16,71 @@ constexpr int kPlayers = 2;
 enum Icon : std::uint8_t {
   kIcon_bird, kIcon_herbivore, kIcon_predator, kIcon_primate, kIcon_reptile, kIcon_bear, kIcon_pet,
   kIcon_africa, kIcon_americas, kIcon_asia, kIcon_australia, kIcon_europe,
-  kIcon_science, kIcon_water, kIcon_rock,
+  kIcon_science, kIcon_water, kIcon_rock, kIcon_sea_animal,
   kNumIcons
 };
-constexpr int kNumAnimalCategories = 7;  // kIcon_bird .. kIcon_pet
+constexpr int kNumAnimalCategories = 7;  // kIcon_bird .. kIcon_pet (base); use is_animal_category() for sea_animal too
+inline bool is_animal_category(int icon) {
+  return (icon >= kIcon_bird && icon <= kIcon_pet) || icon == kIcon_sea_animal;
+}
 constexpr int kContinentIcon0 = kIcon_africa;
 
 enum Continent : std::uint8_t { kCont_africa, kCont_americas, kCont_asia, kCont_australia, kCont_europe, kNumContinents };
 constexpr const char* kContinentNames[] = {"africa", "americas", "asia", "australia", "europe"};
 constexpr const char* kIconNames[] = {"bird", "herbivore", "predator", "primate", "reptile", "bear", "pet",
                                       "africa", "americas", "asia", "australia", "europe",
-                                      "science", "water", "rock"};
+                                      "science", "water", "rock", "sea_animal"};
 
 enum ActionCard : std::uint8_t { kAnimals, kBuild, kCards, kAssociation, kSponsors, kNumActions };
 constexpr const char* kActionNames[] = {"animals", "build", "cards", "association", "sponsors"};
+constexpr int kNumActionVariants = 5;  // 0 = base, 1..4 = Marine Worlds asymmetric variants
 
-enum University : std::uint8_t { kUniHand, kUniScience2, kUniScienceRep, kNumUniversities };
-constexpr const char* kUniversityNames[] = {"hand", "science2", "science_rep"};
+enum University : std::uint8_t {
+  kUniHand, kUniScience2, kUniScienceRep,
+  kUniBird, kUniHerbivore, kUniPredator, kUniPrimate, kUniReptile, kUniSeaAnimal,
+  kNumUniversities
+};
+constexpr int kBaseUniversities = 3;
+constexpr int kNumNewUniversities = 6;
+constexpr const char* kUniversityNames[] = {"hand", "science2", "science_rep",
+                                            "uni_bird", "uni_herbivore", "uni_predator",
+                                            "uni_primate", "uni_reptile", "uni_sea_animal"};
+inline bool is_new_university(int u) { return u >= kBaseUniversities && u < kNumUniversities; }
+inline Icon new_university_icon(int u) {
+  switch (u) {
+    case kUniBird: return kIcon_bird;
+    case kUniHerbivore: return kIcon_herbivore;
+    case kUniPredator: return kIcon_predator;
+    case kUniPrimate: return kIcon_primate;
+    case kUniReptile: return kIcon_reptile;
+    case kUniSeaAnimal: return kIcon_sea_animal;
+    default: return kIcon_bird;
+  }
+}
 
 // Requirement slots beyond the icons (CardDef::req is indexed by Icon, then these).
 enum ReqExtra : std::uint8_t {
-  kReqPartnerZoo = kNumIcons, kReqAnimalsII, kReqSponsorsII, kReqAppeal, kReqReputation, kNumReqs
+  kReqPartnerZoo = kNumIcons, kReqAnimalsII, kReqSponsorsII, kReqAppeal, kReqReputation,
+  kReqUniversity, kReqKiosk, kNumReqs
 };
 
 // ---- card definitions -------------------------------------------------------
 
 enum class CardType : std::uint8_t { kEndgame, kProject, kSponsor, kAnimal };
-enum class SpecialKind : std::uint8_t { kNone, kReptileHouse, kAviary, kPettingZoo };
-enum class ProjCategory : std::uint8_t { kNone, kProjBase, kProjRelease, kProjBreed, kProjNormal };
+enum class SpecialKind : std::uint8_t { kNone, kReptileHouse, kAviary, kPettingZoo, kAquarium };
+enum class ProjCategory : std::uint8_t { kNone, kProjBase, kProjRelease, kProjBreed, kProjNormal, kProjPlan };
 enum class ProjIcon : std::uint8_t {
   kNone,
   kPIcon_bird, kPIcon_herbivore, kPIcon_predator, kPIcon_primate, kPIcon_reptile, kPIcon_bear, kPIcon_pet,
   kPIcon_africa, kPIcon_americas, kPIcon_asia, kPIcon_australia, kPIcon_europe,
-  kPIcon_science, kPIcon_water, kPIcon_rock,
+  kPIcon_science, kPIcon_water, kPIcon_rock, kPIcon_sea_animal,
   kPIconAllAnimals, kPIconAllContinents, kPIconAnimalSize2, kPIconAnimalSize4,
 };
 enum class Reward : std::uint8_t { kRewardConservation, kRewardReputation };
 enum class RewardReq : std::uint8_t {
   kRReqNone, kRReqRelease, kRReqAllAnimals, kRReqWater, kRReqRock, kRReqScience, kRReqAnimalSize2,
   kRReq_bird, kRReq_herbivore, kRReq_predator, kRReq_primate, kRReq_reptile, kRReq_bear, kRReq_pet,
-  kRReq_africa, kRReq_americas, kRReq_asia, kRReq_australia, kRReq_europe,
+  kRReq_africa, kRReq_americas, kRReq_asia, kRReq_australia, kRReq_europe, kRReq_sea_animal,
 };
 
 enum class Keyword : std::uint8_t {
@@ -68,6 +93,29 @@ enum class Keyword : std::uint8_t {
   kMULTIPLIER_CARD, kMULTIPLIER_SPONSORS, kPACK, kPEACOCKING, kPERCEPTION_4,
   kPETTING_ZOO_ANIMAL, kPILFERING_1, kPILFERING_2, kPOSTURING, kPOUCH, kRESISTANCE,
   kSCAVENGING, kSNAPPING_1, kSNAPPING_2, kSPONSOR_MAGNET, kSPRINT, kSUN_BATHING, kVENOM,
+  // Marine Worlds keywords
+  kADAPT, kCAMOUFLAGE, kCUT_DOWN, kEXTRA_SHIFT, kGLIDE, kHELPFUL, kMARK, kMARKETING,
+  kMONKEY_GANG, kSCUBA_DIVE, kSEA_ANIMAL_MAGNET, kSHARK_ATTACK, kSYMBIOSIS, kTRADE,
+};
+
+// Reef Dweller effects on Marine Worlds Sea Animals (A529..A544, excluding A532 Zooplankton).
+enum class ReefKind : std::uint8_t {
+  kReefNone,
+  kReefHelpful,       // A535 Sharknose Goby: triggers other Reef Dwellers, no own effect
+  kReefMark,          // A529: Mark 1 animal in display (after finishing)
+  kReefAppeal2,       // A530: +2 appeal
+  kReefTrade,         // A531: Trade 1 X-token <-> 5 money
+  kReefPosturing1,    // A533: 1 free kiosk or pavilion
+  kReefMoney3,        // A534: +3 money
+  kReefBoostSponsors, // A536: Boost Sponsors (after finishing)
+  kReefDraw1,         // A537: Take 1 card from deck or within rep range
+  kReefInventive1,    // A538: +1 X-token
+  kReefClever,        // A539: Clever (after finishing)
+  kReefReputation1,   // A540: +1 reputation
+  kReefDigging1,      // A541: Digging 1
+  kReefExtraShift,    // A542: Extra Shift
+  kReefConservation1, // A543: +1 conservation
+  kReefSharkAttack1,  // A544: Shark Attack 1
 };
 
 // Effect kinds that `gain` understands (effects.py gain); also used for bonus tiles,
@@ -152,6 +200,9 @@ struct CardDef {
   Effect play_bonus[2];
   std::int8_t n_scoring = 0;
   ScoringStep scoring[4];
+  bool marine_world = false;  // only in Marine Worlds expansion (State::marine_worlds)
+  bool wave = false;          // Marine Worlds Wave icon (display replenishment cascade)
+  ReefKind reef = ReefKind::kReefNone;
 };
 
 // Cards are addressed by CardIdx: the position in printed-id order (0 .. kNumCards-1).
@@ -230,10 +281,21 @@ constexpr int kConservationFinalCardDiscard = 10;
 
 enum BonusTile : std::uint8_t {
   kTileMoney10, kTileXtoken3, kTileReputation2, kTileUniversity, kTilePartnerZoo, kTileEnclosure3,
-  kTileCards3, kTileMultiplier, kTileSponsor, kNumBonusTiles
+  kTileCards3, kTileMultiplier, kTileSponsor,
+  // Marine Worlds bonus tiles
+  kTileSponsorGray, kTileIgnore3, kTileExtraShift, kTileWildIcon,
+  kTilePosturing3, kTileAdapt3, kTileHandPlus1,
+  kNumBonusTiles
 };
-constexpr const char* kBonusTileNames[] = {"money10", "xtoken3", "reputation2", "university", "partner_zoo",
-                                           "enclosure3", "cards3", "multiplier", "sponsor"};
+constexpr int kBaseBonusTiles = 9;
+constexpr const char* kBonusTileNames[] = {
+    "money10", "xtoken3", "reputation2", "university", "partner_zoo",
+    "enclosure3", "cards3", "multiplier", "sponsor",
+    "sponsor_gray", "ignore3", "extra_shift", "wild_icon",
+    "posturing3", "adapt3", "hand_plus1"};
+inline bool is_gray_tile(BonusTile t) {
+  return t == kTileSponsorGray || t == kTileIgnore3 || t == kTileExtraShift || t == kTileWildIcon;
+}
 Effect bonus_tile_effect(BonusTile t);
 
 // Placement bonuses of all maps (tables.PLACEMENT_BONUS, then maps.EXTRA_PLACEMENT_BONUS).

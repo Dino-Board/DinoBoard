@@ -9,7 +9,7 @@
   },
   "max_game_plies": 160,
   "web_variants": {
-    "2": "carcassonne_tok"
+    "2": "carcassonne_rtok_v2"
   },
   "variants": {
     "carcassonne": {

@@ -64,6 +64,11 @@ int unmet_requirements_impl(const Player& pl, CardIdx c, bool animals_ii, bool s
       unmet += pl.reputation < d.min_reputation;
     } else if (r == kReqAppeal) {
       unmet += pl.appeal > d.max_appeal;
+    } else if (r == kReqUniversity) {
+      if (pl.n_universities < n) unmet += g_upstream_rules ? 1 : (n - pl.n_universities);
+    } else if (r == kReqKiosk) {
+      int k = pl.zoo.count(BuildingKind::kKiosk);
+      if (k < n) unmet += g_upstream_rules ? 1 : (n - k);
     } else {
       if (have[r] < n) unmet += g_upstream_rules ? 1 : (n - have[r]);
     }
@@ -165,11 +170,16 @@ bool requirements_ok(const State& s, int p, CardIdx c) {
   if (unmet == 0) return true;
   int allowance = has(pl, 263) && is_large(c) ? 1 : 0;
   allowance += map_condition_allowance(pl);
+  if (s.marine_worlds && is_animal(c)) {
+    if (pl.camouflage_left > 0) allowance += 1;
+    if (s.ignore3_active) allowance += 3;
+  }
   return unmet <= allowance;
 }
 
 int sponsor_level(const State& s, int p, CardIdx c) {
-  return std::max<int>(0, card(c).level + map_sponsor_level_delta(s.players[p]));
+  int delta = map_sponsor_level_delta(s.players[p]) - (s.marine_worlds ? s.sponsors3_discount : 0);
+  return std::max<int>(0, card(c).level + delta);
 }
 
 void on_animal_played(State& s, int p, CardIdx c) {
@@ -226,7 +236,7 @@ std::pair<int, int> connected_terrain(const Zoo& zoo, Terrain t) {
   for (int c = 0; c < kMapCells; ++c) {
     if (zoo.cell(c).terrain != t) continue;
     ++total;
-    connected += next_to_building(zoo, c);
+    connected += (zoo.cell_owner[c] != kNoBuilding || next_to_building(zoo, c));
   }
   return {connected, total - connected};
 }
@@ -245,9 +255,9 @@ int connected_empty_border(const Zoo& zoo) {
   return n;
 }
 
-bool all_border_connected(const Zoo& zoo) {
+bool all_border_covered(const Zoo& zoo) {
   for (int c : empty_spaces(zoo)) {
-    if (map_cell(c).border && !next_to_building(zoo, c)) return false;
+    if (map_cell(c).border) return false;
   }
   return true;
 }
@@ -271,6 +281,7 @@ int distinct(const State& s, int p, bool continents, bool categories) {
   int n = 0;
   if (categories) {
     for (int k = 0; k < kNumAnimalCategories; ++k) n += have[k] > 0;
+    if (s.marine_worlds && have[kIcon_sea_animal] > 0) ++n;
   }
   if (continents) {
     for (int k = 0; k < kNumContinents; ++k) n += have[kContinentIcon0 + k] > 0;
@@ -308,12 +319,14 @@ int any_icon(int id, EffectKind* kind, int* amount) {
     case 239: *kind = EffectKind::kEffMoney; *amount = 3; return kIcon_predator;
     case 240: *kind = EffectKind::kEffMoney; *amount = 3; return kIcon_herbivore;
     case 251: *kind = EffectKind::kEffAppeal; *amount = 2; return kIcon_bear;
+    case 266: *kind = EffectKind::kEffMoney; *amount = 3; return kIcon_sea_animal;
+    case 275: *kind = EffectKind::kEffMoney; *amount = 2; return kIcon_pet;
     default: return -1;
   }
 }
 
 // The icon of the other icon triggers (free buildings, Pouch, Clever, card picks, Sun Bathing,
-// Hunter, Okapi Stable).
+// Hunter, Okapi Stable, MW Mark / Increase Size / Expedition).
 int effect_icon(int id) {
   switch (id) {
     case 210: return kIcon_americas;
@@ -325,6 +338,9 @@ int effect_icon(int id) {
     case 250: return kIcon_reptile;
     case 252: return kIcon_predator;
     case 253: return kIcon_herbivore;
+    case 268: return kIcon_europe;
+    case 269: return kIcon_australia;
+    case 270: return kIcon_sea_animal;
     default: return -1;
   }
 }
@@ -374,7 +390,7 @@ bool has_icon_trigger(CardIdx c) {
   switch (pid(c)) {
     case 202: case 204: case 208: case 210: case 211: case 212: case 213: case 214: case 236: case 237: case 238:
     case 239: case 240: case 243: case 244: case 245: case 246: case 247: case 248: case 249: case 250: case 251:
-    case 252: case 253: case 262:
+    case 252: case 253: case 262: case 266: case 268: case 269: case 270: case 275:
       return true;
     default:
       return false;
@@ -440,7 +456,7 @@ void icon_trigger(State& s, CardIdx trigger, int owner, int p, const IconCounts&
       return;
     case 262: {
       int n = 0;
-      for (int icon : new_icons) n += icon < kNumAnimalCategories || (icon >= kContinentIcon0 && icon < kContinentIcon0 + kNumContinents);
+      for (int icon : new_icons) n += is_animal_category(icon) || (icon >= kContinentIcon0 && icon < kContinentIcon0 + kNumContinents);
       gain(s, owner, EffectKind::kEffAppeal, n);
       gain(s, owner, EffectKind::kEffMoney, 2 * n);
       return;
@@ -453,6 +469,15 @@ void icon_trigger(State& s, CardIdx trigger, int owner, int p, const IconCounts&
       }
       return;
     }
+    case 268:  // Conference on Europe: Mark per Europe icon played into own zoo
+      if (added[icon] > 0) gain(s, owner, EffectKind::kEffMark, added[icon]);
+      return;
+    case 269:  // Conference on Australia: increase standard enclosure size by 1 per Australia icon
+      for (int i = 0; i < added[icon]; ++i) mw::push_increase_size(s, owner);
+      return;
+    case 270:  // Marine Research Expedition: discard person sponsor -> +1 CP OR Scuba Dive 3
+      for (int i = 0; i < added[icon]; ++i) mw::push_expedition(s, owner, ch);
+      return;
     default:
       engine_error("icon trigger not implemented");
   }
@@ -479,6 +504,7 @@ bool has_immediate(CardIdx c) {
     case 214: case 215: case 216: case 218: case 219: case 220: case 222: case 224: case 225: case 227: case 228:
     case 229: case 230: case 231: case 232: case 233: case 234: case 235: case 241: case 242: case 253: case 254:
     case 258: case 259: case 260: case 261: case 262: case 263: case 264:
+    case 265: case 267: case 268: case 272: case 273: case 275: case 276: case 280:
       return true;
     default:
       return false;
@@ -554,6 +580,44 @@ void immediate_effect(State& s, CardIdx c, int p) {
     case 263: push_free_build(s, p, BuildingKind::kEnclosure, 5); return;
     case 227: push(s, FrameKind::waza_kind, p); return;
     case 253: card_tokens_setdefault(pl, c, sr::kOkapiTokens); return;
+    // Marine Worlds Sponsors
+    case 265: push_free_build(s, p, BuildingKind::kKiosk, 1); return;
+    case 267: {
+      int n = pl.zoo.count(BuildingKind::kKiosk) + pl.zoo.count(BuildingKind::kPavilion);
+      gain(s, p, EffectKind::kEffAppeal, n >= 7 ? 5 : n >= 4 ? 3 : n >= 1 ? 1 : 0);
+      return;
+    }
+    case 268: {
+      int eu = icons(pl)[kIcon_europe];
+      gain(s, p, EffectKind::kEffMoney, eu >= 5 ? 10 : eu >= 3 ? 5 : eu >= 1 ? 2 : 0);
+      return;
+    }
+    case 272: push_free_build(s, p, BuildingKind::kEnclosure, 3); return;
+    case 273: {  // Publications: may make 1 donation even without upgraded Association
+      int base_cost = s.donations < kNumDonationCosts ? kDonationCosts[s.donations] : kDonationFinalCost;
+      int cost = std::max(0, base_cost - static_cast<int>(icons(pl)[kIcon_science]));
+      if (pl.money >= cost) {
+        int fi = push(s, FrameKind::act_association, p);
+        Frame& f = frame(s, fi);
+        f.d[fd::assoc_strength] = 0;  // 0 = Publications donation only (not a real Assoc action)
+        f.d[fd::assoc_remaining] = 0;
+        f.d[fd::assoc_used] = 1;
+        f.d[fd::assoc_donated] = 0;
+        f.d[fd::assoc_side2] = 1;
+      }
+      return;
+    }
+    case 275: mw::push_search_pet(s, p); return;
+    case 276: {  // Landscape Gardener: free pavilion + 1 appeal per pavilion (including the free one)
+      gain(s, p, EffectKind::kEffAppeal, pl.zoo.count(BuildingKind::kPavilion));
+      push_free_build(s, p, BuildingKind::kPavilion, 1);
+      frame(s, s.stack_n - 1).d[fd::left] = 1;  // +1 extra appeal if free pavilion is placed
+      return;
+    }
+    case 280:  // Reconstruction: no placement bonuses from now on; rearrange up to 3 buildings + free pav/kiosk
+      pl.no_placement_bonuses = true;
+      mw::push_reconstruction(s, p);
+      return;
     default: engine_error("immediate effect not implemented");
   }
 }
@@ -561,7 +625,7 @@ void immediate_effect(State& s, CardIdx c, int p) {
 bool has_income(CardIdx c) {
   switch (pid(c)) {
     case 201: case 206: case 209: case 220: case 231: case 232: case 233: case 234: case 235: case 257:
-    case 274: case 281:
+    case 265: case 274: case 281:
       return true;
     default:
       return false;
@@ -581,6 +645,14 @@ void income_effect(State& s, CardIdx c, int p) {
     case 206: gain(s, p, EffectKind::kEffConservation, 1); return;
     case 209: gain(s, p, EffectKind::kEffXtoken, 1); return;
     case 220: gain(s, p, EffectKind::kEffMoney, 3); return;
+    case 265: {  // Franchise Business: +1 money per kiosk all other players have
+      int n = 0;
+      for (int q = 0; q < kPlayers; ++q) {
+        if (q != p) n += s.players[q].zoo.count(BuildingKind::kKiosk);
+      }
+      gain(s, p, EffectKind::kEffMoney, n);
+      return;
+    }
     case 274: gain(s, p, EffectKind::kEffAppeal, 1); return;
     case 281: gain(s, p, EffectKind::kEffMoney, pl.appeal / 10); return;
     case 257: {
@@ -661,11 +733,64 @@ void award(State& s, int p, int points) {
 
 void threshold(State& s, int p, CardIdx c, int count) {
   const CardDef& d = card(c);
+  if (s.marine_worlds) {
+    int mw_pts = mw::final_scoring_thresholds(d.id, count);
+    if (mw_pts >= 0) {
+      award(s, p, std::min(mw_pts, kMaxEndgamePoints));
+      return;
+    }
+  }
   int points = 0;
   for (int i = 0; i < d.n_scoring; ++i) {
     if (count >= d.scoring[i].threshold) points = d.scoring[i].conservation;
   }
   award(s, p, std::min(points, kMaxEndgamePoints));
+}
+
+// Canonical hex shape for F012 Designer Zoo (invariant to all 12 rotations & reflections).
+std::vector<std::pair<int, int>> canonical_shape(CellMask cells) {
+  std::vector<std::pair<int, int>> pts;
+  for (int c = 0; c < kMapCells; ++c) {
+    if ((cells >> c) & 1) pts.push_back({map_cell(c).q, map_cell(c).r});
+  }
+  std::vector<std::pair<int, int>> best;
+  for (int refl = 0; refl < 2; ++refl) {
+    auto cur = pts;
+    if (refl) {
+      for (auto& [q, r] : cur) std::swap(q, r);
+    }
+    for (int rot = 0; rot < 6; ++rot) {
+      auto norm = cur;
+      std::sort(norm.begin(), norm.end());
+      if (!norm.empty()) {
+        int q0 = norm[0].first, r0 = norm[0].second;
+        for (auto& [q, r] : norm) {
+          q -= q0;
+          r -= r0;
+        }
+      }
+      if (best.empty() || norm < best) best = norm;
+      for (auto& [q, r] : cur) {
+        int nq = q + r, nr = -q;
+        q = nq;
+        r = nr;
+      }
+    }
+  }
+  return best;
+}
+
+bool player_supported_base_project_icon(const State& s, int p, ProjIcon picon) {
+  for (int i = 0; i < s.n_base_projects; ++i) {
+    CardIdx pid_card = s.base_projects[i];
+    if (card(pid_card).proj_icon != picon) continue;
+    const ProjectTokens* t = s.tokens_of(pid_card);
+    if (!t) continue;
+    for (int k = 0; k < 3; ++k) {
+      if (t->slot[k] == p) return true;
+    }
+  }
+  return false;
 }
 
 void score_steps(State& s, int p, int have, std::initializer_list<std::pair<int, int>> steps) {
@@ -681,11 +806,12 @@ void score_steps(State& s, int p, int have, std::initializer_list<std::pair<int,
 
 bool has_endgame(CardIdx c) {
   int id = pid(c);
-  if (id >= 1 && id <= 11) return true;
+  if (id >= 1 && id <= 17) return true;
   switch (id) {
     case 201: case 203: case 208: case 209: case 210: case 211: case 214: case 215: case 216: case 217: case 218:
     case 219: case 220: case 221: case 225: case 226: case 241: case 242: case 243: case 244: case 245: case 246:
-    case 247: case 251: case 257: case 258: case 259: case 260: case 261: case 264: case 274: case 281:
+    case 247: case 251: case 257: case 258: case 259: case 260: case 261: case 264: case 265: case 267: case 268:
+    case 269: case 271: case 272: case 274: case 279: case 280: case 281:
       return true;
     default:
       return false;
@@ -709,7 +835,7 @@ void endgame_effect(State& s, CardIdx c, int p) {
     case 3: threshold(s, p, c, have[kIcon_science]); return;
     case 4: {
       int n = (connected_terrain(pl.zoo, Terrain::kWater).second == 0) + (connected_terrain(pl.zoo, Terrain::kRock).second == 0) +
-              all_border_connected(pl.zoo) + pl.zoo.is_fully_covered();
+              all_border_covered(pl.zoo) + pl.zoo.is_fully_covered();
       award(s, p, n);
       return;
     }
@@ -721,11 +847,73 @@ void endgame_effect(State& s, CardIdx c, int p) {
       IconCounts theirs = icons(s.players[(p + kPlayers - 1) % kPlayers]);
       int more = 0;
       for (int k = 0; k < kNumAnimalCategories; ++k) more += have[k] > theirs[k];
+      if (s.marine_worlds) more += have[kIcon_sea_animal] > theirs[kIcon_sea_animal];
       award(s, p, std::min(more, kMaxEndgamePoints));
       return;
     }
     case 10: threshold(s, p, c, have[kIcon_rock]); return;
     case 11: threshold(s, p, c, have[kIcon_water]); return;
+    // Marine Worlds Final Scoring cards (012..017)
+    case 12: {  // Designer Zoo: distinct building shapes
+      std::vector<std::vector<std::pair<int, int>>> shapes;
+      for (int b = 0; b < pl.zoo.n_buildings; ++b) {
+        auto sh = canonical_shape(pl.zoo.buildings[b].cells);
+        if (std::find(shapes.begin(), shapes.end(), sh) == shapes.end()) shapes.push_back(std::move(sh));
+      }
+      threshold(s, p, c, static_cast<int>(shapes.size()));
+      return;
+    }
+    case 13: {  // Specialized Habitat Zoo: max continent icon without supported base project
+      static constexpr ProjIcon kContPIcon[kNumContinents] = {
+          ProjIcon::kPIcon_africa, ProjIcon::kPIcon_americas, ProjIcon::kPIcon_asia, ProjIcon::kPIcon_australia,
+          ProjIcon::kPIcon_europe};
+      int best = 0;
+      for (int k = 0; k < kNumContinents; ++k) {
+        if (!player_supported_base_project_icon(s, p, kContPIcon[k])) {
+          best = std::max<int>(best, have[kContinentIcon0 + k]);
+        }
+      }
+      threshold(s, p, c, best);
+      return;
+    }
+    case 14: {  // Specialized Species Zoo: max animal category icon without supported base project
+      static constexpr ProjIcon kCatPIcon[kNumAnimalCategories] = {
+          ProjIcon::kPIcon_bird, ProjIcon::kPIcon_herbivore, ProjIcon::kPIcon_predator, ProjIcon::kPIcon_primate,
+          ProjIcon::kPIcon_reptile, ProjIcon::kNone, ProjIcon::kNone};
+      int best = 0;
+      for (int k = 0; k < kNumAnimalCategories; ++k) {
+        if (kCatPIcon[k] == ProjIcon::kNone || !player_supported_base_project_icon(s, p, kCatPIcon[k])) {
+          best = std::max<int>(best, have[k]);
+        }
+      }
+      if (s.marine_worlds && !player_supported_base_project_icon(s, p, ProjIcon::kPIcon_sea_animal)) {
+        best = std::max<int>(best, have[kIcon_sea_animal]);
+      }
+      threshold(s, p, c, best);
+      return;
+    }
+    case 15:  // Catered Picnic Areas: min(kiosks, pavilions)
+      threshold(s, p, c, std::min(pl.zoo.count(BuildingKind::kKiosk), pl.zoo.count(BuildingKind::kPavilion)));
+      return;
+    case 16: {  // Accessible Zoo: total conditions printed on cards in zoo
+      int total = 0;
+      for (int i = 0; i < pl.n_zoo_cards; ++i) {
+        const CardDef& d = card(pl.zoo_cards[i]);
+        for (int r = 0; r < kNumReqs; ++r) total += d.req[r];
+      }
+      threshold(s, p, c, total);
+      return;
+    }
+    case 17: {  // International Zoo: continents with more icons than neighbor (own partner zoos count as 2)
+      IconCounts theirs = icons(s.players[(p + kPlayers - 1) % kPlayers]);
+      int more = 0;
+      for (int k = 0; k < kNumContinents; ++k) {
+        int mine = have[kContinentIcon0 + k] + pl.partner_zoo_count(k);
+        more += mine > theirs[kContinentIcon0 + k];
+      }
+      award(s, p, std::min(more, kMaxEndgamePoints));
+      return;
+    }
     case 201: score_steps(s, p, have[kIcon_science], {{6, 2}, {3, 1}}); return;
     case 251: score_steps(s, p, have[kIcon_bear], {{6, 2}, {3, 1}}); return;
     case 243: case 244: case 245: case 246: case 247:
@@ -775,8 +963,93 @@ void endgame_effect(State& s, CardIdx c, int p) {
     }
     case 258: score(s, p, EffectKind::kEffConservation, connected_terrain(pl.zoo, Terrain::kWater).second / 2); return;
     case 259: score(s, p, EffectKind::kEffConservation, connected_terrain(pl.zoo, Terrain::kRock).second / 2); return;
-    case 260: score(s, p, EffectKind::kEffConservation, static_cast<int>(empty_spaces(pl.zoo).size()) / 6); return;
+    case 260: {  // Native Farm Animals: 1 CP per contiguous group of 6 empty buildable spaces
+      CellMask rem = 0;
+      for (int cell : empty_spaces(pl.zoo)) rem |= (CellMask{1} << cell);
+      int cp = 0;
+      while (rem) {
+        int start = __builtin_ctzll(rem);
+        CellMask q = CellMask{1} << start;
+        CellMask comp = q;
+        rem &= ~q;
+        while (q) {
+          CellMask nxt = neighbor_mask(q) & rem;
+          comp |= nxt;
+          rem &= ~nxt;
+          q = nxt;
+        }
+        cp += __builtin_popcountll(comp) / 6;
+      }
+      score(s, p, EffectKind::kEffConservation, cp);
+      return;
+    }
     case 264: score(s, p, EffectKind::kEffConservation, bonus_spaces(pl.zoo).second / 2); return;
+    // Marine Worlds Sponsors endgame
+    case 265:
+      if (pl.zoo.count(BuildingKind::kKiosk) >= 5) score(s, p, EffectKind::kEffConservation, 1);
+      return;
+    case 267: {  // Farm Cat: 1 CP per kiosk with >= 3 empty adjacent plain spaces (max 3)
+      int n = 0;
+      for (int b = 0; b < pl.zoo.n_buildings; ++b) {
+        if (pl.zoo.buildings[b].kind != BuildingKind::kKiosk) continue;
+        CellMask adj = neighbor_mask(pl.zoo.buildings[b].cells);
+        int empty = 0;
+        for (int cell = 0; cell < kMapCells; ++cell) {
+          if (((adj >> cell) & 1) && pl.zoo.cell(cell).terrain == Terrain::kPlain &&
+              pl.zoo.cell_owner[cell] == kNoBuilding) {
+            ++empty;
+          }
+        }
+        if (empty >= 3) ++n;
+      }
+      score(s, p, EffectKind::kEffConservation, std::min(3, n));
+      return;
+    }
+    case 268:
+      if (pl.donations_made >= 3) score(s, p, EffectKind::kEffConservation, 1);
+      return;
+    case 269:
+      score(s, p, EffectKind::kEffAppeal, std::min<int>(5, pl.n_tucked));
+      return;
+    case 271: {  // Excavation Site: 1 CP if all placement bonuses on map are covered
+      bool all_cov = true;
+      const CellMask cov = pl.zoo.covered();
+      for (int cell = 0; cell < kMapCells; ++cell) {
+        PlacementBonus b = pl.zoo.cell(cell).bonus;
+        if (b != kPBNone && b != kPBStrength && !((cov >> cell) & 1)) {
+          all_cov = false;
+          break;
+        }
+      }
+      if (all_cov) score(s, p, EffectKind::kEffConservation, 1);
+      return;
+    }
+    case 272: {  // Expansion Area: 1 CP if all border building spaces are covered
+      bool covered = true;
+      for (int cell : empty_spaces(pl.zoo)) covered &= !map_cell(cell).border;
+      if (covered) score(s, p, EffectKind::kEffConservation, 1);
+      return;
+    }
+    case 279: {  // Underwater Tunnel: +3 appeal for 1 adjacent aquarium, +5 for both
+      int tunnel = -1;
+      for (int b = 0; b < pl.zoo.n_buildings; ++b) {
+        if (pl.zoo.buildings[b].name == c) {
+          tunnel = b;
+          break;
+        }
+      }
+      if (tunnel < 0) return;
+      int adj_aq = 0;
+      for (int a : pl.zoo.adjacent_buildings(tunnel)) {
+        if (is_aquarium(pl.zoo.buildings[a].kind)) ++adj_aq;
+      }
+      if (adj_aq >= 2) score(s, p, EffectKind::kEffAppeal, 5);
+      else if (adj_aq == 1) score(s, p, EffectKind::kEffAppeal, 3);
+      return;
+    }
+    case 280:
+      if (pl.zoo.is_fully_covered()) score(s, p, EffectKind::kEffAppeal, 5);
+      return;
     case 274: case 281: {  // Victory Column: 2 per zoo with more appeal; Arcade: 2 per zoo with less, at most 4
       int n = 0;
       for (int q = 0; q < kPlayers; ++q) {

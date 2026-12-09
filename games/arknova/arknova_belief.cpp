@@ -51,7 +51,7 @@ std::vector<std::uint8_t> known_cards(const ArknovaState& st, int observer, bool
     if (valid_card(c)) known[static_cast<std::size_t>(c)] = 1;
   };
   for (int c = 0; c < num_cards(); ++c) {
-    if (!s.promos && is_bga_promo(static_cast<CardIdx>(c))) mark(c);
+    if (!mw::card_in_game(s, static_cast<CardIdx>(c))) mark(c);
   }
   for (CardIdx c : s.discard) mark(c);
   for (CardIdx c : s.display) mark(c);
@@ -63,7 +63,7 @@ std::vector<std::uint8_t> known_cards(const ArknovaState& st, int observer, bool
   }
   for (int i = 0; i < s.stack_n; ++i) {
     const Frame& f = s.stack[i];
-    if (f.kind != FrameKind::ab_hunter) continue;
+    if (f.kind != FrameKind::ab_hunter && f.kind != FrameKind::ab_scuba) continue;
     for (int j = 0; j < f.d[fd::cards_n]; ++j) mark(f.d[fd::cards_list + j]);
   }
   for (int p = 0; p < kPlayers; ++p) {

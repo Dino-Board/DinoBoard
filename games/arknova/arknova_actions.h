@@ -43,12 +43,16 @@ namespace atom {
 
 enum Simple : int {
   kSkip, kDone, kNo, kYes, kMoney, kDeck, kDonate, kReputation, kRepeat, kWorker, kReplenish, kGiveCard,
-  kBreak, kNoExtra, kHiddenHandCard, kGiveMoney, kHarbor, kNumSimple
+  kBreak, kNoExtra, kHiddenHandCard, kGiveMoney, kHarbor,
+  // Marine Worlds simple atoms
+  kRepTile, kRepAppeal, kTradeX, kTradeM, kTradeRepX, kTradeRepM, kExpeditionScuba, kPayAppeal,
+  kHireWorker, kDetermination, kAssocDraw, kSponsorDiscM, kSponsorDiscLvl, kPlaySplit,
+  kNumSimple
 };
 
 constexpr int kMaxX = kMaxXtokens + 1;
-constexpr int kBuildingTypes = 11;  // enclosure 1..5, kiosk, pavilion, petting zoo, reptile house, aviary, unique
-constexpr int kBuildVerbs = 3;      // build, engineer, place
+constexpr int kBuildingTypes = 13;  // enclosure 1..5, kiosk, pavilion, petting zoo, reptile house, aviary, unique, small_aq, large_aq
+constexpr int kBuildVerbs = 4;      // build, engineer, place, build_extra
 constexpr int kTargets = kPlayers;  // relative to the mover
 constexpr int kProjectSlots = kBaseProjects + kMaxProjectsInPlay + 2;
 // A frame's card list starts at d[1] (fd::cards_list), so no public list is longer than this.
@@ -74,7 +78,15 @@ constexpr int kTask = kMapToken + kNumMapTokens;  // Extra Shift: the task whose
 constexpr int kStored = kTask + kNumTasks;        // Caves: take back the card in this storage slot
 constexpr int kContinent = kStored + kMapPackSlots;    // Geographical Zoo: the marker's continent
 constexpr int kGeoBonus = kContinent + kNumContinents;  // Geographical Zoo: the bonus it gives
-constexpr int kNumGlobal = kGeoBonus + kNumGeoBonuses;
+// Marine Worlds global atoms
+constexpr int kDraftCard = kGeoBonus + kNumGeoBonuses;     // 20 asymmetric action cards (0..19)
+constexpr int kGrayTile = kDraftCard + 20;                 // 4 gray one-time bonus tiles
+constexpr int kGlideBonus = kGrayTile + kNumGrayTiles;     // 3 Glide bonus choices (money, xtoken, kiosk)
+constexpr int kSymbiosisIdx = kGlideBonus + 3;             // 2 ability index choices (0..1)
+constexpr int kSplitAmt = kSymbiosisIdx + 2;               // 5 split cube amounts (1..5)
+constexpr int kSearchPetSlots = 16;                        // Horse Whisperer discard petting-zoo slot
+constexpr int kSearchPet = kSplitAmt + 5;
+constexpr int kNumGlobal = kSearchPet + kSearchPetSlots;
 // Pointer atoms. Cards have a "take" atom (play it, take it, keep it) and a "discard" atom (give
 // it up); the two are different pointer heads of the same token.
 constexpr int kHand = kNumGlobal;                        // play a hand card

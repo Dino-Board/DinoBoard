@@ -17,4 +17,4 @@ See the rule matching your current task:
 - **GameBundle + GameRegistrar** (wire components, install_event_protocol): see game-ai-registration
 - **Learned belief network** (bluff games — Coup/LiarsDice): see game-ai-belief-net
 - **Optional training features** (heuristic, tail solver, filter, adjudicator, stats, opponent pool): see game-ai-training
-- **REST AI API** (observation-only session lifecycle, endpoints): see game-ai-api
+- **External AI integration** (observation-mode GameSession: initial observation, observe, decide): see game-ai-api

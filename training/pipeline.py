@@ -58,6 +58,12 @@ from .config import (
     parse_selfplay_search,
     selfplay_exploration_args,
 )
+from .cpo import (
+    CpoFollowerHeads,
+    KlentCpoFollowerSelfplayWrapper,
+    PpoCpoFollowerSelfplayWrapper,
+    split_cpo_episodes,
+)
 from .klent import KlentQHead, KlentSelfplayWrapper, KlentTrainer, parse_klent_config
 from .mcts_profile import MctsProfile, apply_profile_overrides, max_game_plies, profile_as_dict, resolve_profile
 from .model import (
@@ -440,6 +446,7 @@ def run_training_loop(
     if init_from and resume_from:
         raise ValueError("init_from and resume_from are mutually exclusive")
 
+    init_ckpt: dict | None = None
     if init_from:
         init_path = Path(init_from)
         if not init_path.exists():
@@ -450,6 +457,7 @@ def run_training_loop(
                 f"init_from checkpoint must be a dict with 'model_state_dict' key; "
                 f"got top-level: {list(ckpt.keys()) if isinstance(ckpt, dict) else type(ckpt)}")
         net.load_state_dict(ckpt["model_state_dict"])
+        init_ckpt = ckpt
         logger.info(f"Initialized weights from {init_path} (optimizer state reset)")
 
     # Resume bookkeeping. Filled in below either from checkpoint.pt (preferred)
@@ -533,6 +541,9 @@ def run_training_loop(
         if resume_ckpt is not None and "score_head_state_dict" in resume_ckpt:
             score_head.load_state_dict(resume_ckpt["score_head_state_dict"])
             logger.info("Resume: score head restored")
+        elif init_ckpt is not None and "score_head_state_dict" in init_ckpt:
+            score_head.load_state_dict(init_ckpt["score_head_state_dict"])
+            logger.info("Initialized score_head weights from --init-from checkpoint")
         else:
             logger.info("score_head: freshly initialized")
 
@@ -573,6 +584,7 @@ def run_training_loop(
             logger.info("Resume: score breakdown head restored")
         else:
             logger.info("score_breakdown_head: freshly initialized")
+    ppo_cfg = parse_ppo_config(train_cfg)
     klent_cfg = parse_klent_config(train_cfg)
     klent_q_head: KlentQHead | None = None
     if klent_cfg is not None:
@@ -582,9 +594,33 @@ def run_training_loop(
             logger.info("Resume: KLENT Q-head restored")
         else:
             logger.info(f"klent_q_head: freshly initialized (zero_init={klent_cfg.zero_init_q})")
+    cpo_cfg = (klent_cfg.cpo if klent_cfg is not None else None) or (
+        ppo_cfg.cpo if ppo_cfg is not None else None
+    )
+    cpo_heads: CpoFollowerHeads | None = None
+    if cpo_cfg is not None:
+        cpo_heads = CpoFollowerHeads(
+            net,
+            num_followers=cpo_cfg.num_followers,
+            action_space=action_space,
+            num_players=num_players,
+            with_q_heads=(klent_cfg is not None),
+            zero_init_q=(klent_cfg.zero_init_q if klent_cfg is not None else True),
+            init_noise_std=cpo_cfg.init_noise_std,
+        ).to(device)
+        if resume_ckpt is not None and "cpo_heads_state_dict" in resume_ckpt:
+            cpo_heads.load_state_dict(resume_ckpt["cpo_heads_state_dict"])
+            logger.info("Resume: CPO follower heads restored")
+        else:
+            logger.info(
+                f"cpo_heads: freshly initialized (K={cpo_cfg.num_followers}, "
+                f"mode={cpo_cfg.matchup_mode}, kl_to_leader={cpo_cfg.kl_to_leader}, "
+                f"with_q={klent_cfg is not None})"
+            )
     aux_heads = {n: h for n, h in (("score_head", score_head),
                                    ("score_breakdown_head", breakdown_head),
-                                   ("klent_q_head", klent_q_head)) if h is not None}
+                                   ("klent_q_head", klent_q_head),
+                                   ("cpo_heads", cpo_heads)) if h is not None}
 
     # EMA of the PV weights. When enabled, the averaged net (not the raw
     # training weights) is what gets exported for selfplay / eval.
@@ -608,8 +644,14 @@ def run_training_loop(
         ema_klent_q_head = copy.deepcopy(klent_q_head).requires_grad_(False)
         if resume_ckpt is not None and "ema_klent_q_head_state_dict" in resume_ckpt:
             ema_klent_q_head.load_state_dict(resume_ckpt["ema_klent_q_head_state_dict"])
+    ema_cpo_heads: CpoFollowerHeads | None = None
+    if ema_net is not None and cpo_heads is not None:
+        ema_cpo_heads = copy.deepcopy(cpo_heads).requires_grad_(False)
+        if resume_ckpt is not None and "ema_cpo_heads_state_dict" in resume_ckpt:
+            ema_cpo_heads.load_state_dict(resume_ckpt["ema_cpo_heads_state_dict"])
     export_net = ema_net if ema_net is not None else net
     export_klent_q_head = ema_klent_q_head if ema_klent_q_head is not None else klent_q_head
+    export_cpo_heads = ema_cpo_heads if ema_cpo_heads is not None else cpo_heads
 
     weight_decay = train_cfg.get("weight_decay", 1e-4)
     optimizer_cfg = parse_optimizer_config(train_cfg)
@@ -635,6 +677,28 @@ def run_training_loop(
         export_onnx(
             KlentSelfplayWrapper(export_net, export_klent_q_head, klent_cfg.alpha, klent_cfg.beta),
             klent_selfplay_onnx, feature_dim)
+
+    def _export_cpo_followers_onnx() -> list[str]:
+        if cpo_cfg is None or export_cpo_heads is None:
+            return []
+        paths: list[str] = []
+        scales = cpo_cfg.follower_scales()
+        for fi in range(cpo_cfg.num_followers):
+            fp = models_dir / f"model_cpo_follower_{fi}.onnx"
+            if klent_cfg is not None:
+                wrapper: torch.nn.Module = KlentCpoFollowerSelfplayWrapper(
+                    export_net, export_cpo_heads, fi,
+                    alpha_i=klent_cfg.alpha * scales[fi],
+                    beta=klent_cfg.beta,
+                    kl_to_leader=cpo_cfg.kl_to_leader,
+                )
+            else:
+                wrapper = PpoCpoFollowerSelfplayWrapper(export_net, export_cpo_heads, fi)
+            export_onnx(wrapper, fp, feature_dim)
+            paths.append(str(fp))
+        return paths
+
+    cpo_follower_onnx_paths = _export_cpo_followers_onnx()
 
     # Scheduling parameters (three-segment: hold → linear decay → zero).
     # heuristic_guidance lives at train.json's top level (it is a training
@@ -754,7 +818,7 @@ def run_training_loop(
     selfplay_search = parse_selfplay_search(train_cfg)
     if not selfplay_search and selfplay_profile.search:
         selfplay_search = dict(selfplay_profile.search)
-    ppo_cfg = parse_ppo_config(train_cfg)
+    # `ppo_cfg` was parsed earlier (before build_optimizer) so CPO heads join optimizer.
     ppo_trainer: PpoTrainer | None = None
     if ppo_cfg is not None:
         if selfplay_search:
@@ -921,6 +985,15 @@ def run_training_loop(
                 f"Resume: no belief_checkpoint.pt at {resume_from}; belief net "
                 f"reinitialized from scratch (PV continues from its checkpoint)."
             )
+        elif init_from:
+            init_belief_path = Path(init_from).parent / "belief_checkpoint.pt"
+            if init_belief_path.exists():
+                b_ckpt = torch.load(str(init_belief_path), map_location="cpu", weights_only=False)
+                belief_net.load_state_dict(b_ckpt["model_state_dict"])
+                logger.info(
+                    f"Initialized belief weights from {init_belief_path} "
+                    f"(last step={b_ckpt.get('step', '?')}, optimizer state reset)"
+                )
         if resume_from:
             b_buf_path = Path(resume_from) / BELIEF_BUFFER_FILENAME
             if resume_buffer:
@@ -1079,6 +1152,13 @@ def run_training_loop(
         publish_infer_model(str(klent_selfplay_onnx), prefix="klent_slot")
         if klent_cfg is not None and export_klent_q_head is not None else ""
     )
+    def _publish_cpo_followers(onnx_paths: list[str]) -> list[str]:
+        return [
+            publish_infer_model(p, prefix=f"cpo_f{fi}_slot")
+            for fi, p in enumerate(onnx_paths)
+        ]
+
+    active_cpo_follower_infer_paths = _publish_cpo_followers(cpo_follower_onnx_paths)
     if async_sp_enabled:
         logger.info(
             f"  async_selfplay: enabled (1-step lag, train_devices={[str(d) for d in train_devices]}, "
@@ -1191,11 +1271,70 @@ def run_training_loop(
         cfg_d["compact_samples"] = compact_dtype is not None
         return cfg_d, is_ppo_step, is_klent_step
 
-    def _run_sp_timed(infer_path: str, target_step: int, sp_cfg: dict[str, Any], pool_sel):
+    def _run_sp_timed(
+        infer_path: str,
+        target_step: int,
+        sp_cfg: dict[str, Any],
+        pool_sel,
+        cpo_follower_paths: list[str] | None = None,
+    ):
         t_s = time.perf_counter()
         eff_pool_paths = [
             (inference_model(pv, use_cache=True), b) for pv, b in pool_sel.paths
         ]
+        if cpo_cfg is not None and cpo_follower_paths:
+            n_leader, f_counts = split_cpo_episodes(episodes_per_step, cpo_cfg)
+            all_eps: list[dict[str, Any]] = []
+            leader_eps, stats = run_selfplay_batch(
+                game_id, infer_path, n_leader,
+                seed + target_step * 10000, sp_cfg, max_workers,
+                pool_paths=eff_pool_paths, num_players=num_players,
+                pool_enabled=opponent_pool_enabled,
+                self_ratio=opponent_pool_self_ratio,
+                pool=worker_pool)
+            for ep in leader_eps:
+                ep["cpo_agent_id"] = -1
+                ep["cpo_opp_is_leader"] = False
+            all_eps.extend(leader_eps)
+
+            total_self = int(stats["n_self"])
+            total_pool = int(stats["n_pool"])
+            total_dropped = int(stats["dropped"])
+            leader_opp_pool = [(infer_path, current_belief_model_path)]
+
+            for fi, f_n in enumerate(f_counts):
+                if f_n <= 0:
+                    continue
+                f_seed = seed + target_step * 10000 + (fi + 1) * 1000
+                if cpo_cfg.matchup_mode == "mirror":
+                    f_eps, f_st = run_selfplay_batch(
+                        game_id, cpo_follower_paths[fi], f_n,
+                        f_seed, sp_cfg, max_workers,
+                        pool_paths=[], num_players=num_players,
+                        pool_enabled=False, self_ratio=1.0,
+                        pool=worker_pool)
+                    opp_is_leader = False
+                else:
+                    f_eps, f_st = run_selfplay_batch(
+                        game_id, cpo_follower_paths[fi], f_n,
+                        f_seed, sp_cfg, max_workers,
+                        pool_paths=leader_opp_pool, num_players=num_players,
+                        pool_enabled=True, self_ratio=cpo_cfg.follower_self_ratio,
+                        pool=worker_pool)
+                    opp_is_leader = True
+                for ep in f_eps:
+                    ep["cpo_agent_id"] = fi
+                    ep["cpo_opp_is_leader"] = opp_is_leader
+                all_eps.extend(f_eps)
+                total_self += int(f_st["n_self"])
+                total_pool += int(f_st["n_pool"])
+                total_dropped += int(f_st["dropped"])
+
+            stats["n_self"] = total_self
+            stats["n_pool"] = total_pool
+            stats["dropped"] = total_dropped
+            return all_eps, stats, time.perf_counter() - t_s
+
         eps, stats = run_selfplay_batch(
             game_id, infer_path, episodes_per_step,
             seed + target_step * 10000, sp_cfg, max_workers,
@@ -1241,13 +1380,22 @@ def run_training_loop(
                     _collect_pool_paths(models_dir), step,
                     np.random.default_rng([seed, step, 0x9001]))
                 sp_infer_path = active_klent_infer_model_path if klent_step else active_infer_model_path
+                sp_cpo_paths = (
+                    list(active_cpo_follower_infer_paths)
+                    if (cpo_cfg is not None and (ppo_step or klent_step)) else None
+                )
                 episodes, sp_stats, selfplay_elapsed = _run_sp_timed(
-                    sp_infer_path, step, selfplay_cfg, pool_selection)
+                    sp_infer_path, step, selfplay_cfg, pool_selection, sp_cpo_paths)
                 sp_wait_elapsed = selfplay_elapsed
 
             # Guided plies are the heuristic's play, not the latest model's.
+            # For CPO, only Leader-block episodes face opponent_pool checkpoints.
+            pool_eps = (
+                [ep for ep in episodes if ep.get("cpo_agent_id", -1) == -1]
+                if cpo_cfg is not None else episodes
+            )
             pool_results = opponent_pool.update(
-                pool_selection, episodes, weight=1.0 - heuristic_ratio)
+                pool_selection, pool_eps, weight=1.0 - heuristic_ratio)
             if opponent_pool_enabled:
                 with atomic_write(pool_state_path) as tmp:
                     tmp.write_text(json.dumps(opponent_pool.state()))
@@ -1286,9 +1434,13 @@ def run_training_loop(
                     next_infer_path = (
                         active_klent_infer_model_path if next_is_klent else active_infer_model_path
                     )
+                    next_cpo_paths = (
+                        list(active_cpo_follower_infer_paths)
+                        if (cpo_cfg is not None and (next_is_ppo or next_is_klent)) else None
+                    )
                     fut = async_sp_pool.submit(
                         _run_sp_timed, next_infer_path, next_step,
-                        next_sp_cfg, next_pool_sel)
+                        next_sp_cfg, next_pool_sel, next_cpo_paths)
                     pending_sp = (
                         next_step, fut, next_pool_sel,
                         next_h, next_f, next_sims, next_is_ppo, next_is_klent,
@@ -1300,24 +1452,26 @@ def run_training_loop(
             belief_step_samples = 0
             on_policy_step = ppo_step or klent_step
             trained_samples: list[dict[str, Any]] = []  # sample dicts that entered the replay buffer
-            if not on_policy_step:
+            if belief_enabled:
                 for ep in episodes:
                     latest_seat = ep["latest_seat"]  # int for pool, None for mirror
                     # Belief samples (Plan §2.2). One per ply per observer; pool-mode
-                    # filter applies — only keep observer == latest_seat. (The latest
-                    # net's belief is what we're training; freezing the pool's net
-                    # means its belief samples would train against the frozen weights.)
-                    if belief_enabled:
-                        for bs in ep.get("belief_samples", []):
-                            if latest_seat is not None and bs["observer"] != latest_seat:
-                                continue
-                            belief_buffer.append((
-                                bs["features"],
-                                bs["hand_counts"],   # [N-1][K]
-                                bs["remaining"],     # [K]
-                                bs["alive_per_opp"], # [N-1]
-                            ))
-                            belief_step_samples += 1
+                    # filter applies — only keep observer == latest_seat. Runs on both
+                    # MCTS and on-policy (PPO / KLENT) steps so the belief net stays
+                    # synchronized with the evolving policy distribution.
+                    for bs in ep.get("belief_samples", []):
+                        if latest_seat is not None and bs["observer"] != latest_seat:
+                            continue
+                        belief_buffer.append((
+                            bs["features"],
+                            bs["hand_counts"],   # [N-1][K]
+                            bs["remaining"],     # [K]
+                            bs["alive_per_opp"], # [N-1]
+                        ))
+                        belief_step_samples += 1
+            if not on_policy_step:
+                for ep in episodes:
+                    latest_seat = ep["latest_seat"]  # int for pool, None for mirror
                     if score_head is not None and "final_scores" not in ep:
                         raise ValueError(
                             f"step {step}: training.score_head is enabled but a selfplay "
@@ -1496,7 +1650,15 @@ def run_training_loop(
             elif ppo_step:
                 grad_clip = train_cfg.get("grad_clip_norm", 1.0)
                 t_train_start = time.perf_counter()
-                ppo_metrics = ppo_trainer.update(net, optimizer, episodes, step, steps, grad_clip)
+                def _ema_ppo_step():
+                    if ema_net is not None:
+                        ema_update(ema_net, net, ema_decay)
+                    if ema_cpo_heads is not None and cpo_heads is not None:
+                        ema_update(ema_cpo_heads, cpo_heads, ema_decay)
+                ppo_metrics = ppo_trainer.update(
+                    net, optimizer, episodes, step, steps, grad_clip,
+                    ema_update_fn=_ema_ppo_step if ema_net is not None else None,
+                    cpo_heads=cpo_heads)
                 n = step_samples = int(ppo_metrics["samples"])
                 avg_policy_loss = ppo_metrics["policy_loss"]
                 avg_value_loss = ppo_metrics["value_loss"]
@@ -1511,9 +1673,12 @@ def run_training_loop(
                         ema_update(ema_net, net, ema_decay)
                     if ema_klent_q_head is not None and klent_q_head is not None:
                         ema_update(ema_klent_q_head, klent_q_head, ema_decay)
+                    if ema_cpo_heads is not None and cpo_heads is not None:
+                        ema_update(ema_cpo_heads, cpo_heads, ema_decay)
                 klent_metrics = klent_trainer.update(
                     net, klent_q_head, optimizer, episodes, step, grad_clip,
-                    ema_update_fn=_ema_klent_step if ema_net is not None else None)
+                    ema_update_fn=_ema_klent_step if ema_net is not None else None,
+                    cpo_heads=cpo_heads)
                 n = step_samples = int(klent_metrics["samples"])
                 avg_policy_loss = klent_metrics["policy_loss"]
                 avg_value_loss = klent_metrics["value_loss"]
@@ -1529,6 +1694,9 @@ def run_training_loop(
                     KlentSelfplayWrapper(export_net, export_klent_q_head, klent_cfg.alpha, klent_cfg.beta),
                     klent_selfplay_onnx, feature_dim)
                 active_klent_infer_model_path = publish_infer_model(str(klent_selfplay_onnx), prefix="klent_slot")
+            if cpo_cfg is not None and export_cpo_heads is not None:
+                cpo_follower_onnx_paths = _export_cpo_followers_onnx()
+                active_cpo_follower_infer_paths = _publish_cpo_followers(cpo_follower_onnx_paths)
 
             if step % save_every == 0:
                 # Atomic: a truncated model_step_*.onnx would be enrolled in
@@ -1633,11 +1801,21 @@ def run_training_loop(
                     f"clip={ppo_metrics['clip_frac']:.3f}, magnet_kl={ppo_metrics['magnet_kl']:.3f} "
                     f"(coef={ppo_metrics['magnet_coef']:.4f}), ev={ppo_metrics['explained_var']:.3f}, "
                     f"mb={ppo_metrics['minibatches']:.0f}")
+                if "cpo_ess" in ppo_metrics:
+                    log_parts.append(
+                        f"cpo: ess={ppo_metrics['cpo_ess']:.3f}, is_dev={ppo_metrics['cpo_is_dev']:.3f}, "
+                        f"kl_fl={ppo_metrics['cpo_kl_fl']:.4f}, jsd={ppo_metrics['cpo_jsd']:.4f}, "
+                        f"f_loss={ppo_metrics['cpo_f_loss']:.4f}, f_wr={ppo_metrics['cpo_f_winrate']:.3f}")
             if klent_metrics is not None:
                 log_parts.append(
                     f"klent: q_loss={klent_metrics['q_loss']:.4f}, ent0={klent_metrics['ent0']:.3f}, "
                     f"ent1={klent_metrics['ent1']:.3f}, kl={klent_metrics['kl']:.4f}, "
                     f"q_ev={klent_metrics['q_ev']:.3f}, mb={klent_metrics['minibatches']:.0f}")
+                if "cpo_ess" in klent_metrics:
+                    log_parts.append(
+                        f"cpo: ess={klent_metrics['cpo_ess']:.3f}, is_dev={klent_metrics['cpo_is_dev']:.3f}, "
+                        f"kl_fl={klent_metrics['cpo_kl_fl']:.4f}, jsd={klent_metrics['cpo_jsd']:.4f}, "
+                        f"f_loss={klent_metrics['cpo_f_loss']:.4f}, f_wr={klent_metrics['cpo_f_winrate']:.3f}")
             if opening_exploration is not None:
                 # Episodes that opened with a random prefix, and its mean length.
                 avg_prefix = sum(explored_plies) / max(1, len(explored_plies))
@@ -1800,6 +1978,10 @@ def run_training_loop(
                 checkpoint["klent_q_head_state_dict"] = klent_q_head.state_dict()
             if ema_klent_q_head is not None:
                 checkpoint["ema_klent_q_head_state_dict"] = ema_klent_q_head.state_dict()
+            if cpo_heads is not None:
+                checkpoint["cpo_heads_state_dict"] = cpo_heads.state_dict()
+            if ema_cpo_heads is not None:
+                checkpoint["ema_cpo_heads_state_dict"] = ema_cpo_heads.state_dict()
             # Rewritten every step and required by --resume: never write in place.
             with atomic_write(output_dir / "checkpoint.pt") as tmp:
                 torch.save(checkpoint, tmp)

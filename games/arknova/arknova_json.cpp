@@ -326,20 +326,35 @@ const std::vector<Field>& frame_fields(FrameKind k) {
       {FrameKind::act_animals,
        {{"remaining", 'I', fd::animals_remaining, 0}, {"played", 'I', fd::animals_played, 0},
         {"phase", 'H', fd::animals_phase, 0}, {"all_small", 'B', fd::animals_all_small, 0},
-        {"upgraded", 'B', fd::animals_upgraded, 0}}},
+        {"upgraded", 'B', fd::animals_upgraded, 0}, {"can_a1", 'B', fd::animals_can_a1, 0}}},
       {FrameKind::act_association,
        {{"strength", 'I', fd::assoc_strength, 0}, {"remaining", 'I', fd::assoc_remaining, 0},
         {"used", 'T', fd::assoc_used, 0}, {"donated", 'B', fd::assoc_donated, 0}, {"side2", 'B', fd::assoc_side2, 0}}},
       {FrameKind::act_build,
        {{"budget", 'I', fd::build_budget, 0}, {"built", 'K', fd::build_built_n, fd::build_built},
         {"upgraded", 'B', fd::build_upgraded, 0}, {"normal_done", 'B', fd::build_normal_done, 0},
-        {"engineer_used", 'B', fd::build_engineer_used, 0}}},
+        {"engineer_used", 'B', fd::build_engineer_used, 0}, {"extra_used", 'B', fd::build_extra_used, 0}}},
       {FrameKind::act_cards,
-       {{"draw", 'I', fd::cards_draw, 0}, {"discard", 'I', fd::cards_discard, 0}, {"may_snap", 'B', fd::cards_may_snap, 0},
-        {"upgraded", 'B', fd::cards_upgraded, 0}, {"drawn", 'I', fd::cards_drawn, 0}}},
+       {{"draw", 'I', fd::cards_draw, 0}, {"discard", 'I', fd::cards_discard, 0}, {"may_snap", 'I', fd::cards_may_snap, 0},
+        {"upgraded", 'B', fd::cards_upgraded, 0}, {"drawn", 'I', fd::cards_drawn, 0},
+        {"snap_left", 'I', fd::cards_snap_left, 0}}},
       {FrameKind::act_sponsors,
        {{"strength", 'I', sponsors_strength, 0}, {"budget", 'I', sponsors_budget, 0},
-        {"played", 'I', sponsors_played, 0}, {"upgraded", 'B', sponsors_upgraded, 0}}},
+        {"played", 'I', sponsors_played, 0}, {"upgraded", 'B', sponsors_upgraded, 0},
+        {"bonus_used", 'B', sponsors_bonus_used, 0}}},
+      // Marine Worlds choice frames
+      {FrameKind::setup_draft, {{"round", 'I', 0, 0}, {"done", 'I', 1, 0}}},
+      {FrameKind::ab_trade, {{"side2", 'B', 0, 0}}},
+      {FrameKind::ab_glide, {{"left", 'I', fd::left, 0}, {"icons", 'I', 1, 0}}},
+      {FrameKind::ab_glide_bonus, {{"left", 'I', fd::left, 0}}},
+      {FrameKind::ab_scuba, {{"cards", 'L', fd::cards_n, fd::cards_list}}},
+      {FrameKind::ab_symbiosis, {{"self", 'C', 0, 0}}},
+      {FrameKind::ab_reef, {{"cards", 'L', fd::cards_n, fd::cards_list}}},
+      {FrameKind::ab_recon_remove, {{"left", 'I', 0, 0}, {"n", 'I', 1, 0}}},
+      {FrameKind::ab_recon_place, {{"n", 'I', 0, 0}}},
+      {FrameKind::act_animals_bonus, {{"mode", 'I', 0, 0}, {"val", 'I', 1, 0}}},
+      {FrameKind::act_sponsors_bonus, {{"variant", 'I', 0, 0}, {"side2", 'B', 1, 0}, {"stage", 'I', 2, 0}}},
+      {FrameKind::act_build_extra, {{"kind", 'I', 0, 0}, {"cost", 'I', 1, 0}}},
       {FrameKind::break_, {{"phase", 'I', fd::phase, 0}, {"order", 'P', fd::break_order_n, fd::break_order}}},
       {FrameKind::conservation_tile, {{"space", 'I', fd::tile_space, 0}}},
       {FrameKind::discard_hand, {{"count", 'I', fd::discard_count, 0}, {"limit", 'I', fd::discard_limit, 0}}},
@@ -665,6 +680,40 @@ void write_player(Writer& w, const Player& pl) {
     w.end('}');
   }
   w.end(']');
+  if (pl.marine_worlds) {
+    w.key("marine_worlds");
+    w.begin('{');
+    w.key("action_variant");
+    w.begin('[');
+    for (int a = 0; a < kNumActions; ++a) w_num(w, pl.action_variant[a]);
+    w.end(']');
+    w.key("gray_tiles"); w_num(w, pl.gray_tiles);
+    w.key("hand_plus1"); w_bool(w, pl.hand_plus1);
+    w.key("no_placement_bonuses"); w_bool(w, pl.no_placement_bonuses);
+    w.key("donations_made"); w_num(w, pl.donations_made);
+    w.key("camouflage_left"); w_num(w, pl.camouflage_left);
+    w.key("landscape_xtoken_used"); w_bool(w, pl.landscape_xtoken_used);
+    w.key("draft_pool");
+    w.begin('[');
+    for (int i = 0; i < 3; ++i) w_num(w, pl.draft_pool[i]);
+    w.end(']');
+    w.key("draft_kept");
+    w.begin('[');
+    for (int i = 0; i < 3; ++i) w_num(w, pl.draft_kept[i]);
+    w.end(']');
+    // Lossless multi-aquarium housing list when any animal occupies >1 aquarium
+    w.key("housing_list");
+    w.begin('[');
+    for (int i = 0; i < pl.n_housing; ++i) {
+      w.begin('[');
+      w_card(w, pl.housing[i].card);
+      w_num(w, pl.housing[i].building);
+      w_num(w, pl.housing[i].used);
+      w.end(']');
+    }
+    w.end(']');
+    w.end('}');
+  }
   w.end('}');
 }
 
@@ -770,6 +819,40 @@ void read_player(Player& pl, const J& v, int map) {
     bb.extra_size = static_cast<std::int8_t>(b.at("extra_size").i());
     if (bb.extra_size == 0) bb.extra_size = static_cast<std::int8_t>(map_outdoor_extra_size(pl, bb.kind, bb.cells));
   }
+  if (const J* mwj = v.find("marine_worlds")) {
+    pl.marine_worlds = true;
+    if (const J* av = mwj->find("action_variant")) {
+      for (int a = 0; a < kNumActions && a < static_cast<int>(av->list().size()); ++a) {
+        pl.action_variant[a] = static_cast<std::int8_t>(av->list()[a].i());
+      }
+    }
+    if (const J* gt = mwj->find("gray_tiles")) pl.gray_tiles = static_cast<std::uint8_t>(gt->i());
+    if (const J* hp = mwj->find("hand_plus1")) pl.hand_plus1 = hp->boolean();
+    if (const J* np = mwj->find("no_placement_bonuses")) pl.no_placement_bonuses = np->boolean();
+    if (const J* dm = mwj->find("donations_made")) pl.donations_made = static_cast<std::int8_t>(dm->i());
+    if (const J* cl = mwj->find("camouflage_left")) pl.camouflage_left = static_cast<std::int8_t>(cl->i());
+    if (const J* lx = mwj->find("landscape_xtoken_used")) pl.landscape_xtoken_used = lx->boolean();
+    if (const J* dp = mwj->find("draft_pool")) {
+      for (int i = 0; i < 3 && i < static_cast<int>(dp->list().size()); ++i) {
+        pl.draft_pool[i] = static_cast<std::int8_t>(dp->list()[i].i());
+      }
+    }
+    if (const J* dk = mwj->find("draft_kept")) {
+      for (int i = 0; i < 3 && i < static_cast<int>(dk->list().size()); ++i) {
+        pl.draft_kept[i] = static_cast<std::int8_t>(dk->list()[i].i());
+      }
+    }
+    if (const J* hl = mwj->find("housing_list")) {
+      pl.n_housing = 0;
+      for (const J& e : hl->list()) {
+        if (pl.n_housing >= kMaxHousing) throw std::runtime_error("arknova json: too many housed animals");
+        HousingEntry& h = pl.housing[pl.n_housing++];
+        h.card = parse_card(e.list().at(0));
+        h.building = static_cast<std::int8_t>(e.list().at(1).i());
+        h.used = static_cast<std::int8_t>(e.list().at(2).i());
+      }
+    }
+  }
 }
 
 void w_opt_int(Writer& w, int v) {
@@ -860,10 +943,37 @@ std::string state_to_json(const State& s) {
   w.end(']');
   w.key("universities_available");
   w.begin('[');
-  for (int u = 0; u < kNumUniversities; ++u) {
+  for (int u = 0; u < kBaseUniversities; ++u) {
     if (s.universities_available >> u & 1) w_str(w, kUniversityNames[u]);
   }
   w.end(']');
+  if (s.marine_worlds) {
+    w.key("marine_worlds");
+    w.begin('{');
+    w.key("generic_uni_available"); w_bool(w, s.generic_uni_available);
+    w.key("new_unis_available");
+    w.begin('[');
+    for (int i = 0; i < kNumNewUniversities; ++i) {
+      if (s.new_unis_available >> i & 1) w_str(w, kUniversityNames[kBaseUniversities + i]);
+    }
+    w.end(']');
+    w.key("rep_bonus_tile");
+    if (s.rep_bonus_tile < 0) w_null(w); else w_str(w, kBonusTileNames[s.rep_bonus_tile]);
+    w.key("sponsors2_money_gained"); w_bool(w, s.sponsors2_money_gained);
+    w.key("sponsors3_discount"); w_num(w, s.sponsors3_discount);
+    w.key("ignore3_active"); w_bool(w, s.ignore3_active);
+    w.key("wild_icon_active"); w_bool(w, s.wild_icon_active);
+    w.key("build4_terrain_used"); w_bool(w, s.build4_terrain_used);
+    w.key("partner_zoo_supply");
+    w.begin('[');
+    for (int c = 0; c < kNumContinents; ++c) w_num(w, s.partner_zoo_supply[c]);
+    w.end(']');
+    w.key("base_uni_supply");
+    w.begin('[');
+    for (int u = 0; u < kBaseUniversities; ++u) w_num(w, s.base_uni_supply[u]);
+    w.end(']');
+    w.end('}');
+  }
   w.key("bonus_tiles");
   w.begin('{');
   for (int t = 0; t < 2; ++t) {
@@ -976,6 +1086,38 @@ void state_from_json(State& s, const std::string& json) {
   s.final_turns = v.at("final_turns").is_null() ? -1 : static_cast<std::int8_t>(v.at("final_turns").i());
   s.over = v.at("over").boolean();
   if (v.find("promos")) s.promos = v.at("promos").boolean();
+  if (const J* mwj = v.find("marine_worlds")) {
+    s.marine_worlds = true;
+    for (Player& pl : s.players) pl.marine_worlds = true;
+    if (const J* g = mwj->find("generic_uni_available")) s.generic_uni_available = g->boolean();
+    if (const J* nu = mwj->find("new_unis_available")) {
+      s.new_unis_available = 0;
+      for (const J& u : nu->list()) {
+        int idx = name_index(u.str(), kUniversityNames, kNumUniversities, "university") - kBaseUniversities;
+        if (idx >= 0 && idx < kNumNewUniversities) s.new_unis_available |= static_cast<std::uint8_t>(1u << idx);
+      }
+    }
+    if (const J* rt = mwj->find("rep_bonus_tile")) {
+      s.rep_bonus_tile = rt->is_null()
+                             ? std::int8_t{-1}
+                             : static_cast<std::int8_t>(name_index(rt->str(), kBonusTileNames, kNumBonusTiles, "bonus tile"));
+    }
+    if (const J* f2 = mwj->find("sponsors2_money_gained")) s.sponsors2_money_gained = f2->boolean();
+    if (const J* f3 = mwj->find("sponsors3_discount")) s.sponsors3_discount = static_cast<std::int8_t>(f3->i());
+    if (const J* ig = mwj->find("ignore3_active")) s.ignore3_active = ig->boolean();
+    if (const J* wi = mwj->find("wild_icon_active")) s.wild_icon_active = wi->boolean();
+    if (const J* b4 = mwj->find("build4_terrain_used")) s.build4_terrain_used = b4->boolean();
+    if (const J* pzs = mwj->find("partner_zoo_supply")) {
+      for (int c = 0; c < kNumContinents && c < static_cast<int>(pzs->list().size()); ++c) {
+        s.partner_zoo_supply[c] = static_cast<std::int8_t>(pzs->list()[c].i());
+      }
+    }
+    if (const J* bus = mwj->find("base_uni_supply")) {
+      for (int u = 0; u < kBaseUniversities && u < static_cast<int>(bus->list().size()); ++u) {
+        s.base_uni_supply[u] = static_cast<std::int8_t>(bus->list()[u].i());
+      }
+    }
+  }
   if (!v.at("scores").is_null()) {
     for (int p = 0; p < kPlayers; ++p) s.scores[p] = static_cast<std::int16_t>(v.at("scores").list().at(p).i());
   }
@@ -1052,7 +1194,7 @@ std::string option_to_json(const State& s, const Option& o) {
     case Head::partner_zoo: w_str(w, kContinentNames[o.a[0]]); break;
     case Head::university: w_str(w, kUniversityNames[o.a[0]]); break;
     case Head::kind: w_str(w, o.a[0] == kWazaSmall ? "small" : "large"); break;
-    case Head::place: case Head::build: case Head::engineer:
+    case Head::place: case Head::build: case Head::engineer: case Head::build_extra:
       if (o.n >= 2) {
         w_str(w, kBuildingKindNames[o.a[0]]);
         w_num(w, o.a[1]);
@@ -1062,6 +1204,40 @@ std::string option_to_json(const State& s, const Option& o) {
     case Head::play:
       w_card(w, o.a[0]);
       if (o.n >= 2) w_num(w, o.a[1]);
+      break;
+    case Head::play_split:
+      w_card(w, o.a[0]);
+      for (int i = 1; i < o.n; ++i) w_num(w, o.a[i]);
+      break;
+    case Head::play_display_split:
+      for (int i = 0; i < o.n; ++i) w_num(w, o.a[i]);
+      break;
+    case Head::draft:
+      w_num(w, o.a[0]);
+      if (o.n >= 2) w_num(w, o.a[1]);
+      break;
+    case Head::gray_tile: case Head::recon_remove:
+      w_num(w, o.a[0]);
+      break;
+    case Head::reef: case Head::expedition:
+    case Head::sponsor_disc_m: case Head::sponsor_disc_lvl:
+      w_card(w, o.a[0]);
+      break;
+    case Head::symbiosis:
+      w_card(w, o.a[0]);
+      w_num(w, o.a[1]);
+      break;
+    case Head::enlarge:
+      w_num(w, o.a[0]);
+      w_cells(w, o.cells);
+      break;
+    case Head::sponsor_disc_snap:
+      w_card(w, o.a[0]);
+      w_num(w, o.a[1]);
+      break;
+    case Head::sponsor_break_play:
+      w_card(w, o.a[0]);
+      w_card(w, o.a[1]);
       break;
     case Head::harbor: w_card(w, o.a[0]); break;
     case Head::play_display:
@@ -1316,7 +1492,8 @@ std::string done_label(FrameKind top) {
     case FrameKind::act_animals: case FrameKind::act_sponsors: case FrameKind::act_association: return "Finish";
     case FrameKind::act_build: return "Done building";
     case FrameKind::move_animals: return "Finish moving animals";
-    case FrameKind::ab_sun: case FrameKind::ab_dig: case FrameKind::ab_pouch: case FrameKind::ab_shark: return "Done";
+    case FrameKind::ab_sun: case FrameKind::ab_dig: case FrameKind::ab_pouch: case FrameKind::ab_shark:
+    case FrameKind::ab_glide: case FrameKind::ab_recon_remove: return "Done";
     default: engine_error(std::string("no 'done' text for frame ") + frame_kind_name(top));
   }
 }
@@ -1438,6 +1615,36 @@ std::string option_label(const State& s, const Option& o) {
     case Head::bonus:
       return std::string("Archaeologist: take the ") + kPlacementBonusNames[s.players[p].zoo.cell(o.a[0]).bonus] +
              " placement bonus (space " + num(o.a[0]) + ")";
+    // Marine Worlds labels
+    case Head::draft:
+      return o.n >= 2 ? "Keep action cards " + num(o.a[0]) + " and " + num(o.a[1])
+                      : "Draft action card " + num(o.a[0]);
+    case Head::gray_tile: return "Use gray bonus tile #" + num(o.a[0]);
+    case Head::trade_x: return "Trade 1 X-token for 5 money";
+    case Head::trade_m: return "Trade 5 money for 1 X-token";
+    case Head::trade_rep_x: return "Pay 1 X-token for +1 reputation";
+    case Head::trade_rep_m: return "Pay 5 money for +1 reputation";
+    case Head::glide_rep: return "Glide: +1 reputation";
+    case Head::glide_appeal: return "Glide: +2 appeal";
+    case Head::glide_kiosk: return "Glide: free kiosk";
+    case Head::symbiosis: return "Symbiosis: copy " + name_of(o.a[0]);
+    case Head::reef: return "Reef Dweller: resolve " + name_of(o.a[0]);
+    case Head::expedition: return "Expedition: discard " + name_of(o.a[0]) + " for +1 conservation";
+    case Head::scuba: return "Expedition: Scuba Dive 3";
+    case Head::enlarge: return "Expand enclosure " + num(o.a[0]) + " to " + cells_repr(o.cells);
+    case Head::recon_remove: return "Reconstruction: lift building " + num(o.a[0]);
+    case Head::pay_appeal: return "Pay 2 money for +1 appeal";
+    case Head::hire_worker: return "Association 2: hire a worker";
+    case Head::assoc_det: return "Association 4: Determination";
+    case Head::assoc_draw: return "Association 4 II: draw 1 card instead of donating";
+    case Head::build_extra:
+      return std::string("Extra ") + kBuildingKindNames[o.a[0]] + " at " + cells_repr(o.cells);
+    case Head::sponsor_disc_m: return "Discard " + name_of(o.a[0]) + " for +4 money";
+    case Head::sponsor_disc_lvl: return "Discard " + name_of(o.a[0]) + " for -2 sponsor level";
+    case Head::sponsor_disc_snap: return "Discard " + name_of(o.a[0]) + " to snap folder " + num(o.a[1] + 1);
+    case Head::sponsor_break_play: return "Discard " + name_of(o.a[0]) + " to play " + name_of(o.a[1]);
+    case Head::play_split: return "Play " + name_of(o.a[0]) + " split across aquariums";
+    case Head::play_display_split: return "Play " + name_of(s.display[o.a[0]]) + " split across aquariums";
     default: engine_error(std::string("no text for option head ") + head_name(o.head));
   }
 }

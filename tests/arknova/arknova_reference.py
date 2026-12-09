@@ -41,7 +41,8 @@ def enums() -> dict:
     out = {
         "icons": [n[len("kIcon_"):] for n in _enum(cards_h, "Icon") if n != "kNumIcons"],
         "continents": [n[len("kCont_"):] for n in _enum(cards_h, "Continent") if n != "kNumContinents"],
-        "universities": re.search(r"kUniversityNames\[\] = \{(.*?)\}", cards_h).group(1).replace('"', "").split(", "),
+        "universities": [u.strip() for u in re.search(r"kUniversityNames\[\] = \{(.*?)\}", cards_h, re.S)
+                         .group(1).replace('"', "").replace("\n", " ").split(",")],
         "req_extra": [n for n in _enum(cards_h, "ReqExtra") if n != "kNumReqs"],
         "keywords": [n[1:] for n in _enum(cards_h, "Keyword") if n != "kNone"],
         "proj_icons": [n for n in _enum(cards_h, "ProjIcon") if n != "kNone"],
@@ -58,12 +59,12 @@ def enums() -> dict:
     out["bonus_tiles"] = [t.strip() for t in out["bonus_tiles"]]
     out["building_kinds"] = [t.strip() for t in out["building_kinds"]]
     out["reqs"] = out["icons"] + out["req_extra"]
-    assert len(out["icons"]) == 15 and len(out["frames"]) == 51 and len(out["keywords"]) == 44
+    assert len(out["icons"]) == 16 and len(out["frames"]) == 68 and len(out["keywords"]) == 58
     return out
 
 
 BUILDING_TYPES = ["enclosure1", "enclosure2", "enclosure3", "enclosure4", "enclosure5", "kiosk", "pavilion",
-                  "petting_zoo", "reptile_house", "aviary", "unique"]
+                  "petting_zoo", "reptile_house", "aviary", "unique", "small_aquarium", "large_aquarium"]
 
 
 def building_type(kind: str, size: int) -> int:
@@ -85,7 +86,8 @@ def cards() -> list[dict]:
                     continents=set(), abilities={}, special={}, slots=[dict(rewards={}) for _ in range(3)],
                     scoring={}, play_bonus={}, building=None, lasting_effect=False, enc_standard=-1,
                     cost=0, size=0, appeal=0, conservation=0, reputation=0, level=0, enc_rock=0, enc_water=0,
-                    min_reputation=-1, max_appeal=-1, proj_category=None, proj_icon=None)
+                    min_reputation=-1, max_appeal=-1, proj_category=None, proj_icon=None,
+                    marine_world=False, wave=False, human=False, reef="kReefNone")
 
     out = [blank() for _ in range(n)]
     for m in re.finditer(r"(\+\+)?c\[(\d+)\]\.([\w\.\[\]]+)(?: (\|?=) (.*?))?;(?=\s|$)", text):
@@ -104,9 +106,9 @@ def cards() -> list[dict]:
             c["type"] = value.split("::k")[1].lower()
         elif field == "name":
             c["name"] = value.strip('"')
-        elif field in ("human", "lasting_effect"):
+        elif field in ("human", "lasting_effect", "marine_world", "wave"):
             c[field] = value == "true"
-        elif field in ("proj_category", "proj_icon"):
+        elif field in ("proj_category", "proj_icon", "reef"):
             c[field] = value.split("::")[1]
         elif field == "building":
             head, shape, tail = re.match(r"\{true, (\d+), \{(.*)\}, (.*)\}", value).groups()
@@ -392,10 +394,25 @@ def map_facts(pl, key: str) -> dict:
         return any(n in covered for n in cells[qr]["nbr"])
 
     empty = [qr for qr, c in cells.items() if c["terrain"] == "plain" and qr not in covered]
-    out = dict(empty=len(empty), fully_covered=not empty,
+    empty_set = set(empty)
+    seen, empty_areas_6 = set(), 0
+    for start in empty:
+        if start in seen:
+            continue
+        q, comp = [start], 0
+        seen.add(start)
+        while q:
+            cur = q.pop()
+            comp += 1
+            for nb in cells[cur]["nbr"]:
+                if nb in empty_set and nb not in seen:
+                    seen.add(nb)
+                    q.append(nb)
+        empty_areas_6 += comp // 6
+    out = dict(empty=len(empty), empty_areas_6=empty_areas_6, fully_covered=not empty,
                border_empty=sum(bool(cells[qr]["border"]) for qr in empty),
                border_connected=sum(cells[qr]["border"] and near(qr) for qr in empty),
-               all_border_connected=all(near(qr) for qr in empty if cells[qr]["border"]))
+               all_border_connected=all(not cells[qr]["border"] for qr in empty))
     for t in ("water", "rock"):
         spaces = [qr for qr, c in cells.items() if c["terrain"] == t]
         out[t] = sum(near(qr) for qr in spaces)
@@ -620,7 +637,7 @@ def sponsor_endgame(pl, c, key: str, in_zoo: bool = True) -> tuple:
     if cid in (258, 259, 264):
         return facts[{258: "water", 259: "rock", 264: "bonus"}[cid] + "_unconnected"] // 2, 0
     if cid == 260:
-        return facts["empty"] // 6, 0
+        return facts["empty_areas_6"], 0
     return 0, 0
 
 
@@ -693,16 +710,16 @@ def own_slots(gs, p: int) -> dict:
     back under the final deck, Caves' stored cards), as card indices."""
     v = gs.extract_initial_observation(p)["tracker_init"]["own_slots"]
     n = len(cards())
-    assert len(v) == 308
-    return dict(hand={c for c in range(n) if v[c] == 1}, final=[c for c in v[240:246] if c >= 0],
-                tucked=[c for c in v[246:270] if c >= 0],
-                private=[[c for c in v[270 + 6 * k:276 + 6 * k] if c >= 0] for k in range(4)],
-                final_known=[c for c in v[294:305] if c >= 0], stored=[c for c in v[305:308] if c >= 0])
+    assert len(v) == 378
+    return dict(hand={c for c in range(n) if v[c] == 1}, final=[c for c in v[304:310] if c >= 0],
+                tucked=[c for c in v[310:334] if c >= 0],
+                private=[[c for c in v[334 + 6 * k:340 + 6 * k] if c >= 0] for k in range(4)],
+                final_known=[c for c in v[358:375] if c >= 0], stored=[c for c in v[375:378] if c >= 0])
 
 
 # ---- card pools: the discard pile and the cards a player has not seen -----------------------------
 
-POOL_FEATURES = {"type": 3, "animal_size": 5, "icons": 15, "sponsor_level": 4, "project_category": 4, "appeal": 1,
+POOL_FEATURES = {"type": 3, "animal_size": 5, "icons": 16, "sponsor_level": 4, "project_category": 5, "appeal": 1,
                  "conservation": 1}
 
 
@@ -768,6 +785,8 @@ def known_to(me: int, core, own, shown_opp) -> set:
     mine = own[me]
     # The BGA promos are known to be out of a game that does not deal them.
     absent = set() if core.get("promos") else {i for i, c in enumerate(cards()) if c["id"] in BGA_PROMOS}
+    if not core.get("marine_worlds"):
+        absent |= {i for i, c in enumerate(cards()) if c["marine_world"]}
     return ({idx[c] for c in public} | mine["hand"] | set(mine["final"]) | set(mine["tucked"]) |
             {c for frame in mine["private"] for c in frame} | set(mine["final_known"]) | set(mine["stored"]) |
             set(shown_opp) | absent)

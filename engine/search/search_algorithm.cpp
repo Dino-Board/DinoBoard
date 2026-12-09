@@ -30,6 +30,7 @@ void ensure_builtins_registered() {
     detail::register_builtin_tree_searches();
     detail::register_exact_bag_search();
     detail::register_rollout_search();
+    detail::register_turn_beam_search();
   });
 }
 

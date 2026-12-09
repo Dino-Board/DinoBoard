@@ -71,6 +71,7 @@ class Mapper {
       case Head::pick: return {private_slot(o.a[0])};
       case Head::take:
         if (f_.kind == FrameKind::ab_snap) return {display(atom::kDisplayTake, o.a[0])};
+        if (f_.kind == FrameKind::ab_search_pet) return {search_pet_slot(o.a[0])};
         return {public_slot(o.a[0])};
       case Head::discard_final: return {final_slot(o.a[0])};
       case Head::move: return {zoo_card(atom::kZoo, o.a[0])};
@@ -102,8 +103,55 @@ class Mapper {
       case Head::play_project: case Head::play_release: return project_atoms(hand_card(atom::kHand, o.a[0]), o);
       case Head::play_project_display: case Head::play_release_display:
         return project_atoms(display(atom::kDisplayTake, o.a[0]), o);
-      case Head::build: case Head::engineer: case Head::place: return placement(o);
+      case Head::build: case Head::engineer: case Head::place: case Head::build_extra: return placement(o);
       case Head::harbor: return {atom::kHarbor, hand_card(atom::kHandDiscard, o.a[0])};
+      // Marine Worlds option heads
+      case Head::draft:
+        if (o.n >= 2 && o.a[1] >= 0) return {atom::kDraftCard + o.a[0], atom::kDraftCard + o.a[1]};
+        return {atom::kDraftCard + o.a[0]};
+      case Head::gray_tile: return {atom::kGrayTile + o.a[0]};
+      case Head::trade_x: return {atom::kTradeX};
+      case Head::trade_m: return {atom::kTradeM};
+      case Head::trade_rep_x: return {atom::kTradeRepX};
+      case Head::trade_rep_m: return {atom::kTradeRepM};
+      case Head::glide_rep: return {atom::kGlideBonus + 0};
+      case Head::glide_appeal: return {atom::kGlideBonus + 1};
+      case Head::glide_kiosk: return {atom::kGlideBonus + 2};
+      case Head::symbiosis: return {zoo_card(atom::kZoo, o.a[0]), atom::kSymbiosisIdx + o.a[1]};
+      case Head::reef: return {zoo_card(atom::kZoo, o.a[0])};
+      case Head::expedition: return {zoo_card(atom::kZooGive, o.a[0])};
+      case Head::scuba: return {atom::kExpeditionScuba};
+      case Head::enlarge: {
+        int b = o.a[0];
+        Shape sh = standard_shape(BuildingKind::kEnclosure, pl_.zoo.buildings[b].size + 1);
+        int orient = placement_orientation(sh, o.cells);
+        return {building(b), atom::cell(lowest_cell(o.cells), orient)};
+      }
+      case Head::recon_remove: return {building(o.a[0])};
+      case Head::pay_appeal: return {atom::kPayAppeal};
+      case Head::hire_worker: return {atom::kHireWorker};
+      case Head::assoc_det: return {atom::kDetermination};
+      case Head::assoc_draw: return {atom::kAssocDraw};
+      case Head::sponsor_disc_m: return {atom::kSponsorDiscM, hand_card(atom::kHandDiscard, o.a[0])};
+      case Head::sponsor_disc_lvl: return {atom::kSponsorDiscLvl, hand_card(atom::kHandDiscard, o.a[0])};
+      case Head::sponsor_disc_snap: return {hand_card(atom::kHandDiscard, o.a[0]), display(atom::kDisplaySnap, o.a[1])};
+      case Head::sponsor_break_play: return {hand_card(atom::kHandDiscard, o.a[0]), hand_card(atom::kHand, o.a[1])};
+      case Head::play_split: {
+        AtomSequence seq = {atom::kPlaySplit, hand_card(atom::kHand, o.a[0])};
+        for (int i = 1; i + 1 < o.n; i += 2) {
+          seq.push_back(building(o.a[i]));
+          seq.push_back(atom::kSplitAmt + o.a[i + 1] - 1);
+        }
+        return seq;
+      }
+      case Head::play_display_split: {
+        AtomSequence seq = {atom::kPlaySplit, display(atom::kDisplayTake, o.a[0])};
+        for (int i = 1; i + 1 < o.n; i += 2) {
+          seq.push_back(building(o.a[i]));
+          seq.push_back(atom::kSplitAmt + o.a[i + 1] - 1);
+        }
+        return seq;
+      }
       default: action_error(std::string("unsupported option head ") + head_name(o.head));
     }
   }
@@ -160,7 +208,7 @@ class Mapper {
 
   ActionId public_slot(int c) const {
     int j = -1;
-    if (f_.kind == FrameKind::ab_hunter) {
+    if (f_.kind == FrameKind::ab_hunter || f_.kind == FrameKind::ab_scuba) {
       for (int k = 0; k < f_.d[fd::cards_n]; ++k) {
         if (f_.d[fd::cards_list + k] == c) j = k;
       }
@@ -168,7 +216,7 @@ class Mapper {
       auto it = std::find(s_.base_project_deck.begin(), s_.base_project_deck.end(), c);
       if (it != s_.base_project_deck.end()) j = static_cast<int>(it - s_.base_project_deck.begin());
     } else {
-      action_error("public list choice outside ab_hunter / ab_project");
+      action_error("public list choice outside ab_hunter / ab_scuba / ab_project");
     }
     if (j < 0) action_error("card not in the public list");
     // A Hunter reveal cannot be longer (it is a frame list); the base project pile has at most
@@ -211,6 +259,20 @@ class Mapper {
     return {first, atom::kPosition + o.a[1] - 1, atom::kMapToken + o.a[2], extra};
   }
 
+  ActionId search_pet_slot(int c) const {
+    std::vector<CardIdx> pets;
+    for (CardIdx d : s_.discard) {
+      if (is_animal(d) && card(d).tags[kIcon_pet] && std::find(pets.begin(), pets.end(), d) == pets.end()) {
+        pets.push_back(d);
+      }
+    }
+    auto it = std::find(pets.begin(), pets.end(), static_cast<CardIdx>(c));
+    if (it == pets.end()) action_error("search_pet: card not in discard");
+    int idx = static_cast<int>(it - pets.begin());
+    if (idx >= atom::kSearchPetSlots) action_error("search_pet: too many pet cards in discard");
+    return atom::kSearchPet + idx;
+  }
+
   AtomSequence placement(const Option& o) const {
     BuildingKind kind;
     int size;
@@ -218,7 +280,14 @@ class Mapper {
     if (o.n >= 2) {
       kind = static_cast<BuildingKind>(o.a[0]);
       size = o.a[1];
-      shape = standard_shape(kind, size);
+      if (kind == BuildingKind::kUnique) {
+        if (f_.kind != FrameKind::ab_recon_place) action_error("unique placement without recon frame");
+        int idx = f_.d[0] - 1;
+        CardIdx name = f_.d[3 + idx * 5 + 4];
+        shape = card_shape(name);
+      } else {
+        shape = standard_shape(kind, size);
+      }
     } else {
       if (f_.kind != FrameKind::sponsor_building) action_error("placement without a building kind");
       CardIdx c = f_.d[sponsor_building_card];
@@ -226,7 +295,7 @@ class Mapper {
       size = card(c).building.size;
       shape = card_shape(c);
     }
-    int verb = o.head == Head::build ? 0 : o.head == Head::engineer ? 1 : 2;
+    int verb = o.head == Head::build ? 0 : o.head == Head::engineer ? 1 : o.head == Head::place ? 2 : 3;
     int orient = placement_orientation(shape, o.cells);
     return {atom::kBuildingType + verb * atom::kBuildingTypes + building_type(kind, size),
             atom::cell(lowest_cell(o.cells), orient)};
@@ -252,6 +321,8 @@ int building_type(BuildingKind kind, int size) {
     case BuildingKind::kReptileHouse: return 8;
     case BuildingKind::kAviary: return 9;
     case BuildingKind::kUnique: return 10;
+    case BuildingKind::kSmallAquarium: return 11;
+    case BuildingKind::kLargeAquarium: return 12;
     default: action_error("unknown building kind");
   }
 }
@@ -300,11 +371,16 @@ void canonicalize_prefix(ArknovaState& st) {
 std::string atom_name(ActionId a) {
   static const char* kSimpleNames[] = {"skip", "done", "no", "yes", "money", "deck", "donate",
                                        "reputation", "repeat", "worker", "replenish", "give_card", "break",
-                                       "no_extra", "hidden_hand_card", "give_money", "harbor"};
+                                       "no_extra", "hidden_hand_card", "give_money", "harbor",
+                                       "rep_tile", "rep_appeal", "trade_x", "trade_m", "trade_rep_x",
+                                       "trade_rep_m", "expedition_scuba", "pay_appeal", "hire_worker",
+                                       "determination", "assoc_draw", "sponsor_disc_m", "sponsor_disc_lvl",
+                                       "play_split"};
   static_assert(std::size(kSimpleNames) == atom::kNumSimple);
   static const char* kTypeNames[] = {"enclosure1", "enclosure2", "enclosure3", "enclosure4", "enclosure5", "kiosk",
-                                     "pavilion", "petting_zoo", "reptile_house", "aviary", "unique"};
-  static const char* kVerbNames[] = {"build", "engineer", "place"};
+                                     "pavilion", "petting_zoo", "reptile_house", "aviary", "unique",
+                                     "small_aquarium", "large_aquarium"};
+  static const char* kVerbNames[] = {"build", "engineer", "place", "build_extra"};
   auto in = [a](int lo, int n) { return a >= lo && a < lo + n; };
   auto num = [](int v) { return std::to_string(v); };
   using namespace atom;
@@ -333,6 +409,12 @@ std::string atom_name(ActionId a) {
   if (in(kStored, kMapPackSlots)) return "stored:" + num(a - kStored);
   if (in(kContinent, kNumContinents)) return std::string("continent:") + kContinentNames[a - kContinent];
   if (in(kGeoBonus, kNumGeoBonuses)) return std::string("geo_bonus:") + kGeoBonusNames[a - kGeoBonus];
+  if (in(kDraftCard, 20)) return "draft_card:" + num(a - kDraftCard);
+  if (in(kGrayTile, kNumGrayTiles)) return "gray_tile:" + num(a - kGrayTile);
+  if (in(kGlideBonus, 3)) return "glide_bonus:" + num(a - kGlideBonus);
+  if (in(kSymbiosisIdx, 2)) return "symbiosis_idx:" + num(a - kSymbiosisIdx);
+  if (in(kSplitAmt, 5)) return "split_amt:" + num(a - kSplitAmt + 1);
+  if (in(kSearchPet, kSearchPetSlots)) return "search_pet:" + num(a - kSearchPet);
   if (in(kHand, kCardSlots)) return "hand:" + num(a - kHand);
   if (in(kHandDiscard, kCardSlots)) return "hand_discard:" + num(a - kHandDiscard);
   if (in(kDisplayTake, kDisplaySize)) return "display:" + num(a - kDisplayTake);

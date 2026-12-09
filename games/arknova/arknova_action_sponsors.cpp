@@ -24,9 +24,10 @@ std::vector<CellMask> building_spots(const State& s, int p, CardIdx c, bool* has
   q.build2 = pl.is_upgraded(kBuild);
   q.shape = &shape;
   q.need_rock = spec.rock;
-  q.need_water = spec.water;
+  q.need_water = (s.marine_worlds && card(c).id == 250) ? 2 : spec.water;
   q.min_border = spec.min_border;
   q.adjacent = spec.needs_adjacency;
+  q.water_only = (card(c).id == 279);
   q.any_terrain = pl.in_zoo(card_by_id(219));
   return pl.zoo.legal_placements(q);
 }
@@ -46,6 +47,7 @@ void play_sponsor(State& s, int p, CardIdx c, Chance& ch) {
   IconCounts added{};
   const auto& ci = card_icons(c);
   for (int k = 0; k < kNumIcons; ++k) added[k] = ci[k];
+  if (s.marine_worlds && d.id == 250) { ++added[kIcon_sea_animal]; ++added[kIcon_water]; }
   icons_played(s, p, added, before, ch);
   if (!g_upstream_rules) {
     // Push conservation before reputation and immediate_effect so LIFO resolves immediate effects
@@ -108,13 +110,61 @@ std::vector<Playable> playable(const State& s, int p, int budget, bool side2) {
 
 bool sponsors_feasible(State&, int, int) { return true; }
 
+bool sponsors_bonus_open(const State& s, int p, int var, bool side2, int stage) {
+  const Player& pl = s.players[p];
+  if (var == 1) {
+    return pl.xtokens >= 1 || pl.money >= 5;
+  }
+  if (var == 3) {
+    for (CardIdx c : pl.hand_cards()) {
+      if (side2 || is_sponsor(c)) return true;
+    }
+    return false;
+  }
+  if (var == 4) {
+    if (stage == 2 && side2) {
+      if (pl.hand_size < 2) return false;
+      for (CardIdx sp : pl.hand_cards()) {
+        if (can_play_sponsor(s, p, sp) && pl.money >= sr::sponsor_level(s, p, sp)) return true;
+      }
+      return false;
+    }
+    if (!side2) {
+      bool has_sp_hand = false, has_sp_disp = false;
+      for (CardIdx c : pl.hand_cards()) has_sp_hand |= is_sponsor(c);
+      for (int i = 0; i < kDisplaySize; ++i) has_sp_disp |= (s.display[i] != kNoCard && is_sponsor(s.display[i]));
+      return has_sp_hand && has_sp_disp;
+    }
+  }
+  return false;
+}
+
+void push_sponsors_bonus(State& s, int p, int var, bool side2, int stage) {
+  if (!sponsors_bonus_open(s, p, var, side2, stage)) return;
+  int bi = push(s, FrameKind::act_sponsors_bonus, p);
+  Frame& bf = frame(s, bi);
+  bf.d[0] = static_cast<std::int16_t>(var);
+  bf.d[1] = side2 ? 1 : 0;
+  bf.d[2] = static_cast<std::int16_t>(stage);
+}
+
 void sponsors_start(State& s, int p, int strength) {
+  s.sponsors2_money_gained = false;
+  s.sponsors3_discount = 0;
   int fi = push(s, FrameKind::act_sponsors, p);
   Frame& f = frame(s, fi);
+  const bool upg = is_upgraded(s, p, kSponsors);
   f.d[sponsors_strength] = static_cast<std::int16_t>(strength);
   f.d[sponsors_budget] = static_cast<std::int16_t>(sponsor_budget(s, p, strength));
   f.d[sponsors_played] = 0;
-  if (!g_upstream_rules) f.d[sponsors_upgraded] = is_upgraded(s, p, kSponsors);
+  f.d[sponsors_bonus_used] = 0;
+  if (!g_upstream_rules) f.d[sponsors_upgraded] = upg;
+  if (s.marine_worlds) {
+    int var = action_variant(s, p, kSponsors);
+    if (var == 1 || var == 3 || (var == 4 && !upg)) {
+      push_sponsors_bonus(s, p, var, upg, 0);
+    }
+  }
 }
 
 void sponsors_options(State& s, int fi, std::vector<Option>& out) {
@@ -129,12 +179,24 @@ void sponsors_apply(State& s, int fi, const Option& o, Chance& ch) {
   int p = f.player;
   Player& pl = s.players[p];
   bool side2 = sponsors_side2(s, f);
+  bool bonus_used = f.d[sponsors_bonus_used] != 0;
+  const int var = s.marine_worlds ? action_variant(s, p, kSponsors) : 0;
   if (o.head == Head::break_ || o.head == Head::done) {
     int strength = f.d[sponsors_strength];
     pop(s, fi);
     if (o.head == Head::break_) {
       gain(s, p, EffectKind::kEffMoney, strength * (side2 ? 2 : 1));
       advance_break(s, p, strength);
+      // LIFO: push bonus frame AFTER advance_break so it resolves BEFORE any triggered break_.
+      if (!bonus_used) {
+        if (var == 4 && side2) {
+          push_sponsors_bonus(s, p, 4, true, 2);
+        } else if (var == 1 || var == 3 || (var == 4 && !side2)) {
+          push_sponsors_bonus(s, p, var, side2, 1);
+        }
+      }
+    } else if (!bonus_used && (var == 1 || var == 3 || (var == 4 && !side2))) {
+      push_sponsors_bonus(s, p, var, side2, 1);
     }
     return;
   }
@@ -146,9 +208,17 @@ void sponsors_apply(State& s, int fi, const Option& o, Chance& ch) {
     pl.money -= o.a[0] + 1;
     c = take_from_display(s, o.a[0]);
   }
-  f.d[sponsors_budget] -= sr::sponsor_level(s, p, c);
+  int lvl = sr::sponsor_level(s, p, c);
+  if (s.sponsors3_discount > 0) s.sponsors3_discount = 0;  // applies to 1 sponsor card
+  f.d[sponsors_budget] -= lvl;
   ++f.d[sponsors_played];
-  if (!side2) pop(s, fi);
+  if (!side2) {
+    pop(s, fi);
+    if (!bonus_used && (var == 1 || var == 3 || var == 4)) {
+      // Push after-bonus BEFORE play_sponsor so play_sponsor's sub-frames resolve first, then after-bonus.
+      push_sponsors_bonus(s, p, var, side2, 1);
+    }
+  }
   play_sponsor(s, p, c, ch);
 }
 
@@ -197,17 +267,39 @@ struct Movable {
   int spaces;
 };
 
+bool is_aquarium_reloc(const Building& b) {
+  return is_aquarium(b.kind) || (b.kind == BuildingKind::kUnique && b.name == card_by_id(279));
+}
+
 std::vector<Movable> movable(const State& s, int p, int building) {
   const Player& pl = s.players[p];
   const Building& b = pl.zoo.buildings[building];
+  const bool dest_aq = is_aquarium_reloc(b);
   std::vector<Movable> found;
   for (int h = 0; h < pl.n_housing; ++h) {
     const HousingEntry& e = pl.housing[h];
-    if (pl.zoo.buildings[e.building].kind != BuildingKind::kEnclosure) continue;
+    if (e.building == building) continue;
+    const Building& src = pl.zoo.buildings[e.building];
+    // Base game: standard enclosure -> Reptile House / Aviary.
+    // Marine Worlds: also standard -> Aquarium, Reptile House <-> Aquarium (single-housing animals).
+    bool src_ok = (src.kind == BuildingKind::kEnclosure);
+    if (s.marine_worlds && !src_ok) {
+      if ((dest_aq && src.kind == BuildingKind::kReptileHouse) ||
+          (b.kind == BuildingKind::kReptileHouse && is_aquarium_reloc(src))) {
+        // Only relocate single-building entries (not multi-aquarium split animals).
+        int count = 0;
+        for (int j = 0; j < pl.n_housing; ++j) count += (pl.housing[j].card == e.card);
+        src_ok = (count == 1);
+      }
+    }
+    if (!src_ok) continue;
     const CardDef& d = card(e.card);
     for (int i = 0; i < d.n_special; ++i) {
-      if (special_building(d.special[i].kind) == b.kind && b.size - b.used >= d.special[i].size && terrain_ok(pl, b, d)) {
+      bool kind_ok = (d.special[i].kind == SpecialKind::kAquarium) ? dest_aq
+                                                                    : (special_building(d.special[i].kind) == b.kind);
+      if (kind_ok && b.size - b.used >= d.special[i].size && terrain_ok(pl, b, d)) {
         found.push_back({e.card, d.special[i].size});
+        break;
       }
     }
   }
@@ -235,10 +327,15 @@ void move_apply(State& s, int fi, const Option& o, Chance&) {
   }
   if (spaces < 0) engine_error("move_animals: animal cannot move");
   HousingEntry* h = find_housing(pl, o.a[0]);
-  if (g_upstream_rules) {
-    pl.zoo.buildings[h->building].occupied = false;
+  Building& old_b = pl.zoo.buildings[h->building];
+  if (old_b.kind == BuildingKind::kEnclosure) {
+    if (g_upstream_rules) {
+      old_b.occupied = false;
+    } else {
+      vacate_standard_enclosure(pl, static_cast<int>(h - pl.housing));
+    }
   } else {
-    vacate_standard_enclosure(pl, static_cast<int>(h - pl.housing));
+    old_b.used -= h->used;
   }
   pl.zoo.buildings[building].used += spaces;
   h->building = static_cast<std::int8_t>(building);
@@ -250,8 +347,11 @@ void move_apply(State& s, int fi, const Option& o, Chance&) {
 }  // namespace
 
 void after_special_built(State& s, int p, int building) {
-  BuildingKind k = s.players[p].zoo.buildings[building].kind;
-  if ((k == BuildingKind::kReptileHouse || k == BuildingKind::kAviary) && !movable(s, p, building).empty()) {
+  const Building& b = s.players[p].zoo.buildings[building];
+  BuildingKind k = b.kind;
+  bool triggers = (k == BuildingKind::kReptileHouse || k == BuildingKind::kAviary ||
+                   (s.marine_worlds && is_aquarium_reloc(b)));
+  if (triggers && !movable(s, p, building).empty()) {
     int fi = push(s, FrameKind::move_animals, p);
     frame(s, fi).d[move_animals_building] = static_cast<std::int16_t>(building);
   }
@@ -259,7 +359,12 @@ void after_special_built(State& s, int p, int building) {
 
 bool sponsors_action_open(const State& s, int fi) {
   const Frame& f = frame(s, fi);
-  return !playable(s, f.player, f.d[sponsors_budget], sponsors_side2(s, f)).empty();
+  const int var = s.marine_worlds ? action_variant(s, f.player, kSponsors) : 0;
+  if (!playable(s, f.player, f.d[sponsors_budget], sponsors_side2(s, f)).empty()) return true;
+  if (s.marine_worlds && !f.d[sponsors_bonus_used] && (var == 1 || var == 3)) {
+    return sponsors_bonus_open(s, f.player, var, sponsors_side2(s, f), 1);
+  }
+  return false;
 }
 
 void register_sponsors_action() {

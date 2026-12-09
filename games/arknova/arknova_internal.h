@@ -68,6 +68,7 @@ void register_sponsors_action();
 void register_relocate_frames();
 void register_ability_frames();
 void register_sponsor_effect_frames();
+void register_marine_worlds_frames();
 
 // ---- frame stack -----------------------------------------------------------------------
 
@@ -86,15 +87,17 @@ constexpr int extra_actions = 0, extra_optional = 1, extra_owner = 2;  // action
 constexpr int tile_space = 0;
 constexpr int free_build_n = 0, free_build_kinds = 1;  // pairs (BuildingKind, size)
 constexpr int discard_count = 0, discard_limit = 1;
-constexpr int cards_draw = 0, cards_discard = 1, cards_may_snap = 2, cards_upgraded = 3, cards_drawn = 4;
+constexpr int cards_draw = 0, cards_discard = 1, cards_may_snap = 2, cards_upgraded = 3, cards_drawn = 4,
+              cards_snap_left = 5;
 constexpr int build_budget = 0, build_upgraded = 1, build_normal_done = 2, build_engineer_used = 3,
-              build_built_n = 4, build_built = 5;  // built: pairs (BuildingKind, size)
+              build_built_n = 4, build_built = 5, build_extra_used = 26;  // built: pairs (BuildingKind, size)
 constexpr int kMaxBuilt = 10;
 // animals_upgraded: the side the action started on (kNull under g_upstream_rules: read live).
-constexpr int animals_remaining = 0, animals_played = 1, animals_phase = 2, animals_all_small = 3, animals_upgraded = 4;
+constexpr int animals_remaining = 0, animals_played = 1, animals_phase = 2, animals_all_small = 3, animals_upgraded = 4,
+              animals_can_a1 = 5;
 constexpr int kAnimalsPlay = 0, kAnimalsBonus = 1, kAnimalsTake = 2;  // animals_phase values
 constexpr int assoc_strength = 0, assoc_remaining = 1, assoc_used = 2 /* Task bit mask */, assoc_donated = 3,
-              assoc_side2 = 4;
+              assoc_side2 = 4, assoc_a3_excess = 5;
 }  // namespace fd
 
 // Project support options (association.py): a[0] project card or display index, a[1] slot
@@ -102,15 +105,47 @@ constexpr int assoc_strength = 0, assoc_remaining = 1, assoc_used = 2 /* Task bi
 constexpr int kExtraNone = 0, kExtraRelease = 1, kExtraToken = 2;
 inline Icon project_icon(ProjIcon pi) { return static_cast<Icon>(static_cast<int>(pi) - 1); }
 inline bool project_icon_is_plain(ProjIcon pi) {
-  return pi >= ProjIcon::kPIcon_bird && pi <= ProjIcon::kPIcon_rock;
+  return pi >= ProjIcon::kPIcon_bird && pi <= ProjIcon::kPIcon_sea_animal;
 }
 
 // ---- animals (actions/animals.py) ----------------------------------------------------
 
 struct Housing {
-  int building;
-  int spaces;  // 0 for a standard enclosure
+  int building = -1;
+  int spaces = 0;  // 0 for a standard enclosure
+  // Optional multi-aquarium split (Marine Worlds): up to 3 aquariums (small, large, underwater tunnel).
+  int n_split = 0;
+  int split_b[3] = {-1, -1, -1};
+  int split_u[3] = {0, 0, 0};
 };
+int effective_capacity(const Player& pl, const Building& b);
+int action_variant(const State& s, int p, int action);
+// Marine Worlds module (arknova_marine_worlds.cpp)
+namespace mw {
+void start_draft(State& s, std::mt19937_64& rng);
+void push_reef_triggers(State& s, int p, CardIdx played_card);
+void resolve_reef_effect(State& s, int p, ReefKind rk, Chance& ch);
+void push_trade(State& s, int p, bool sponsors1_side2 = false);
+void push_glide(State& s, int p, int max_discard);
+void push_scuba_dive(State& s, int p, int count, Chance& ch);
+void push_symbiosis(State& s, int p, CardIdx self_card);
+void push_expedition(State& s, int p, Chance& ch);
+void push_search_pet(State& s, int p);
+void push_increase_size(State& s, int p);
+void push_reconstruction(State& s, int p);
+void resolve_plan_play_bonus(State& s, int p, CardIdx project, Chance& ch);
+void resolve_plan_slot_bonus(State& s, int p, CardIdx project, int slot_index, Chance& ch);
+void reveal_until_icon(State& s, int p, Icon icon, Chance& ch);
+void reveal_until_icon_tuck_bottom(State& s, int p, Icon icon, Chance& ch);
+void turn_options(State& s, std::vector<Option>& out);
+bool is_turn_option(const Option& o);
+void turn_apply(State& s, const Option& o, Chance& ch);
+void award_bonus_tile(State& s, int p, BonusTile tile, Chance& ch);
+bool card_in_game(const State& s, CardIdx c);
+IconCounts effective_card_icons(const State& s, CardIdx c);
+int effective_project_slot_req(const State& s, CardIdx project, int slot_idx);
+int final_scoring_thresholds(int printed_id, int count);
+}  // namespace mw
 std::vector<Housing> housings(const Player& pl, CardIdx c);
 int animal_cost(const Player& pl, CardIdx c);
 int animal_count(const State& s, int p, int strength);  // animals an Animals action of this strength plays
@@ -151,7 +186,8 @@ void hunter(State& s, int p, int value, Chance& ch);
 
 // ---- sponsors (actions/sponsors.py) ----------------------------------------------------
 
-constexpr int sponsors_strength = 0, sponsors_budget = 1, sponsors_played = 2, sponsors_upgraded = 3;
+constexpr int sponsors_strength = 0, sponsors_budget = 1, sponsors_played = 2, sponsors_upgraded = 3,
+              sponsors_bonus_used = 4;
 constexpr int sponsor_building_card = 0;
 constexpr int move_animals_building = 0;
 // Legal positions for the card's unique building; `has_building` is false for cards without one.

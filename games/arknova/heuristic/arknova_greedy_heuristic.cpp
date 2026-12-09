@@ -82,14 +82,71 @@ struct PlayGain {
   bool playable;
 };
 
+double draft_card_value(int card_id) {
+  // card_id = action * 4 + (variant - 1): 0..3 Animals 1..4, 4..7 Build 1..4, 8..11 Cards 1..4,
+  // 12..15 Association 1..4, 16..19 Sponsors 1..4.
+  static constexpr double kTier[20] = {
+      // Animals 1..4
+      2.6, 1.5, 3.0, 2.3,
+      // Build 1..4
+      2.4, 2.3, 3.4, 1.8,
+      // Cards 1..4
+      2.8, 1.9, 2.7, 3.2,
+      // Association 1..4
+      1.7, 3.1, 2.5, 2.0,
+      // Sponsors 1..4
+      2.2, 2.9, 2.4, 1.8,
+  };
+  return (card_id >= 0 && card_id < 20) ? kTier[card_id] : 0.0;
+}
+
+double draft_option_value(const Player& pl, const Option& o) {
+  if (o.head == Head::draft) {
+    if (o.n >= 2) {
+      return draft_card_value(o.a[0]) + (o.a[1] >= 0 ? draft_card_value(o.a[1]) : 0.0);
+    }
+    int cid = o.a[0];
+    int act = cid / 4;
+    double v = draft_card_value(cid);
+    // Avoid picking a duplicate action type to maximize round-2 keep flexibility.
+    for (int i = 0; i < 3; ++i) {
+      if (pl.draft_kept[i] >= 0 && pl.draft_kept[i] / 4 == act) v -= 1.2;
+    }
+    return v;
+  }
+  return 0.0;
+}
+
+int count_reef_dwellers(const Player& pl) {
+  int n = 0;
+  for (int i = 0; i < pl.n_zoo_cards; ++i) {
+    ReefKind r = card(pl.zoo_cards[i]).reef;
+    if (r != ReefKind::kReefNone && r != ReefKind::kReefHelpful) ++n;
+  }
+  return n;
+}
+
 PlayGain play_gain(const Player& pl, CardIdx c, double left, const GreedyWeights& w) {
   const CardDef& d = card(c);
   double printed = d.appeal + w.conservation * d.conservation + w.reputation * d.reputation;
   if (d.type == CardType::kAnimal) {
     int cost = animal_cost(pl, c);
-    if (housings(pl, c).empty() && d.enc_standard > 0) cost += kBuildCostPerSpace * d.enc_standard;
-    double gain = printed + (d.n_abilities ? 1.0 : 0.0) - cost * w.money;
-    return {gain, cost, unmet_requirements(pl, c) == 0};
+    if (housings(pl, c).empty()) {
+      if (d.enc_standard > 0) {
+        cost += kBuildCostPerSpace * d.enc_standard;
+      } else if (d.n_special > 0 && d.special[0].kind == SpecialKind::kAquarium) {
+        cost += kBuildCostPerSpace * std::max<int>(1, d.special[0].size);
+      }
+    }
+    double ab_bonus = d.n_abilities ? 1.0 : 0.0;
+    if (d.reef != ReefKind::kReefNone) {
+      int reefs = count_reef_dwellers(pl);
+      ab_bonus += 1.5 * ((d.reef != ReefKind::kReefHelpful ? 1 : 0) + reefs);
+    }
+    int unmet = unmet_requirements(pl, c);
+    bool playable = unmet == 0 || (pl.camouflage_left > 0 && unmet <= pl.camouflage_left);
+    double gain = printed + ab_bonus - cost * w.money;
+    return {gain, cost, playable};
   }
   if (d.type == CardType::kSponsor) {
     return {printed + sponsor_lasting(c, w) * left + 1.0, 0, unmet_requirements(pl, c) == 0};
@@ -153,32 +210,49 @@ int card_strength(const State& s, int owner, int action) {
 std::vector<int> shortlist(const State& s, const std::vector<Option>& options) {
   const Frame& f = s.top();
   std::vector<int> out;
-  if (f.kind == FrameKind::act_build || f.kind == FrameKind::free_build || f.kind == FrameKind::sponsor_building) {
+  if (f.kind == FrameKind::act_build || f.kind == FrameKind::free_build || f.kind == FrameKind::sponsor_building ||
+      f.kind == FrameKind::ab_recon_place || f.kind == FrameKind::act_build_extra ||
+      f.kind == FrameKind::ab_increase_size) {
     const Zoo& zoo = s.players[f.player].zoo;
     std::vector<std::tuple<int, int, int>> keys;
     std::map<std::tuple<int, int, int>, std::vector<int>> groups;
     std::vector<int> rest;
     for (int i = 0; i < static_cast<int>(options.size()); ++i) {
       const Option& o = options[i];
-      bool placement = o.head == Head::build || o.head == Head::engineer || o.head == Head::place;
+      bool placement = o.head == Head::build || o.head == Head::engineer || o.head == Head::place ||
+                       o.head == Head::build_extra || o.head == Head::enlarge;
       if (!placement || !o.cells) {
         rest.push_back(i);
         continue;
       }
-      auto key = o.n >= 2 ? std::make_tuple(static_cast<int>(o.head), int{o.a[0]}, int{o.a[1]})
-                          : std::make_tuple(static_cast<int>(o.head), -1, -1);
+      auto key = o.head == Head::enlarge
+                     ? std::make_tuple(static_cast<int>(o.head), int{o.a[0]}, -1)
+                     : o.n >= 2 ? std::make_tuple(static_cast<int>(o.head), int{o.a[0]}, int{o.a[1]})
+                                : std::make_tuple(static_cast<int>(o.head), -1, -1);
       if (!groups.count(key)) keys.push_back(key);
       groups[key].push_back(i);
     }
     for (const auto& key : keys) {
       std::vector<int>& g = groups[key];
-      bool enclosure = std::get<1>(key) == static_cast<int>(BuildingKind::kEnclosure);
+      bool enclosure = std::get<1>(key) == static_cast<int>(BuildingKind::kEnclosure) ||
+                       std::get<0>(key) == static_cast<int>(Head::enlarge);
       std::vector<double> score(options.size());
       for (int i : g) score[i] = placement_score(zoo, options[i].cells, enclosure);
       std::stable_sort(g.begin(), g.end(), [&](int a, int b) { return score[a] > score[b]; });
       out.insert(out.end(), g.begin(), g.begin() + std::min<std::size_t>(g.size(), kPlacementsPerBuilding));
     }
     out.insert(out.end(), rest.begin(), rest.end());
+    return out;
+  }
+  if (f.kind == FrameKind::act_animals && options.size() > 24) {
+    std::map<std::pair<int, int>, int> split_seen;
+    for (int i = 0; i < static_cast<int>(options.size()); ++i) {
+      const Option& o = options[i];
+      if (o.head == Head::play_split || o.head == Head::play_display_split) {
+        if (++split_seen[{static_cast<int>(o.head), int{o.a[0]}}] > 2) continue;
+      }
+      out.push_back(i);
+    }
     return out;
   }
   bool turn = f.kind == FrameKind::turn || f.kind == FrameKind::extra_action;
@@ -209,9 +283,19 @@ void finish_passively(State& s, Chance& ch) {
 double value_after(const State& s, const Option& o, int p, int depth, const GreedyWeights& w, Chance& ch) {
   State clone = s;
   step(clone, o, ch);
-  if (depth && !clone.over && clone.top().kind != FrameKind::turn && clone.top().player == p) {
+  bool same_turn_bonus = (o.head == Head::gray_tile || o.head == Head::hand_boost || o.head == Head::unstore) &&
+                         !clone.over && clone.top().kind == FrameKind::turn && clone.top().player == p;
+  if (depth && !clone.over && clone.top().player == p && (clone.top().kind != FrameKind::turn || same_turn_bonus)) {
     std::vector<Option> follow = legal_options(clone);
     std::vector<int> keep = shortlist(clone, follow);
+    if (same_turn_bonus) {
+      keep.erase(std::remove_if(keep.begin(), keep.end(),
+                                [&](int i) {
+                                  Head h = follow[i].head;
+                                  return h == Head::gray_tile || h == Head::hand_boost || h == Head::unstore;
+                                }),
+                 keep.end());
+    }
     if (keep.size() > kFollowWidth) keep.resize(kFollowWidth);
     if (keep.size() > 1) {
       double best = -std::numeric_limits<double>::infinity();
@@ -275,9 +359,29 @@ double greedy_evaluate(const State& s, int p, const GreedyWeights& w) {
                               [&](CardIdx c) { return houses_standard(pl, c, b); });
       double share = fits ? 1.0 : w.idle_enclosure;
       value += kBuildCostPerSpace * bd.size * w.money * share + (fits ? 0.3 : 0.0);
-    } else if (is_special(bd.kind)) {
-      value += kBuildCostPerSpace * (bd.size - bd.used) * w.money * w.idle_enclosure;
+    } else if (is_special(bd.kind) || (bd.kind == BuildingKind::kUnique && bd.name == card_by_id(279))) {
+      double share = w.idle_enclosure;
+      if (s.marine_worlds && (is_aquarium(bd.kind) || bd.name == card_by_id(279)) && bd.size > bd.used) {
+        bool has_sea = std::any_of(playable_animals.begin(), playable_animals.end(),
+                                   [](CardIdx c) { return card(c).tags[kIcon_sea_animal] > 0; });
+        if (has_sea) share = 0.85;
+      }
+      value += kBuildCostPerSpace * (bd.size - bd.used) * w.money * share;
     }
+  }
+
+  if (s.marine_worlds) {
+    // Reef Dweller compounding engine bonus
+    int reefs = count_reef_dwellers(pl);
+    if (reefs > 0) value += 0.7 * reefs * (reefs + 1) * 0.5 * left;
+    // Unspent gray one-time bonus tiles (and active pre-turn flags)
+    if (pl.gray_tiles & (1u << kGraySponsor)) value += 2.2;
+    if ((pl.gray_tiles & (1u << kGrayIgnore3)) || (s.current == p && s.ignore3_active)) value += 2.5;
+    if (pl.gray_tiles & (1u << kGrayExtraShift)) value += 2.4;
+    if ((pl.gray_tiles & (1u << kGrayWildIcon)) || (s.current == p && s.wild_icon_active)) value += 3.0;
+    if (pl.hand_plus1) value += 1.6 * left;
+    if (pl.has_new_university()) value += 0.8 * left;
+    if (s.rep_bonus_tile >= 0 && pl.reputation >= 12) value += 0.5 * (pl.reputation - 11);
   }
 
   if (s.end_by == p || (s.end_by < 0 && pl.victory_points() >= 0)) {
@@ -299,6 +403,10 @@ std::vector<double> greedy_values(const State& s, int p, const std::vector<Optio
   const Frame& f = s.top();
   if (f.kind == FrameKind::setup_keep) {
     for (std::size_t i = 0; i < options.size(); ++i) value[i] = keep_value(s.players[p], options[i], w);
+    return value;
+  }
+  if (f.kind == FrameKind::setup_draft) {
+    for (std::size_t i = 0; i < options.size(); ++i) value[i] = draft_option_value(s.players[p], options[i]);
     return value;
   }
   SearchChance chance(rng);
@@ -506,7 +614,17 @@ class Lookahead {
       State first = s;
       step(first, firsts[r], ch_);
       std::vector<State> branches;
-      if (!first.over && first.top().kind != FrameKind::turn && first.top().player == p) {
+      bool same_turn_bonus = (firsts[r].head == Head::gray_tile || firsts[r].head == Head::hand_boost ||
+                              firsts[r].head == Head::unstore) &&
+                             !first.over && first.top().kind == FrameKind::turn && first.top().player == p;
+      if (same_turn_bonus) {
+        std::vector<Option> nexts = turn_options(first);
+        for (const Option& x : nexts) {
+          if (x.head == Head::gray_tile || x.head == Head::hand_boost || x.head == Head::unstore) continue;
+          branches.push_back(first);
+          step(branches.back(), x, ch_);
+        }
+      } else if (!first.over && first.top().kind != FrameKind::turn && first.top().player == p) {
         std::vector<Option> all = legal_options(first);
         std::vector<int> keep = shortlist(first, all);
         if (keep.size() > 1) {
@@ -676,7 +794,9 @@ HeuristicResult ArknovaLookaheadHeuristic::pick(IGameState& masked_state, const 
                      [this](const State& s, int p, const std::vector<Option>& options, std::mt19937_64& rng) {
                        const Frame& f = s.top();
                        bool own_turn = f.kind == FrameKind::turn || (s.current == p && f.player == p);
-                       if (f.kind == FrameKind::setup_keep || !own_turn) return greedy_values(s, p, options, w_, rng);
+                       if (f.kind == FrameKind::setup_keep || f.kind == FrameKind::setup_draft || !own_turn) {
+                         return greedy_values(s, p, options, w_, rng);
+                       }
                        SearchChance chance(rng);
                        return Lookahead(cfg_, w_, chance).plan_candidates(s, p, options);
                      });
@@ -689,7 +809,9 @@ HeuristicResult ArknovaMonteCarloHeuristic::pick(IGameState& masked_state, const
                      [&](const State& s, int p, const std::vector<Option>& options, std::mt19937_64& rng) {
                        const Frame& f = s.top();
                        bool own_turn = f.kind == FrameKind::turn || (s.current == p && f.player == p);
-                       if (f.kind == FrameKind::setup_keep || !own_turn) return greedy_values(s, p, options, w_, rng);
+                       if (f.kind == FrameKind::setup_keep || f.kind == FrameKind::setup_draft || !own_turn) {
+                         return greedy_values(s, p, options, w_, rng);
+                       }
                        SearchChance chance(rng);
                        std::vector<double> beam = Lookahead(cfg_.beam, w_, chance).plan_candidates(s, p, options);
                        return rollout_values(s, masked_state, *tracker, p, options, beam, cfg_, w_, rng, started);

@@ -24,10 +24,10 @@
 namespace board_ai::arknova {
 
 constexpr std::int16_t kNull = -32768;  // "None" in frame data and option fields
-constexpr int kCardSlots = 240;  // >= num_cards(); checked at startup
+constexpr int kCardSlots = 304;  // >= num_cards() (297 with Marine Worlds); checked at startup
 constexpr int kMaxZooCards = 64;
 constexpr int kMaxFinalCards = 6;
-constexpr int kMaxHousing = 48;
+constexpr int kMaxHousing = 64;
 constexpr int kMaxActionTokens = 4;
 constexpr int kMaxCardTokens = 12;
 constexpr int kMaxTucked = 24;
@@ -35,13 +35,23 @@ constexpr int kMapPackSlots = 3;  // Rescue Station's slots under the map; Caves
 // Tournament 1's hand card discard: free this turn, discarded (the next action gets +1), used.
 constexpr std::int8_t kBoostFree = 0, kBoostPending = 1, kBoostUsed = 2;
 constexpr const char* kHandBoostNames[] = {"free", "pending", "used"};
-constexpr int kMaxStack = 48;
+constexpr int kMaxStack = 64;
 // A frame's card list (Hunter reveal) starts at d[1]: room for every predator icon of the game
 // (the Spotted Hyena Compound reveals one card per predator icon in the zoo); checked at startup.
-constexpr int kFrameData = 32;
+constexpr int kFrameData = 48;
 constexpr int kMaxTurnDepth = 4;
 constexpr int kMaxAfter = 8;
 constexpr int kMaxProjectsInPlay = kBaseProjects + kProjectsAboveBoard;
+constexpr int kMaxPlayerUniversities = 3;
+
+// Gray one-time Marine Worlds bonus tiles (bit indices in Player::gray_tiles).
+enum GrayTileBit : std::uint8_t {
+  kGraySponsor = 0,     // Play a Sponsor from hand paying X = level
+  kGrayIgnore3 = 1,     // Ignore up to 3 conditions on 1 Animal card
+  kGrayExtraShift = 2,  // Return 1 association worker to notepad
+  kGrayWildIcon = 3,    // Use as any 1 icon when supporting a base conservation project
+  kNumGrayTiles = 4,
+};
 
 enum class TokenKind : std::uint8_t { kVenom, kConstriction, kMultiplier };
 constexpr const char* kTokenKindNames[] = {"venom", "constriction", "multiplier"};
@@ -61,6 +71,11 @@ constexpr std::int8_t kLastActionXtoken = kNumActions;  // Player::last_action v
   X(place_multiplier)                                                                               \
   X(setup_keep) X(sponsor_building) X(take_card) X(turn) X(upgrade) X(upgrade_or_worker)            \
   X(waza_kind)                                                                                      \
+  /* Marine Worlds choice frames */                                                                 \
+  X(setup_draft) X(rep_bonus_tile) X(ab_trade) X(ab_glide) X(ab_glide_bonus) X(ab_scuba)           \
+  X(ab_symbiosis) X(ab_reef) X(ab_expedition) X(ab_search_pet) X(ab_increase_size)                  \
+  X(ab_recon_remove) X(ab_recon_place) X(act_animals_bonus) X(act_sponsors_bonus)                   \
+  X(act_cards_clever) X(act_build_extra)                                                            \
   /* auto frames */                                                                                 \
   X(break_) X(drawn_effect) X(extra_end) X(final_scoring) X(next_turn) X(turn_end)
 
@@ -92,7 +107,13 @@ struct Frame {
   X(play_release) X(play_release_display) X(break_) X(pick) X(take) X(target) X(move) X(boost)     \
   X(yes) X(no) X(replenish) X(kind) X(card) X(discard_display) X(discard_hand) X(tuck) X(sponsor)  \
   X(project) X(stable) X(return_) X(sell) X(harbor) X(bonus) X(hand_boost) X(store) X(unstore)       \
-  X(mark) X(shark) X(cut_down) X(shift) X(continent)
+  X(mark) X(shark) X(cut_down) X(shift) X(continent)                                                \
+  /* Marine Worlds option heads */                                                                  \
+  X(draft) X(trade_x) X(trade_m) X(trade_rep_x) X(trade_rep_m)                                      \
+  X(glide_rep) X(glide_appeal) X(glide_kiosk) X(symbiosis) X(reef) X(expedition) X(scuba)           \
+  X(gray_tile) X(hire_worker) X(assoc_draw) X(assoc_det)                                            \
+  X(sponsor_disc_m) X(sponsor_disc_lvl) X(sponsor_disc_snap) X(sponsor_break_play)                  \
+  X(recon_remove) X(enlarge) X(play_split) X(play_display_split) X(pay_appeal) X(build_extra)
 
 enum class Head : std::uint8_t {
 #define ARKNOVA_ENUM(k) k,
@@ -136,7 +157,7 @@ struct Player {
   std::int8_t n_partner_zoos = 0;
   std::int8_t partner_zoos[kMaxPartnerZoos] = {};
   std::int8_t n_universities = 0;
-  std::int8_t universities[kNumUniversities] = {};
+  std::int8_t universities[kMaxPlayerUniversities] = {};
   bool tokens[kNumMapTokens] = {true, true, true, true, true, true, true};  // still on the map's left edge
   std::array<std::uint8_t, kCardSlots> hand{};        // membership by CardIdx
   std::array<std::uint8_t, kCardSlots> hand_known{};  // the opponent saw the card enter the hand (public_hand)
@@ -169,6 +190,17 @@ struct Player {
   std::int8_t concealed = 0;           // Artificial Intelligence: card slots concealed (1, 2, 4, 5 in turn)
   std::uint8_t quarters = 0;           // Drawing Board: bit per area completely covered now
   std::int8_t hand_boost = 0;          // Tournament 1, this turn: kBoostFree, kBoostPending or kBoostUsed
+  // Marine Worlds expansion fields (all 0/false in base game).
+  bool marine_worlds = false;
+  std::int8_t action_variant[kNumActions] = {};  // 0 = standard, 1..4 = asymmetric MW action card
+  std::uint8_t gray_tiles = 0;                   // bitmask of unflipped gray bonus tiles (GrayTileBit)
+  bool hand_plus1 = false;                       // Bonus tile Hand+1 ongoing effect
+  bool no_placement_bonuses = false;             // Sponsor 280 Reconstruction ongoing effect
+  std::int8_t donations_made = 0;                // count of donations made by this player (S268)
+  std::int8_t camouflage_left = 0;               // Camouflage condition ignores remaining this turn
+  bool landscape_xtoken_used = false;            // S276 max 1 X-token per action/break from pavilions
+  std::int8_t draft_pool[3] = {-1, -1, -1};      // MW setup draft: cards currently offered (0..19)
+  std::int8_t draft_kept[3] = {-1, -1, -1};      // MW setup draft: cards picked so far (0..19)
 
   int strength(int action) const;
   bool is_upgraded(int action) const { return upgraded >> action & 1; }
@@ -177,7 +209,9 @@ struct Player {
   int projects_supported() const;
   int victory_points() const { return arknova::victory_points(appeal, conservation); }
   bool has_university(University u) const;
+  bool has_new_university() const;
   bool has_partner_zoo(int continent) const;
+  int partner_zoo_count(int continent) const;
   bool in_zoo(CardIdx c) const;
   std::vector<CardIdx> hand_cards() const;  // ascending CardIdx
 };
@@ -201,6 +235,17 @@ struct TurnCtx {
 struct State {
   std::int8_t map = 0;  // map_def index; every zoo is on this map (Zoo::map)
   bool promos = false;  // BGA's promo sponsors (is_bga_promo) are in this game's cards; new_game leaves them out
+  bool marine_worlds = false;  // Marine Worlds expansion enabled
+  bool generic_uni_available = false;   // MW: generic 4th university is on Association board
+  std::uint8_t new_unis_available = 0;  // MW: bit 0..5 per new animal university (kUniBird..kUniSeaAnimal)
+  std::int8_t rep_bonus_tile = -1;      // MW: BonusTile at space 15 of Reputation track (-1 if taken/base)
+  bool sponsors2_money_gained = false;  // MW Sponsors 2: any money gained during current Sponsors action
+  std::int8_t sponsors3_discount = 0;   // MW Sponsors 3 II: -2 level discount active this Sponsors action
+  bool ignore3_active = false;          // MW gray tile: ignore up to 3 conditions on next animal played
+  bool wild_icon_active = false;        // MW gray tile: wild icon active for next base project support
+  bool build4_terrain_used = false;     // MW Build 4: already covered 1 rock/water space this Build action
+  std::int8_t partner_zoo_supply[kNumContinents] = {3, 3, 3, 3, 3};  // MW Assoc 1 supply (3 off-board + 1 on board = 4)
+  std::int8_t base_uni_supply[kBaseUniversities] = {3, 3, 3};        // MW Assoc 1 II supply (3 off-board + 1 on board = 4)
   Player players[kPlayers];
   std::int8_t current = 0;
   bool harbor_used = false;  // turn_flags["harbor"]: the Map 4 harbour was used this turn
@@ -293,7 +338,7 @@ std::string feed_json(const Feed& f);
 
 // Python new_game on map `map` (map_def index) with this engine's own shuffles (the differential
 // test imports Python's setup).
-void new_game(State& s, std::mt19937_64& rng, int map = 0);
+void new_game(State& s, std::mt19937_64& rng, int map = 0, bool marine_worlds = false);
 std::vector<Option> legal_options(State& s);
 void step(State& s, const Option& option, Chance& chance);
 std::vector<int> winners(const State& s);

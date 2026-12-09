@@ -14,7 +14,7 @@ namespace board_ai::arknova {
 
 namespace {
 
-constexpr int kPackVersion = 0xA48;
+constexpr int kPackVersion = 0xA49;
 
 void fill_slots(std::int16_t* first, int n, std::int16_t v) { std::fill(first, first + n, v); }
 
@@ -123,13 +123,15 @@ ArknovaState::ArknovaState() {
 void ArknovaState::reset_with_seed(std::uint64_t seed) {
   IGameState::reset_step_count_base();
   const bool bga_only = bga_maps_only;
+  const bool mw = marine_worlds;
   *this = ArknovaState();
   bga_maps_only = bga_only;
+  marine_worlds = mw;
   std::mt19937_64 rng(seed);
   // Both zoos use one map, drawn uniformly per game from the variant's pool.
   const std::vector<int>& pool = selfplay_maps(bga_maps_only);
   const int map = pool[static_cast<std::size_t>(rng() % pool.size())];
-  new_game(core, rng, map);
+  new_game(core, rng, map, marine_worlds);
   viz::init_viz(*this, schema());
   absorb_step(*this);
   advance_forced(*this, rng);
@@ -246,7 +248,11 @@ void ArknovaState::pack_public(std::vector<int>& out) const {
   const State& s = core;
   out.clear();
   out.push_back(kPackVersion);
-  out.insert(out.end(), {s.map, s.harbor_used, s.promos});
+  out.insert(out.end(), {s.map, s.harbor_used, s.promos, s.marine_worlds, s.generic_uni_available,
+                         s.new_unis_available, s.rep_bonus_tile, s.sponsors2_money_gained, s.sponsors3_discount,
+                         s.ignore3_active, s.wild_icon_active, s.build4_terrain_used});
+  out.insert(out.end(), s.partner_zoo_supply, s.partner_zoo_supply + kNumContinents);
+  out.insert(out.end(), s.base_uni_supply, s.base_uni_supply + kBaseUniversities);
   for (int p = 0; p < kPlayers; ++p) {
     const Player& pl = s.players[p];
     out.insert(out.end(), {pl.appeal, pl.money, pl.conservation, pl.reputation, pl.xtokens, pl.upgraded, pl.workers});
@@ -291,6 +297,11 @@ void ArknovaState::pack_public(std::vector<int>& out) const {
     out.insert(out.end(), {pl.continent_markers, pl.n_rescued});
     out.insert(out.end(), pl.rescued, pl.rescued + pl.n_rescued);
     out.insert(out.end(), {pl.n_stored, pl.concealed, pl.quarters, pl.hand_boost});
+    out.insert(out.end(), pl.action_variant, pl.action_variant + kNumActions);
+    out.insert(out.end(), {pl.gray_tiles, pl.hand_plus1, pl.no_placement_bonuses, pl.donations_made,
+                           pl.camouflage_left, pl.landscape_xtoken_used});
+    out.insert(out.end(), pl.draft_pool, pl.draft_pool + 3);
+    out.insert(out.end(), pl.draft_kept, pl.draft_kept + 3);
   }
   out.push_back(s.current);
   out.push_back(static_cast<int>(s.deck.size()));
@@ -339,8 +350,20 @@ void ArknovaState::unpack_public(const std::vector<int>& in) {
   if (core.map < 0 || core.map >= num_maps()) throw std::runtime_error("arknova: packed public state has a bad map");
   core.harbor_used = r.next() != 0;
   core.promos = r.next() != 0;
+  core.marine_worlds = r.next() != 0;
+  core.generic_uni_available = r.next() != 0;
+  core.new_unis_available = r.as<std::uint8_t>();
+  core.rep_bonus_tile = r.as<std::int8_t>();
+  core.sponsors2_money_gained = r.next() != 0;
+  core.sponsors3_discount = r.as<std::int8_t>();
+  core.ignore3_active = r.next() != 0;
+  core.wild_icon_active = r.next() != 0;
+  core.build4_terrain_used = r.next() != 0;
+  for (auto& v : core.partner_zoo_supply) v = r.as<std::int8_t>();
+  for (auto& v : core.base_uni_supply) v = r.as<std::int8_t>();
   for (int p = 0; p < kPlayers; ++p) {
     Player& pl = core.players[p];
+    pl.marine_worlds = core.marine_worlds;
     pl.zoo.map = core.map;
     pl.appeal = r.as<std::int16_t>();
     pl.money = r.as<std::int16_t>();
@@ -353,7 +376,7 @@ void ArknovaState::unpack_public(const std::vector<int>& in) {
     for (auto& v : pl.workers_out) v = r.as<std::int8_t>();
     pl.n_partner_zoos = static_cast<std::int8_t>(r.count(kMaxPartnerZoos, "partner zoos"));
     for (int i = 0; i < pl.n_partner_zoos; ++i) pl.partner_zoos[i] = r.as<std::int8_t>();
-    pl.n_universities = static_cast<std::int8_t>(r.count(kNumUniversities, "universities"));
+    pl.n_universities = static_cast<std::int8_t>(r.count(kMaxPlayerUniversities, "universities"));
     for (int i = 0; i < pl.n_universities; ++i) pl.universities[i] = r.as<std::int8_t>();
     for (bool& t : pl.tokens) t = r.next() != 0;
     pl.hand_size = r.as<std::int16_t>();
@@ -406,6 +429,15 @@ void ArknovaState::unpack_public(const std::vector<int>& in) {
     pl.concealed = r.as<std::int8_t>();
     pl.quarters = r.as<std::uint8_t>();
     pl.hand_boost = r.as<std::int8_t>();
+    for (auto& v : pl.action_variant) v = r.as<std::int8_t>();
+    pl.gray_tiles = r.as<std::uint8_t>();
+    pl.hand_plus1 = r.next() != 0;
+    pl.no_placement_bonuses = r.next() != 0;
+    pl.donations_made = r.as<std::int8_t>();
+    pl.camouflage_left = r.as<std::int8_t>();
+    pl.landscape_xtoken_used = r.next() != 0;
+    for (auto& v : pl.draft_pool) v = r.as<std::int8_t>();
+    for (auto& v : pl.draft_kept) v = r.as<std::int8_t>();
   }
   State& s = core;
   s.current = r.as<std::int8_t>();
