@@ -118,6 +118,7 @@ def compile_wasm(web_games: list[dict], wasm_out_dir: Path, jobs: int) -> None:
         PROJECT_ROOT / "engine" / "search" / "search_algorithm.cpp",
         PROJECT_ROOT / "engine" / "search" / "exact_bag_search.cpp",
         PROJECT_ROOT / "engine" / "search" / "rollout_search.cpp",
+        PROJECT_ROOT / "engine" / "search" / "turn_beam_search.cpp",
         PROJECT_ROOT / "engine" / "search" / "tail_solver.cpp",
         PROJECT_ROOT / "engine" / "infer" / "onnx_policy_value_evaluator.cpp",
         PROJECT_ROOT / "heuristic" / "random_heuristic.cpp",
