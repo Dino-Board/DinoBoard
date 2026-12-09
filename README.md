@@ -66,9 +66,6 @@ algorithm walkthrough.
 | Forest Shuffle | random + hidden info | ✗ | — | — | — |
 
 > Cell legend: ✓ = trained network available (or built-in Web UI), ✗ = supported variant without a trained network yet, — = not supported / no built-in Web UI.
->
-> Token-transformer networks: Ark Nova, Brass: Birmingham (graph-sparse + autoregressive belief), The Castles of Burgundy (V2 full-dense hex-graph + V1 teacher), and Forest Shuffle (token + RelationBias + autoregressive belief) by default; Splendor, Carcassonne, Harmonies, Azul, and 6 nimmt! via their `*_tok` / `*_rtok_v2` variants and `train_transformer*.json` configs.
-> 2p web games of Splendor, Carcassonne, and Harmonies run trained transformer variants (`web_variants` in `game.json`); Ark Nova's bundled `arknova_2p.onnx` is currently random-init.
 
 ---
 
