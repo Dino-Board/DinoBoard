@@ -304,7 +304,7 @@ def run_training_loop(
     episodes_per_step: int = 200,
     eval_every: int = 50,
     eval_games: int = 40,
-    eval_benchmarks: list[str] | None = None,
+    eval_benchmarks: list[str | dict[str, str]] | None = None,
     max_workers: int = 4,
     batch_size: int = 512,
     learning_rate: float = 0.001,
@@ -1923,8 +1923,18 @@ def run_training_loop(
                         logger.info(
                             f"  eval vs heuristic (free): {format_match_result(r)}")
                     else:
+                        if isinstance(bench, dict):
+                            bench_model = str(bench["model"])
+                            bench_belief = str(bench.get("belief", ""))
+                            bench_label = str(bench.get("name") or Path(bench_model).stem)
+                            bench_key = bench_label
+                        else:
+                            bench_model = str(bench)
+                            bench_belief = ""
+                            bench_label = Path(bench_model).stem
+                            bench_key = bench_model
                         bench_result = run_eval_batch(
-                            game_id, eval_infer, bench,
+                            game_id, eval_infer, bench_model,
                             eval_games, eval_seed_base + step * 100000 + 90000,
                             eval_profile.simulations, eval_profile.simulations,
                             eval_profile.world_cap, eval_profile.world_cap,
@@ -1938,6 +1948,7 @@ def run_training_loop(
                             tail_solve_node_budget=eval_profile.tail_solve_node_budget,
                             tail_solve_auxiliary_weight=eval_profile.tail_solve_auxiliary_weight,
                             belief_model_path=current_belief_model_path,
+                            belief_model_path_opponent=bench_belief,
                             pool=worker_pool,
                             concurrent_cfg=concurrent_eval_cfg,
                             safe_mode=safe_mode,
@@ -1946,9 +1957,9 @@ def run_training_loop(
                             uct2_arrival_visits=eval_profile.uct2_arrival_visits,
                             **({"search": eval_profile.search} if eval_profile.search else {}),
                         )
-                        eval_win_rates[bench] = bench_result["win_rate"]
+                        eval_win_rates[bench_key] = bench_result["win_rate"]
                         logger.info(
-                            f"  eval vs {Path(bench).stem}: {format_match_result(bench_result)}")
+                            f"  eval vs {bench_label}: {format_match_result(bench_result)}")
 
                 if (guidance_until is not None and guidance_trigger_step is None
                         and step >= heuristic_guidance_hold_steps

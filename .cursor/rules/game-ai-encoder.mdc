@@ -104,6 +104,17 @@ Continuous values should be normalized to roughly [0, 1] or [-1, 1]:
 - Counts: `count / max_count`
 - Round/turn: `round / max_rounds`
 
+## Unrealized / Pending Score Features (Anti-Overconfidence)
+
+Whenever a game contains **"already earned / immediately realizable, yet unbooked" VP** — points whose conditions are already met on board or in hand/storage, or deterministic deferred payouts — **encode them explicitly on the Player and Global tokens (including both per-player totals and projected lead `proj_vp_me - proj_vp_opp`)**.
+
+Why: if the value head only receives the booked scoreboard `scores[p]` and raw booked lead `scores[me] - scores[opp]`, it systematically misreads the true score gap at intermediate multi-action plies or before deferred settlement. This creates **value blind spots and overconfidence** (over-committing when actually behind on unrealized points, or mis-ranking search branches that merely delay cashing in).
+
+Checklist of unrealized / pending score sources to audit:
+1. **Placeable-but-unplaced / ready-to-cash board or hand items**: e.g., in *Harmonies*, animal cubes whose terrain pattern is already completed on the board and can be placed right now; in *Castles of Burgundy*, storage tiles that are legally placeable now with available dice/workers/free actions (especially tiles that immediately finish an area or color bonus).
+2. **Deferred / endgame scoring cards & resource conversion**: e.g., endgame yellow knowledge tiles (#15–#26), unsold goods / silver / workers conversion, end-of-phase guaranteed payouts (such as mine income over remaining phases).
+3. **High-resolution projected lead**: do NOT rely only on coarsely scaled single-player `proj_vp / 220` while keeping `Global` / `Player` diff channels on raw booked `vp_me - vp_opp`. Always expose a dedicated normalized **projected score diff** `(proj_vp_me - proj_vp_opp) / diff_scale` alongside (or in place of) the raw booked diff, and distinguish booked VP vs unrealized VP separately so the network sees both current cash and pending upside.
+
 ## Legal mask
 
 Handled automatically by the framework's `fill_legal_mask_impl`. The encoder does NOT produce the legal mask -- `encode` concatenates `encode_features` output with the legal mask.

@@ -44,6 +44,7 @@ End-to-end engineering checklist for adding a new game or upgrading a game to V2
   - Canonicalize order-invariant state in `IGameState` (e.g., sort dice `a <= b`).
 - **FP16 Tensor Core Alignment**: Pad `token_dim` to a multiple of `8` (`64`, `80`, `96`).
 - **Lossless Identity & Previews**: Use exact one-hot IDs for distinct cards/techs instead of lossy summary buckets; attach cheap legal-move, cost, immediate-VP, completion, and 2p opponent denial features onto target tokens; audit all pending/interrupt sub-phases so the network is never blind to pending tiles/cards.
+- **Unrealized / Pending Score & Projected Lead (Anti-Overconfidence)**: Explicitly compute and expose "already-met / ready-to-cash / deterministic deferred" VP (e.g., placeable-but-unplaced animals in *Harmonies*, immediately placeable storage tiles & endgame knowledge/resource/mine payouts in *Burgundy*) on both Player and Global tokens, **including a dedicated high-resolution projected score diff `(proj_vp_me - proj_vp_opp) / diff_scale`**. Relying solely on booked `vp_me - vp_opp` causes severe value overconfidence across multi-step turns and deferred scoring phases.
 
 ## 3. Strategy-Driven Belief Network
 
