@@ -47,9 +47,6 @@
 | Forest Shuffle（森森不息） | 随机 + 隐藏信息 | ✗ | — | — | — |
 
 > 图例：✓ = 已训练网络（或已有内置 Web 前端），✗ = 支持该变体但暂无训练网络，— = 不支持该变体 / 无内置 Web 前端。
->
-> Token transformer 网络：Ark Nova、Brass: Birmingham（图稀疏编码 + 自回归信念网络）、The Castles of Burgundy（V2 全连接六角图 + V1 教师模型）与 Forest Shuffle（Token + RelationBias + 自回归信念网络）默认使用；Splendor、Carcassonne、Harmonies、Azul、6 nimmt! 通过各自的 `*_tok` / `*_rtok_v2` 变体与 `train_transformer*.json` 启用。
-> Splendor、Carcassonne、Harmonies 的 2 人网页对局运行已训练的 transformer 变体（`game.json` 中的 `web_variants`）；Ark Nova 仓库内的 `arknova_2p.onnx` 目前仍为随机初始化占位权重。
 
 ---
 
