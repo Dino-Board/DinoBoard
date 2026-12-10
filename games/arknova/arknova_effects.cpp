@@ -698,7 +698,7 @@ void free_build_options(State& s, int fi, std::vector<Option>& out) {
 
 void free_build_apply(State& s, int fi, const Option& o, Chance& ch) {
   int p = frame(s, fi).player;
-  int extra_appeal = frame(s, fi).d[fd::left] == 1 ? 1 : 0;
+  int extra_appeal = frame(s, fi).d[fd::free_build_extra_appeal];
   pop(s, fi);
   if (o.head == Head::place) {
     place_building(s, p, static_cast<BuildingKind>(o.a[0]), o.a[1], o.cells, ch);

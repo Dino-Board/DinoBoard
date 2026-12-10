@@ -611,7 +611,7 @@ void immediate_effect(State& s, CardIdx c, int p) {
     case 276: {  // Landscape Gardener: free pavilion + 1 appeal per pavilion (including the free one)
       gain(s, p, EffectKind::kEffAppeal, pl.zoo.count(BuildingKind::kPavilion));
       push_free_build(s, p, BuildingKind::kPavilion, 1);
-      frame(s, s.stack_n - 1).d[fd::left] = 1;  // +1 extra appeal if free pavilion is placed
+      frame(s, s.stack_n - 1).d[fd::free_build_extra_appeal] = 1;  // +1 extra appeal if free pavilion is placed
       return;
     }
     case 280:  // Reconstruction: no placement bonuses from now on; rearrange up to 3 buildings + free pav/kiosk

@@ -85,7 +85,7 @@ constexpr int extra_end_owner = 1;
 constexpr int break_order_n = 1, break_order = 2;
 constexpr int extra_actions = 0, extra_optional = 1, extra_owner = 2;  // actions: bit mask
 constexpr int tile_space = 0;
-constexpr int free_build_n = 0, free_build_kinds = 1;  // pairs (BuildingKind, size)
+constexpr int free_build_n = 0, free_build_kinds = 1, free_build_extra_appeal = 20;  // pairs (BuildingKind, size)
 constexpr int discard_count = 0, discard_limit = 1;
 constexpr int cards_draw = 0, cards_discard = 1, cards_may_snap = 2, cards_upgraded = 3, cards_drawn = 4,
               cards_snap_left = 5;

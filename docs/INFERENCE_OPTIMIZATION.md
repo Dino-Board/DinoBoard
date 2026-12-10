@@ -65,7 +65,33 @@
 
 ---
 
-## 四、相关源码与技能文档
+## 四、无前端游戏模型与搜索算法同步规范（Single Source of Truth）
+
+适用于主仓库中**没有 `web/` 前端**、由外部推理服务（如 `bga-dinoboard`、`hullqin`）或离线评估脚本消费的游戏（例如 `forestshuffle`、`brass`、`arknova`）。所有训练产出与调优结论统一以主仓库 `games/<game>/` 为唯一真源，禁止把搜索超参硬编码分散到外部服务代码中。
+
+### 1. 模型文件真源：`games/<game>/model/`
+- **固定文件布局**（带信念网的 2 人游戏共 4 个文件；无信念网则 2 个）：
+  - `games/<game>/model/<game>_2p.onnx`（FP32 主模型，供外部路径配置、SHA256 校验与 CPU 回退）
+  - `games/<game>/model/fp16/<game>_2p.onnx`（FP16 sidecar，FP32 I/O + FP16 内部算子）
+  - `games/<game>/model/<game>_belief_2p.onnx`（FP32 信念网络，如适用）
+  - `games/<game>/model/fp16/<game>_belief_2p.onnx`（FP16 信念网络 sidecar，如适用）
+- **生成与时间戳约束**：
+  - FP16 sidecar 统一由 `training.model.convert_onnx_fp16(src, dst)`（`keep_io_types=True`）生成或从 `runs/<run>/models/fp16/` 同步；
+  - 必须保证 `mtime(fp16/<name>.onnx) >= mtime(<name>.onnx)`，确保线上开启 `DINO_PREFER_FP16=1` 时 `resolve_preferred_model_path()` 自动命中 FP16；
+  - **原子落盘 + 保持 git 干净**：先写 `.tmp` 再 `os.replace`，不要在主仓库 `games/<game>/model/` 留 `.bak*` 文件（备份请放 `/tmp/`）；同步完成后必须用 `dinoboard_engine.GameSession` 做一次 CUDA + FP16 推理冒烟。
+
+### 2. 搜索算法真源：`games/<game>/config/mcts.json`
+- 无前端游戏的线上搜索算法与超参统一维护在 `games/<game>/config/mcts.json`（`config/web.json` 仅作占位，不作为外部推理服务真源）。
+- 支持字段包括但不限于：`algorithm`（如 `"puct"` / `"gumbel"` / `"turn_gumbel"`）、`c_puct`、`world_cap`、`opponent_selection`、`leaf_batch_size`、`gumbel_num_considered`、`gumbel_c_visit`、`gumbel_c_scale`、`gumbel_rescale_values`、`turn_batch_slices`、`turn_dag_share`、`turn_max_tau`、`turn_max_mix`。
+- 外部推理服务（如 `bga-dinoboard`）直接从 `DINOBOARD_ROOT/games/<game>/config/mcts.json` 加载全部字段并透传给 `session.get_ai_action(...)`，环境变量仅保留作临时覆写。
+
+### 3. 发版同步流
+1. 训练 / 搜索调优定型 → 先原子更新主仓库 `DinoBoard/games/<game>/model/`（含 `fp16/`）与 `games/<game>/config/mcts.json`，冒烟验证并提交 git；
+2. 需要上线时 → 将上述 `model/`（含 `fp16/`）与 `config/mcts.json` 原子同步至独立线上目录（如 `DinoBoard-service/games/<game>/`），热重载对应推理进程即可。
+
+---
+
+## 五、相关源码与技能文档
 
 - `engine/infer/batched_policy_value_evaluator.cpp`：CUDA Graphs、固定显存 `IoBinding`、锁页内存、读写锁、FP16 sidecar、TensorRT V2
 - `training/model.py`：Opset 17 导出、`attention="fused"`、MHA 偏置外提、`RelationBias` 切片合并、`Identity` 权重解析

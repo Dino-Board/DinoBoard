@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import queue
 import random
 import shutil
 import signal
@@ -337,6 +338,10 @@ def run_training_loop(
         selfplay_profile = apply_profile_overrides(
             game_id, selfplay_profile, train_cfg["mcts_selfplay_overrides"])
         logger.info(f"mcts selfplay profile overrides: {train_cfg['mcts_selfplay_overrides']}")
+    if "mcts_eval_overrides" in train_cfg:
+        eval_profile = apply_profile_overrides(
+            game_id, eval_profile, train_cfg["mcts_eval_overrides"])
+        logger.info(f"mcts eval profile overrides: {train_cfg['mcts_eval_overrides']}")
     game_max_plies = max_game_plies(game_id)
     # Selfplay seeds are seed + step*10000 + i; eval seeds live in a
     # disjoint range so eval never replays a deal that was trained on.
@@ -1131,21 +1136,43 @@ def run_training_loop(
     async_slot_dir = models_dir / "async_slots"
     async_slot_idx: dict[str, int] = {}
 
-    def publish_infer_model(onnx_path: str, prefix: str = "slot") -> str:
-        """Return an inference model path safe for background selfplay.
-        When async selfplay is enabled, copies into per-prefix ping-pong slots so
-        the next step's export never overwrites a file ORT is currently reading."""
-        infer_path = inference_model(onnx_path)
-        if not async_sp_enabled:
-            return infer_path
+    def _alloc_async_slot(prefix: str) -> Path:
         async_slot_dir.mkdir(parents=True, exist_ok=True)
         idx = async_slot_idx.get(prefix, 0)
         slot_path = async_slot_dir / f"{prefix}_{idx}.onnx"
         async_slot_idx[prefix] = 1 - idx
+        return slot_path
+
+    def _publish_to_slot(onnx_path: str, slot_path: Path | None) -> str:
+        infer_path = inference_model(onnx_path)
+        if slot_path is None:
+            return infer_path
         tmp_path = slot_path.with_name(slot_path.name + ".tmp")
         shutil.copy2(infer_path, tmp_path)
         os.replace(tmp_path, slot_path)
         return str(slot_path)
+
+    def publish_infer_model(onnx_path: str, prefix: str = "slot") -> str:
+        """Return an inference model path safe for background selfplay.
+        When async selfplay is enabled, copies into per-prefix ping-pong slots so
+        the next step's export never overwrites a file ORT is currently reading."""
+        slot_path = _alloc_async_slot(prefix) if async_sp_enabled else None
+        return _publish_to_slot(onnx_path, slot_path)
+
+    def publish_infer_models_batch(items: list[tuple[str, str]]) -> list[str]:
+        """Publish multiple `(onnx_path, prefix)` models, parallelizing FP16
+        conversion across threads while preserving deterministic slot indices."""
+        if not items:
+            return []
+        planned = [
+            (onnx_path, _alloc_async_slot(prefix) if async_sp_enabled else None)
+            for onnx_path, prefix in items
+        ]
+        if inference_precision == "fp16" and len(planned) >= 2:
+            with ThreadPoolExecutor(max_workers=min(4, len(planned))) as ex:
+                futs = [ex.submit(_publish_to_slot, p, sp) for p, sp in planned]
+                return [f.result() for f in futs]
+        return [_publish_to_slot(p, sp) for p, sp in planned]
 
     active_infer_model_path = publish_infer_model(current_model_path, prefix="slot")
     active_klent_infer_model_path = (
@@ -1284,51 +1311,93 @@ def run_training_loop(
         ]
         if cpo_cfg is not None and cpo_follower_paths:
             n_leader, f_counts = split_cpo_episodes(episodes_per_step, cpo_cfg)
-            all_eps: list[dict[str, Any]] = []
-            leader_eps, stats = run_selfplay_batch(
-                game_id, infer_path, n_leader,
-                seed + target_step * 10000, sp_cfg, max_workers,
-                pool_paths=eff_pool_paths, num_players=num_players,
-                pool_enabled=opponent_pool_enabled,
-                self_ratio=opponent_pool_self_ratio,
-                pool=worker_pool)
-            for ep in leader_eps:
-                ep["cpo_agent_id"] = -1
-                ep["cpo_opp_is_leader"] = False
-            all_eps.extend(leader_eps)
-
-            total_self = int(stats["n_self"])
-            total_pool = int(stats["n_pool"])
-            total_dropped = int(stats["dropped"])
             leader_opp_pool = [(infer_path, current_belief_model_path)]
-
+            # Canonical job list: (-1=Leader, 0..K-1=Followers).
+            cpo_jobs: list[tuple[int, str, int, int, list[tuple[str, str]], bool, float, bool]] = [
+                (
+                    -1, infer_path, n_leader, seed + target_step * 10000,
+                    eff_pool_paths, opponent_pool_enabled, opponent_pool_self_ratio, False,
+                )
+            ]
             for fi, f_n in enumerate(f_counts):
                 if f_n <= 0:
                     continue
                 f_seed = seed + target_step * 10000 + (fi + 1) * 1000
                 if cpo_cfg.matchup_mode == "mirror":
-                    f_eps, f_st = run_selfplay_batch(
-                        game_id, cpo_follower_paths[fi], f_n,
-                        f_seed, sp_cfg, max_workers,
-                        pool_paths=[], num_players=num_players,
-                        pool_enabled=False, self_ratio=1.0,
-                        pool=worker_pool)
-                    opp_is_leader = False
+                    cpo_jobs.append((fi, cpo_follower_paths[fi], f_n, f_seed, [], False, 1.0, False))
                 else:
-                    f_eps, f_st = run_selfplay_batch(
-                        game_id, cpo_follower_paths[fi], f_n,
-                        f_seed, sp_cfg, max_workers,
-                        pool_paths=leader_opp_pool, num_players=num_players,
-                        pool_enabled=True, self_ratio=cpo_cfg.follower_self_ratio,
-                        pool=worker_pool)
-                    opp_is_leader = True
-                for ep in f_eps:
-                    ep["cpo_agent_id"] = fi
-                    ep["cpo_opp_is_leader"] = opp_is_leader
-                all_eps.extend(f_eps)
-                total_self += int(f_st["n_self"])
-                total_pool += int(f_st["n_pool"])
-                total_dropped += int(f_st["dropped"])
+                    cpo_jobs.append((
+                        fi, cpo_follower_paths[fi], f_n, f_seed,
+                        leader_opp_pool, True, cpo_cfg.follower_self_ratio, True,
+                    ))
+
+            sp_sc = sp_cfg.get("selfplay_concurrency") or {}
+            sp_ev = sp_sc.get("evaluator") or {}
+            sp_ev_devs = list(sp_ev.get("devices") or [])
+
+            results_by_aid: dict[int, tuple[list[dict[str, Any]], dict[str, Any]]] = {}
+            if sp_sc.get("enabled", False) and len(sp_ev_devs) >= 2 and len(cpo_jobs) >= 2:
+                # Parallel multi-GPU CPO dispatch: bind each selfplay GPU to its own
+                # single-device ORT session and dynamically pull CPO agent jobs from a
+                # queue, avoiding cross-GPU session overhead and batch dilution.
+                job_q: queue.Queue = queue.Queue()
+                for job in cpo_jobs:
+                    job_q.put(job)
+                n_sp_devs = min(len(sp_ev_devs), len(cpo_jobs))
+                dev_workers = max(1, max_workers // n_sp_devs)
+                orig_ith = int(sp_ev.get("num_inference_threads", 4))
+                dev_ith = max(1, orig_ith // n_sp_devs) if orig_ith > 4 else max(1, orig_ith)
+
+                def _dev_worker(dev_id: int) -> list[tuple[int, list[dict[str, Any]], dict[str, Any]]]:
+                    dev_sp_cfg = copy.deepcopy(sp_cfg)
+                    dev_ev = dev_sp_cfg["selfplay_concurrency"]["evaluator"]
+                    dev_ev["devices"] = [dev_id]
+                    dev_ev["num_inference_threads"] = dev_ith
+                    done: list[tuple[int, list[dict[str, Any]], dict[str, Any]]] = []
+                    while True:
+                        try:
+                            aid, mp, ne, sd, pp, pe, sr, oil = job_q.get_nowait()
+                        except queue.Empty:
+                            break
+                        eps_j, st_j = run_selfplay_batch(
+                            game_id, mp, ne, sd, dev_sp_cfg, dev_workers,
+                            pool_paths=pp, num_players=num_players,
+                            pool_enabled=pe, self_ratio=sr, pool=None)
+                        for ep in eps_j:
+                            ep["cpo_agent_id"] = aid
+                            ep["cpo_opp_is_leader"] = oil
+                        done.append((aid, eps_j, st_j))
+                    return done
+
+                with ThreadPoolExecutor(max_workers=n_sp_devs, thread_name_prefix="cpo_sp_gpu") as ex:
+                    futs = [ex.submit(_dev_worker, d) for d in sp_ev_devs[:n_sp_devs]]
+                    for fut in futs:
+                        for aid, eps_j, st_j in fut.result():
+                            results_by_aid[aid] = (eps_j, st_j)
+            else:
+                for aid, mp, ne, sd, pp, pe, sr, oil in cpo_jobs:
+                    eps_j, st_j = run_selfplay_batch(
+                        game_id, mp, ne, sd, sp_cfg, max_workers,
+                        pool_paths=pp, num_players=num_players,
+                        pool_enabled=pe, self_ratio=sr, pool=worker_pool)
+                    for ep in eps_j:
+                        ep["cpo_agent_id"] = aid
+                        ep["cpo_opp_is_leader"] = oil
+                    results_by_aid[aid] = (eps_j, st_j)
+
+            # Reassemble in canonical deterministic order [-1, 0, ..., K-1].
+            all_eps: list[dict[str, Any]] = []
+            _, stats = results_by_aid[-1]
+            total_self = 0
+            total_pool = 0
+            total_dropped = 0
+            for job in cpo_jobs:
+                aid = job[0]
+                eps_j, st_j = results_by_aid[aid]
+                all_eps.extend(eps_j)
+                total_self += int(st_j["n_self"])
+                total_pool += int(st_j["n_pool"])
+                total_dropped += int(st_j["dropped"])
 
             stats["n_self"] = total_self
             stats["n_pool"] = total_pool
@@ -1686,23 +1755,66 @@ def run_training_loop(
                 avg_breakdown_loss = 0.0
                 avg_loss = avg_policy_loss + klent_metrics["q_loss"]
             latest_onnx = models_dir / "model_latest.onnx"
-            export_onnx(export_net, latest_onnx, feature_dim)
-            current_model_path = str(latest_onnx)
-            active_infer_model_path = publish_infer_model(current_model_path)
+            # On KLENT steps, next step's selfplay consumes `model_klent_selfplay.onnx`
+            # (+ CPO follower ONNXs) rather than `model_latest.onnx`; only export
+            # `model_latest.onnx` when eval, save_every, final step, or stop needs it.
+            need_latest_onnx = (
+                not klent_step
+                or step % save_every == 0
+                or (eval_every > 0 and step % eval_every == 0)
+                or step == steps
+                or bool(stop_signal)
+            )
+            # Move export modules to CPU once across all step ONNX exports to avoid
+            # repeated GPU<->CPU roundtrips per wrapper.
+            _export_mods: list[tuple[torch.nn.Module, torch.device]] = []
+            _seen_mod_ids: set[int] = set()
+            for _m in (export_net, export_klent_q_head, export_cpo_heads):
+                if _m is not None and id(_m) not in _seen_mod_ids:
+                    _seen_mod_ids.add(id(_m))
+                    _p = next(_m.parameters(), None)
+                    if _p is not None and _p.device.type != "cpu":
+                        _export_mods.append((_m, _p.device))
+                        _m.to("cpu")
+            try:
+                if need_latest_onnx:
+                    export_onnx(export_net, latest_onnx, feature_dim)
+                    current_model_path = str(latest_onnx)
+                if klent_cfg is not None and export_klent_q_head is not None:
+                    export_onnx(
+                        KlentSelfplayWrapper(export_net, export_klent_q_head, klent_cfg.alpha, klent_cfg.beta),
+                        klent_selfplay_onnx, feature_dim)
+                if cpo_cfg is not None and export_cpo_heads is not None:
+                    cpo_follower_onnx_paths = _export_cpo_followers_onnx()
+            finally:
+                for _m, _orig_dev in _export_mods:
+                    _m.to(_orig_dev)
+
+            pub_items: list[tuple[str, str]] = []
+            if need_latest_onnx:
+                pub_items.append((current_model_path, "slot"))
             if klent_cfg is not None and export_klent_q_head is not None:
-                export_onnx(
-                    KlentSelfplayWrapper(export_net, export_klent_q_head, klent_cfg.alpha, klent_cfg.beta),
-                    klent_selfplay_onnx, feature_dim)
-                active_klent_infer_model_path = publish_infer_model(str(klent_selfplay_onnx), prefix="klent_slot")
+                pub_items.append((str(klent_selfplay_onnx), "klent_slot"))
             if cpo_cfg is not None and export_cpo_heads is not None:
-                cpo_follower_onnx_paths = _export_cpo_followers_onnx()
-                active_cpo_follower_infer_paths = _publish_cpo_followers(cpo_follower_onnx_paths)
+                for fi, fp in enumerate(cpo_follower_onnx_paths):
+                    pub_items.append((fp, f"cpo_f{fi}_slot"))
+            pub_results = publish_infer_models_batch(pub_items)
+            _pub_cursor = 0
+            if need_latest_onnx:
+                active_infer_model_path = pub_results[_pub_cursor]
+                _pub_cursor += 1
+            if klent_cfg is not None and export_klent_q_head is not None:
+                active_klent_infer_model_path = pub_results[_pub_cursor]
+                _pub_cursor += 1
+            if cpo_cfg is not None and export_cpo_heads is not None:
+                active_cpo_follower_infer_paths = pub_results[_pub_cursor:_pub_cursor + len(cpo_follower_onnx_paths)]
 
             if step % save_every == 0:
                 # Atomic: a truncated model_step_*.onnx would be enrolled in
                 # the opponent pool (and the ONNX resume fallback) on resume.
+                # `need_latest_onnx` is always True here, so latest_onnx is fresh.
                 with atomic_write(models_dir / f"model_step_{step:05d}.onnx") as tmp:
-                    export_onnx(export_net, tmp, feature_dim)
+                    shutil.copy2(latest_onnx, tmp)
 
             # Belief training step — multiset categorical CE
             # (BELIEF_NETWORK.md §7). Per opp the network emits 20 logits split
@@ -2005,6 +2117,9 @@ def run_training_loop(
                 with atomic_write(output_dir / "belief_checkpoint.pt") as tmp:
                     torch.save(belief_checkpoint, tmp)
             if stop_signal:
+                if not need_latest_onnx:
+                    export_onnx(export_net, latest_onnx, feature_dim)
+                    current_model_path = str(latest_onnx)
                 if ppo_trainer is None and klent_trainer is None and replay_buffer:
                     save_replay_buffer(
                         output_dir / REPLAY_BUFFER_FILENAME,
