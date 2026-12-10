@@ -76,11 +76,14 @@ When you add a knob (config field, profile field, function parameter, kwarg), ev
 | Directory | Contents | Hot path? |
 |-----------|----------|-----------|
 | `engine/search/search_algorithm.h/.cpp` | `SearchAlgorithmSpec`, `ISearchAlgorithm` registry, flat JSON param parser, shared batch helpers | Hot — unified dispatch for training & inference |
-| `engine/search/net_mcts.cpp` | Shared root pipeline (belief / tail solver / root eval / forced move) + built-in `puct` & `gumbel` | **Hottest** — millions of calls per training step |
+| `engine/search/net_mcts.cpp` | Shared root pipeline (belief / tail solver / root eval / forced move) + built-in `puct`, `gumbel`, & `turn_gumbel` | **Hottest** — millions of calls per training step |
+| `engine/search/turn_beam_search.cpp` | Built-in `turn_beam` search (whole-turn deduplicated GPU beam + CRN rerank for multi-action turns) | Hot when enabled |
 | `engine/search/exact_bag_search.cpp` | Built-in `exact_bag` search (exact chance enumeration Expectimax) | Hot when enabled |
 | `engine/search/rollout_search.cpp` | Built-in `rollout` test-time search (Ataraxos-style MMD rollouts) | Hot when enabled |
 | `training/search_schema.py` | Single source of truth for Python search param validation (`register_search_schema`) | Config / profile load |
 | `training/model.py` | Modular `MaskBuilder`/`BiasBuilder`/`ReadoutHead` + external `register_network()` registry | Training & ONNX export |
+| `training/klent.py` / `training/cpo.py` / `training/on_policy_runtime.py` | Search-free on-policy `klent` / `ppo` + Coupled Policy Optimization (`cpo`) + multi-GPU bf16/async runtime | Training hot path |
+| `wasm/wasm_bridge.cpp` & `scripts/build_gh_pages.py` | Browser-local Emscripten WASM engine bridge + static Pages bundler (**any new `engine/*.cpp` MUST be added to `compile_wasm()`**) | Static web CI |
 | `engine/search/tail_solver.cpp` | Alpha-beta endgame solver | Hot when enabled |
 | `engine/core/game_interfaces.h` | IGameState, IGameRules base classes | Interfaces only |
 | `engine/core/game_registry.h` | GameBundle, type aliases, install_event_protocol | Registration |

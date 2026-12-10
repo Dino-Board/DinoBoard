@@ -53,6 +53,8 @@ Game JS files may import from:
 
 Do NOT import from `sidebar.js`, `animate.js`, `layout.js`, `info_panel.js`, `replay.js`, `modal.js`, `pipeline.js` — these are internal to the platform.
 
+Also **never call raw `fetch('/api/...')`** in game JS — always use `apiGet`/`apiPost` from `/static/general/api.js` so the game works seamlessly in GitHub Pages browser-local WASM mode (`window.__DINOBOARD_PAGES__`). Keep `/static/...` asset URLs as plain string literals so `scripts/build_gh_pages.py` can rewrite `basePath`.
+
 ---
 
 ## Seat Rotation
@@ -121,12 +123,13 @@ games/<id>/web/
 ### index.html template
 
 ```html
-<!DOCTYPE html>
-<html>
+<!doctype html>
+<html lang="zh-CN">
 <head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>DinoBoard - MyGame</title>
+  <script>(function(){var l=localStorage.getItem('dinoboard.lang');if(!l){l=(navigator.language||'').toLowerCase().indexOf('zh')===0?'zh':'en';}document.title='DinoBoard - '+(l==='zh'?'我的游戏':'MyGame');})();</script>
   <link rel="stylesheet" href="/static/common.css">
   <link rel="stylesheet" href="/static/general/layout.css">
   <link rel="stylesheet" href="styles.css">
@@ -189,11 +192,11 @@ Static code inspection misses visual clipping, contrast bugs, and animation timi
    - Unsupported player counts display `暂不支持` and are `disabled`.
    - Zero console errors / uncaught rejections.
 4. Play through real turns: human action → animation → AI response → Hint → Undo → Terminal modal → **Replay autoplay (`1x` and `2x`)** + Pause + Prev/Next + `Exit replay`.
-5. Run backend web tests: `PYTHONPATH=.:build pytest tests/framework/test_web_config.py tests/framework/test_web_hidden_actions.py tests/framework/test_web_no_hidden_info.py`.
+5. Run backend web tests: `PYTHONPATH=.:build pytest tests/framework/test_web_config.py tests/framework/test_web_hidden_actions.py tests/framework/test_web_no_hidden_info.py tests/framework/test_web_public_hand_size.py`.
 
 ---
 
-## Pre-Ship Checklist (22 items)
+## Pre-Ship Checklist (23 items)
 
 ### Functionality
 1. [ ] `createApp` called with correct `gameId` matching `manifest.json` & `game.json`
@@ -225,7 +228,8 @@ Static code inspection misses visual clipping, contrast bugs, and animation timi
 
 ### Verification
 21. [ ] End-to-end browser walkthrough (start, play, AI move, hint, undo, replay autoplay 1x/2x, exit replay) passed with screenshots checked
-22. [ ] Framework web pytest suite passed
+22. [ ] Framework web pytest suite passed (`test_web_config`, `test_web_hidden_actions`, `test_web_no_hidden_info`, `test_web_public_hand_size`)
+23. [ ] GitHub Pages WASM compatibility verified (no raw `fetch('/api/...')`, plain `/static/...` literals; any new `engine/*.cpp` listed in `scripts/build_gh_pages.py`)
 
 ---
 

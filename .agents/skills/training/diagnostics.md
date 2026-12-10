@@ -54,23 +54,27 @@ Speedup: 3-10x depending on batch fill rate and model size.
 ```json
 "selfplay_concurrency": {
   "enabled": true,
+  "leaf_batch_size": 16,
   "evaluator": {
-    "batch_size": 100,
+    "batch_size": 512,
     "batch_timeout_us": 30,
-    "max_queue_size": 256,
+    "max_queue_size": 65536,
     "intra_op_num_threads": 1,
-    "providers": []
+    "num_inference_threads": 2,
+    "providers": ["cuda", "cpu"]
   }
 }
 ```
 
 | Field | Tuning guidance |
 |-------|----------------|
-| batch_size | Match to episodes_per_step or lower. Higher = better GPU utilization but higher latency. |
+| leaf_batch_size | **Required when enabled.** Leaves collected per search via virtual loss (`8–16` for AlphaZero; `1` for `klent`/`ppo`). |
+| batch_size | Use a **power of 2** (`128`, `256`, `512`, `1024`) to match CUDA Graph buckets without padding waste. |
 | batch_timeout_us | Microseconds to wait for batch fill. 30 is aggressive (good for many concurrent games). Raise to 100-500 if few games. |
-| max_queue_size | 256 is safe. Raise if you see "queue full" warnings. |
-| intra_op_num_threads | 1 for CPU inference (ONNX default parallelism per op). Raise for large models. |
-| providers | Empty = CPU. Add "CUDAExecutionProvider" for GPU. |
+| max_queue_size | Must be `>= workers * leaf_batch_size` (validated at startup). |
+| intra_op_num_threads | 1 for GPU/batched inference. |
+| num_inference_threads | **Required when enabled.** Typically `2` per GPU (`2 * num_gpus`). |
+| providers | Empty = CPU. Use short provider names like `["cuda", "cpu"]`, `["tensorrt", "cuda", "cpu"]`, or `["coreml", "cpu"]` (or CLI `--providers cuda,cpu`). |
 
 ### CLI flags
 ```bash
@@ -155,7 +159,7 @@ games/<id>/config/<file>.json
   ↓ engine/search/net_mcts.cpp                        (the loop that actually reads the value)
 ```
 
-Every web knob has the same shape but ends at `platform/{ai,game}_service/sessions.py → get_ai_action()` instead of selfplay_runner.
+Every web knob has the same shape but ends at `platform/game_service/sessions.py → get_ai_action()` (and `platform/game_service/pipeline.py` for precompute/analysis, plus `platform/static/wasm/worker.js` for GitHub Pages WASM mode) instead of selfplay_runner.
 
 **Mandatory checks when tuning or adding a knob**:
 

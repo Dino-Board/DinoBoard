@@ -46,7 +46,7 @@ on the clone.
 |------------------------|------------------------------------|---------------------------------|
 | heuristic_guidance     | `train.json::heuristic_guidance`   | Training-time guidance schedule |
 | eval_vs_heuristic      | `heuristic.json::selectors`        | Eval baseline opponent          |
-| web                    | `heuristic.json::selectors`        | Web hint provider               |
+| web                    | `heuristic.json::selectors`        | Web fallback AI (when no ONNX model exists for that player count) |
 
 Each selector references a name from the HeuristicRegistry pool. Improving the
 guidance heuristic does not pollute the eval baseline.

@@ -9,7 +9,7 @@ alwaysApply: false
 
 ## 1. AI Pipeline — Single-Tier AI & Precompute
 
-DinoBoard uses a **unified single AI tier** configured per game in `games/<id>/config/web.json` (`web_expert` & `analysis` both set to `simulations: 100`, with each game's tuned `c_puct`, `world_cap`, `fpu_reduction`, `tail_solve`, etc.). If a requested player count has no trained ONNX model on disk, `sessions.py` falls back gracefully to the registered heuristic selector, while the sidebar automatically disables unsupported player counts (`暂不支持` / `N/A`) based on `/api/games/available`'s `supported_ai_players`.
+DinoBoard uses a **unified single AI tier** configured per game in `games/<id>/config/web.json` (`web_expert` & `analysis` both set to `simulations: 100`, with each game's tuned `search` block such as `gumbel` / `turn_gumbel`, plus `c_puct`, `world_cap`, `fpu_reduction`, `tail_solve`, etc.). If a requested player count has no trained ONNX model on disk, `sessions.py` falls back gracefully to the registered heuristic selector, while the sidebar automatically disables unsupported player counts (`暂不支持` / `N/A`) based on `/api/games/available`'s `supported_ai_players`.
 
 Every human-to-play position runs MCTS **once** (precompute). The result serves two purposes:
 - Smart hint (if requested)
@@ -152,3 +152,15 @@ Handled by `createApp` internally — game code does not call these directly:
 | `/api/games/{id}/pipeline` | GET | Poll AI status |
 | `/api/games/{id}/replay` | GET | Get replay frames |
 | `/api/replay/build` | POST | Build frames from `action_history` |
+
+---
+
+## 7. GitHub Pages Static WASM + ONNX Runtime Web Mode
+
+`scripts/build_gh_pages.py` bundles all enabled web games into a 100% static browser-local site (Emscripten WASM C++ engine + self-hosted `onnxruntime-web` running inside a Web Worker, with ONNX models cached in the browser Cache API):
+
+- **Transparent API transport**: In static builds, HTML injects `window.__DINOBOARD_PAGES__ = { basePath }`. `platform/static/general/api.js` detects this flag and routes every `apiGet` / `apiPost` call to `platform/static/wasm/local_api.js` → `worker.js` instead of HTTP `fetch`.
+- **Frontend compatibility rules**:
+  - **NEVER call raw `fetch('/api/...')`** in game JS — always go through `createApp` or `apiGet`/`apiPost` from `/static/general/api.js` so static Pages builds work identically to FastAPI.
+  - Keep static `/static/...` and `/games/...` paths as plain string literals in `.html`/`.js` so `build_gh_pages.py::rewrite_text_for_base_path()` rewrites them cleanly for sub-path hosting (e.g. `/DinoBoard/...`).
+  - Whenever adding a new C++ source file under `engine/` (e.g. a new search algorithm), also add it to `scripts/build_gh_pages.py::compile_wasm()` (games' own `.cpp` files are picked up automatically from `games/manifest.json`).

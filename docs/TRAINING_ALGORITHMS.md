@@ -10,7 +10,7 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 
 > **严禁自举价值目标（TD(λ) 禁令）**：在 AlphaZero 自弈训练中，价值头**必须始终监督纯终局真实胜负 `z`**。`value_target_td_lambda` 已在框架中被彻底删除并显式拦截——在 60–150+ ply 的长局桌游中，任何 `TD(λ) < 1` 都会导致开局终局权重衰减至 `<0.1%`，引发严重的**自举价值塌缩**（训练 `v_loss` 假跌、独立终局 `v_MSE` 与相关性恶化）。详见 `docs/EXTENDING_NETWORK_AND_SEARCH.md`。
 
-> **自弈训练统一使用带 `world_cap` 的 PUCT，不再使用 Gumbel 训练**：所有后续 AlphaZero 自弈训练统一采用标准 **PUCT + 合理 `world_cap`**（配 `dirichlet_shaped: true`、`root_policy_temperature`、`playout_cap`；无暗牌随机游戏用 `world_cap=0` 或 `100–300`，信念网游戏用 `world_cap=100–150` / `128` 对齐 `kBeliefSamples`，严禁对随机游戏设 `world_cap=1`）。`selfplay_search.algorithm: "gumbel"` 仅保留作引擎能力与推理/基准对比，**不用于新训练**。详见 [`docs/experiments/gumbel_worldcap_q_fluctuation/README.md`](experiments/gumbel_worldcap_q_fluctuation/README.md)。
+> **AlphaZero 自弈搜索选型与 `world_cap` / `gumbel_c_scale` 规则**：AlphaZero 自弈可通过 `scripts/search_arena.py` 在目标模拟预算下实测对比 **PUCT**（配 `dirichlet_shaped: true`、`root_policy_temperature`、`playout_cap`）与 **Gumbel / `turn_gumbel`**（片内对齐 CRN 修复后 `world_cap` 按 **`K ∝ √sims`** 缩放，严禁对随机游戏设 `world_cap=1`）。若在低模拟数自弈中使用 Gumbel，**`gumbel_c_scale` 务必保持 `~1.0` 防止熵坍缩**（高模拟数推理再压小至 `0.1–0.3`）。详见 [`docs/experiments/crn_gumbel_4games_tuning/README.md`](experiments/crn_gumbel_4games_tuning/README.md) 与 [`docs/experiments/gumbel_worldcap_q_fluctuation/README.md`](experiments/gumbel_worldcap_q_fluctuation/README.md)。
 
 ---
 
@@ -106,11 +106,9 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 }
 ```
 
-### 2.2 切换为 Gumbel 自弈（`training.selfplay_search`）
+### 2.2 切换为 Gumbel / `turn_gumbel` 自弈（`training.selfplay_search`）
 
-> **已弃用为训练默认方案**：新训练请统一使用 **2.1 PUCT + `world_cap`**，下方配置仅作历史参考与推理对比。
-
-在 `training` 下增加 `selfplay_search` 与 `mcts_selfplay_overrides`（并关闭 `playout_cap`）：
+在目标自弈模拟预算下经 `scripts/search_arena.py` 验证优于 PUCT 时，可在 `training` 下增加 `selfplay_search` 与 `mcts_selfplay_overrides`（并关闭 `playout_cap`）：
 
 ```json
 "training": {
@@ -325,8 +323,8 @@ KLENT 在主干上附加一个与 policy head 同构的动作价值头 \(Q_\thet
 | `beta` | 逆向 KL 信任域强度（控制单步策略更新幅度 \(\beta/(\alpha+\beta)\)） | **`0.3`**（显著优于 `0.1`，可将单步 KL 稳定在 ~`0.0015`） |
 | `epochs` | 每步当批样本的监督拟合轮数 | **`2`**（让 policy head 和 Q-head 充分吃透当步目标） |
 | `minibatch_size` | 每轮 SGD 的 minibatch 大小 | `4096` |
-| `q_loss_weight` | 动作价值头 \(Q(s_t, a_t)\) 对 \(G_t^\lambda\) 的 MSE 权重 | `1.0` |
-| `value_loss_weight` | 状态价值头 \(V_\theta(s_t)\) 对席位旋转 \(G_t^\lambda\) 的 MSE 权重 | `0.5` |
+| `q_loss_weight` | 动作价值头 \(Q(s_t, a_t)\) 对纯终局回报 `z` 的 MSE 权重 | `1.0` |
+| `value_loss_weight` | 状态价值头 \(V_\theta(s_t)\) 对席位旋转纯终局回报 `z` 的 MSE 权重 | `0.5` |
 | `zero_init_q` | 是否将 `klent_q_head` 初始化为全零 | **`true`**（防止热启动初期随机 Q 破坏策略） |
 
 ### 4.3 KLENT 关键调参经验与避坑清单
@@ -465,6 +463,7 @@ python -m training.cli \
 - **AlphaZero / PPO 产物（较低熵策略）**：
   - Splendor（CRN Gumbel 实测最优，见 [`docs/experiments/crn_gumbel_4games_tuning/`](experiments/crn_gumbel_4games_tuning/README.md)）：`gumbel_num_considered=16, gumbel_c_visit=50.0, gumbel_c_scale=0.1, world_cap=100, leaf_batch_size=16`
   - Carcassonne（变长 token，CRN Gumbel 实测较旧 `m=8, c_scale=0.3, world_cap=100` 高 **+88.7 Elo**）：`gumbel_num_considered=16, gumbel_c_visit=50.0, gumbel_c_scale=0.1, world_cap=0, leaf_batch_size=32`
+  - 多步连续确定性回合游戏（Harmonies / Burgundy，见 [`docs/experiments/harmonies_multi_action_search/`](experiments/harmonies_multi_action_search/README.md)）：优先压窄 `gumbel_num_considered=4` 并使用 **`turn_gumbel`**（`turn_batch_slices=true, turn_dag_share=true, turn_max_tau=0.0`，禁止开 Softmax-Max 回传），或使用带先验正则的 **`turn_beam`**（`turn_beam_root_prior_bonus=0.05, turn_beam_opp_plies=0`）。
 - **KLENT 产物（高稳态熵策略，`ent ≈ 1.3`）**：
   - 建议调高 **`gumbel_c_scale=1.0`**（让搜索更充分信任 Q 值，如 `gumbel_num_considered=16, gumbel_c_visit=50.0, gumbel_c_scale=1.0, leaf_batch_size=64`）。
 
@@ -505,7 +504,7 @@ python -m training.cli \
 }
 ```
 
-- 合法 `algorithm`：`"puct"` / `"gumbel"` / `"exact_bag"` / `"rollout"`；其余合法键：`gumbel_num_considered`、`gumbel_c_visit`、`gumbel_c_scale`、`gumbel_rescale_values`、`rollout_depth`、`rollout_rollouts_per_action`、`rollout_temperature`、`rollout_mmd_eta`、`rollout_mmd_alpha`、`rollout_opponent_temperature`、`rollout_opponent_topk`（未知键或非法类型启动即报错，不做静默降级）。
+- 合法 `algorithm`：`"puct"` / `"gumbel"` / `"turn_gumbel"` / `"turn_beam"` / `"exact_bag"` / `"rollout"`；其余合法键统一由 `training/search_schema.py` 校验（含 `gumbel_*`、`turn_*`、`turn_beam_*`、`exact_bag_*`、`rollout_*`；未知键或非法类型启动即报错，不做静默降级）。
 - 评测与对局工具共享 `scripts/arena_utils.py`（批量并发对局、单步时间校准、paired bootstrap 95% CI、Bradley-Terry Elo、原子写盘）。
 
 ### 5.6 优雅停训与 Replay Buffer 持久化续训

@@ -4,7 +4,7 @@
 
 > **Drop a rulebook. Ship a superhuman AI.**
 >
-> 给 LLM 一句话「加上 Azul」，它读规则书、写 C++ 规则引擎、跑全量测试、
+> 给 LLM 一句话「加上花砖物语」，它读规则书、写 C++ 规则引擎、跑全量测试、
 > 训练出 AI，并可按需生成 Web 前端。你只负责验收。
 
 一个面向**通用桌游**的 AlphaZero 风格框架，把"规则引擎 + AI 决策 + 人类对战验证（内置 Web 前端或外部平台 API 接入）"做成端到端闭环，在 LLM 协助开发下保持可信。
@@ -19,7 +19,7 @@
 
 2. **GT/AI 物理分离** — 真值端推进游戏，每个玩家的 AI session 只吃消息流。AI 没有接口获取真值指针——结构性安全，非约定。
 
-3. **建议 Web 前端（或通过 API 接入外部测试平台）** — 训练指标可能看着正常但 AI 在关键时刻送子，人类实战 30 秒就能发现。建议配内置 Web 前端；如果已通过 `GameSession` API 接入外部测试平台（如当前多款中重策游戏 Ark Nova、Brass: Birmingham、Forest Shuffle），可以不写前端。
+3. **建议 Web 前端（或通过 API 接入外部测试平台）** — 训练指标可能看着正常但 AI 在关键时刻送子，人类实战 30 秒就能发现。建议配内置 Web 前端；如果已通过 `GameSession` API 接入外部测试平台（如当前多款中重策游戏方舟动物园、工业革命：伯明翰、森森不息），可以不写前端。
 
 算法详解见 [ALGORITHM_OVERVIEW.md](ALGORITHM_OVERVIEW.md)。
 
@@ -29,22 +29,22 @@
 
 | 游戏 | 类型 | 2p | 3p | 4p | Web 前端 |
 |------|------|----|----|----|---------|
-| TicTacToe | 完全信息 | ✓ | — | — | ✓ |
-| Quoridor | 完全信息 | ✓ | — | — | ✓ |
-| Azul | 随机 | ✓ | ✗ | ✗ | ✓ |
-| Splendor | 随机 + 轻量隐藏信息 | ✓ | ✗ | ✗ | ✓ |
-| Love Letter | 随机 + 隐藏信息 | ✓ | ✓ | ✓ | ✓ |
-| Coup | 诈唬 | ✓ | ✗ | ✓ | ✓ |
-| 6 nimmt! | 同时行动 + 隐藏信息 | ✓ | ✗ | ✗ | ✓ |
-| Liar's Dice | 诈唬 | ✓ | ✓ | ✓ | ✓ |
-| Harmonies | 随机 | ✓ | ✗ | ✗ | ✓ |
-| Jaipur | 随机 + 隐藏信息 | ✓ | — | — | ✓ |
-| Carcassonne | 随机 + 隐藏信息 | ✓ | — | — | ✓ |
-| Maskmen | 隐藏信息 | — | ✓ | ✗ | ✓ |
-| Ark Nova | 随机 + 隐藏信息 | ✗ | — | — | — |
-| Brass: Birmingham（工业革命：伯明翰） | 随机 + 隐藏信息 | ✗ | — | — | — |
-| The Castles of Burgundy（勃艮第城堡） | 随机（骰子 + 摸袋） | ✓ | — | — | ✓ |
-| Forest Shuffle（森森不息） | 随机 + 隐藏信息 | ✗ | — | — | — |
+| 井字棋 | 完全信息 | ✓ | — | — | ✓ |
+| 步步为营 | 完全信息 | ✓ | — | — | ✓ |
+| 花砖物语 | 随机 | ✓ | ✗ | ✗ | ✓ |
+| 璀璨宝石 | 随机 + 轻量隐藏信息 | ✓ | ✗ | ✗ | ✓ |
+| 情书 | 随机 + 隐藏信息 | ✓ | ✓ | ✓ | ✓ |
+| 政变 | 诈唬 | ✓ | ✗ | ✓ | ✓ |
+| 牛头王 | 同时行动 + 隐藏信息 | ✓ | ✗ | ✗ | ✓ |
+| 大话骰 | 诈唬 | ✓ | ✓ | ✓ | ✓ |
+| 自然和弦 | 随机 | ✓ | ✗ | ✗ | ✓ |
+| 斋普尔 | 随机 + 隐藏信息 | ✓ | — | — | ✓ |
+| 卡卡颂 | 随机 + 隐藏信息 | ✓ | — | — | ✓ |
+| 面具人 | 隐藏信息 | — | ✓ | ✗ | ✓ |
+| 方舟动物园 | 随机 + 隐藏信息 | ✓ | — | — | — |
+| 工业革命：伯明翰 | 随机 + 隐藏信息 | ✗ | — | — | — |
+| 勃艮第城堡 | 随机（骰子 + 摸袋） | ✓ | — | — | ✓ |
+| 森森不息 | 随机 + 隐藏信息 | ✓ | — | — | — |
 
 > 图例：✓ = 已训练网络（或已有内置 Web 前端），✗ = 支持该变体但暂无训练网络，— = 不支持该变体 / 无内置 Web 前端。
 
@@ -85,7 +85,10 @@ mkdir -p "$RUN_DIR"
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 nohup python3 -m training.cli --game "$GAME" --output "$RUN_DIR"     --workers 4 > "$RUN_DIR/train.log" 2>&1 &
 
 # GPU/CoreML：加 --providers cuda,cpu 或 --providers coreml,cpu
-# Token transformer 多卡训练：--game splendor_tok #   --train-config games/splendor/config/train_transformer_kata_guided.json #   --providers cuda,cpu --devices 0,1
+# Token transformer 多卡训练：
+#   python3 -m training.cli --game splendor_tok \
+#     --train-config games/splendor/config/train_transformer_kata_guided.json \
+#     --output runs/splendor_tok --providers cuda,cpu --devices 0,1
 ```
 
 ### Web 对战
@@ -111,8 +114,8 @@ open http://localhost:8000
 
 基于 AlphaZero / ISMCTS 范式与上帝视角 `viz` 模型，以下两类存在结构性矛盾：
 
-1. **精确混合均衡**（德州扑克）— AlphaZero / ISMCTS 训确定性策略，无法收敛精确 Nash 混合均衡；近似混合（Coup / Liar's Dice 的 bluff）在框架范围内
-2. **闭眼环节**（狼人杀夜晚）— `viz` 是上帝视角下的确定性规则函数，无法表达"不知道对手是否获得了信息"的高阶不确定性
+1. **精确混合均衡**（德州扑克）— AlphaZero / ISMCTS 训确定性策略，无法收敛精确 Nash 混合均衡；近似混合（政变 / 大话骰的诈唬）在框架范围内
+2. **闭眼环节**（狼人杀）— `viz` 是上帝视角下的确定性规则函数，无法表达"不知道对手是否获得了信息"的高阶不确定性
 
 ---
 
@@ -124,5 +127,5 @@ open http://localhost:8000
 - [docs/EXTENDING_NETWORK_AND_SEARCH.md](docs/EXTENDING_NETWORK_AND_SEARCH.md) — 网络模块化扩展、可插拔搜索框架与 TD(λ) 禁令
 - [docs/INFERENCE_OPTIMIZATION.md](docs/INFERENCE_OPTIMIZATION.md) — 推理与算子优化（ONNX opset 17 / 融合注意力 / CUDA Graphs / IoBinding / FP16）
 - [docs/FRAMEWORK_DESIGN_RATIONALE.md](docs/FRAMEWORK_DESIGN_RATIONALE.md) — 设计动机
-- [docs/experiments/](docs/experiments/README.md) — 算法与搜索对照实验复现包（Splendor KLENT 1h / 12h、四游戏 CRN Gumbel 调优、Gumbel/`world_cap` 胜率波动排查、Harmonies 同回合多动作搜索）
+- [docs/experiments/](docs/experiments/README.md) — 算法与搜索对照实验复现包（璀璨宝石 KLENT 1h / 12h、四游戏 CRN Gumbel 调优、Gumbel/`world_cap` 胜率波动排查、自然和弦同回合多动作搜索）
 - `docs/games/<game>_api.md` — 各游戏 API 集成文档（含 `brass_api.md`、`burgundy_api.md`、`forestshuffle_api.md`）

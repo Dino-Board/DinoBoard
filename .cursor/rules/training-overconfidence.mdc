@@ -95,7 +95,8 @@ Sampling played moves at `T = 0.5-1.0` deep into the midgame injects random blun
 ### Anchor representations with dense auxiliary heads & symmetries
 - **Auxiliary score heads (`score_head`, `score_breakdown_head`)**: predicting continuous final score margin `(own - best_opp) / scale` (and per-category score breakdown in multi-track games like Ark Nova) gives dense, low-variance gradients on every state instead of binary `+-1` outcomes alone (`katago-techniques.md`).
 - **Symmetry augmentation (`symmetry_augmentation: true`)**: whenever the encoder exposes board symmetries (e.g. Carcassonne rotations, Harmonies reflections), each SGD draw sees a random symmetry transform rather than an identical feature vector.
-- **Regularization (`weight_decay: 1e-4`, `ema.decay: 0.999`)**: bounds logit/value weight norm growth and smooths exported selfplay/eval weights across steps.
+- **Regularization (`weight_decay: 1e-4`, `ema.decay: 0.99`)**: bounds logit/value weight norm growth and smooths exported selfplay/eval weights across steps (`0.99–0.995` for typical 2k–10k step runs; `0.999` lags too slowly on medium runs).
+- **Gumbel self-play caution**: If using `selfplay_search.algorithm: "gumbel"` at low training sims (`64–256`), keep `gumbel_c_scale ≈ 1.0` — lowering it to `0.1–0.5` during training shrinks `policy_kl` and causes self-sharpening / entropy collapse (save small `c_scale` for high-sim inference).
 
 ---
 

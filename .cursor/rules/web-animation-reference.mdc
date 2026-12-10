@@ -65,7 +65,7 @@ Optional fields: `className` (extra CSS class), `width` (optional override), `he
 `{ type: 'reveal', title, body, buttonText: t('animate.reveal_btn_ack') }` — for private-info reveals (Priest peek, Baron compare, card draws). Optional `className` for styling.
 
 - **Live play**: shows a centered blocking modal until the player clicks the button OR presses `Enter` / `Space` / `Escape`. Do NOT set `timeoutMs` — ensuring the player reads it is the point.
-- **Replay autoplay & `revealHidden` replay**: automatically rendered as a **non-blocking top banner toast** (`.anim-reveal-toast`) for ~1.1s (scaled by `speedScale`) so it never covers the board or blocks scrubbing/playback.
+- **Replay autoplay & `revealHidden` replay**: automatically rendered as a **non-blocking top banner toast** (`.anim-reveal-toast`) for `1,400ms` (autoplay) or `1,100ms` (`revealHidden`, overridable via `step.timeoutMs`, scaled by `speedScale`) so it never covers the board or blocks scrubbing/playback.
 
 ### `run` — DOM mutation between animation phases
 
@@ -206,7 +206,7 @@ The engine accepts `options = { autoplay, replay, revealHidden, speedScale }`. D
 | `MAX_QUEUE_MS` | 30,000ms |
 | `STEP_GAP_MS` (`replay.js` 1x / 2x) | 900ms / 450ms (300ms on step 0) |
 | `speedScale` (live / replay 1x / replay 2x) | `1.0` / `0.8` / `0.45` |
-| `reveal` toast duration (replay) | ~1,100ms × `speedScale` |
+| `reveal` toast duration (replay) | `1,400ms` (autoplay) / `1,100ms` (`revealHidden`) × `speedScale` (or `step.timeoutMs`) |
 
 ### Recommended durations by content type
 

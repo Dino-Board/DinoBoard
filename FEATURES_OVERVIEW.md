@@ -38,7 +38,7 @@
 
 | 机制 | 解决什么 | 哪些游戏用 |
 |------|---------|-----------|
-| 信念网络 | uniform 采样退化（隐藏手牌/诈唬信号被一抹平） | Coup, Liar's Dice, 6 nimmt!, Maskmen, Brass, Forest Shuffle |
+| 信念网络 | uniform 采样退化（隐藏手牌/诈唬信号被一抹平） | Coup, Liar's Dice, 6 nimmt!, Maskmen, Ark Nova, Brass, Forest Shuffle |
 | 冻结对手 | 对手全知化（sim 内 opp 太强） | Coup, 6 nimmt!, Liar's Dice |
 | 对手池 | mirror selfplay 策略坍缩 | Coup |
 | 世界容量 | 隐藏空间大导致 bandit 深度=0 | 6 nimmt!, Liar's Dice |
@@ -76,17 +76,17 @@
 
 全流程 C++（selfplay / 搜索 / eval），Python 只做训练循环和 SGD。配置驱动，不改代码调参。
 
-支持三种训练算法（`training.algorithm`）：`alphazero`（MCTS 自弈 PUCT/Gumbel + 回放池，默认）、`ppo`（无搜索策略采样 + GAE 裁剪策略梯度，支持多卡/AMP/异步自弈）与 `klent`（无搜索改进策略采样 + 解析逆向 KL/熵正则 + 显式 Q 头，ICML 2026）；优化器可选 `adamw` 或 `muon`。完整配置与调参指南见 [docs/TRAINING_ALGORITHMS.md](docs/TRAINING_ALGORITHMS.md)，可复现实验包归档于 [docs/experiments/](docs/experiments/README.md)。
+支持三种训练算法（`training.algorithm`）：`alphazero`（MCTS 自弈 PUCT/Gumbel + 回放池，默认）、`ppo`（无搜索策略采样 + 纯终局优势裁剪策略梯度，支持多卡/AMP/异步自弈）与 `klent`（无搜索改进策略采样 + 解析逆向 KL/熵正则 + 显式 Q 头，ICML 2026）；`klent`/`ppo` 均支持 **CPO（Coupled Policy Optimization）** 耦合多策略扩展，优化器可选 `adamw` 或 `muon`。完整配置与调参指南见 [docs/TRAINING_ALGORITHMS.md](docs/TRAINING_ALGORITHMS.md)，可复现实验包归档于 [docs/experiments/](docs/experiments/README.md)。
 
-Value head N 维 perspective-relative（`values[0]`=当前玩家）。网络可选 MLP、实体 token 的 set transformer（含 `MaskBuilder` / `BiasBuilder` / `ReadoutHead` 正交组件）或通过 `register_network()` 注册自定义结构；搜索算法通过 `ISearchAlgorithm` 注册表（`puct` / `gumbel` / `exact_bag` / `rollout`）统一服务训练与推理，详见 [docs/EXTENDING_NETWORK_AND_SEARCH.md](docs/EXTENDING_NETWORK_AND_SEARCH.md)。KataGo 式可选项（playout cap、FPU、分差/分项得分辅助头、EMA）、防策略锁死的 selfplay 探索选项（随机开局、根先验温度、按合法动作数缩放的 Dirichlet 噪声、训练日志里的策略多样性指标）和吞吐调优见 `/training` 技能。
+Value head N 维 perspective-relative（`values[0]`=当前玩家）。网络可选 MLP、实体 token 的 set transformer（含 `MaskBuilder` / `BiasBuilder` / `ReadoutHead` 正交组件）或通过 `register_network()` 注册自定义结构；搜索算法通过 `ISearchAlgorithm` 注册表（`puct` / `gumbel` / `turn_gumbel` / `turn_beam` / `exact_bag` / `rollout`）统一服务训练与推理，详见 [docs/EXTENDING_NETWORK_AND_SEARCH.md](docs/EXTENDING_NETWORK_AND_SEARCH.md)。KataGo 式可选项（playout cap、FPU、分差/分项得分辅助头、EMA）、防策略锁死的 selfplay 探索选项（随机开局、根先验温度、按合法动作数缩放的 Dirichlet 噪声、训练日志里的策略多样性指标）和吞吐调优见 `/training` 技能。
 
 推理与算子优化：ONNX 导出统一使用 **opset 17**（原生 `LayerNormalization`）、`attention="fused"` 融合多头注意力（偏置 `.expand()` 外提至层循环外）与 `RelationBias` 单次切片转换；C++ `BatchedPolicyValueEvaluator` 开启 `ORT_ENABLE_ALL`、固定显存 `IoBinding`、每会话独立非阻塞 CUDA 流 + 锁页内存、2 的幂分桶 **CUDA Graphs**（进程级读写锁保护并发捕获，单卡默认开启提速 1.9–4.4×，多卡自动关闭）、`DINO_PREFER_FP16=1` 透明 FP16 sidecar 查找及 TensorRT FP16，详见 [docs/INFERENCE_OPTIMIZATION.md](docs/INFERENCE_OPTIMIZATION.md)。Selfplay 用叶子批处理 + 多线程批量推理，可跨多张 GPU（`--devices`）；启发式引导可按步数衰减或按胜率提前退出。
 
 ---
 
-## Web 前端
+## Web 前端与浏览器本地 WASM 部署
 
-内置可玩的 `web/` 前端为**建议配置**（非强制）——人类实战对局是验证 AI 行为可信度的最终标尺。若游戏已通过 `GameSession` API 接入外部测试平台（目前多款中重策游戏如 Ark Nova、Brass: Birmingham、Forest Shuffle 均无内置前端），可直接依托外部平台完成对战验收，无需重复开发前端。
+内置可玩的 `web/` 前端为**建议配置**（非强制）——人类实战对局是验证 AI 行为可信度的最终标尺。除本地 FastAPI 服务外，`scripts/build_gh_pages.py` 可将 C++ 引擎（Emscripten WASM）与自托管 `onnxruntime-web` 打包为纯静态站点，在浏览器内零后端运行全部带前端的游戏。若游戏已通过 `GameSession` API 接入外部测试平台（目前多款中重策游戏如 Ark Nova、Brass: Birmingham、Forest Shuffle 均无内置前端），可直接依托外部平台完成对战验收，无需重复开发前端。
 
 设计原则（编写内置前端时）：自然交互（不要每动作一按钮）、空间锚定、动作动画、视觉可辨。
 

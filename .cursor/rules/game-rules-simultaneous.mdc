@@ -154,6 +154,4 @@ order and place onto rows. Map directly:
 
 See `games/6nimmit/6nimmit_state.h` (slot comments + the `current_player()`
 override) and `games/6nimmit/6nimmit_rules.cpp` (commit / seal / phase
-rewrite) for the full implementation. The original design write-up lives at
-`docs/plans/archive/simultaneous_actions.md` (archived design history; this
-page is the canonical reference going forward).
+rewrite) for the full implementation; this page is the canonical reference.

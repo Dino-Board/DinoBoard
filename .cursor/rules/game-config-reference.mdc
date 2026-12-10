@@ -54,6 +54,7 @@ Shared knobs every profile inherits. All fields are optional (fall back to _BASE
 | ai_use_action_filter | bool | false | Enable TrainingActionFilter in AI |
 | cover_root_edges | bool | false | Force at least 1 visit on every root child |
 | fpu_reduction | float\|null | null | First-play urgency reduction (Leela/KataGo): unvisited children get Q = Q(parent) − r·sqrt(sum of visited priors). null keeps the legacy Q = 0. Splendor uses 0.2 for selfplay and eval |
+| search | object | `{}` | Optional search algorithm block (default `{}` = PUCT). Supports `algorithm`: `"puct"`, `"gumbel"`, `"turn_gumbel"`, `"turn_beam"`, `"exact_bag"`, `"rollout"` plus algorithm-specific params validated by `training/search_schema.py` (see `docs/TRAINING_ALGORITHMS.md`). |
 
 ---
 
@@ -87,8 +88,10 @@ are always resolved from the base file).
 #### training
 | Field | Type | Description |
 |-------|------|-------------|
-| algorithm | "alphazero" \| "ppo" \| "klent" | Optional (default `"alphazero"`). Selects MCTS self-play, on-policy PPO, or KLENT (with `training.ppo` / `training.klent` blocks; see `docs/TRAINING_ALGORITHMS.md`). Note: `value_target_td_lambda` is banned in AlphaZero. |
-| optimizer | "adamw" \| "muon" | Optional (default `"adamw"`). `"muon"` orthogonalizes 2D weight updates and improves convergence on transformers. |
+| algorithm | "alphazero" \| "ppo" \| "klent" | Optional (default `"alphazero"`). Selects MCTS self-play, on-policy PPO, or KLENT (with `training.ppo` / `training.klent` blocks and optional nested `cpo` block; see `docs/TRAINING_ALGORITHMS.md`). Note: `value_target_td_lambda` is banned in AlphaZero. |
+| optimizer | object | Optional (default `{"type": "adamw"}`). For `token_transformer`, prefer `{"type": "muon", "momentum": 0.95, "ns_steps": 5}` (orthogonalizes 2D trunk weights via Muon, keeps 1D/embeddings/heads on AdamW). |
+| selfplay_search | object | (AlphaZero only, optional) Override self-play search algorithm (`gumbel`, `turn_gumbel`, etc.); validated by `training/search_schema.py`. Pair with `mcts_selfplay_overrides` (e.g. `{"simulations": 200}`). |
+| train_devices / on_policy_amp / on_policy_microbatch_size / async_selfplay | list / string / int / bool | (`klent` / `ppo` only, optional) Shared on-policy runtime knobs: CUDA train GPU list, bf16 AMP (`"auto"`/`"bf16"`/`"fp32"`), length-bucketed microbatch size (default `512`), and 1-step lag async multi-GPU selfplay. |
 | steps | int | Total training steps |
 | episodes_per_step | int | Self-play episodes per step |
 | batch_size | int | Training batch size |
@@ -117,7 +120,7 @@ are always resolved from the base file).
 | inference_precision | string | `"fp32"` (default) or `"fp16"`: selfplay/eval run an fp16 copy under `models/fp16/` (fp32 I/O); checkpoints stay fp32. Worth it when GPU-bound (Splendor d128 transformer: +38% sims/s) |
 | opening_exploration | object | Random starting positions: `{"episode_ratio", "min_plies", "max_plies", "temperature", "uniform_mix"}`, all five required. With probability episode_ratio (in [0, 1]; 0 = off) an episode opens with uniform{min_plies..max_plies} unsearched plies sampled from the acting seat's raw policy P as `(1 − uniform_mix)·P^(1/temperature)/Z + uniform_mix/n`; those plies are never training samples. 1 ≤ min_plies ≤ max_plies < max_game_plies, temperature > 0, uniform_mix in [0, 1]. Works for every game. Logged as `expl_eps` / `expl_plies` |
 | midgame_start | object | KataGo-style fast midgame play-in + tournament fork: `{"episode_ratio", "min_plies", "max_plies", "temperature", "fork_min_choices", "fork_max_choices"}`, all six required. Mutually exclusive per episode with `opening_exploration` (`opening.episode_ratio + midgame.episode_ratio <= 1.0`; `0` = off). Prefix plies `0 .. K-2` sample from masked raw policy at `temperature > 0` (`uniform_mix = 0`); final prefix ply `K-1` (when `fork_max_choices > 0`) draws `k = uniform{fork_min_choices..fork_max_choices}` clamped to `[1, n-1]` distinct legal moves without replacement and plays the highest-prior one (`0, 0` disables fork). Prefix plies are never training samples. Logged as `mid_eps` / `mid_plies` |
-| symmetry_augmentation | bool | Default false. Each sampled training example gets a uniformly random board symmetry of the encoder (`IFeatureEncoder::symmetries`, `engine/core/feature_encoder.h`) applied at batch time to its features, policy target and legal mask (`training/symmetry.py`); the replay buffer is unchanged. Rejected when the encoder offers no symmetries. Encoders with static tables: Harmonies (4 per board side). Encoders with sample-dependent symmetries (`sample_symmetry_count` / `apply_sample_symmetry`): `carcassonne_tok` (4 quarter turns). How to give an encoder symmetries: `game-ai/encoder.md` |
+| symmetry_augmentation | bool | Default false (AlphaZero only; unsupported on `klent`/`ppo`). Each sampled training example gets a uniformly random board symmetry of the encoder (`IFeatureEncoder::symmetries`, `engine/core/feature_encoder.h`) applied at batch time to its features, policy target and legal mask (`training/symmetry.py`); the replay buffer is unchanged. Rejected when the encoder offers no symmetries. Encoders with static tables: board-agnostic hex grids get 12× D6 (`harmonies`, `burgundy` V2). Encoders with sample-dependent symmetries (`sample_symmetry_count` / `apply_sample_symmetry`): `carcassonne_tok` (4 quarter turns). How to give an encoder symmetries: `game-ai/encoder.md` |
 
 When to use `playout_cap`, `score_head`, `ema` (and the MCTS `fpu_reduction`) and what they cost: `training/katago-techniques.md`. `opening_exploration`, `midgame_start`, and the selfplay-only MCTS exploration fields: `training/exploration.md` and `training/overconfidence.md`. Throughput knobs (`inference_precision`, concurrency, providers): `training/performance.md`.
 
@@ -196,20 +199,28 @@ then decay linearly to 0 over `decay_steps`. The trigger step is saved in
 
 ## web.json — Web/API Profile Deltas
 
-Three required profiles, each a flat object overriding baseline fields:
+Three required profiles, each a flat object overriding baseline fields. DinoBoard currently uses a **unified single web AI tier** (`simulations: 100` across `web_expert`, `web_casual`, and `analysis`, with per-game tuned `search`, `world_cap`, and `tail_solve`):
 
 | Profile | Purpose |
 |---------|---------|
-| web_expert | Full-strength AI for web play |
-| web_casual | Weak AI (low simulations, no tail solve) |
+| web_expert | Live web AI (default `simulations: 100` + optional tuned `search` block such as `gumbel` / `turn_gumbel`) |
+| web_casual | Kept for schema compatibility; kept aligned with `web_expert` under the unified single-tier web UI |
 | analysis | Drop-score / smart-hint pipeline. Only `simulations` and `world_cap` are consumed from this profile; the pipeline hard-codes `temperature=0.0`, `cover_root_edges=true`, and unfiltered search so every legal human move has visit data. |
 
 Example:
 ```json
 {
-  "web_expert": { "simulations": 5000, "tail_solve_enabled": true },
-  "web_casual": { "simulations": 10 },
-  "analysis":   { "simulations": 5000, "world_cap": 32 }
+  "web_expert": {
+    "simulations": 100,
+    "world_cap": 0,
+    "search": { "algorithm": "gumbel", "gumbel_num_considered": 16, "gumbel_c_visit": 50.0, "gumbel_c_scale": 0.1, "gumbel_rescale_values": false }
+  },
+  "web_casual": {
+    "simulations": 100,
+    "world_cap": 0,
+    "search": { "algorithm": "gumbel", "gumbel_num_considered": 16, "gumbel_c_visit": 50.0, "gumbel_c_scale": 0.1, "gumbel_rescale_values": false }
+  },
+  "analysis": { "simulations": 100, "world_cap": 0 }
 }
 ```
 
@@ -243,7 +254,7 @@ All three pick from the same named pool but are configured independently — cha
 |----------|--------------|---------|
 | Selfplay guidance | `train.json::heuristic_guidance.name` | Early training uses heuristic instead of MCTS for a fraction of episodes |
 | Eval baseline | `heuristic.json::selectors.eval_vs_heuristic` | Opponent for eval benchmark (model vs heuristic) |
-| Web hint | `heuristic.json::selectors.web` | Opponent for web "heuristic" difficulty |
+| Web fallback | `heuristic.json::selectors.web` | Fallback AI selector when no trained ONNX model exists for the requested player count (and for backend `heuristic` difficulty) |
 
 Each selector in heuristic.json: `{ "name": "<named_key>", "temperature": 0.0 }`
 

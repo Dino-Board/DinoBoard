@@ -74,8 +74,7 @@ search ends, not per sampled world.
   `devices[i % n]`, so use 2 threads per GPU. Check CPU first: Splendor tok on
   3× 4090D + 48 Xeon threads saturates the CPU at ~410 smp/s (GPUs ~25% busy);
   more workers do not help once MCTS is CPU-bound.
-- `evaluator.batch_size`: 768–1024 for small nets. Bigger batches (1536+) add
-  latency without more throughput once the GPU is compute-bound.
+- `evaluator.batch_size`: always use a **power of 2** (`128`, `256`, `512`, `1024`) to match CUDA Graph buckets without padding waste (avoid non-power-of-2 values like `384` or `768`, which pad up to `512`/`1024` and waste ~25% compute). Bigger batches (`2048+`) add latency without more throughput once the GPU is compute-bound (except search-free `klent`/`ppo`, where `1024–4096` works well).
 - `evaluator.batch_timeout_us`: short (tens of µs) when leaves in flight
   comfortably exceed `batch_size`; longer only if batches come out tiny.
 

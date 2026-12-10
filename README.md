@@ -60,10 +60,10 @@ algorithm walkthrough.
 | Jaipur | random + hidden info | ✓ | — | — | ✓ |
 | Carcassonne | random + hidden info | ✓ | — | — | ✓ |
 | Maskmen | hidden info | — | ✓ | ✗ | ✓ |
-| Ark Nova | random + hidden info | ✗ | — | — | — |
+| Ark Nova | random + hidden info | ✓ | — | — | — |
 | Brass: Birmingham | random + hidden info | ✗ | — | — | — |
 | The Castles of Burgundy | random (dice + bag draw) | ✓ | — | — | ✓ |
-| Forest Shuffle | random + hidden info | ✗ | — | — | — |
+| Forest Shuffle | random + hidden info | ✓ | — | — | — |
 
 > Cell legend: ✓ = trained network available (or built-in Web UI), ✗ = supported variant without a trained network yet, — = not supported / no built-in Web UI.
 
@@ -109,7 +109,10 @@ mkdir -p "$RUN_DIR"
 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 nohup python3 -m training.cli --game "$GAME" --output "$RUN_DIR"     --workers 4 > "$RUN_DIR/train.log" 2>&1 &
 
 # GPU/CoreML: add --providers cuda,cpu or --providers coreml,cpu
-# Token transformer on several GPUs: --game splendor_tok #   --train-config games/splendor/config/train_transformer_kata_guided.json #   --providers cuda,cpu --devices 0,1
+# Token transformer on several GPUs:
+#   python3 -m training.cli --game splendor_tok \
+#     --train-config games/splendor/config/train_transformer_kata_guided.json \
+#     --output runs/splendor_tok --providers cuda,cpu --devices 0,1
 ```
 
 ### Web play
