@@ -33,6 +33,8 @@ Entry point for every game frontend. Called from `games/<id>/web/<id>.js`.
 | `onActionSubmitted` | `() => void` | no | Called when human submits an action — clear pending draft/selection here |
 | `onReplayFrames` | `(allFrames) => void` | no | Called when replay frames are loaded |
 | `gameIntro` | string | no | Brief guidance text shown in sidebar until opponent's first move |
+| `customGameOverModal` | `(gs, humanPlayer) => {title, text} \| null` | no | Custom game-over modal title/body (return `null` to fall back to default winner/loser/draw text) |
+| `aiStepPause` | int | no | Delay in ms between consecutive AI actions (default `200`) |
 | `extensions` | array | no | Custom info-panel extension renderers, each with `render(el, gameState)` |
 
 > **Obsolete fields (do NOT use)**:
@@ -52,7 +54,7 @@ Passed to `renderBoard` and `renderPlayerArea`. Properties:
 | `revealHidden` | bool (getter) | True **only** during replay when the user has enabled "Reveal opponent hidden info in replay". Gate ALL opponent-private rendering (hands, face-down reserves, hidden tiles) on this — never bypass during live play. |
 | `submitAction(actionId)` | function | Submit a legal action. Validates `legal_actions` and `canPlay` before sending. |
 | `rerender()` | function | Force re-render of board + player area + info panel (also triggers Auto-Fit `refit`). |
-| `setInfoStatus(text)` | function | Set transient status line in info panel (e.g. `"Selected: Duke"`). Pass `null` to clear. |
+| `setInfoStatus(text)` | function | **Deprecated no-op** (`info_panel.js` removed the dedicated status pill). Do NOT rely on it — render transient selection/sub-phase prompts as a contextual action banner inside the board. |
 
 ---
 
@@ -66,6 +68,8 @@ Returned from backend, available as `ctx.state.gameState` or passed directly to 
 | `is_terminal` | bool | Game is over |
 | `winner` | int | Winner index (`-1` for draw; see `winners` for shared victory) |
 | `winners` | int[] | List of winning player indices (for shared-victory games) |
+| `losers` | int[] | List of losing player indices (for `loser_pays` games such as 6 nimmt! / Maskmen) |
+| `victory_mode` | string | `'winner_takes'` (default) or `'loser_pays'` |
 | `legal_actions` | int[] | Currently legal action IDs (empty when `legal_actions_hidden` is true) |
 | `legal_actions_hidden` | bool | True when active actor is an AI holding hidden info |
 | `human_player` | int | Human's seat index |

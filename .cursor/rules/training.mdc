@@ -11,6 +11,7 @@ alwaysApply: false
 
 Read the rule matching your current task:
 
+- **Choose & configure training algorithms** (`alphazero` PUCT/Gumbel, `ppo`, `klent`, Muon optimizer, recommended configs): read `docs/TRAINING_ALGORITHMS.md`
 - **Launch / resume / stop a run** (GPU env setup, `gpu_env.sh`, nohup launch, monitoring, clean stop): see `training-launch`
 - **Hyperparameter selection** (c_puct, network depth/width, lr, KataGo exponential `temperature_schedule`, Dirichlet, opponent pool by game type): see `training-hyperparams`
 - **Prevent overconfidence** (policy prior collapse vs value outcome memorization, triage table, sample reuse `< 1.0`, layered prevention & rollback checklist): see `training-overconfidence`

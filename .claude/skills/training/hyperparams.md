@@ -9,8 +9,9 @@ How to pick training hyperparameters by game type. All values go in config files
 | Type | Examples | Key properties |
 |------|----------|---------------|
 | Deterministic, perfect info | tictactoe, quoridor | No randomness, no hidden state, tail-solvable |
-| Physical randomness, partial hidden | azul, splendor | Deck draws, face-down reserves |
-| Bluff / mixed strategy | coup, liarsdice, loveletter | Requires approximate mixed strategies; learned belief net is used only when the game registers belief features/labels, while opponent pool is often more important for avoiding strategy collapse |
+| Public stochastic / tile & bag draw | azul, carcassonne, harmonies, burgundy | Public randomness (bag/dice/tile stack), no opponent hand deduction; often multi-action deterministic turns (`harmonies`, `burgundy`) |
+| Card market + partial hidden info | splendor, jaipur, arknova, brass, forestshuffle | Deck draws + private hands/reserves; heavy entity interaction (`token_transformer` + autoregressive belief net when hands matter) |
+| Bluff / mixed strategy | coup, liarsdice, loveletter, maskmen, werewolf | Requires approximate mixed strategies; learned belief net when action-conditioned, plus opponent pool to prevent strategy collapse |
 | Simultaneous action | 6nimmit | All players commit before reveal; see `games/6nimmit/` for the canonical implementation |
 
 ---
@@ -39,14 +40,16 @@ Set in mcts.json baseline ONLY. All profiles inherit it. Never override per-prof
 
 ## world_cap (mcts.json baseline)
 
+`world_cap` trades off random-world sampling variance (`O(1/√K)`) against post-chance subtree depth (`sims / K`). Now that Gumbel uses slice-aligned CRN (`wk = slice % K`, fixing the legacy `gcd(m_active, K)` aliasing bug), the optimal `world_cap` scales roughly as **`K ∝ √sims`** (Double Progressive Widening) — do **not** assume `world_cap = 0` is always optimal at high budgets (e.g., 3s Splendor `w=100` beats `w=0` by `+34.9 Elo`), and do **not** copy a tiny `world_cap` tuned at `400–1000` sims directly to `20k–60k` sims.
+
 | Setting | When |
 |---------|------|
-| 0 (unlimited) | Public-stochastic / no-belief games at high inference budgets (e.g. Carcassonne, Harmonies, Burgundy inference) — every sim samples its own world, avoiding any variance floor. |
-| 64-300 | Training self-play on stochastic games (`64-300`), or belief-net games (`100-150` / `128` matching `kBeliefSamples`) to amortize determinization cost and keep per-world search deep. |
+| `~1–2 × √sims` (Progressive Widening) | General starting point at target deployment budget (e.g. `~32` at 1k sims, `~80–128` at 6.5k sims, `~128–256` at 20k sims). Always A/B validate against `world_cap = 0` via `scripts/search_arena.py` at the target budget. |
+| `0` (unlimited) | Best when every sim needs fresh randomness and deep post-chance trees add little (e.g. Carcassonne tile draws where `w=0` beats `w=100`). |
+| `64–150` (`128` aligned to `kBeliefSamples`) | Belief-net games (to amortize determinization cost) and medium-sim self-play on stochastic games. |
 
-Higher `world_cap` = more world diversity (fewer sims per world); lower `world_cap` = deeper per-world search but a hard Monte Carlo variance floor.
-- **Never set a tiny `world_cap` (such as `1` or `16`) on stochastic/dice/bag-draw games** — at high simulation counts it caps world diversity and amplifies Q-value variance by 10x–40x (see `docs/experiments/gumbel_worldcap_q_fluctuation/README.md`).
-- **Self-play training uses PUCT + `world_cap`**, not Gumbel (Gumbel is reserved for inference and benchmarking; see `docs/TRAINING_ALGORITHMS.md`).
+- **Never set a tiny fixed `world_cap` (such as `1` or `16`) on stochastic/dice/bag-draw games** at high simulation counts — it caps world diversity and amplifies Q-value variance by 10×–40× (see `docs/experiments/gumbel_worldcap_q_fluctuation/README.md`).
+- **Self-play search (`alphazero`)**: Choose between **Gumbel / `turn_gumbel`** and **PUCT + `world_cap`** empirically via `scripts/search_arena.py` at the target training budget (for Gumbel training at low sims `64–256`, keep `gumbel_c_scale ≈ 1.0` to avoid entropy collapse; for high-sim inference see `docs/TRAINING_ALGORITHMS.md` and `new-game-playbook`).
 
 ---
 
@@ -108,44 +111,42 @@ How to enable for a game:
 2. Put the network in a separate train file passed with `--train-config`
    (mirror `games/splendor/config/train_transformer*.json`; fields: game-config).
 
-Sizing: the Splendor recipe is `d_model 128, num_layers 4, num_heads 4,
-ffn_dim 256` (about 0.6M parameters), small enough that selfplay is bound by
-evaluator latency (see [performance.md](performance.md) before growing it).
-Long token sets (carcassonne_tok: up to ~160) are attention-bound: `attention: "fused"`;
-grids use `token_positions` + `relative_position_radius` (`carcassonne_tok`, `harmonies_tok`).
+Sizing (modern `token_transformer` + `muon` recipes):
+- **Light/medium games (`splendor`, `jaipur`, `6nimmit`)**: `d_model 128, num_layers 4, num_heads 4, ffn_dim 256` (~0.6M params), or scale up to `d_model 256, num_layers 6` (~4M) for high-ceiling production runs (check [performance.md](performance.md) before scaling).
+- **Medium/heavy strategy games (`harmonies`, `burgundy`, `carcassonne`, `brass`, `arknova`, `forestshuffle`)**: `d_model 192–256, num_layers 6, num_heads 6–8, ffn_dim 384–512` (~2.7M–4M params) with `RelationBias` (`rel_key_col` + `rel_link_col`), `attention: "fused"`, and `optimizer: { "type": "muon", "momentum": 0.95, "ns_steps": 5 }`.
+- **Spatial / graph options**: Grids use `token_positions` + `relative_position_radius` (`carcassonne_tok`, `harmonies_tok`, `burgundy`). Prefer Full Dense Attention when `N_tokens <= ~120`; enable `graph_sparse_mask: true` only for large/graph-local boards (`carcassonne`, `brass`).
 
 ---
 
-## Training Steps by Game Emergence
+## Training Steps & Scale by Algorithm
 
-| Game | Typical steps | Episodes/step | When skill emerges |
-|------|--------------|---------------|-------------------|
-| tictactoe | 1000 | 50 | ~200 steps |
-| loveletter | 4000 | 100 | ~1000 steps |
-| quoridor | 10000 | 100 | ~3000 steps |
-| splendor | 20000 | 100 | ~5000 steps |
-| coup | 10000 | 100 | ~2000 steps |
+| Regime | Typical steps | Episodes/step | Notes |
+|--------|--------------|---------------|-------|
+| Legacy CPU / small games (`tictactoe`, `loveletter`, `quoridor`) | 1k–10k | 50–100 | Skill emerges at ~200–3000 steps |
+| GPU AlphaZero (`splendor`, `harmonies`, `burgundy`, `carcassonne`, `arknova`) | 3k–20k | 256–512 | Keep `sample_reuse < 1.0`, `buffer >= 100` steps, `playout_cap` 4:1 |
+| GPU KLENT / PPO (`splendor`, `forestshuffle`, `burgundy`) | 3k–60k | 1024–2048 | Search-free on-policy (`leaf_batch_size: 1`), high throughput (~50k+ smp/s); see `docs/TRAINING_ALGORITHMS.md` |
 
-"Emergence" = a new play style or strategy pattern appears in selfplay (e.g. Coup starts bluffing, Quoridor starts using walls offensively). Judge by watching replays, not by loss curves.
+"Emergence" = a new play style or strategy pattern appears in selfplay (e.g. Coup starts bluffing, Quoridor starts using walls offensively). Judge by watching replays and fixed-benchmark evals, not by loss curves alone.
 
 ---
 
-## Learning Rate
+## Learning Rate & Optimizer
 
-### By network size and game complexity
+### By algorithm, network, and game complexity
 
-| Config | lr | Examples |
-|--------|-----|---------|
-| Small network (2-4 layers, no residual) | 3e-4 ~ 5e-4 | tictactoe (5e-4), loveletter (3e-4) |
-| Large network, public/light hidden | 2e-4 ~ 3e-4 | quoridor (3e-4), azul (3e-4), splendor (2e-4) |
-| Large network, bluff/mixed strategy | 1e-4 ~ 1.5e-4 | coup (1.5e-4), liarsdice (1e-4) |
-
-Bluff games need lower lr because value signal is noisier (opponent behavior varies across determinizations).
+| Config | Optimizer | lr | Examples / Notes |
+|--------|-----------|-----|---------|
+| Small MLP (2–4 layers, no residual) | `adamw` | 3e-4 ~ 5e-4 | tictactoe (5e-4), loveletter (3e-4) |
+| Large MLP, public/light hidden | `adamw` | 2e-4 ~ 3e-4 | quoridor (3e-4), azul (3e-4), splendor (2e-4) |
+| Large MLP, bluff/mixed strategy | `adamw` | 1e-4 ~ 1.5e-4 | coup (1.5e-4), liarsdice (1e-4); noisier value signal |
+| `token_transformer` AlphaZero | `muon` (preferred) / `adamw` | 3e-4 ~ 5e-4 | `muon` (`momentum: 0.95, ns_steps: 5`) consistently improves `token_transformer` across PUCT/PPO/KLENT |
+| `token_transformer` **KLENT** | `muon` | **3e-4** | Pair with `alpha: 0.03, beta: 0.3, epochs: 2` (`docs/TRAINING_ALGORITHMS.md`) |
+| `token_transformer` **PPO** | `muon` | **1e-4** | `3e-4` oscillates on `TokenTransformerPVNet`; keep `1e-4` + `entropy_coef: 0.003–0.01` |
 
 ### lr_schedule
 Always use cosine schedule: `{ "type": "cosine", "lr_min": <lr/50 to lr/20> }`
 
-Example: `lr=2e-4, lr_min=4e-6` (50x decay).
+Example: `lr=3e-4, lr_min=4e-6` (or `lr=2e-4, lr_min=4e-6`).
 
 ---
 
@@ -257,12 +258,15 @@ Opponents are the run's `model_step_*.onnx` checkpoints (`training/opponent_pool
 
 ## Belief Network (belief.json)
 
-Default recommendation (`type: "mlp"`): **match the PV network architecture** (same width, depth, residual, block_size). When each logit belongs to one entity (a card), prefer `type: "per_entity"` (one shared scorer per entity). When opponents hold sets of cards from one pool, prefer `type: "autoregressive"` (whole deals, card by card; 6 nimmt! uses a 4x256 trunk and a 2x256 head, Ark Nova a 4x512 trunk and a 2x256 head; the head runs for every sampled prefix, so keep it small).
+Choose the belief head type by hidden-state structure (see `/game-ai` → `belief-net.md`):
+- **Hand / multi-card-set deduction (`6nimmit`, `arknova`, `brass`)**: prefer **`type: "autoregressive"`** with `"loss": "sequence_nll"` (samples whole deals card by card; e.g. 4×256 trunk + 2×256 head for `6nimmit`, 4×512 trunk + 2×256 head for `arknova` — keep the per-card head small since it runs for every sampled prefix).
+- **Per-entity independent logits**: prefer `type: "per_entity"` (one shared scorer per entity).
+- **Fixed small categorical / marginal bluff posteriors (`coup`, `liarsdice`, `maskmen`)**: use `type: "mlp"` matching the PV trunk scale (`"loss": "ce"` for categorical roles/hands, `"bce"` for per-face marginals).
 
 | Field | Recommendation |
 |-------|---------------|
-| architecture | Same hidden_layers as PV network (e.g. 12x256 if PV is 12x256) |
-| residual / block_size | Same as PV network |
-| training.loss | "ce" for categorical outputs (Coup), "bce" for per-face marginals (Liar's Dice) |
+| `type` | `"autoregressive"` (card hands), `"per_entity"`, or `"mlp"` (small categorical/bluff) |
+| `training.loss` | `"sequence_nll"` (autoregressive), `"ce"` (categorical, e.g. Coup), `"bce"` (per-face marginals, e.g. Liar's Dice) |
+| `architecture` | `mlp`: match PV hidden_layers; `autoregressive`: medium trunk (4×256–4×512) + compact head (2×256) |
 
 Belief logit temperature is framework-fixed at `1.0` and must not appear in `belief.json`; loaders reject it. Belief net trains alongside PV net — one SGD step per selfplay step, using belief samples emitted by the same episodes. No separate training run needed.

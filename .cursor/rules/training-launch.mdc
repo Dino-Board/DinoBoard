@@ -59,19 +59,19 @@ Run from the repo root with the training venv's python. `source gpu_env.sh`
 first, then launch under `nohup ... &` so closing the terminal doesn't kill it.
 
 ```bash
-cd /home/chihchi/Projects/DinoBoard && \
+cd ~/DinoBoard && \
 source scripts/gpu_env.sh && \
-nohup .venv-train-cpu/bin/python -m training.cli \
+nohup .venv-train/bin/python -m training.cli \
   --game <game_id> \
   --output runs/<run_name> \
-  --workers 100 --providers cuda \
+  --workers 256 --providers cuda,cpu \
   > runs/<run_name>.nohup.out 2>&1 &
 ```
 
 - `--output` must be a NEW directory for a from-scratch run (don't reuse a dir
   that already has `checkpoint.pt` unless you intend `--resume`).
-- `--workers` = concurrent self-play threads (100 is typical on desktop).
-- Drop `--providers cuda` (and the `gpu_env.sh` line) to run pure CPU.
+- `--workers` = concurrent self-play threads (typically matched to `episodes_per_step`, e.g. `256–512` for GPU AlphaZero or `1024–2048` for KLENT/PPO).
+- Drop `--providers cuda,cpu` (and the `gpu_env.sh` line) to run pure CPU.
 
 ## Resume an interrupted run
 
@@ -85,13 +85,13 @@ steps. Pass `--no-resume-buffer` to discard the saved buffer and start empty
 (recommended after fixing a rule or search bug so stale samples are not reused).
 
 ```bash
-cd /home/chihchi/Projects/DinoBoard && \
+cd ~/DinoBoard && \
 source scripts/gpu_env.sh && \
-nohup .venv-train-cpu/bin/python -m training.cli \
+nohup .venv-train/bin/python -m training.cli \
   --game <game_id> \
   --output runs/<run_name> \
   --resume runs/<run_name> \
-  --workers 100 --providers cuda \
+  --workers 256 --providers cuda,cpu \
   > runs/<run_name>.nohup_resume.out 2>&1 &
 
 # Or discard saved replay_buffer.npz / belief_buffer.npz on resume:
@@ -122,9 +122,11 @@ ps aux | grep "training.cli" | grep -v grep
 sleep 3 && tail -f runs/<run_name>/train.log
 ```
 
-Healthy step-1 signature for a fresh run: `p_loss` near `log(action_space)`
-(random policy), `v_loss` ~0.8, `lr` = your configured base, first model
-`[PROMOTED]`, `heuristic_ratio:1.00`.
+Healthy step-1 signature for a fresh AlphaZero run: `p_loss` near
+`log(action_space)` (random policy), `v_loss` ~0.8, `lr` = your configured
+base, `models/model_latest.onnx` exported without errors, and `heuristic_ratio`
+matching `heuristic_guidance.initial_ratio` (if enabled). (No `[PROMOTED]`
+gating line exists — see DEC-002 in `diagnostics.md`.)
 
 ## Verify GPU is actually engaged
 

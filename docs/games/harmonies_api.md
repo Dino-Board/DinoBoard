@@ -15,7 +15,7 @@
 
 ### 两面版图
 
-版图几何由 `scripts/gen_card_data.py` 生成到 `harmonies_board_data.h`（每面：轴坐标、邻接、对称群），规则、编码器、启发式和网页都从这里取，不手写坐标。平顶六边形按列排布，hex 编号按列从左到右、列内从上到下；奇数列比偶数列低半格。轴坐标 `(q, r)`：`q` = 列号，`r` = 列内序号 − ⌊q/2⌋。
+版图几何预定义于 `games/harmonies/harmonies_board_data.h`（每面：轴坐标、邻接、对称群），规则、编码器、启发式和网页都从这里取，不手写坐标。平顶六边形按列排布，hex 编号按列从左到右、列内从上到下；奇数列比偶数列低半格。轴坐标 `(q, r)`：`q` = 列号，`r` = 列内序号 − ⌊q/2⌋。
 
 | 面 | 列高 | 格数 | 水的计分 | 来源 |
 |----|------|------|----------|------|
@@ -26,9 +26,8 @@
 
 ### 模型兼容
 
-- 随附模型改名为 `games/harmonies/model/harmonies_a_2p.onnx`（A 面 MLP，输入 1190 维，输出 912）。它只用于 `harmonies_a` / `harmonies_a_2p`；B 面变体的输入维度（1250）和动作空间（988）都不同，误加载会在推理时直接报维度错误，而且 B 面按约定的文件名 `harmonies_2p.onnx` 现在不存在，平台不会自动找到 A 面模型。
-- 平台（`platform/model_paths.py`）只认 `_<N>p` 后缀，`harmonies_a_2p` 的模型不会被网页自动发现；需要时显式传 `model_path`。训练脚本（`training/cli.py`、`training/mcts_profile.py`）把 `_a`、`_tok` 都归到 `games/harmonies/config/`。
-- B 面的 MLP 与 token 网络都需要重新训练。
+- A/B 两面的输入维度与动作空间不同（A 面 912 动作，B 面 988 动作），模型不可混用；当前仓库已随附两面的 Token Transformer 2 人模型：`games/harmonies/model/harmonies_tok_2p.onnx`（B 面，Web 默认）与 `games/harmonies/model/harmonies_a_tok_2p.onnx`（A 面），以及历史 A 面 MLP 模型 `harmonies_a_2p.onnx`。
+- 网页前端通过侧边栏 `variants` 切换器在 `harmonies_a_tok`（A 面）与 `harmonies_tok`（B 面）间切换，平台与 GitHub Pages WASM 构建均会自动加载对应模型；训练脚本（`training/cli.py`、`training/mcts_profile.py`）把 `_a`、`_tok` 都归到 `games/harmonies/config/`。
 
 ---
 

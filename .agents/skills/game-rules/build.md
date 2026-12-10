@@ -18,7 +18,7 @@ games/<game_id>/
   config/
     game.json                 # Game-level props, per-variant dims
     train.json                # Network shape, training hyperparams, heuristic_guidance
-    mcts.json                 # MCTS profiles (selfplay/arena/eval/web_expert/web_casual/analysis)
+    mcts.json                 # MCTS shared baseline (flat, no profile names)
     web.json                  # Web frontend configuration
     heuristic.json            # Named heuristic pool + selectors
     belief.json               # Optional: belief network config
@@ -105,10 +105,13 @@ pytest tests/framework/ -k "mygame" -v
 ```json
 {
   "game_id": "mygame",
-  "num_players": 2,
+  "display_name": "我的游戏",
+  "display_name_en": "MyGame",
+  "players": { "min": 2, "max": 3 },
+  "max_game_plies": 200,
   "variants": {
-    "mygame": { "num_players": 2 },
-    "mygame_3p": { "num_players": 3 }
+    "mygame": { "num_players": 2, "feature_dim": 128, "action_space": 64 },
+    "mygame_3p": { "num_players": 3, "feature_dim": 160, "action_space": 64 }
   }
 }
 ```
