@@ -598,7 +598,7 @@ def apply_profile_overrides(game_id: str, profile: MctsProfile, overrides: dict[
     """`profile` with the fields of `overrides` (a profile block: same keys and
     nested syntax as train.json's `mcts.<name>`) replaced, validated like a
     resolved profile."""
-    _validate_profile_node(profile.name, game_id, overrides, "mcts_selfplay_overrides")
+    _validate_profile_node(profile.name, game_id, overrides, f"mcts_{profile.name}_overrides")
     merged = dataclasses.asdict(profile)
     del merged["name"]
     merged.update(_flatten_layer(overrides))

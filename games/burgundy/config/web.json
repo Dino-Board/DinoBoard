@@ -5,11 +5,15 @@
     "c_puct": 0.75,
     "fpu_reduction": null,
     "search": {
-      "algorithm": "gumbel",
-      "gumbel_num_considered": 8,
+      "algorithm": "turn_gumbel",
+      "gumbel_num_considered": 4,
       "gumbel_c_visit": 50.0,
       "gumbel_c_scale": 0.3,
-      "gumbel_rescale_values": false
+      "gumbel_rescale_values": false,
+      "turn_batch_slices": true,
+      "turn_dag_share": true,
+      "turn_max_tau": 0.0,
+      "turn_max_mix": 0.0
     }
   },
   "web_casual": {
@@ -18,11 +22,15 @@
     "c_puct": 0.75,
     "fpu_reduction": null,
     "search": {
-      "algorithm": "gumbel",
-      "gumbel_num_considered": 8,
+      "algorithm": "turn_gumbel",
+      "gumbel_num_considered": 4,
       "gumbel_c_visit": 50.0,
       "gumbel_c_scale": 0.3,
-      "gumbel_rescale_values": false
+      "gumbel_rescale_values": false,
+      "turn_batch_slices": true,
+      "turn_dag_share": true,
+      "turn_max_tau": 0.0,
+      "turn_max_mix": 0.0
     }
   },
   "analysis": {
