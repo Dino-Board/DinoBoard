@@ -91,7 +91,40 @@
 
 ---
 
-## 五、相关源码与技能文档
+## 五、线上高预算等时间搜索参数调优 SOP 与实战心得
+
+针对已完成训练的推理模型，在上线部署前统一遵循以下 **四阶段等墙钟时间调优流程**（工具链：`scripts/arena_utils.py` + `dinoboard_engine.run_concurrent_arena_batch`），确保调优结果真实反映线上对局强度而非纸面低模拟数假象：
+
+### 1. 四阶段标准流程
+
+| 阶段 | 目标 | 赛制与样本量 | 关键原则 |
+| --- | --- | --- | --- |
+| **Phase 1：真实 GPU 吞吐校准** | 测出各算法 / `leaf_batch_size` 单桌实测中位耗时（ms/move） | `calibrate_agent`（CUDA + `DINO_PREFER_FP16=1`） | 按真实单步耗时折算**等墙钟时间**的模拟数配额（例如 4000 sims `turn_gumbel` ≈ 4750 sims `puct` ≈ 1350 sims 旧 `gumbel lb=8`），绝不做不等时间对比 |
+| **Phase 2：中低预算广筛** | 淘汰明显落后的算法族与极端超参 | 100 局/组（50 组同种子交换先后手） | 快速排掉量级差距（如 `turn_beam` `-131 Elo`），保留前 3~5 个有潜力的算法与单因子方向 |
+| **Phase 3：高预算等时间单因子消融** | 在线上目标时间/模拟预算下验证单因子与缩放规律 | 100 局/组，**更换全新种子段**（防过拟合 Phase 2） | 重点复验 `world_cap`、`gumbel_num_considered`、`gumbel_c_scale`、`leaf_batch_size` 与最强竞品算法（如 `puct`） |
+| **Phase 4：200 局冠军决赛与终审验收** | 叠加正向因子，与最强竞品及旧线上基准正面决战 | **200 局/组（100 组同种子交换先后手）**，换新种子段 | 用 `paired_score_stats` 算配对 95% CI（200 局可将半宽压至 `±5.2%~5.8%`），短批次（3~4 组/轮）动态剪枝，避免把整晚算力浪费在已被证伪的参数分支上 |
+
+### 2. 配对赛制与统计规范
+- **强制同种子交换先后手**：每个种子 `s` 成对生成 `[cand, opp]` 与 `[opp, cand]` 两局，`run_concurrent_arena_batch` 以 `task["seed"]` 初始化对局 RNG，保证每对两局的发牌/板块/骰子序列完全一致，大幅削减随机方差。
+- **短阶段动态剪枝**：每轮只派发 3~4 组任务，每跑完一轮即看胜率与 95% CI 剪枝（例如发现 `w=32 > w=64 > w=128` 单调趋势后立即止损高 `world_cap`、转向组合决赛）。
+- **发版门禁**：冠军配置必须在新种子 200 局配对赛中相对当前线上基准稳定胜出，再统一写入 `games/<game>/config/mcts.json`（及同步线上部署目录）。
+
+### 3. 核心实战心得（以勃艮第 High-Budget 实测为例）
+1. **高/低预算存在显著参数反转，切忌把低预算最优直接搬到线上**：
+   - 在 1000 sims 低预算下，多步连续确定性回合游戏（如 `burgundy`）压窄根候选到 `gumbel_num_considered=4` 排名第一（`+41.9 Elo`）；
+   - 但到了线上真实 4000 sims 预算时，`m=4` 根部宽度严重不足，同为 `world_cap=64` 下把 `m` 放宽到 **`m=6`** 直接从 `+27.9 Elo` 跃升至 **`+92.5 Elo`**（63.0% ±7.3%）。
+2. **随机游戏在高预算下仍须严控 `world_cap > 0`，`world_cap=0` 可能严重退化**：
+   - 勃艮第 4000 sims 等时间实测中，`turn_gumbel m=4, world_cap=0` 反而以 45.0%（`-34.9 Elo`）输给旧线上 `gumbel 1350 sims`；
+   - 加上世界数上限后立刻全面反超：`world_cap=32`（**+70.4 Elo**）> `world_cap=64`（+27.9 Elo）> `world_cap=128`（+6.9 Elo）> `world_cap=0`（0）。有限模拟集中在适度数量的世界里换取搜索深度，在高随机分支游戏中收益远大于无限铺开采样。
+3. **`gumbel_c_scale` 与温和 Softmax-Max 的权衡**：
+   - 在高预算 4000 sims 下，把 `gumbel_c_scale` 从 `0.3` 提高到 `0.6`（更信任深搜后的 Q 值）带来 `+28.2 Elo` 额外收益（58.0% vs 54.0%）；
+   - 温和的 `turn_max_mix=0.25, turn_max_tau=0.05` 同样有正向收益（58.0%），但吞吐下降约 13%，最终是否开启须按等墙钟时间复验；强 Max（`mix=1.0, tau=8`）仍因胜者诅咒显著掉分。
+4. **永远把等时间 `PUCT + world_cap` 作为硬基准**：
+   - 勃艮第 4750 sims `puct (c_puct=0.75, world_cap=64, lb=32)` 实测击败旧线上 `gumbel 1350` 达 **+56.1 Elo**（58.0% ±7.1%），任何 `turn_gumbel` 候选都必须与调优后的等时间 `PUCT` 正面对决才能定冠。
+
+---
+
+## 六、相关源码与技能文档
 
 - `engine/infer/batched_policy_value_evaluator.cpp`：CUDA Graphs、固定显存 `IoBinding`、锁页内存、读写锁、FP16 sidecar、TensorRT V2
 - `training/model.py`：Opset 17 导出、`attention="fused"`、MHA 偏置外提、`RelationBias` 切片合并、`Identity` 权重解析

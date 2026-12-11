@@ -463,7 +463,7 @@ python -m training.cli \
 - **AlphaZero / PPO 产物（较低熵策略）**：
   - Splendor（CRN Gumbel 实测最优，见 [`docs/experiments/crn_gumbel_4games_tuning/`](experiments/crn_gumbel_4games_tuning/README.md)）：`gumbel_num_considered=16, gumbel_c_visit=50.0, gumbel_c_scale=0.1, world_cap=100, leaf_batch_size=16`
   - Carcassonne（变长 token，CRN Gumbel 实测较旧 `m=8, c_scale=0.3, world_cap=100` 高 **+88.7 Elo**）：`gumbel_num_considered=16, gumbel_c_visit=50.0, gumbel_c_scale=0.1, world_cap=0, leaf_batch_size=32`
-  - 多步连续确定性回合游戏（Harmonies / Burgundy，见 [`docs/experiments/harmonies_multi_action_search/`](experiments/harmonies_multi_action_search/README.md)）：优先压窄 `gumbel_num_considered=4` 并使用 **`turn_gumbel`**（`turn_batch_slices=true, turn_dag_share=true, turn_max_tau=0.0`，禁止开 Softmax-Max 回传），或使用带先验正则的 **`turn_beam`**（`turn_beam_root_prior_bonus=0.05, turn_beam_opp_plies=0`）。
+  - 多步连续确定性回合游戏（Harmonies / Burgundy，见 [`docs/experiments/harmonies_multi_action_search/`](experiments/harmonies_multi_action_search/README.md) 与 [`docs/INFERENCE_OPTIMIZATION.md`](INFERENCE_OPTIMIZATION.md) 第五节）：优先使用 **`turn_gumbel`**（`turn_batch_slices=true, turn_dag_share=true`）。注意**高低预算参数反转**：低预算（`~1000` sims）宜压窄 `gumbel_num_considered=4`，但高预算线上推理（`>=4000` sims，如 Burgundy）应放宽至 `m=6` 并显式设 `world_cap > 0`（如 `32`–`64`，切忌盲目设 `0`）且与等时间 `puct` 正面验收；仍禁止强 Softmax-Max（`mix=1.0, tau=8`）。
 - **KLENT 产物（高稳态熵策略，`ent ≈ 1.3`）**：
   - 建议调高 **`gumbel_c_scale=1.0`**（让搜索更充分信任 Q 值，如 `gumbel_num_considered=16, gumbel_c_visit=50.0, gumbel_c_scale=1.0, leaf_batch_size=64`）。
 
