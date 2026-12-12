@@ -431,6 +431,13 @@ in the pools (only their composition).
 | 203 | 1 | `unseen_conservation` | as `discard_conservation` |
 | 204-220 | 17 | `unseen_final` | final scoring cards 1..11 I have not seen (final deck, the opponent's final cards and Resistance draws) |
 | 221 | 1 | `trade_used` | the harbour (map rule) was used this turn |
+| 222 | 1 | `marine_worlds` | Marine Worlds expansion is enabled |
+| 223 | 1 | `generic_uni_available` | MW: generic 4th university is on the Association board |
+| 224-229 | 6 | `new_unis_available` | MW: per new animal university (`bird`..`sea_animal`), available |
+| 230 | 1 | `rep_bonus_tile` | MW: bonus tile at Reputation 15 still available |
+| 231-235 | 5 | `partner_zoo_supply` | MW: off-board partner zoo supply per continent / 3 |
+| 236-238 | 3 | `base_uni_supply` | MW: off-board base university supply / 3 |
+| 239-243 | 5 | `mw_turn_flags` | MW: `sponsors2_money_gained`, `sponsors3_discount / 2`, `ignore3_active`, `wild_icon_active`, `build4_terrain_used` |
 ### `decision` token
 
 | offset | width | feature | meaning |
@@ -471,6 +478,10 @@ in the pools (only their composition).
 | 157-159 | 3 | `chosen_position` | prefix: project level 1-3 |
 | 160-166 | 7 | `chosen_map_token` | prefix: map token 0-6 |
 | 167 | 1 | `chosen_harbor` | prefix: the harbour trade (`harbor`, then the hand card) |
+| 168-170 | 3 | `draft_phase` | MW `setup_draft`: phase 0 / 1 / 2 one-hot |
+| 171-173 | 3 | `mw_stage` | MW `act_sponsors_bonus`: stage (pre / post / break) one-hot |
+| 174-178 | 5 | `mw_variant` | MW action bonus frame: asymmetric variant 0..4 one-hot |
+| 179 | 1 | `mw_extra_cost` | MW `act_build_extra`: extra building money cost / 10 |
 ### `player` token
 
 | offset | width | feature | meaning |
@@ -530,6 +541,14 @@ in the pools (only their composition).
 | 199-202 | 4 | `quarters` | Drawing Board: the 4 areas (clockwise from the top: 3 money, 2 appeal, 1 reputation, Hunter 4) covered now, each paying at every break |
 | 203 | 1 | `hand_boost` | Tournament 1: a hand card may be discarded now for +1 strength on the next action (once a turn, once the first left-edge token is taken) |
 | 204 | 1 | `hand_boost_pending` | Tournament 1: a card was discarded; the next action gets +1 strength |
+| 205-208 | 4 | `gray_tiles` | MW: unflipped gray bonus tiles (`sponsor`, `ignore3`, `extra_shift`, `wild_icon`) |
+| 209 | 1 | `hand_plus1` | MW: Hand+1 bonus tile ongoing effect active |
+| 210 | 1 | `no_placement_bonuses` | MW: S280 Reconstruction ongoing effect active |
+| 211 | 1 | `donations_made` | MW: donations made by this player / 5 |
+| 212 | 1 | `camouflage_left` | MW: Camouflage condition ignores remaining this turn / 3 |
+| 213 | 1 | `landscape_xtoken_used` | MW: S276 max 1 X-token used this action/break |
+| 214-233 | 20 | `draft_pool` | MW `setup_draft`: 20 asymmetric action cards currently offered |
+| 234-253 | 20 | `draft_kept` | MW `setup_draft`: 20 asymmetric action cards drafted so far |
 ### `action_card` token
 
 | offset | width | feature | meaning |
@@ -546,6 +565,7 @@ in the pools (only their composition).
 | 17 | 1 | `multiplier` | Multiplier tokens on it / 4 |
 | 18 | 1 | `venom_cost` | using it now costs 2 money (the owner is poisoned and this card has no Venom token) |
 | 19 | 1 | `in_use` | it is the card of the action in progress |
+| 20-24 | 5 | `variant` | MW: asymmetric action card variant one-hot (`0`=standard, `1..4`=MW variant) |
 ### `card` token
 
 | offset | width | feature | meaning |
@@ -605,6 +625,8 @@ in the pools (only their composition).
 | 202 | 1 | `marked_me` | display card with my Mark token (2 money when it leaves the display, the card when discarded) |
 | 203 | 1 | `marked_opp` | display card with the opponent's Mark token |
 | 204 | 1 | `rescued` | zoo animal under the map (Rescue Station): counts for icons and sizes, cannot be released |
+| 205 | 1 | `wave` | MW: Wave icon (triggers display replenishment cascade) |
+| 206-220 | 15 | `reef` | MW: Reef Dweller trigger kind one-hot (`kReefHelpful`..`kReefSharkAttack1`) |
 ### `project` token
 
 | offset | width | feature | meaning |

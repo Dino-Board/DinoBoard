@@ -364,6 +364,7 @@ const std::vector<Field>& frame_fields(FrameKind k) {
       {FrameKind::final_scoring, {{"phase", 'I', fd::phase, 0}}},
       {FrameKind::free_build, {{"kinds", 'K', fd::free_build_n, fd::free_build_kinds}}},
       {FrameKind::move_animals, {{"building", 'I', move_animals_building, 0}}},
+      {FrameKind::paid_sponsor, {{"from_gray", 'B', 0, 0}}},
       {FrameKind::sponsor_building, {{"card", 'C', sponsor_building_card, 0}}},
       {FrameKind::turn_end, {{"phase", 'I', fd::phase, 0}}},
   };

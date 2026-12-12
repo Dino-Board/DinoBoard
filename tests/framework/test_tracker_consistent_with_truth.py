@@ -66,10 +66,27 @@ def _check_loveletter(state: dict, snap: dict, perspective: int) -> None:
             f"but ground truth hand is {truth_hand} (perspective={perspective}).")
 
 
+def _check_tickettoride(state: dict, snap: dict, perspective: int) -> None:
+    """Tracker maintains `min_known_hand[p][c]`: strict lower bound on each player's held
+    cards of color c derived from public face-up draws minus cards played on route claims."""
+    known = snap.get("min_known_hand")
+    if known is None:
+        return
+    players = state["players"]
+    for p in range(2):
+        truth_hand = players[p]["hand_counts"]
+        for c, lb in enumerate(known[p]):
+            assert 0 <= lb <= truth_hand[c], (
+                f"tickettoride: tracker min_known_hand[{p}][{c}]={lb} exceeds truth "
+                f"hand_counts[{p}][{c}]={truth_hand[c]} (perspective={perspective})"
+            )
+
+
 # Per-game checker. Each takes (gt_state_dict, tracker_snapshot_dict, perspective).
 # Add a new entry per hidden-info game.
 _CHECKERS = {
     "loveletter": _check_loveletter,
+    "tickettoride": _check_tickettoride,
 }
 
 TRACKER_TRUTH_GAMES = list(_CHECKERS.keys())
@@ -119,11 +136,14 @@ def test_tracker_known_facts_match_truth(game_id: str, seed: int):
     snap = obs_gs2.get_belief_snapshot()
     _CHECKERS[game_id](state_dict, snap, perspective)
 
-    for step in full_ep["observation_trace"]:
-        action = step["action"]
-        gt2.apply_action(action)
+    real_actions = [s["action_id"] for s in full_ep["samples"]]
+    assert len(real_actions) == len(full_ep["observation_trace"])
+
+    for step, real_action in zip(full_ep["observation_trace"], real_actions):
+        pub_action = step["action"]
+        gt2.apply_action(real_action)
         obs_gs2.apply_observation(
-            action,
+            pub_action,
             events=step["events"],
             public_snapshot=step.get("public_snapshot", {}),
         )

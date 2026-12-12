@@ -35,7 +35,16 @@ const search::IPolicyValueEvaluator* shared_session_evaluator(
   infer::BatchedEvaluatorConfig cfg{};
   cfg.providers = providers;
   cfg.batch_size = kMaxSessionLeafBatch;
+  cfg.batch_timeout_us = 10;
   cfg.max_queue_size = 4 * kMaxSessionLeafBatch;
+  if (const char* env = std::getenv("DINO_SESSION_INTRA_THREADS")) {
+    const int n = std::atoi(env);
+    if (n >= 1 && n <= 64) cfg.intra_op_num_threads = n;
+  }
+  if (const char* env = std::getenv("DINO_SESSION_INFERENCE_THREADS")) {
+    const int n = std::atoi(env);
+    if (n >= 1 && n <= 16) cfg.num_inference_threads = n;
+  }
   entry->evaluator = std::make_unique<infer::BatchedPolicyValueEvaluator>(
       model_path, entry->bundle->encoder.get(), cfg);
   if (!entry->evaluator->is_ready()) {
@@ -145,6 +154,26 @@ class GameSessionWrapper {
       bundle_->rules->do_action_fast(*ai_views_[perspective], action, view_step_rng);
       if (ai_trackers_[perspective]) {
         ai_trackers_[perspective]->observe_public_event(actor, observed, {});
+      }
+      return;
+    }
+    if (!ai_trackers_[perspective] || bundle_->events_only_extractor) {
+      if (ai_trackers_[perspective]) {
+        if (viz::is_no_events_extractor(bundle_->events_only_extractor)) {
+          ai_trackers_[perspective]->observe_public_event(actor, observed, {});
+        } else {
+          std::vector<PublicEvent> events = bundle_->events_only_extractor(
+              truth_before, action, *bundle_->state, perspective);
+          ai_trackers_[perspective]->observe_public_event(
+              actor, observed, events);
+        }
+      }
+      if (bundle_->public_state_applier) {
+        viz::sync_seat_from_truth(
+            *ai_views_[perspective], *bundle_->state,
+            bundle_->state->schema_ref(), perspective);
+      } else {
+        ai_views_[perspective]->begin_step_for_session_observe();
       }
       return;
     }

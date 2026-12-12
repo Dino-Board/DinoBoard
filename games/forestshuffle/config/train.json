@@ -10,6 +10,11 @@
     "anchor_embedding": false
   },
   "training": {
+    "optimizer": {
+      "type": "muon",
+      "momentum": 0.95,
+      "ns_steps": 5
+    },
     "steps": 6000,
     "episodes_per_step": 24,
     "batch_size": 512,

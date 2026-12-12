@@ -58,7 +58,7 @@ def test_metadata():
     meta = engine.game_metadata(GAME)
     variant = json.loads((ROOT / "games/arknova/config/game.json").read_text())["variants"][GAME]
     assert meta["has_belief_extractor"]
-    assert meta["belief_feature_dim"] == variant["belief_feature_dim"] == SCALARS + 18
+    assert meta["belief_feature_dim"] == variant["belief_feature_dim"] == SCALARS + 128
     assert meta["belief_logit_count"] == variant["belief_logit_count"] == CLASSES
     assert meta["belief_sequence_layout"] == {"classes": CLASSES, "segments": 1, "prefix_dim": 2 * CLASSES + 1}
     belief = json.loads((ROOT / "games/arknova/config/belief.json").read_text())

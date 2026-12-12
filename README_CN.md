@@ -45,6 +45,7 @@
 | 工业革命：伯明翰 | 随机 + 隐藏信息 | ✗ | — | — | — |
 | 勃艮第城堡 | 随机（骰子 + 摸袋） | ✓ | — | — | ✓ |
 | 森森不息 | 随机 + 隐藏信息 | ✓ | — | — | — |
+| 七大奇迹：对决（万神殿+议会） | 随机 + 隐藏信息 | ✗ | — | — | — |
 
 > 图例：✓ = 已训练网络（或已有内置 Web 前端），✗ = 支持该变体但暂无训练网络，— = 不支持该变体 / 无内置 Web 前端。
 
@@ -128,4 +129,4 @@ open http://localhost:8000
 - [docs/INFERENCE_OPTIMIZATION.md](docs/INFERENCE_OPTIMIZATION.md) — 推理与算子优化（ONNX opset 17 / 融合注意力 / CUDA Graphs / IoBinding / FP16）
 - [docs/FRAMEWORK_DESIGN_RATIONALE.md](docs/FRAMEWORK_DESIGN_RATIONALE.md) — 设计动机
 - [docs/experiments/](docs/experiments/README.md) — 算法与搜索对照实验复现包（璀璨宝石 KLENT 1h / 12h、四游戏 CRN Gumbel 调优、Gumbel/`world_cap` 胜率波动排查、自然和弦同回合多动作搜索）
-- `docs/games/<game>_api.md` — 各游戏 API 集成文档（含 `brass_api.md`、`burgundy_api.md`、`forestshuffle_api.md`）
+- `docs/games/<game>_api.md` — 各游戏 API 集成文档（含 `brass_api.md`、`burgundy_api.md`、`forestshuffle_api.md`、`sevenwondersduel_api.md`）

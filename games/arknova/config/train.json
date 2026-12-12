@@ -1,12 +1,13 @@
 {
   "network": {
     "type": "token_transformer",
-    "d_model": 128,
-    "num_layers": 4,
-    "num_heads": 4,
-    "ffn_dim": 256,
+    "d_model": 192,
+    "num_layers": 6,
+    "num_heads": 6,
+    "ffn_dim": 384,
     "attention": "fused",
-    "relative_position_radius": 4,
+    "value_pool": "type_pool",
+    "relative_position_radius": 9,
     "anchor_embedding": false
   },
   "training": {
@@ -16,7 +17,13 @@
     "learning_rate": 0.0002,
     "lr_schedule": {
       "type": "cosine",
-      "lr_min": 4e-06
+      "lr_min": 4e-06,
+      "warmup_steps": 30
+    },
+    "optimizer": {
+      "type": "muon",
+      "momentum": 0.95,
+      "ns_steps": 5
     },
     "grad_clip_norm": 1.0,
     "weight_decay": 0.0001,
@@ -56,6 +63,9 @@
     "ema": {
       "decay": 0.99
     },
+    "opponent_pool_enabled": true,
+    "opponent_pool_self_ratio": 0.75,
+    "opponent_pool_size": 20,
     "inference_precision": "fp16",
     "eval_benchmarks": [
       "heuristic_free"

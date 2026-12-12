@@ -1,14 +1,20 @@
 {
   "network": {
     "type": "token_transformer",
-    "d_model": 128,
-    "num_layers": 4,
-    "num_heads": 4,
-    "ffn_dim": 256,
+    "d_model": 192,
+    "num_layers": 6,
+    "num_heads": 6,
+    "ffn_dim": 384,
     "attention": "fused",
+    "value_pool": "type_pool",
     "anchor_embedding": false
   },
   "training": {
+    "optimizer": {
+      "type": "muon",
+      "momentum": 0.95,
+      "ns_steps": 5
+    },
     "steps": 2000,
     "episodes_per_step": 160,
     "batch_size": 512,
@@ -56,11 +62,9 @@
     "ema": {
       "decay": 0.99
     },
-    "opponent_pool": {
-      "enabled": true,
-      "pool_size": 10,
-      "past_opponent_ratio": 0.15
-    },
+    "opponent_pool_enabled": true,
+    "opponent_pool_self_ratio": 0.75,
+    "opponent_pool_size": 20,
     "inference_precision": "fp16",
     "eval_benchmarks": [
       "heuristic_free"

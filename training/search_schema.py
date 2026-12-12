@@ -223,6 +223,7 @@ register_search_schema(SearchAlgorithmSchema(
         "gumbel_c_visit": SearchParamSpec("float", required_in_selfplay=True, min_value=0.0),
         "gumbel_c_scale": SearchParamSpec("float", required_in_selfplay=True, min_value=0.0, strict_min=True),
         "gumbel_rescale_values": SearchParamSpec("bool", required_in_selfplay=False),
+        "gumbel_batch_slices": SearchParamSpec("bool", required_in_selfplay=False),
     },
 ))
 
@@ -268,8 +269,29 @@ register_search_schema(SearchAlgorithmSchema(
         "gumbel_noise": SearchParamSpec("bool", required_in_selfplay=False),
         "turn_max_tau": SearchParamSpec("float", required_in_selfplay=False, min_value=0.0),
         "turn_max_mix": SearchParamSpec("float", required_in_selfplay=False, min_value=0.0),
+        "turn_max_shrink": SearchParamSpec("float", required_in_selfplay=False, min_value=0.0),
         "turn_batch_slices": SearchParamSpec("bool", required_in_selfplay=False),
         "turn_dag_share": SearchParamSpec("bool", required_in_selfplay=False),
+    },
+))
+
+register_search_schema(SearchAlgorithmSchema(
+    name="turn_puct",
+    supports_selfplay=True,
+    params={
+        "turn_dag_share": SearchParamSpec("bool", required_in_selfplay=False),
+        "turn_max_tau": SearchParamSpec("float", required_in_selfplay=False, min_value=0.0),
+        "turn_max_mix": SearchParamSpec("float", required_in_selfplay=False, min_value=0.0),
+        "turn_max_shrink": SearchParamSpec("float", required_in_selfplay=False, min_value=0.0),
+        "turn_c_puct": SearchParamSpec("float", required_in_selfplay=False, min_value=0.0),
+        "turn_crn_worlds": SearchParamSpec("bool", required_in_selfplay=False),
+        "turn_collision_flush": SearchParamSpec("bool", required_in_selfplay=False),
+        "turn_dag_dedup": SearchParamSpec("float", required_in_selfplay=False, min_value=0.0),
+        "turn_root_warmstart_k": SearchParamSpec("int", required_in_selfplay=False, min_value=0),
+        "turn_root_warmstart_visits": SearchParamSpec("int", required_in_selfplay=False, min_value=1),
+        "turn_root_select": SearchParamSpec("str", required_in_selfplay=False),
+        "turn_lcb_z": SearchParamSpec("float", required_in_selfplay=False, min_value=0.0),
+        "turn_q_filter_alpha": SearchParamSpec("float", required_in_selfplay=False, min_value=0.0, strict_min=True),
     },
 ))
 

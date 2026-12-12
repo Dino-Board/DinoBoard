@@ -108,6 +108,7 @@ inline void reveal_slot(IGameState& state, const std::string& name,
   for (int p = 0; p < n_viewers; ++p) {
     v.data[base + static_cast<std::size_t>(p)] = 1;
   }
+  v.recompute_viewer_masks();
 }
 
 // reveal_slot_to(state, "field", {idx...}, viewer) — flip viz ON only
@@ -123,6 +124,7 @@ inline void reveal_slot_to(IGameState& state, const std::string& name,
   }
   const std::size_t base = flat_offset_data_only(v.shape, idx);
   v.data[base + static_cast<std::size_t>(viewer)] = 1;
+  v.recompute_viewer_masks();
 }
 
 // reset_to_base(state, "field", schema, {idx...}) — restore the named
@@ -148,6 +150,7 @@ inline void reset_to_base(IGameState& state, const std::string& name,
     v.data[base + static_cast<std::size_t>(p)] =
         fd.base_viz.data[base + static_cast<std::size_t>(p)];
   }
+  v.recompute_viewer_masks();
 }
 
 // apply_full_slice(state, "field", perspective, slice) — wholesale-replace
@@ -184,6 +187,7 @@ inline void apply_full_slice(IGameState& state, const std::string& name,
     v.data[k * row_stride + static_cast<std::size_t>(perspective)] =
         static_cast<std::uint8_t>(slice[k] != 0 ? 1 : 0);
   }
+  v.recompute_viewer_masks();
 }
 
 // apply_all_viewers(state, "field", tensor) — wholesale-replace the whole
@@ -204,6 +208,7 @@ inline void apply_all_viewers(IGameState& state, const std::string& name,
   for (std::size_t k = 0; k < tensor.size(); ++k) {
     v.data[k] = static_cast<std::uint8_t>(tensor[k] != 0 ? 1 : 0);
   }
+  v.recompute_viewer_masks();
 }
 
 // swap_slot(state, "field", {idx_a...}, {idx_b...}) — swap the entire
@@ -223,6 +228,63 @@ inline void swap_slot(IGameState& state, const std::string& name,
     std::swap(v.data[base_a + static_cast<std::size_t>(p)],
               v.data[base_b + static_cast<std::size_t>(p)]);
   }
+  v.recompute_viewer_masks();
+}
+
+// In-process zero-serialization equivalent of `serialize_public_snapshot` +
+// `apply_public_snapshot` for same-process per-seat AI sessions (selfplay,
+// arena, GameSessionWrapper). Copies truth into `dst` (including step_count),
+// preserves other viewers' columns on `VizSync::kReceiverOnly` fields (syncing
+// only column `perspective`, and full tensors on `VizSync::kAllViewers`), then
+// overwrites every `viz[..., perspective] == 0` slot with kPlaceholder via
+// `mask_all_hidden_slots`. Eliminates all AnyMap / std::any / string-map heap
+// allocations while guaranteeing zero hidden-truth leakage.
+inline void sync_seat_from_truth(IGameState& dst,
+                                 const IGameState& truth,
+                                 const VisibilitySchema& schema,
+                                 int perspective) {
+  if (perspective < 0) {
+    throw std::invalid_argument(
+        "viz::sync_seat_from_truth: perspective must be >= 0");
+  }
+  std::vector<VizTensor> prev_viz = std::move(dst.viz_);
+  dst.copy_from(truth);
+  if (prev_viz.size() == schema.fields.size() &&
+      dst.viz_.size() == schema.fields.size()) {
+    for (const auto& f : schema.fields) {
+      if (f.base_viz.empty() || f.viz_sync == VizSync::kAllViewers) continue;
+      const std::size_t fid = static_cast<std::size_t>(f.id);
+      VizTensor& cur = dst.viz_[fid];
+      VizTensor& prev = prev_viz[fid];
+      if (prev.shape != cur.shape || prev.data.size() != cur.data.size()) {
+        continue;
+      }
+      const int n_viewers = cur.viewer_count();
+      if (n_viewers <= 0) continue;
+      if (perspective >= n_viewers) {
+        throw std::out_of_range(
+            "viz::sync_seat_from_truth: perspective out of range on '" +
+            f.name + "'");
+      }
+      const std::uint16_t full_mask = static_cast<std::uint16_t>(
+          (1u << (n_viewers < 16 ? n_viewers : 16)) - 1u);
+      if (n_viewers <= 16 &&
+          ((cur.all_visible_mask == full_mask && prev.all_visible_mask == full_mask) ||
+           (cur.all_hidden_mask == full_mask && prev.all_hidden_mask == full_mask))) {
+        continue;
+      }
+      if (prev.data == cur.data) continue;
+      const std::size_t row_stride = static_cast<std::size_t>(n_viewers);
+      const std::size_t n_slots = cur.data.size() / row_stride;
+      const std::size_t p_off = static_cast<std::size_t>(perspective);
+      for (std::size_t k = 0; k < n_slots; ++k) {
+        prev.data[k * row_stride + p_off] = cur.data[k * row_stride + p_off];
+      }
+      prev.recompute_viewer_masks();
+      cur = std::move(prev);
+    }
+  }
+  dst.mask_all_hidden_slots(schema, perspective);
 }
 
 // swap_slot_owned(state, "field", owner_a, owner_b) — convenience for

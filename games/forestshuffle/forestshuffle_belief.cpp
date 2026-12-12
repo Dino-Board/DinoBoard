@@ -78,6 +78,13 @@ void ForestShuffleBeliefTracker::init(IGameState& state, int perspective, const 
   clearing_takes_.fill(0);
   deck_draws_.fill(0);
   facedown_plays_.fill(0);
+  paid_cards_.fill(0);
+  for (int p = 0; p < kNumPlayers; ++p) {
+    paid_tags_[at(p)].fill(0);
+    paid_syms_[at(p)].fill(0);
+    taken_tags_[at(p)].fill(0);
+    taken_syms_[at(p)].fill(0);
+  }
   samples_.reset();
   samples_observer_ = -1;
   samples_state_ = 0;
@@ -94,6 +101,25 @@ void ForestShuffleBeliefTracker::init(IGameState& state, int perspective, const 
     const auto v = any_int_list(it->second, "forestshuffle facedown_plays");
     for (int p = 0; p < kNumPlayers && p < static_cast<int>(v.size()); ++p) facedown_plays_[at(p)] = v[at(p)];
   }
+  if (auto it = payload.find("paid_cards"); it != payload.end()) {
+    const auto v = any_int_list(it->second, "forestshuffle paid_cards");
+    for (int p = 0; p < kNumPlayers && p < static_cast<int>(v.size()); ++p) paid_cards_[at(p)] = v[at(p)];
+  }
+  auto load_2d = [&](const char* key, auto& arr, int cols) {
+    if (auto it = payload.find(key); it != payload.end()) {
+      const auto v = any_int_list(it->second, key);
+      for (int p = 0; p < kNumPlayers; ++p) {
+        for (int c = 0; c < cols; ++c) {
+          const int idx = p * cols + c;
+          if (idx < static_cast<int>(v.size())) arr[at(p)][at(c)] = v[at(idx)];
+        }
+      }
+    }
+  };
+  load_2d("paid_tags", paid_tags_, kNumTags);
+  load_2d("paid_syms", paid_syms_, kNumTreeSyms);
+  load_2d("taken_tags", taken_tags_, kNumTags);
+  load_2d("taken_syms", taken_syms_, kNumTreeSyms);
 
   if (perspective < 0 || perspective >= kNumPlayers) return;
   auto* s = dynamic_cast<ForestShuffleState*>(&state);
@@ -137,6 +163,19 @@ AnyMap ForestShuffleBeliefTracker::pack_init_payload(const IGameState& gt_state,
   out["clearing_takes"] = std::any(std::vector<int>{clearing_takes_[0], clearing_takes_[1]});
   out["deck_draws"] = std::any(std::vector<int>{deck_draws_[0], deck_draws_[1]});
   out["facedown_plays"] = std::any(std::vector<int>{facedown_plays_[0], facedown_plays_[1]});
+  out["paid_cards"] = std::any(std::vector<int>{paid_cards_[0], paid_cards_[1]});
+  auto pack_2d = [&](const char* key, const auto& arr, int cols) {
+    std::vector<int> v;
+    v.reserve(static_cast<std::size_t>(kNumPlayers * cols));
+    for (int p = 0; p < kNumPlayers; ++p) {
+      for (int c = 0; c < cols; ++c) v.push_back(arr[at(p)][at(c)]);
+    }
+    out[key] = std::any(std::move(v));
+  };
+  pack_2d("paid_tags", paid_tags_, kNumTags);
+  pack_2d("paid_syms", paid_syms_, kNumTreeSyms);
+  pack_2d("taken_tags", taken_tags_, kNumTags);
+  pack_2d("taken_syms", taken_syms_, kNumTreeSyms);
 
   if (perspective < 0 || perspective >= kNumPlayers) return out;
   const auto& d = checked_cast<ForestShuffleState>(gt_state).data;
@@ -165,14 +204,43 @@ void ForestShuffleBeliefTracker::observe_public_event(int /*actor*/, ActionId /*
   samples_observer_ = -1;
   samples_state_ = 0;
 
+  auto accum_kind = [](int k, std::array<int, kNumTags>& tag_arr,
+                       std::array<int, kNumTreeSyms>& sym_arr) {
+    if (k < 0 || k >= kNumCardKinds) return;
+    const auto& ks = kCardKindSpecs[at(k)];
+    const int nsides = (ks.type == kCardTree) ? 1 : 2;
+    std::uint16_t tags = 0;
+    for (int s = 0; s < nsides; ++s) {
+      const int sp = ks.species[s];
+      if (sp >= 0 && sp < kNumSpecies) tags |= kSpeciesSpecs[at(sp)].tags;
+      const int sym = ks.tree_sym[s];
+      if (sym >= 0 && sym < kNumTreeSyms) sym_arr[at(sym)]++;
+    }
+    for (int tg = 0; tg < kNumTags; ++tg) {
+      if (tags & (1u << tg)) tag_arr[at(tg)]++;
+    }
+  };
+
   for (const auto& [kind, payload] : events) {
     auto it = payload.find("actor");
     if (it == payload.end() || it->second.type() != typeid(int)) continue;
     const int p = std::any_cast<int>(it->second);
     if (p < 0 || p >= kNumPlayers) continue;
-    if (kind == "take_clearing") clearing_takes_[at(p)]++;
-    else if (kind == "draw_deck") deck_draws_[at(p)]++;
-    else if (kind == "facedown_play") facedown_plays_[at(p)]++;
+    if (kind == "take_clearing") {
+      clearing_takes_[at(p)]++;
+      if (auto ik = payload.find("card_kind"); ik != payload.end() && ik->second.type() == typeid(int)) {
+        accum_kind(std::any_cast<int>(ik->second), taken_tags_[at(p)], taken_syms_[at(p)]);
+      }
+    } else if (kind == "pay_card") {
+      paid_cards_[at(p)]++;
+      if (auto ik = payload.find("card_kind"); ik != payload.end() && ik->second.type() == typeid(int)) {
+        accum_kind(std::any_cast<int>(ik->second), paid_tags_[at(p)], paid_syms_[at(p)]);
+      }
+    } else if (kind == "draw_deck") {
+      deck_draws_[at(p)]++;
+    } else if (kind == "facedown_play") {
+      facedown_plays_[at(p)]++;
+    }
   }
 }
 
@@ -181,6 +249,19 @@ AnyMap ForestShuffleBeliefTracker::serialize() const {
   m["clearing_takes"] = std::any(std::vector<int>{clearing_takes_[0], clearing_takes_[1]});
   m["deck_draws"] = std::any(std::vector<int>{deck_draws_[0], deck_draws_[1]});
   m["facedown_plays"] = std::any(std::vector<int>{facedown_plays_[0], facedown_plays_[1]});
+  m["paid_cards"] = std::any(std::vector<int>{paid_cards_[0], paid_cards_[1]});
+  auto ser_2d = [&](const char* key, const auto& arr, int cols) {
+    std::vector<int> v;
+    v.reserve(static_cast<std::size_t>(kNumPlayers * cols));
+    for (int p = 0; p < kNumPlayers; ++p) {
+      for (int c = 0; c < cols; ++c) v.push_back(arr[at(p)][at(c)]);
+    }
+    m[key] = std::any(std::move(v));
+  };
+  ser_2d("paid_tags", paid_tags_, kNumTags);
+  ser_2d("paid_syms", paid_syms_, kNumTreeSyms);
+  ser_2d("taken_tags", taken_tags_, kNumTags);
+  ser_2d("taken_syms", taken_syms_, kNumTreeSyms);
   return m;
 }
 
@@ -436,6 +517,91 @@ void ForestShuffleBeliefFeatureExtractor::extract(const IGameState& masked_state
   }
   for (int i = 0; i < kNumTreeSyms && off < kFeatureDim; ++i) {
     x[off++] = static_cast<float>(sp_op.tree_sym_counts[at(i)]) / 8.0f;
+  }
+
+  // ---- Block 3: BGA Forest Shuffle Hand-Reading & Theme-Deduction Scalars (88 dims -> 928) ----
+  // 1. Opponent open tree slot capacity, set diversity & engine state (12 dims)
+  x[off++] = static_cast<float>(sp_op.open_top) / 10.0f;
+  x[off++] = static_cast<float>(sp_op.open_bot) / 10.0f;
+  x[off++] = static_cast<float>(sp_op.open_left) / 10.0f;
+  x[off++] = static_cast<float>(sp_op.open_right) / 10.0f;
+  x[off++] = static_cast<float>(sp_op.distinct_real_trees) / 10.0f;
+  x[off++] = static_cast<float>(sp_op.distinct_plants) / 8.0f;
+  x[off++] = static_cast<float>(sp_op.distinct_birds) / 10.0f;
+  x[off++] = static_cast<float>(sp_op.distinct_bats) / 6.0f;
+  x[off++] = static_cast<float>(sp_op.distinct_butterflies) / 7.0f;
+  x[off++] = static_cast<float>(sp_op.full_4side_real_trees) / 6.0f;
+  x[off++] = static_cast<float>(sp_op.active_mushrooms) / 4.0f;
+  x[off++] = static_cast<float>(d.turn_number) / 60.0f;
+
+  // 2. Opponent key combo-anchor species counts (16 dims — BGA theme magnets)
+  x[off++] = static_cast<float>(sp_op.eff_tree_species[at(kSpBeech)]) / 6.0f;
+  x[off++] = static_cast<float>(sp_op.eff_tree_species[at(kSpOak)]) / 6.0f;
+  x[off++] = static_cast<float>(sp_op.eff_tree_species[at(kSpLinden)]) / 6.0f;
+  x[off++] = static_cast<float>(sp_op.eff_tree_species[at(kSpHorseChestnut)]) / 6.0f;
+  x[off++] = static_cast<float>(sp_op.eff_tree_species[at(kSpSilverFir)]) / 6.0f;
+  x[off++] = static_cast<float>(sp_op.eff_tree_species[at(kSpSycamore)]) / 6.0f;
+  x[off++] = static_cast<float>(sp_op.species_counts[at(kSpRoeDeer)]) / 5.0f;
+  x[off++] = static_cast<float>(sp_op.species_counts[at(kSpRedDeer)]) / 5.0f;
+  x[off++] = static_cast<float>(sp_op.species_counts[at(kSpFallowDeer)]) / 5.0f;
+  x[off++] = static_cast<float>(sp_op.species_counts[at(kSpWolf)]) / 4.0f;
+  x[off++] = static_cast<float>(sp_op.species_counts[at(kSpWildBoarFemale)]) / 3.0f;
+  x[off++] = static_cast<float>(sp_op.squeakers_total) / 6.0f;
+  x[off++] = static_cast<float>(sp_op.hares_total) / 8.0f;
+  x[off++] = static_cast<float>(sp_op.species_counts[at(kSpGnat)] +
+                                sp_op.species_counts[at(kSpMosquito)]) / 4.0f;
+  x[off++] = static_cast<float>(sp_op.species_counts[at(kSpMole)]) / 3.0f;
+  x[off++] = static_cast<float>(sp_op.species_counts[at(kSpBeechMarten)]) / 4.0f;
+
+  // 3. Public tracker behavioral counts (8 dims)
+  const auto* tr_ref = tr ? tr : &tmp_tracker;
+  x[off++] = static_cast<float>(tr_ref->clearing_takes()[at(opp)]) / 20.0f;
+  x[off++] = static_cast<float>(tr_ref->clearing_takes()[at(perspective_player)]) / 20.0f;
+  x[off++] = static_cast<float>(tr_ref->deck_draws()[at(opp)]) / 40.0f;
+  x[off++] = static_cast<float>(tr_ref->deck_draws()[at(perspective_player)]) / 40.0f;
+  x[off++] = static_cast<float>(tr_ref->facedown_plays()[at(opp)]) / 6.0f;
+  x[off++] = static_cast<float>(tr_ref->facedown_plays()[at(perspective_player)]) / 6.0f;
+  x[off++] = static_cast<float>(tr_ref->paid_cards()[at(opp)]) / 30.0f;
+  x[off++] = static_cast<float>(d.scores[at(opp)]) / 250.0f;
+
+  // 4. Negative hand-reading tells: tags & tree syms opponent PAID away into clearing (24 dims)
+  for (int i = 0; i < kNumTags; ++i) {
+    x[off++] = std::min(1.5f, static_cast<float>(tr_ref->paid_tags()[at(opp)][at(i)]) / 8.0f);
+  }
+  for (int i = 0; i < kNumTreeSyms; ++i) {
+    x[off++] = std::min(1.5f, static_cast<float>(tr_ref->paid_syms()[at(opp)][at(i)]) / 6.0f);
+  }
+
+  // 5. Positive hand-reading tells: tags & tree syms opponent DRAFTED from clearing (24 dims)
+  for (int i = 0; i < kNumTags; ++i) {
+    x[off++] = std::min(1.5f, static_cast<float>(tr_ref->taken_tags()[at(opp)][at(i)]) / 6.0f);
+  }
+  for (int i = 0; i < kNumTreeSyms; ++i) {
+    x[off++] = std::min(1.5f, static_cast<float>(tr_ref->taken_syms()[at(opp)][at(i)]) / 5.0f);
+  }
+
+  // 6. Opponent known-hand unrealized VP & slot pressure summary (4 dims)
+  float opp_known_vp = 0.0f;
+  for (int c = 0; c < kNumCards; ++c) {
+    if (d.hand_known_public[at(opp)][at(c)] != 1) continue;
+    const int k = kPhysicalCards[at(c)].kind;
+    if (k < 0) continue;
+    const auto& ks = kCardKindSpecs[at(k)];
+    int best_v = estimate_marginal_vp(d, opp, ks.species[0], ks.tree_sym[0],
+                                      card_side_slot(ks.type, 0));
+    if (ks.type != kCardTree) {
+      best_v = std::max(best_v, estimate_marginal_vp(d, opp, ks.species[1], ks.tree_sym[1],
+                                                     card_side_slot(ks.type, 1)));
+    }
+    opp_known_vp += static_cast<float>(std::max(0, best_v));
+  }
+  x[off++] = std::min(2.0f, opp_known_vp / 40.0f);
+  x[off++] = static_cast<float>(sp_me.open_top + sp_me.open_bot + sp_me.open_left + sp_me.open_right) / 25.0f;
+  x[off++] = static_cast<float>(sp_op.open_top + sp_op.open_bot + sp_op.open_left + sp_op.open_right) / 25.0f;
+  x[off++] = (d.hand_count[at(opp)] >= 8) ? 1.0f : 0.0f;
+
+  if (off != kFeatureDim) {
+    throw std::logic_error("forestshuffle belief extractor: feature dim mismatch");
   }
 }
 

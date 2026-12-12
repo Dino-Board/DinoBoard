@@ -25,6 +25,7 @@ struct PlayerSummary {
   int bottom_on_real_trees = 0;  // Wood Ant counts bottom cards on real trees only
   int hares_total = 0;           // European Hare + Lepus Timidus
   int squeakers_total = 0;       // Squeaker + Squeaker Edge
+  int active_mushrooms = 0;      // Placed bottom mushrooms providing passive card draw
   std::array<int, kNumTags> tag_counts{};
   std::array<int, kNumTreeSyms> tree_sym_counts{};
   std::array<int, kNumRealTrees> eff_tree_species{};
@@ -42,6 +43,10 @@ int find_lowest_clearing_card_of_kind(const ForestShuffleData& d, int kind);
 bool card_matches_take_filter(int cid, int filter_mode);
 
 int estimate_marginal_vp(const ForestShuffleData& d, int p, int sp, int sym, SlotPos slot, int tree_idx = -1);
+float fast_exact_marginal_vp_swing(const ForestShuffleData& d, int p,
+                                   const PlayerSummary& me, const PlayerSummary& opp,
+                                   int sp, int sym, SlotPos slot, int tree_idx = -1);
+float species_tempo_value(int sp, bool bonus_ok, int clearing_count, const PlayerSummary& me);
 float evaluate_forestshuffle_position(const ForestShuffleData& d, int perspective);
 
 std::vector<PublicEvent> extract_events_forestshuffle(const IGameState& before, ActionId action,

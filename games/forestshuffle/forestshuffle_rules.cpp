@@ -858,6 +858,7 @@ PlayerSummary summarize_player(const ForestShuffleData& d, int p) {
   }
   s.hares_total = s.species_counts[at(kSpEuropeanHare)] + s.species_counts[at(kSpLepusTimidus)];
   s.squeakers_total = s.species_counts[at(kSpSqueaker)] + s.species_counts[at(kSpSqueakerEdge)];
+  s.active_mushrooms = s.tag_counts[at(kTagIdxMushroom)];
   return s;
 }
 

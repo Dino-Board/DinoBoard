@@ -484,9 +484,15 @@ void take_partner_zoo(State& s, int p, int continent, Chance& ch) {
   }
   IconCounts added{};
   added[kContinentIcon0 + continent] = 1;
+  const int icon_from = s.stack_n;
   icons_played(s, p, added, before, ch);
+  const int icon_to = s.stack_n;
   apply_effect(s, p, pl.zoo.def().partner_zoo_slots[slot]);
   linked_reward(s, p, pairs);
+  // BGA resolves continent-icon passive triggers (e.g. Expert On Asia) before the slot reward.
+  if (!g_upstream_rules && icon_to > icon_from && s.stack_n > icon_to) {
+    std::rotate(s.stack + icon_from, s.stack + icon_to, s.stack + s.stack_n);
+  }
 }
 
 bool can_take_university(const State& s, int p, int university) {
@@ -622,26 +628,48 @@ void upgrade_or_worker_apply(State& s, int fi, const Option& o, Chance& ch) {
 
 int tile_space_index(int space) { return space == kConservationTileSpaces[0] ? 0 : 1; }
 
+bool has_paired_tile_below(const State& s, int fi) {
+  if (g_upstream_rules || fi <= 0) return false;
+  const Frame& top = frame(s, fi);
+  const Frame& below = frame(s, fi - 1);
+  return below.kind == FrameKind::conservation_tile && below.player == top.player &&
+         below.d[fd::tile_space] != top.d[fd::tile_space];
+}
+
 void tile_options(State& s, int fi, std::vector<Option>& out) {
   int t = tile_space_index(frame(s, fi).d[fd::tile_space]);
   out.push_back(opt(Head::money));
   for (int i = 0; i < s.n_bonus_tiles[t]; ++i) out.push_back(opt(Head::tile, s.bonus_tiles[t][i]));
+  if (has_paired_tile_below(s, fi)) {
+    int t2 = tile_space_index(frame(s, fi - 1).d[fd::tile_space]);
+    for (int i = 0; i < s.n_bonus_tiles[t2]; ++i) out.push_back(opt(Head::tile, s.bonus_tiles[t2][i]));
+  }
 }
 
 void tile_apply(State& s, int fi, const Option& o, Chance& ch) {
   int p = frame(s, fi).player;
   int t = tile_space_index(frame(s, fi).d[fd::tile_space]);
-  pop(s, fi);
   if (o.head == Head::money) {
+    pop(s, fi);
     gain(s, p, EffectKind::kEffMoney, kConservationTileMoney);
     return;
   }
-  int n = s.n_bonus_tiles[t];
-  int i = 0;
-  while (i < n && s.bonus_tiles[t][i] != o.a[0]) ++i;
-  if (i == n) engine_error("conservation_tile: tile not available");
-  for (int j = i + 1; j < n; ++j) s.bonus_tiles[t][j - 1] = s.bonus_tiles[t][j];
-  --s.n_bonus_tiles[t];
+  auto take_from = [&](int idx) -> bool {
+    int n = s.n_bonus_tiles[idx];
+    int i = 0;
+    while (i < n && s.bonus_tiles[idx][i] != o.a[0]) ++i;
+    if (i == n) return false;
+    for (int j = i + 1; j < n; ++j) s.bonus_tiles[idx][j - 1] = s.bonus_tiles[idx][j];
+    --s.n_bonus_tiles[idx];
+    return true;
+  };
+  if (take_from(t)) {
+    pop(s, fi);
+  } else if (has_paired_tile_below(s, fi) && take_from(tile_space_index(frame(s, fi - 1).d[fd::tile_space]))) {
+    pop(s, fi - 1);
+  } else {
+    engine_error("conservation_tile: tile not available");
+  }
   mw::award_bonus_tile(s, p, static_cast<BonusTile>(o.a[0]), ch);
 }
 

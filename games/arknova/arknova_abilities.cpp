@@ -589,12 +589,31 @@ void hunter(State& s, int p, int value, Chance& ch) {
   }
 }
 
+bool is_interactive_attack(Keyword k) {
+  return k == Keyword::kVENOM || k == Keyword::kCONSTRICTION ||
+         k == Keyword::kPILFERING_1 || k == Keyword::kPILFERING_2 ||
+         k == Keyword::kHYPNOSIS;
+}
+
+void resolve_interactive_abilities(State& s, int p, CardIdx c, Chance& ch) {
+  const CardDef& d = card(c);
+  for (int i = d.n_abilities - 1; i >= 0; --i) {
+    if (!is_interactive_attack(d.abilities[i].keyword)) continue;
+    FeedCause cause([&] {
+      return "[\"ability\"," + json_string(card_id_string(c)) + "," + json_string(keyword_name(d.abilities[i].keyword)) +
+             "]";
+    });
+    resolve_keyword(s, p, d.abilities[i].keyword, d.abilities[i].value, ch);
+  }
+}
+
 void resolve_abilities(State& s, int p, CardIdx c, Chance& ch) {
   const CardDef& d = card(c);
   if (s.marine_worlds && d.reef != ReefKind::kReefNone) {
-    mw::push_reef_triggers(s, p, c);
+    mw::push_reef_triggers(s, p, c, ch);
   }
   for (int i = d.n_abilities - 1; i >= 0; --i) {
+    if (!g_upstream_rules && is_interactive_attack(d.abilities[i].keyword)) continue;
     FeedCause cause([&] {
       return "[\"ability\"," + json_string(card_id_string(c)) + "," + json_string(keyword_name(d.abilities[i].keyword)) +
              "]";

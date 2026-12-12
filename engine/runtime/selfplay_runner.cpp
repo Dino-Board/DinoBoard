@@ -475,45 +475,13 @@ SelfplayEpisodeResult run_selfplay_episode(
   // and asserts public state matches the trace's snapshot).
   std::mt19937_64 step_rng(episode_seed);
 
-  // Per-seat session-state advance: mirrors py_engine::advance_ai_view_.
-  // Called after truth has been advanced by `chosen`, with the truth state
-  // before/after both available. For each seat:
+  // Per-seat session-state advance (inlined inside `commit_action` below so
+  // each seat's `public_event_extractor` runs only once per ply):
   //   - hidden-info game (public_event_extractor registered): public_snapshot
-  //     overwrites the seat's public fields. Per DEC-003, viz=0 hidden
-  //     slots are NOT freshened — they are unread bytes that the framework
-  //     structurally hides from the hash, encoder, and sim entry.
-  //     do_action_fast is NOT run on the seat — the observer has incomplete
-  //     information so replaying the action there would just sample one
-  //     world; the public projection arrives whole via the snapshot, and
-  //     the eventual decision will be made off whatever world MCTS samples.
-  //   - fully-public game (no extractor): the seat just replays do_action_fast
+  //     overwrites the seat's public fields. Per DEC-003, viz=0 hidden slots
+  //     are NOT freshened; MCTS samples worlds on a cloned sim_tracker.
+  //   - fully-public game (no extractor): each seat replays do_action_fast
   //     deterministically.
-  auto advance_per_seat_states =
-      [&](const IGameState& truth_before, const IGameState& truth_after,
-          ActionId chosen, int /*actor*/) {
-    for (int p = 0; p < num_players; ++p) {
-      IGameState& seat = *per_seat_states[p];
-      if (!public_event_extractor) {
-        // Fully-public game: just replay the action on the seat state.
-        const std::uint64_t view_step_seed = board_ai::rng::derive_subseed(
-            episode_seed, "selfplay.view_step",
-            static_cast<std::uint64_t>(ply) * 17ULL +
-                static_cast<std::uint64_t>(p));
-        std::mt19937_64 view_step_rng(view_step_seed);
-        rules.do_action_fast(seat, chosen, view_step_rng);
-        continue;
-      }
-      PublicEventTrace evt_p = public_event_extractor(
-          truth_before, chosen, truth_after, p);
-      seat.begin_step_for_session_observe();
-      if (public_state_applier && !evt_p.public_snapshot.empty()) {
-        public_state_applier(seat, evt_p.public_snapshot, p);
-      }
-      // tracker.observe_public_event is called in the per_perspective loop
-      // immediately below. No hidden-slot freshening — sim entry will
-      // sample fresh worlds on a cloned sim_tracker (DEC-003).
-    }
-  };
 
   // Belief-net training-sample emit (Plan §2.2). Active when both the
   // feature extractor (AI side) and label extractor (GT side) are
@@ -549,40 +517,103 @@ SelfplayEpisodeResult run_selfplay_episode(
   // Play `chosen` (picked by `player`) on truth with `step_rules`, then bring
   // every observer up to date: per-seat trackers, per-seat session states,
   // the trace. Advances `ply`.
+  //
+  // Single-pass extraction: when `public_event_extractor` is registered, each
+  // seat's PublicEventTrace (events + public_snapshot) is extracted ONCE and
+  // shared across that seat's tracker, session state applier, and optional
+  // trace recorder (halving extractor / snapshot-serialization CPU cost).
   auto commit_action = [&](const IGameRules& step_rules, ActionId chosen, int player) {
-    std::unique_ptr<IGameState> state_before = state->clone_state();
-    const ActionId observed = rules.public_action(*state_before, chosen);
+    const ActionId observed = rules.public_action(*state, chosen);
+    const bool fast_in_process_sync =
+        public_event_extractor && !tracing &&
+        (!use_per_perspective || static_cast<bool>(events_only_extractor));
+    const bool need_state_before =
+        tracing ||
+        (public_event_extractor &&
+         !(fast_in_process_sync &&
+           (!use_per_perspective || viz::is_no_events_extractor(events_only_extractor))));
+    std::unique_ptr<IGameState> state_before;
+    if (need_state_before) {
+      state_before = state->clone_state();
+    }
     step_rules.do_action_fast(*state, chosen, step_rng);
-    if (use_per_perspective) {
-      // Every seat's tracker sees every action. Each perspective extracts
-      // its own perspective-specific events.
-      const int num_trackers = static_cast<int>(per_perspective_trackers.size());
+    const int num_trackers =
+        use_per_perspective ? static_cast<int>(per_perspective_trackers.size()) : 0;
+
+    PublicEventTrace trace_evt{};
+    bool has_trace_evt = false;
+
+    if (!public_event_extractor) {
       for (int p = 0; p < num_trackers; ++p) {
         if (!per_perspective_trackers[p]) continue;
-        PublicEventTrace evt_p;
-        if (public_event_extractor) {
-          evt_p = public_event_extractor(*state_before, chosen, *state, p);
+        per_perspective_trackers[p]->observe_public_event(player, observed, {});
+      }
+      for (int p = 0; p < num_players; ++p) {
+        IGameState& seat = *per_seat_states[p];
+        const std::uint64_t view_step_seed = board_ai::rng::derive_subseed(
+            episode_seed, "selfplay.view_step",
+            static_cast<std::uint64_t>(ply) * 17ULL +
+                static_cast<std::uint64_t>(p));
+        std::mt19937_64 view_step_rng(view_step_seed);
+        rules.do_action_fast(seat, chosen, view_step_rng);
+      }
+    } else if (fast_in_process_sync) {
+      // Zero-serialization in-process seat sync: avoids per-ply AnyMap /
+      // std::any / string-map snapshot round-trips while preserving exact
+      // hidden-info isolation (non-receiver viz columns preserved; hidden
+      // slots forced to kPlaceholder via mask_all_hidden_slots).
+      const auto& schema = state->schema_ref();
+      for (int p = 0; p < num_players; ++p) {
+        if (p < num_trackers && per_perspective_trackers[p]) {
+          if (state_before) {
+            std::vector<PublicEvent> events =
+                events_only_extractor(*state_before, chosen, *state, p);
+            per_perspective_trackers[p]->observe_public_event(
+                player, observed, events);
+          } else {
+            per_perspective_trackers[p]->observe_public_event(
+                player, observed, {});
+          }
         }
-        per_perspective_trackers[p]->observe_public_event(
-            player, observed, evt_p.events);
+        IGameState& seat = *per_seat_states[p];
+        if (public_state_applier) {
+          viz::sync_seat_from_truth(seat, *state, schema, p);
+        } else {
+          seat.begin_step_for_session_observe();
+        }
+      }
+    } else {
+      for (int p = 0; p < num_players; ++p) {
+        PublicEventTrace evt_p = public_event_extractor(*state_before, chosen, *state, p);
+        if (p < num_trackers && per_perspective_trackers[p]) {
+          per_perspective_trackers[p]->observe_public_event(
+              player, observed, evt_p.events);
+        }
+        IGameState& seat = *per_seat_states[p];
+        seat.begin_step_for_session_observe();
+        if (public_state_applier && !evt_p.public_snapshot.empty()) {
+          public_state_applier(seat, evt_p.public_snapshot, p);
+        }
+        if (tracing && p == trace_perspective) {
+          trace_evt = std::move(evt_p);
+          has_trace_evt = true;
+        }
       }
     }
-    // Advance per-seat session states via the public-event protocol so
-    // the AI path's view of public state stays in sync with truth's
-    // public projection while hidden remains a tracker-consistent sample.
-    advance_per_seat_states(*state_before, *state, chosen, player);
     if (tracing) {
       SelfplayObservationTrace t{};
       t.ply = ply;
       t.actor = player;
       t.action = observed;
-      auto evt = public_event_extractor(
-          *state_before, chosen, *state, trace_perspective);
-      t.events = evt.events;
-      t.public_snapshot = evt.public_snapshot;
+      if (!has_trace_evt) {
+        trace_evt = public_event_extractor(
+            *state_before, chosen, *state, trace_perspective);
+      }
+      t.events = std::move(trace_evt.events);
+      t.public_snapshot = std::move(trace_evt.public_snapshot);
       if (trace_belief_tracker) {
         trace_belief_tracker->observe_public_event(
-            player, observed, evt.events);
+            player, observed, t.events);
         t.belief_snapshot_after = trace_belief_tracker->serialize();
       }
       result.observation_trace.push_back(std::move(t));
@@ -788,11 +819,34 @@ SelfplayEpisodeResult run_selfplay_episode(
 
     if (config.policy_sampling) {
       auto masked = make_masked_state(ai_view, ai_view.schema_ref(), player);
+      const IBeliefTracker* seat_tracker = tracker_for(player);
+      const search::IPolicyValueEvaluator& seat_eval = evaluator_for_player(player);
       std::vector<float> priors;
       std::vector<float> values;
-      if (!evaluator_for_player(player).evaluate(
-              *masked, player, tracker_for(player), legal, &priors, &values)) {
-        throw std::runtime_error("selfplay policy_sampling: evaluator.evaluate() failed");
+      SelfplaySample sample{};
+      sample.ply = ply;
+      sample.player = player;
+      bool encoded_sample = false;
+      if (encoder && !use_filter && seat_eval.supports_evaluate_with_features()) {
+        // Encode once from the already-masked state and pass features directly
+        // to the evaluator — avoids a second make_masked_state + encode_features
+        // pass on every on-policy ply (PPO / KLENT / CPO).
+        if (!encoder->encode_with_masked(
+                *masked, player, seat_tracker, full_legal,
+                &sample.features, &sample.legal_mask)) {
+          throw std::runtime_error("selfplay policy_sampling: encoder.encode_with_masked() failed");
+        }
+        encoded_sample = true;
+        if (!seat_eval.evaluate_with_features(
+                sample.features, num_players, player, legal, sample.legal_mask,
+                &priors, &values)) {
+          throw std::runtime_error("selfplay policy_sampling: evaluator.evaluate_with_features() failed");
+        }
+      } else {
+        if (!seat_eval.evaluate(
+                *masked, player, seat_tracker, legal, &priors, &values)) {
+          throw std::runtime_error("selfplay policy_sampling: evaluator.evaluate() failed");
+        }
       }
       if (priors.size() != legal.size() ||
           static_cast<int>(values.size()) < num_players) {
@@ -819,9 +873,6 @@ SelfplayEpisodeResult run_selfplay_episode(
       const size_t idx = pick(pick_rng);
       const ActionId chosen = legal[idx];
 
-      SelfplaySample sample{};
-      sample.ply = ply;
-      sample.player = player;
       sample.action_id = chosen;
       sample.policy_action_ids = legal;
       sample.policy_action_visits.assign(legal.size(), 0);
@@ -829,9 +880,9 @@ SelfplayEpisodeResult run_selfplay_episode(
       sample.policy_sampled = true;
       sample.behavior_logp = static_cast<float>(std::log(w[idx] / w_sum));
       sample.behavior_value = values[static_cast<size_t>(player)];
-      if (encoder) {
-        encoder->encode(ai_view, player, tracker_for(player), full_legal,
-                        &sample.features, &sample.legal_mask);
+      if (encoder && !encoded_sample) {
+        encoder->encode_with_masked(*masked, player, seat_tracker, full_legal,
+                                    &sample.features, &sample.legal_mask);
       }
       result.samples.push_back(std::move(sample));
       commit_action(effective_rules, chosen, player);

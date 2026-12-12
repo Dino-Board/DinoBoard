@@ -376,6 +376,11 @@ class IPolicyValueEvaluator {
   // num_players is needed to rotate value output back to absolute seat
   // ordering (see OnnxPolicyValueEvaluator::evaluate). Default impl
   // throws — only ONNX-backed evaluators currently support this path.
+  // Whether `evaluate_with_features()` is supported without throwing.
+  // Callers (e.g. policy_sampling selfplay) use this to encode once and reuse
+  // the feature vector for both inference and sample storage.
+  virtual bool supports_evaluate_with_features() const { return false; }
+
   virtual bool evaluate_with_features(
       const std::vector<float>& features,
       int num_players,
@@ -413,6 +418,21 @@ class IPolicyValueEvaluator {
             "IPolicyValueEvaluator::evaluate_batch: evaluate() failed");
       }
     }
+  }
+
+  // Optional non-blocking batch handle for CPU-GPU double-buffered pipelining.
+  // Evaluators that support async execution override `start_evaluate_batch` to
+  // encode and enqueue `items` without blocking; `wait()` blocks until results
+  // are written into the borrowed `priors`/`values` pointers. Default returns
+  // nullptr (caller falls back to synchronous `evaluate_batch`).
+  struct AsyncBatchToken {
+    virtual ~AsyncBatchToken() = default;
+    virtual void wait() = 0;
+  };
+  virtual std::unique_ptr<AsyncBatchToken> start_evaluate_batch(
+      std::vector<BatchItem> items) const {
+    (void)items;
+    return nullptr;
   }
 };
 

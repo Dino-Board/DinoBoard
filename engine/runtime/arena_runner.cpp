@@ -9,6 +9,7 @@
 
 #include "../core/masked_state.h"
 #include "../core/rng_salt.h"
+#include "../core/snapshot_io.h"
 
 namespace board_ai::runtime {
 
@@ -72,30 +73,8 @@ ArenaMatchResult run_arena_match(
 
   // No episode-start freshen — see selfplay_runner.cpp for rationale.
 
-  // Per-seat session-state advance: mirrors selfplay_runner's
-  // advance_per_seat_states.
-  auto advance_per_seat_states =
-      [&](const IGameState& truth_before, const IGameState& truth_after,
-          ActionId chosen, int /*actor*/) {
-    for (int p = 0; p < num_players; ++p) {
-      IGameState& seat = *per_seat_states[p];
-      if (!public_event_extractor) {
-        const std::uint64_t view_step_seed = board_ai::rng::derive_subseed(
-            match_seed, "arena.view_step",
-            static_cast<std::uint64_t>(ply) * 17ULL +
-                static_cast<std::uint64_t>(p));
-        std::mt19937_64 view_step_rng(view_step_seed);
-        rules.do_action_fast(seat, chosen, view_step_rng);
-        continue;
-      }
-      PublicEventTrace evt_p = public_event_extractor(
-          truth_before, chosen, truth_after, p);
-      seat.begin_step_for_session_observe();
-      if (public_state_applier && !evt_p.public_snapshot.empty()) {
-        public_state_applier(seat, evt_p.public_snapshot, p);
-      }
-    }
-  };
+  // Per-seat session-state advance is fused with tracker updates inside the
+  // main loop below so `public_event_extractor` runs only once per seat per ply.
 
   while (!state->is_terminal() && ply < max_game_plies) {
     const int player = state->current_player();
@@ -186,29 +165,90 @@ ArenaMatchResult run_arena_match(
     result.ply_stats.push_back({stats.tail_solved, stats.tail_solve_value,
                                 stats.simulations_done, stats.network_evaluations,
                                 search_ms});
-    std::unique_ptr<IGameState> state_before = state->clone_state();
-    const ActionId observed = rules.public_action(*state_before, chosen);
-    rules.do_action_fast(*state, chosen, step_rng);
-    if (use_per_perspective) {
-      const int num_players = static_cast<int>(per_perspective_trackers.size());
-      for (int p = 0; p < num_players; ++p) {
-        if (!per_perspective_trackers[p]) continue;
-        PublicEventTrace evt_p;
-        if (public_event_extractor) {
-          evt_p = public_event_extractor(*state_before, chosen, *state, p);
-        }
-        per_perspective_trackers[p]->observe_public_event(
-            player, observed, evt_p.events);
-      }
-    } else if (belief_tracker) {
-      PublicEventTrace evt;
-      if (public_event_extractor) {
-        evt = public_event_extractor(*state_before, chosen, *state, player);
-      }
-      belief_tracker->observe_public_event(
-          player, observed, evt.events);
+    const ActionId observed = rules.public_action(*state, chosen);
+    const bool has_trackers = use_per_perspective || belief_tracker != nullptr;
+    const bool fast_in_process_sync =
+        public_event_extractor &&
+        (!has_trackers || static_cast<bool>(events_only_extractor));
+    const bool need_state_before =
+        public_event_extractor &&
+        !(fast_in_process_sync &&
+          (!has_trackers || viz::is_no_events_extractor(events_only_extractor)));
+    std::unique_ptr<IGameState> state_before;
+    if (need_state_before) {
+      state_before = state->clone_state();
     }
-    advance_per_seat_states(*state_before, *state, chosen, player);
+    rules.do_action_fast(*state, chosen, step_rng);
+    const int num_trackers =
+        use_per_perspective ? static_cast<int>(per_perspective_trackers.size()) : 0;
+    if (!public_event_extractor) {
+      if (use_per_perspective) {
+        for (int p = 0; p < num_trackers; ++p) {
+          if (!per_perspective_trackers[p]) continue;
+          per_perspective_trackers[p]->observe_public_event(player, observed, {});
+        }
+      } else if (belief_tracker) {
+        belief_tracker->observe_public_event(player, observed, {});
+      }
+      for (int p = 0; p < num_players; ++p) {
+        IGameState& seat = *per_seat_states[p];
+        const std::uint64_t view_step_seed = board_ai::rng::derive_subseed(
+            match_seed, "arena.view_step",
+            static_cast<std::uint64_t>(ply) * 17ULL +
+                static_cast<std::uint64_t>(p));
+        std::mt19937_64 view_step_rng(view_step_seed);
+        rules.do_action_fast(seat, chosen, view_step_rng);
+      }
+    } else if (fast_in_process_sync) {
+      const auto& schema = state->schema_ref();
+      for (int p = 0; p < num_players; ++p) {
+        if (use_per_perspective) {
+          if (p < num_trackers && per_perspective_trackers[p]) {
+            if (state_before) {
+              std::vector<PublicEvent> events =
+                  events_only_extractor(*state_before, chosen, *state, p);
+              per_perspective_trackers[p]->observe_public_event(
+                  player, observed, events);
+            } else {
+              per_perspective_trackers[p]->observe_public_event(
+                  player, observed, {});
+            }
+          }
+        } else if (belief_tracker && p == player) {
+          if (state_before) {
+            std::vector<PublicEvent> events =
+                events_only_extractor(*state_before, chosen, *state, p);
+            belief_tracker->observe_public_event(player, observed, events);
+          } else {
+            belief_tracker->observe_public_event(player, observed, {});
+          }
+        }
+        IGameState& seat = *per_seat_states[p];
+        if (public_state_applier) {
+          viz::sync_seat_from_truth(seat, *state, schema, p);
+        } else {
+          seat.begin_step_for_session_observe();
+        }
+      }
+    } else {
+      for (int p = 0; p < num_players; ++p) {
+        PublicEventTrace evt_p = public_event_extractor(
+            *state_before, chosen, *state, p);
+        if (use_per_perspective) {
+          if (p < num_trackers && per_perspective_trackers[p]) {
+            per_perspective_trackers[p]->observe_public_event(
+                player, observed, evt_p.events);
+          }
+        } else if (belief_tracker && p == player) {
+          belief_tracker->observe_public_event(player, observed, evt_p.events);
+        }
+        IGameState& seat = *per_seat_states[p];
+        seat.begin_step_for_session_observe();
+        if (public_state_applier && !evt_p.public_snapshot.empty()) {
+          public_state_applier(seat, evt_p.public_snapshot, p);
+        }
+      }
+    }
     ply += 1;
   }
 

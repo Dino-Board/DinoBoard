@@ -12,6 +12,7 @@
 
 #include "../core/rng_salt.h"
 #include "../core/schema_hash.h"
+#include "../core/snapshot_io.h"
 
 namespace board_ai::search {
 
@@ -37,6 +38,7 @@ class SplitMix64Engine {
 struct Edge {
   ActionId action = -1;
   float prior = 0.0f;
+  float log_prior = 0.0f;   // cached safe_log(prior) to avoid repeated std::log in Gumbel
   int child = -1;           // index into `nodes` vector; -1 if not yet traversed
   int visit_count = 0;
   float value_sum = 0.0f;
@@ -83,12 +85,13 @@ struct ArrivalKey {
 };
 
 struct ArrivalKeyHash {
-  std::size_t operator()(const ArrivalKey& k) const {
-    std::uint64_t h = murmur3_fmix64(static_cast<std::uint64_t>(
-        static_cast<std::uint32_t>(k.parent)));
-    h = murmur3_fmix64(h ^ static_cast<std::uint32_t>(k.edge));
-    h = murmur3_fmix64(h ^ static_cast<std::uint32_t>(k.child));
-    return static_cast<std::size_t>(h);
+  std::size_t operator()(const ArrivalKey& k) const noexcept {
+    const std::uint64_t a =
+        (static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.parent)) << 32) |
+        static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.edge));
+    return static_cast<std::size_t>(wymix64(
+        a ^ Hasher::kS0,
+        static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.child)) ^ Hasher::kS1));
   }
 };
 
@@ -98,9 +101,153 @@ struct ArrivalCount {
   int virtual_loss = 0;
 };
 
+// Open-addressing power-of-two flat map for StateHash64 -> node_idx (>= 0).
+// Eliminates per-node heap allocations and pointer chasing of std::unordered_map.
+// Uses `val == -1` as the empty sentinel so any 64-bit hash (including 0) is valid.
+class FlatNodeMap {
+ public:
+  struct Slot {
+    StateHash64 key = 0;
+    int val = -1;
+  };
+
+  void reserve(std::size_t expected) {
+    std::size_t cap = 64;
+    const std::size_t need = std::min<std::size_t>(expected * 2, std::size_t{1} << 26);
+    while (cap < need) cap <<= 1;
+    if (cap > slots_.size()) rehash(cap);
+  }
+
+  int find(StateHash64 key) const noexcept {
+    if (slots_.empty()) return -1;
+    std::size_t idx = static_cast<std::size_t>(key) & mask_;
+    while (true) {
+      const Slot& s = slots_[idx];
+      if (s.val < 0) return -1;
+      if (s.key == key) return s.val;
+      idx = (idx + 1) & mask_;
+    }
+  }
+
+  void insert(StateHash64 key, int val) {
+    if ((size_ + 1) * 10 >= slots_.size() * 7) {
+      rehash(slots_.empty() ? 64 : slots_.size() * 2);
+    }
+    std::size_t idx = static_cast<std::size_t>(key) & mask_;
+    while (true) {
+      Slot& s = slots_[idx];
+      if (s.val < 0) {
+        s.key = key;
+        s.val = val;
+        ++size_;
+        return;
+      }
+      if (s.key == key) {
+        s.val = val;
+        return;
+      }
+      idx = (idx + 1) & mask_;
+    }
+  }
+
+ private:
+  void rehash(std::size_t new_cap) {
+    std::vector<Slot> old = std::move(slots_);
+    slots_.assign(new_cap, Slot{});
+    mask_ = new_cap - 1;
+    size_ = 0;
+    for (const Slot& s : old) {
+      if (s.val >= 0) {
+        std::size_t idx = static_cast<std::size_t>(s.key) & mask_;
+        while (slots_[idx].val >= 0) idx = (idx + 1) & mask_;
+        slots_[idx] = s;
+        ++size_;
+      }
+    }
+  }
+
+  std::vector<Slot> slots_;
+  std::size_t mask_ = 0;
+  std::size_t size_ = 0;
+};
+
+// Open-addressing power-of-two flat map for ArrivalKey -> ArrivalCount.
+// Uses `key.parent < 0` as the empty sentinel (all node indices are >= 0).
+class FlatArrivalMap {
+ public:
+  struct Slot {
+    ArrivalKey key{};
+    ArrivalCount val{};
+  };
+
+  void reserve(std::size_t expected) {
+    std::size_t cap = 64;
+    const std::size_t need = std::min<std::size_t>(expected * 2, std::size_t{1} << 26);
+    while (cap < need) cap <<= 1;
+    if (cap > slots_.size()) rehash(cap);
+  }
+
+  const ArrivalCount* find(const ArrivalKey& key) const noexcept {
+    if (slots_.empty()) return nullptr;
+    std::size_t idx = ArrivalKeyHash{}(key) & mask_;
+    while (true) {
+      const Slot& s = slots_[idx];
+      if (s.key.parent < 0) return nullptr;
+      if (s.key == key) return &s.val;
+      idx = (idx + 1) & mask_;
+    }
+  }
+
+  ArrivalCount& operator[](const ArrivalKey& key) {
+    if ((size_ + 1) * 10 >= slots_.size() * 7) {
+      rehash(slots_.empty() ? 64 : slots_.size() * 2);
+    }
+    std::size_t idx = ArrivalKeyHash{}(key) & mask_;
+    while (true) {
+      Slot& s = slots_[idx];
+      if (s.key.parent < 0) {
+        s.key = key;
+        s.val = ArrivalCount{};
+        ++size_;
+        return s.val;
+      }
+      if (s.key == key) return s.val;
+      idx = (idx + 1) & mask_;
+    }
+  }
+
+ private:
+  void rehash(std::size_t new_cap) {
+    std::vector<Slot> old = std::move(slots_);
+    slots_.assign(new_cap, Slot{});
+    mask_ = new_cap - 1;
+    size_ = 0;
+    for (const Slot& s : old) {
+      if (s.key.parent >= 0) {
+        std::size_t idx = ArrivalKeyHash{}(s.key) & mask_;
+        while (slots_[idx].key.parent >= 0) idx = (idx + 1) & mask_;
+        slots_[idx] = s;
+        ++size_;
+      }
+    }
+  }
+
+  std::vector<Slot> slots_;
+  std::size_t mask_ = 0;
+  std::size_t size_ = 0;
+};
+
 static float clip_value(float v, float lim) {
   const float cap = std::max(0.0f, lim);
   return std::max(-cap, std::min(cap, v));
+}
+
+static float safe_log(float p) {
+  return std::log(std::max(p, std::numeric_limits<float>::min()));
+}
+
+static void refresh_edge_log_priors(Node& node) {
+  for (Edge& e : node.edges) e.log_prior = safe_log(e.prior);
 }
 
 // Root priors p -> p^(1/T), renormalised (NetMctsConfig::root_policy_temperature).
@@ -250,21 +397,41 @@ static void validate_leaf_values(
   }
 }
 
-static float safe_log(float p) {
-  return std::log(std::max(p, std::numeric_limits<float>::min()));
-}
-
 struct GumbelParams {
   int num_considered = 16;
   float c_visit = 50.0f;
   float c_scale = 0.1f;
   bool rescale_values = false;
   bool noise = false;
-  // Turn-aware extensions (algorithm="turn_gumbel" only; all off for "gumbel").
+  // Turn-aware / batching extensions. `turn_batch_slices` is also exposed on
+  // plain "gumbel" via `gumbel_batch_slices` (default false for compatibility).
   float turn_max_tau = 0.0f;
   float turn_max_mix = 1.0f;
+  float turn_max_shrink = 0.0f;
   bool turn_batch_slices = false;
   bool turn_dag_share = false;
+};
+
+struct TurnPuctParams {
+  bool turn_dag_share = true;
+  float turn_max_tau = 0.0f;
+  float turn_max_mix = 0.0f;
+  float turn_max_shrink = 0.0f;
+  float turn_c_puct = 0.0f;
+  bool turn_crn_worlds = false;
+  bool turn_collision_flush = false;
+  float turn_dag_dedup = 0.0f;
+  int turn_root_warmstart_k = 0;
+  int turn_root_warmstart_visits = 1;
+  std::string turn_root_select = "visits";
+  float turn_lcb_z = 1.0f;
+  float turn_q_filter_alpha = 0.25f;
+
+  static TurnPuctParams disabled() {
+    TurnPuctParams p;
+    p.turn_dag_share = false;
+    return p;
+  }
 };
 
 static const std::unordered_set<std::string>& gumbel_allowed_keys() {
@@ -274,6 +441,7 @@ static const std::unordered_set<std::string>& gumbel_allowed_keys() {
       "gumbel_c_scale",
       "gumbel_rescale_values",
       "gumbel_noise",
+      "gumbel_batch_slices",
   };
   return k;
 }
@@ -287,8 +455,28 @@ static const std::unordered_set<std::string>& turn_gumbel_allowed_keys() {
       "gumbel_noise",
       "turn_max_tau",
       "turn_max_mix",
+      "turn_max_shrink",
       "turn_batch_slices",
       "turn_dag_share",
+  };
+  return k;
+}
+
+static const std::unordered_set<std::string>& turn_puct_allowed_keys() {
+  static const std::unordered_set<std::string> k = {
+      "turn_dag_share",
+      "turn_max_tau",
+      "turn_max_mix",
+      "turn_max_shrink",
+      "turn_c_puct",
+      "turn_crn_worlds",
+      "turn_collision_flush",
+      "turn_dag_dedup",
+      "turn_root_warmstart_k",
+      "turn_root_warmstart_visits",
+      "turn_root_select",
+      "turn_lcb_z",
+      "turn_q_filter_alpha",
   };
   return k;
 }
@@ -308,10 +496,58 @@ static GumbelParams parse_gumbel_params(const SearchAlgorithmSpec& spec, bool al
   if (allow_turn) {
     g.turn_max_tau = get_search_float(params, "turn_max_tau", g.turn_max_tau);
     g.turn_max_mix = get_search_float(params, "turn_max_mix", g.turn_max_mix);
+    g.turn_max_shrink = get_search_float(params, "turn_max_shrink", g.turn_max_shrink);
     g.turn_batch_slices = get_search_bool(params, "turn_batch_slices", g.turn_batch_slices);
     g.turn_dag_share = get_search_bool(params, "turn_dag_share", g.turn_dag_share);
+  } else {
+    g.turn_batch_slices = get_search_bool(params, "gumbel_batch_slices", g.turn_batch_slices);
   }
   return g;
+}
+
+static TurnPuctParams parse_turn_puct_params(const SearchAlgorithmSpec& spec) {
+  const SearchParamMap params = spec.resolved_params();
+  validate_allowed_search_keys(params, turn_puct_allowed_keys(), "turn_puct");
+  TurnPuctParams p;
+  p.turn_dag_share = get_search_bool(params, "turn_dag_share", p.turn_dag_share);
+  p.turn_max_tau = get_search_float(params, "turn_max_tau", p.turn_max_tau);
+  p.turn_max_mix = get_search_float(params, "turn_max_mix", p.turn_max_mix);
+  p.turn_max_shrink = get_search_float(params, "turn_max_shrink", p.turn_max_shrink);
+  p.turn_c_puct = get_search_float(params, "turn_c_puct", p.turn_c_puct);
+  p.turn_crn_worlds = get_search_bool(params, "turn_crn_worlds", p.turn_crn_worlds);
+  p.turn_collision_flush = get_search_bool(params, "turn_collision_flush", p.turn_collision_flush);
+  p.turn_dag_dedup = get_search_float(params, "turn_dag_dedup", p.turn_dag_dedup);
+  p.turn_root_warmstart_k = get_search_int(params, "turn_root_warmstart_k", p.turn_root_warmstart_k);
+  p.turn_root_warmstart_visits = get_search_int(params, "turn_root_warmstart_visits", p.turn_root_warmstart_visits);
+  auto it = params.find("turn_root_select");
+  if (it != params.end()) {
+    if (const auto* s = std::get_if<std::string>(&it->second)) {
+      p.turn_root_select = *s;
+    } else {
+      throw std::invalid_argument("NetMctsConfig.turn_puct: turn_root_select must be a string");
+    }
+  }
+  p.turn_lcb_z = get_search_float(params, "turn_lcb_z", p.turn_lcb_z);
+  p.turn_q_filter_alpha = get_search_float(params, "turn_q_filter_alpha", p.turn_q_filter_alpha);
+  return p;
+}
+
+static inline double resolve_live_edge_q(const std::vector<Node>& nodes,
+                                         const Edge& e,
+                                         bool use_dag_share,
+                                         bool use_turn_max) {
+  if (use_dag_share && e.det_same_player && e.first_child >= 0) {
+    const Node& child = nodes[static_cast<size_t>(e.first_child)];
+    if (child.visit_count > 0) {
+      return (use_turn_max && child.has_turn_value)
+          ? static_cast<double>(child.turn_value)
+          : static_cast<double>(child.value_sum) / child.visit_count;
+    }
+  }
+  if (use_turn_max && e.has_turn_q) {
+    return static_cast<double>(e.turn_q);
+  }
+  return static_cast<double>(e.value_sum) / e.visit_count;
 }
 
 // sigma(completedQ) for every edge of `node` (mctx
@@ -321,23 +557,27 @@ static GumbelParams parse_gumbel_params(const SearchAlgorithmSpec& spec, bool al
 // the completed values are rescaled to [0, 1] over the node and scaled by
 // (c_visit + max N) * c_scale. Q reads backed-up visits only; `count_inflight`
 // adds in-flight descents to the max-N scale, matching the counts the caller
-// selects with.
-static void gumbel_sigma_q(const Node& node, const GumbelParams& g,
+// selects with. Uses caller-owned `completed_buf` to avoid per-call heap allocs.
+static void gumbel_sigma_q(const std::vector<Node>& nodes,
+                           const Node& node, const GumbelParams& g,
                            double value_clip, bool count_inflight,
-                           std::vector<float>* out) {
+                           std::vector<float>* out,
+                           std::vector<double>* completed_buf) {
   const size_t n = node.edges.size();
-  out->assign(n, 0.0f);
+  out->resize(n);
+  completed_buf->resize(n);
   double sum_n = 0.0;
   double visited_prior = 0.0;
   double weighted_q = 0.0;
   int max_n = 0;
-  const bool use_turn_q = (g.turn_max_tau > 0.0f || g.turn_dag_share);
-  for (const Edge& e : node.edges) {
+  const bool use_dag_share = g.turn_dag_share;
+  const bool use_turn_max = (g.turn_max_tau > 0.0f && g.turn_max_mix > 0.0f);
+  for (size_t i = 0; i < n; ++i) {
+    const Edge& e = node.edges[i];
     max_n = std::max(max_n, e.visit_count + (count_inflight ? e.virtual_loss : 0));
     if (e.visit_count > 0) {
-      const double q = (use_turn_q && e.has_turn_q)
-          ? static_cast<double>(e.turn_q)
-          : static_cast<double>(e.value_sum) / e.visit_count;
+      const double q = resolve_live_edge_q(nodes, e, use_dag_share, use_turn_max);
+      (*completed_buf)[i] = q;
       sum_n += e.visit_count;
       visited_prior += e.prior;
       weighted_q += static_cast<double>(e.prior) * q;
@@ -348,54 +588,55 @@ static void gumbel_sigma_q(const Node& node, const GumbelParams& g,
       : static_cast<double>(node.raw_value);
   double lo = std::numeric_limits<double>::infinity();
   double hi = -std::numeric_limits<double>::infinity();
-  std::vector<double> completed(n);
   for (size_t i = 0; i < n; ++i) {
-    const Edge& e = node.edges[i];
-    if (e.visit_count > 0) {
-      completed[i] = (use_turn_q && e.has_turn_q)
-          ? static_cast<double>(e.turn_q)
-          : static_cast<double>(e.value_sum) / e.visit_count;
-    } else {
-      completed[i] = v_mix;
+    if (node.edges[i].visit_count <= 0) {
+      (*completed_buf)[i] = v_mix;
     }
-    lo = std::min(lo, completed[i]);
-    hi = std::max(hi, completed[i]);
+    const double ci = (*completed_buf)[i];
+    if (ci < lo) lo = ci;
+    if (ci > hi) hi = ci;
   }
   const double scale = (static_cast<double>(g.c_visit) + max_n) * g.c_scale;
   const double span = g.rescale_values
       ? std::max(hi - lo, 1e-8)
       : std::max(2.0 * value_clip, 1e-6);
+  const double factor = scale / span;
   for (size_t i = 0; i < n; ++i) {
-    (*out)[i] = static_cast<float>(scale * (completed[i] - lo) / span);
+    (*out)[i] = static_cast<float>(factor * ((*completed_buf)[i] - lo));
   }
 }
 
 // Gumbel interior selection: argmax pi'(a) - N(a) / (1 + sum N),
 // pi' = softmax(logits + sigma(completedQ)).
-static int gumbel_interior_edge(const Node& node, const GumbelParams& g,
-                                double value_clip, std::vector<float>& scratch) {
-  gumbel_sigma_q(node, g, value_clip, true, &scratch);
+static int gumbel_interior_edge(const std::vector<Node>& nodes,
+                                const Node& node, const GumbelParams& g,
+                                double value_clip,
+                                std::vector<float>& scratch,
+                                std::vector<double>& completed_buf) {
+  gumbel_sigma_q(nodes, node, g, value_clip, true, &scratch, &completed_buf);
   const size_t n = node.edges.size();
   double max_z = -std::numeric_limits<double>::infinity();
   int total_n = 0;
   for (size_t i = 0; i < n; ++i) {
-    const double z = safe_log(node.edges[i].prior) + scratch[i];
-    scratch[i] = static_cast<float>(z);
-    max_z = std::max(max_z, z);
+    const double z = static_cast<double>(node.edges[i].log_prior) + scratch[i];
+    completed_buf[i] = z;
+    if (z > max_z) max_z = z;
     total_n += node.edges[i].visit_count + node.edges[i].virtual_loss;
   }
   double sum = 0.0;
   for (size_t i = 0; i < n; ++i) {
-    const double w = std::exp(static_cast<double>(scratch[i]) - max_z);
-    scratch[i] = static_cast<float>(w);
+    const double w = std::exp(completed_buf[i] - max_z);
+    completed_buf[i] = w;
     sum += w;
   }
+  const double inv_sum = 1.0 / sum;
+  const double inv_total = 1.0 / (1.0 + static_cast<double>(total_n));
   int best = -1;
   double best_score = -std::numeric_limits<double>::infinity();
   for (size_t i = 0; i < n; ++i) {
     const Edge& e = node.edges[i];
-    const double score = static_cast<double>(scratch[i]) / sum -
-        static_cast<double>(e.visit_count + e.virtual_loss) / (1.0 + total_n);
+    const double score = completed_buf[i] * inv_sum -
+        static_cast<double>(e.visit_count + e.virtual_loss) * inv_total;
     if (score > best_score) {
       best_score = score;
       best = static_cast<int>(i);
@@ -764,6 +1005,7 @@ ActionId NetMcts::search_root(
       Edge edge{};
       edge.action = legal[i];
       edge.prior = priors[i];
+      edge.log_prior = safe_log(priors[i]);
       node.edges.push_back(std::move(edge));
     }
     node.expanded = true;
@@ -857,7 +1099,8 @@ namespace {
 static ActionId run_tree_search(
     const SearchContext& ctx,
     bool gumbel,
-    const GumbelParams& gumbel_cfg) {
+    const GumbelParams& gumbel_cfg,
+    const TurnPuctParams& turn_puct_cfg = TurnPuctParams::disabled()) {
   const IGameState& root = ctx.root;
   const IGameRules& rules = ctx.rules;
   const IStateValueModel& value_model = ctx.value_model;
@@ -876,7 +1119,7 @@ static ActionId run_tree_search(
 
   std::vector<Node> nodes;
   nodes.reserve(reserve_hint);
-  std::unordered_map<StateHash64, int> node_index;
+  FlatNodeMap node_index;
   node_index.reserve(reserve_hint);
 
   auto materialize_masked = [](const IGameState& s) -> std::unique_ptr<IGameState> {
@@ -896,11 +1139,12 @@ static ActionId run_tree_search(
     Edge edge{};
     edge.action = re.action;
     edge.prior = re.prior;
+    edge.log_prior = safe_log(re.prior);
     init_root.edges.push_back(std::move(edge));
     if (stats) raw_root_priors.push_back(re.prior);
   }
   nodes.push_back(std::move(init_root));
-  node_index[root_hash] = 0;
+  node_index.insert(root_hash, 0);
 
   auto install_priors = [&](Node& node, const std::vector<ActionId>& legal,
                             std::vector<float>& priors) {
@@ -933,6 +1177,7 @@ static ActionId run_tree_search(
       Edge edge{};
       edge.action = legal[i];
       edge.prior = priors[i];
+      edge.log_prior = safe_log(priors[i]);
       node.edges.push_back(std::move(edge));
     }
     node.expanded = true;
@@ -973,6 +1218,7 @@ static ActionId run_tree_search(
       cfg_.root_dirichlet_shaped,
       cfg_.root_dirichlet_epsilon,
       dirichlet_seed);
+  refresh_edge_log_priors(nodes[0]);
 
   const int np = root.num_players();
   std::vector<std::vector<double>> root_edge_values(
@@ -982,16 +1228,49 @@ static ActionId run_tree_search(
 
   // Gumbel root state: logits of the raw prior, the Gumbel draw per root
   // action, and the Sequential Halving schedule (one entry per simulation).
+  const bool use_dag_share = gumbel ? gumbel_cfg.turn_dag_share : turn_puct_cfg.turn_dag_share;
+  const float eff_turn_max_tau = gumbel ? gumbel_cfg.turn_max_tau : turn_puct_cfg.turn_max_tau;
+  const float eff_turn_max_mix = gumbel ? gumbel_cfg.turn_max_mix : turn_puct_cfg.turn_max_mix;
+  const float eff_turn_max_shrink = gumbel ? gumbel_cfg.turn_max_shrink : turn_puct_cfg.turn_max_shrink;
+  const bool use_turn_max = (eff_turn_max_tau > 0.0f && eff_turn_max_mix > 0.0f);
+  const bool turn_aware = use_dag_share || use_turn_max;
+  const bool use_crn_worlds = (!gumbel && turn_puct_cfg.turn_crn_worlds);
+  const bool use_collision_flush = (gumbel || turn_puct_cfg.turn_collision_flush);
+  const bool track_root_welford = (!gumbel && turn_puct_cfg.turn_root_select == "var_lcb");
+
+  std::vector<double> root_welford_mean;
+  std::vector<double> root_welford_m2;
+  if (track_root_welford) {
+    root_welford_mean.assign(nodes[0].edges.size(), 0.0);
+    root_welford_m2.assign(nodes[0].edges.size(), 0.0);
+  }
+
+  std::vector<int> warmstart_edges;
+  int warmstart_total_sims = 0;
+  if (!gumbel && turn_puct_cfg.turn_root_warmstart_k > 0 && !nodes[0].edges.empty()) {
+    const int k_ws = std::min(turn_puct_cfg.turn_root_warmstart_k,
+                              static_cast<int>(nodes[0].edges.size()));
+    warmstart_edges.resize(nodes[0].edges.size());
+    for (size_t i = 0; i < warmstart_edges.size(); ++i) warmstart_edges[i] = static_cast<int>(i);
+    std::stable_sort(warmstart_edges.begin(), warmstart_edges.end(), [&](int a, int b) {
+      return nodes[0].edges[static_cast<size_t>(a)].prior >
+             nodes[0].edges[static_cast<size_t>(b)].prior;
+    });
+    warmstart_edges.resize(static_cast<size_t>(k_ws));
+    warmstart_total_sims = k_ws * std::max(1, turn_puct_cfg.turn_root_warmstart_visits);
+  }
+
   std::vector<double> gumbel_logits;
   std::vector<double> gumbel_noise;
   std::vector<int> gumbel_schedule;
   std::vector<float> gumbel_scratch;
+  std::vector<double> gumbel_completed_buf;
   if (gumbel) {
     const size_t n_root = nodes[0].edges.size();
     gumbel_logits.resize(n_root);
     gumbel_noise.assign(n_root, 0.0);
     for (size_t i = 0; i < n_root; ++i) {
-      gumbel_logits[i] = safe_log(nodes[0].edges[i].prior);
+      gumbel_logits[i] = static_cast<double>(nodes[0].edges[i].log_prior);
     }
     if (gumbel_cfg.noise) {
       SplitMix64Engine grng(board_ai::rng::derive_subseed(parent_seed, "mcts.gumbel"));
@@ -1010,7 +1289,8 @@ static ActionId run_tree_search(
   // Gumbel-Top-m; later entries implicitly halve that set.
   auto gumbel_root_edge = [&](int sim_index) -> int {
     const int target = gumbel_schedule[static_cast<size_t>(sim_index)];
-    gumbel_sigma_q(nodes[0], gumbel_cfg, cfg_.value_clip, true, &gumbel_scratch);
+    gumbel_sigma_q(nodes, nodes[0], gumbel_cfg, cfg_.value_clip, true,
+                   &gumbel_scratch, &gumbel_completed_buf);
     int best = -1;
     double best_score = -std::numeric_limits<double>::infinity();
     for (size_t i = 0; i < nodes[0].edges.size(); ++i) {
@@ -1038,14 +1318,16 @@ static ActionId run_tree_search(
   // Per-(edge, outcome) counts, updated in lockstep with the edge's own
   // visit_count / virtual_loss in backup / add_virtual_loss below. Only
   // maintained when selection reads them.
-  std::unordered_map<ArrivalKey, ArrivalCount, ArrivalKeyHash> arrivals;
+  FlatArrivalMap arrivals;
   if (cfg_.uct2_arrival_visits) {
     arrivals.reserve(reserve_hint);
   }
 
   // Backup. Standard path-walk; in a DAG each node's visit_count tracks
-  // total visits across all parent paths.
-  const bool turn_aware = gumbel && (gumbel_cfg.turn_max_tau > 0.0f || gumbel_cfg.turn_dag_share);
+  // total visits across all parent paths. When `use_dag_share` is enabled
+  // without `use_turn_max`, selection reads live `nodes[e.first_child]` mean
+  // directly — zero extra backup work and zero stale cross-path Q.
+  std::vector<double> turn_max_q_buf;
   auto backup = [&](const std::vector<int>& path_nodes,
                     const std::vector<int>& path_edges,
                     const std::vector<float>& leaf_values) {
@@ -1057,36 +1339,40 @@ static ActionId run_tree_search(
       n.visit_count += 1;
       n.value_sum += v;
 
-      if (turn_aware) {
+      if (use_turn_max) {
         const float mean_v = n.value_sum / static_cast<float>(n.visit_count);
         bool any_visited_edge = false;
         double max_q = -std::numeric_limits<double>::infinity();
-        if (gumbel_cfg.turn_max_tau > 0.0f) {
-          for (const Edge& e : n.edges) {
-            if (e.visit_count > 0) {
-              any_visited_edge = true;
-              const double qe = e.has_turn_q
-                  ? static_cast<double>(e.turn_q)
-                  : static_cast<double>(e.value_sum) / e.visit_count;
-              if (qe > max_q) max_q = qe;
+        const double m0 = static_cast<double>(eff_turn_max_shrink);
+        const size_t ne = n.edges.size();
+        turn_max_q_buf.resize(ne);
+        for (size_t ei = 0; ei < ne; ++ei) {
+          const Edge& e = n.edges[ei];
+          if (e.visit_count > 0) {
+            any_visited_edge = true;
+            double qe = resolve_live_edge_q(nodes, e, use_dag_share, true);
+            if (m0 > 0.0) {
+              qe = (static_cast<double>(e.visit_count) * qe + m0 * static_cast<double>(mean_v)) /
+                   (static_cast<double>(e.visit_count) + m0);
             }
+            turn_max_q_buf[ei] = qe;
+            if (qe > max_q) max_q = qe;
           }
         }
-        if (any_visited_edge && gumbel_cfg.turn_max_tau > 0.0f) {
+        if (any_visited_edge) {
           double w_sum = 0.0;
           double wq_sum = 0.0;
-          const double tau = static_cast<double>(gumbel_cfg.turn_max_tau);
-          for (const Edge& e : n.edges) {
+          const double tau = static_cast<double>(eff_turn_max_tau);
+          for (size_t ei = 0; ei < ne; ++ei) {
+            const Edge& e = n.edges[ei];
             if (e.visit_count <= 0) continue;
-            const double qe = e.has_turn_q
-                ? static_cast<double>(e.turn_q)
-                : static_cast<double>(e.value_sum) / e.visit_count;
+            const double qe = turn_max_q_buf[ei];
             const double w = static_cast<double>(e.visit_count) * std::exp(tau * (qe - max_q));
             w_sum += w;
             wq_sum += w * qe;
           }
           const float sm_v = (w_sum > 0.0) ? static_cast<float>(wq_sum / w_sum) : mean_v;
-          const float mix = std::clamp(gumbel_cfg.turn_max_mix, 0.0f, 1.0f);
+          const float mix = std::clamp(eff_turn_max_mix, 0.0f, 1.0f);
           n.turn_value = (1.0f - mix) * mean_v + mix * sm_v;
         } else {
           n.turn_value = mean_v;
@@ -1102,14 +1388,13 @@ static ActionId run_tree_search(
         Edge& parent_edge = nodes[parent_idx].edges[parent_edge_idx];
         parent_edge.visit_count += 1;
         parent_edge.value_sum += pv;
-        if (turn_aware) {
+        if (use_turn_max) {
           if (parent_edge.det_same_player && n.has_turn_value) {
             parent_edge.turn_q = n.turn_value;
             parent_edge.has_turn_q = true;
           } else {
             const float backed_pv =
-                (np == 2 && n.to_play != nodes[parent_idx].to_play &&
-                 n.has_turn_value && gumbel_cfg.turn_max_tau > 0.0f)
+                (np == 2 && n.to_play != nodes[parent_idx].to_play && n.has_turn_value)
                 ? -n.turn_value
                 : pv;
             parent_edge.turn_q_sum += backed_pv;
@@ -1122,11 +1407,18 @@ static ActionId run_tree_search(
               .visit_count += 1;
         }
         if (parent_idx == 0) {
-          auto& rev = root_edge_values[static_cast<size_t>(parent_edge_idx)];
+          const size_t rei = static_cast<size_t>(parent_edge_idx);
+          auto& rev = root_edge_values[rei];
           for (int p = 0; p < np; ++p) {
             const double cv = static_cast<double>(
                 clip_value(leaf_values[static_cast<size_t>(p)], cfg_.value_clip));
             rev[static_cast<size_t>(p)] += cv;
+          }
+          if (track_root_welford) {
+            const double delta = static_cast<double>(pv) - root_welford_mean[rei];
+            root_welford_mean[rei] += delta / static_cast<double>(parent_edge.visit_count);
+            const double delta2 = static_cast<double>(pv) - root_welford_mean[rei];
+            root_welford_m2[rei] += delta * delta2;
           }
         }
       }
@@ -1165,11 +1457,18 @@ static ActionId run_tree_search(
   std::unordered_map<int, size_t> pending_by_node;
   int inflight_sims = 0;
 
-  auto flush_pending = [&]() {
-    if (pending.empty()) return;
+  // Double-buffered async GPU batch: while `inflight_token` executes on the
+  // evaluator's GPU thread, the main search thread descends the next batch
+  // into `pending` under virtual loss. Deterministic: drained only at fixed
+  // sim/batch boundaries, stage boundaries, or cross-batch node hits.
+  std::vector<PendingLeaf> inflight_pending;
+  std::unordered_map<int, size_t> inflight_by_node;
+  std::unique_ptr<IPolicyValueEvaluator::AsyncBatchToken> inflight_token;
+
+  auto build_batch_items = [&](std::vector<PendingLeaf>& buf) {
     std::vector<IPolicyValueEvaluator::BatchItem> items;
-    items.reserve(pending.size());
-    for (auto& p : pending) {
+    items.reserve(buf.size());
+    for (auto& p : buf) {
       IPolicyValueEvaluator::BatchItem item;
       item.masked_state = p.masked.get();
       item.perspective_player = nodes[static_cast<size_t>(p.node_idx)].to_play;
@@ -1179,9 +1478,11 @@ static ActionId run_tree_search(
       item.values = &p.values;
       items.push_back(item);
     }
-    evaluator.evaluate_batch(items);
-    network_evaluations += static_cast<std::int64_t>(pending.size());
-    for (auto& p : pending) {
+    return items;
+  };
+
+  auto apply_evaluated_leaves = [&](std::vector<PendingLeaf>& buf) {
+    for (auto& p : buf) {
       Node& leaf_node = nodes[static_cast<size_t>(p.node_idx)];
       install_priors(leaf_node, p.legal, p.priors);
       validate_leaf_values(p.values, np, "leaf evaluation");
@@ -1192,7 +1493,43 @@ static ActionId run_tree_search(
         backup(pn, pe, p.values);
       }
     }
-    pending.clear();
+    buf.clear();
+  };
+
+  auto drain_inflight = [&]() {
+    if (!inflight_token) return;
+    auto tok = std::move(inflight_token);
+    tok->wait();
+    apply_evaluated_leaves(inflight_pending);
+    inflight_by_node.clear();
+  };
+
+  auto flush_pending = [&](bool sync_drain) {
+    if (pending.empty()) {
+      if (sync_drain) drain_inflight();
+      return;
+    }
+    drain_inflight();
+    network_evaluations += static_cast<std::int64_t>(pending.size());
+    if (!sync_drain && leaf_batch >= 2) {
+      inflight_pending = std::move(pending);
+      inflight_by_node = std::move(pending_by_node);
+      pending.clear();
+      pending_by_node.clear();
+      inflight_sims = 0;
+      auto items = build_batch_items(inflight_pending);
+      inflight_token = evaluator.start_evaluate_batch(std::move(items));
+      if (inflight_token) return;
+      // Evaluator does not support async overlap; run synchronously.
+      auto sync_items = build_batch_items(inflight_pending);
+      evaluator.evaluate_batch(sync_items);
+      apply_evaluated_leaves(inflight_pending);
+      inflight_by_node.clear();
+      return;
+    }
+    auto items = build_batch_items(pending);
+    evaluator.evaluate_batch(items);
+    apply_evaluated_leaves(pending);
     pending_by_node.clear();
     inflight_sims = 0;
   };
@@ -1292,17 +1629,121 @@ static ActionId run_tree_search(
     dst->ready = true;
   };
 
+  // For Root-Edge-Aligned CRN (turn_puct with turn_crn_worlds=true):
+  // each root edge advances through worlds 0, 1, 2, ... in lockstep so every
+  // root action is compared on the exact same ordered world sequence.
+  std::vector<int> root_edge_dispatched;
+  std::vector<WorldTemplate> crn_early_worlds;
+  if (use_crn_worlds) {
+    root_edge_dispatched.assign(nodes[0].edges.size(), 0);
+    if (!keep_worlds) {
+      crn_early_worlds.resize(static_cast<size_t>(std::min(simulations, 64)));
+    }
+  }
+
+  auto select_puct_edge = [&](int node_idx, int parent_visits, bool node_in_root_turn) -> int {
+    const Node& node = nodes[static_cast<size_t>(node_idx)];
+    const float sqrt_parent = std::sqrt(
+        static_cast<float>(std::max(1, parent_visits)));
+    float unvisited_q = 0.0f;
+    if (cfg_.fpu_reduction) {
+      float visited_prior = 0.0f;
+      for (const Edge& e : node.edges) {
+        if (e.visit_count + e.virtual_loss > 0) visited_prior += e.prior;
+      }
+      const float node_q = node.visit_count > 0
+          ? node.value_sum / static_cast<float>(node.visit_count) : 0.0f;
+      unvisited_q = node_q - *cfg_.fpu_reduction * std::sqrt(visited_prior);
+    }
+    const float eff_c_puct =
+        (!gumbel && node_in_root_turn && turn_puct_cfg.turn_c_puct > 0.0f)
+            ? turn_puct_cfg.turn_c_puct
+            : cfg_.c_puct;
+    const bool apply_dedup =
+        (!gumbel && node_idx != 0 && node_in_root_turn &&
+         turn_puct_cfg.turn_dag_dedup > 0.0f);
+    const bool node_vl_aware = (!gumbel && turn_puct_cfg.turn_collision_flush);
+    int best_ei = -1;
+    float best_score = -std::numeric_limits<float>::infinity();
+    for (int ei = 0; ei < static_cast<int>(node.edges.size()); ++ei) {
+      const Edge& e = node.edges[static_cast<size_t>(ei)];
+      int eff_vl = e.virtual_loss;
+      if (node_vl_aware && e.det_same_player && e.first_child >= 0) {
+        eff_vl = std::max(eff_vl, nodes[static_cast<size_t>(e.first_child)].virtual_loss);
+      }
+      const int n_eff = e.visit_count + eff_vl;
+      float q = unvisited_q;
+      if (n_eff > 0) {
+        if (turn_aware && e.visit_count > 0) {
+          const float live_q = static_cast<float>(
+              resolve_live_edge_q(nodes, e, use_dag_share, use_turn_max));
+          q = (live_q * static_cast<float>(e.visit_count) - static_cast<float>(eff_vl)) /
+              static_cast<float>(n_eff);
+        } else {
+          q = (e.value_sum - static_cast<float>(eff_vl)) /
+              static_cast<float>(n_eff);
+        }
+      }
+      float n_u = static_cast<float>(n_eff);
+      if (apply_dedup && e.det_same_player && e.first_child >= 0) {
+        const float child_n = turn_puct_cfg.turn_dag_dedup *
+            static_cast<float>(nodes[static_cast<size_t>(e.first_child)].visit_count);
+        n_u = std::max(static_cast<float>(e.visit_count), child_n) +
+              static_cast<float>(eff_vl);
+      }
+      const float u = eff_c_puct * e.prior * sqrt_parent / (1.0f + n_u);
+      const float score = q + u;
+      if (score > best_score) {
+        best_score = score;
+        best_ei = ei;
+      }
+    }
+    return best_ei;
+  };
+
+  auto select_non_gumbel_root_edge = [&](int sim_index, int root_visits) -> int {
+    if (cfg_.cover_root_edges) {
+      for (int ei = 0; ei < static_cast<int>(nodes[0].edges.size()); ++ei) {
+        const Edge& ce = nodes[0].edges[static_cast<size_t>(ei)];
+        if (ce.visit_count + ce.virtual_loss == 0) return ei;
+      }
+    }
+    if (sim_index < warmstart_total_sims && !warmstart_edges.empty()) {
+      const int k_ws = static_cast<int>(warmstart_edges.size());
+      const int candidate = warmstart_edges[static_cast<size_t>(sim_index % k_ws)];
+      const Edge& ce = nodes[0].edges[static_cast<size_t>(candidate)];
+      if (ce.visit_count + ce.virtual_loss < turn_puct_cfg.turn_root_warmstart_visits) {
+        return candidate;
+      }
+    }
+    return select_puct_edge(0, root_visits, true);
+  };
+
+  const bool has_events_only = static_cast<bool>(cfg_.events_only_extractor);
+  const bool events_need_clone =
+      has_events_only && !viz::is_no_events_extractor(cfg_.events_only_extractor);
+
   int sim = 0;
   auto out_of_time = [&]() {
     return timed && sim > 0 && std::chrono::steady_clock::now() >= deadline;
   };
 
   for (; sim < simulations && !out_of_time(); ++sim) {
-    const int slot = gumbel ? gumbel_slice_idx[static_cast<size_t>(sim)] : sim;
+    int preselected_root_edge = -1;
+    int slot = gumbel ? gumbel_slice_idx[static_cast<size_t>(sim)] : sim;
+    if (use_crn_worlds) {
+      const int root_v = nodes[0].visit_count + nodes[0].virtual_loss;
+      preselected_root_edge = select_non_gumbel_root_edge(sim, root_v);
+      slot = root_edge_dispatched[static_cast<size_t>(preselected_root_edge)]++;
+    }
     const int wk = (cfg_.world_cap > 0) ? (slot % K) : slot;
     WorldTemplate* world = nullptr;
     if (keep_worlds) {
       WorldTemplate& cached = kept_worlds[static_cast<size_t>(wk)];
+      if (!cached.ready) make_world(wk, &cached);
+      world = &cached;
+    } else if (use_crn_worlds && wk < static_cast<int>(crn_early_worlds.size())) {
+      WorldTemplate& cached = crn_early_worlds[static_cast<size_t>(wk)];
       if (!cached.ready) make_world(wk, &cached);
       world = &cached;
     } else {
@@ -1359,6 +1800,7 @@ static ActionId run_tree_search(
     // first iteration of each sim sits on the root, which was already
     // hashed + expanded above before this loop began.
     std::unique_ptr<IGameState> step_masked;
+    bool in_root_turn = true;
 
     while (depth < cfg_.max_depth) {
       if (sim_state->is_terminal()) {
@@ -1366,19 +1808,29 @@ static ActionId run_tree_search(
         break;
       }
       if (!nodes[cur_idx].expanded) {
+        if (inflight_token && inflight_by_node.find(cur_idx) != inflight_by_node.end()) {
+          // Cross-batch hit on a leaf currently finishing on the GPU: drain the
+          // in-flight batch so this node is immediately expanded, then continue
+          // descending with zero wasted collision.
+          drain_inflight();
+          continue;
+        }
         auto pit = pending_by_node.find(cur_idx);
         if (pit != pending_by_node.end()) {
-          // In Gumbel with a large leaf_batch, hitting an already-pending leaf
-          // repeatedly wastes simulations and duplicates its single value
-          // backup. Flush once the pending batch is big enough to amortize GPU
-          // evaluation, then continue descending through the newly expanded node.
-          const int min_batch = std::min(leaf_batch, 32);
+          // With a large leaf_batch, hitting an already-pending leaf repeatedly
+          // wastes simulations and duplicates its single value backup. Flush
+          // once duplicate waste is material or collision ratio exceeds 50%,
+          // scaling with leaf_batch so large GPU batches are not fragmented by
+          // a single isolated collision.
           const int min_coll_batch = std::min(leaf_batch, 8);
-          if (gumbel &&
-              (static_cast<int>(pending.size()) >= min_batch ||
+          const int min_waste_batch = std::max(min_coll_batch, leaf_batch / 2);
+          const int dup_sims = inflight_sims - static_cast<int>(pending.size());
+          if (use_collision_flush &&
+              ((static_cast<int>(pending.size()) >= min_waste_batch &&
+                dup_sims >= std::max(4, leaf_batch / 8)) ||
                (static_cast<int>(pending.size()) >= min_coll_batch &&
                 inflight_sims >= static_cast<int>(pending.size()) * 2))) {
-            flush_pending();
+            flush_pending(/*sync_drain=*/true);
             continue;
           }
           pending[pit->second].paths.emplace_back(path_nodes, path_edges);
@@ -1419,66 +1871,27 @@ static ActionId run_tree_search(
       // parents (Childs et al. 2008).
       int best_edge = -1;
 
-      // Root-edge coverage (analysis-pipeline only): before PUCT takes over,
-      // visit any unvisited root edge once. Same world / same descent / same
-      // backup as a normal sim — the only difference is which edge we pick
-      // at root. Guarantees action_values is dense over the full legal set.
-      if (cfg_.cover_root_edges && cur_idx == 0) {
-        for (int ei = 0; ei < static_cast<int>(nodes[cur_idx].edges.size()); ++ei) {
-          const Edge& ce = nodes[cur_idx].edges[ei];
-          if (ce.visit_count + ce.virtual_loss == 0) {
-            best_edge = ei;
-            break;
-          }
-        }
-      }
-
       if (gumbel) {
         best_edge = cur_idx == 0
             ? gumbel_root_edge(sim)
-            : gumbel_interior_edge(nodes[cur_idx], gumbel_cfg, cfg_.value_clip, gumbel_scratch);
-      }
-
-      if (best_edge < 0) {
+            : gumbel_interior_edge(nodes, nodes[cur_idx], gumbel_cfg,
+                                   cfg_.value_clip, gumbel_scratch,
+                                   gumbel_completed_buf);
+      } else if (cur_idx == 0) {
+        best_edge = (preselected_root_edge >= 0)
+            ? preselected_root_edge
+            : select_non_gumbel_root_edge(sim, incoming_edge_visits);
+        preselected_root_edge = -1;
+      } else {
         // Frozen-prior on opponent nodes (Smooth-UCT-style). Root always
         // PUCT regardless. See OpponentSelection comment in net_mcts.h.
         const bool use_frozen_prior =
             cfg_.opponent_selection == OpponentSelection::kFrozenPrior &&
-            cur_idx != 0 &&
             nodes[cur_idx].to_play != root_player;
         if (use_frozen_prior) {
           best_edge = sample_index_by_prior(nodes[cur_idx].edges, sim_rng);
         } else {
-          const float sqrt_parent = std::sqrt(
-              static_cast<float>(std::max(1, incoming_edge_visits)));
-          float unvisited_q = 0.0f;
-          if (cfg_.fpu_reduction) {
-            const Node& node = nodes[cur_idx];
-            float visited_prior = 0.0f;
-            for (const Edge& e : node.edges) {
-              if (e.visit_count + e.virtual_loss > 0) visited_prior += e.prior;
-            }
-            const float node_q = node.visit_count > 0
-                ? node.value_sum / static_cast<float>(node.visit_count) : 0.0f;
-            unvisited_q = node_q - *cfg_.fpu_reduction * std::sqrt(visited_prior);
-          }
-          float best_score = -std::numeric_limits<float>::infinity();
-          for (int ei = 0; ei < static_cast<int>(nodes[cur_idx].edges.size()); ++ei) {
-            const Edge& e = nodes[cur_idx].edges[ei];
-            const int n_eff = e.visit_count + e.virtual_loss;
-            float q = unvisited_q;
-            if (n_eff > 0) {
-              q = (e.value_sum - static_cast<float>(e.virtual_loss)) /
-                  static_cast<float>(n_eff);
-            }
-            const float u = cfg_.c_puct * e.prior * sqrt_parent /
-                            (1.0f + static_cast<float>(n_eff));
-            const float score = q + u;
-            if (score > best_score) {
-              best_score = score;
-              best_edge = ei;
-            }
-          }
+          best_edge = select_puct_edge(cur_idx, incoming_edge_visits, in_root_turn);
         }
       }
       if (best_edge < 0) {
@@ -1524,15 +1937,18 @@ static ActionId run_tree_search(
       }
       const ActionId final_action = nodes[cur_idx].edges[best_edge].action;
 
-      // Snapshot the actor + state-before for sim-local tracker
-      // maintenance — the events_only_extractor diff requires both.
-      // Skipped when the game registers no extractor (fully-public
-      // games) or no tracker — short-circuit before the clone so the
-      // perf cost is exactly zero on those paths.
+      // Snapshot the actor + public_action (+ state-before ONLY when the game's
+      // events_only_extractor actually computes a state diff; no_events_extractor
+      // games skip the per-step clone completely while still feeding
+      // observe_public_event with the public action).
       const int actor_for_event = sim_state->current_player();
+      ActionId observed_for_event = final_action;
       std::unique_ptr<IGameState> state_before;
-      if (sim_tracker && cfg_.events_only_extractor) {
-        state_before = sim_state->clone_state();
+      if (sim_tracker && has_events_only) {
+        observed_for_event = rules.public_action(*sim_state, final_action);
+        if (events_need_clone) {
+          state_before = sim_state->clone_state();
+        }
       }
 
       rules.do_action_fast(*sim_state, final_action, sim_step_rng);
@@ -1545,17 +1961,16 @@ static ActionId run_tree_search(
       // (test_tracker_perspective_invariance). This sim_tracker is
       // discarded when the sim ends; cfg_.root_belief_tracker is never
       // written.
-      //
-      // Uses events_only_extractor (not the full PublicEventExtractor)
-      // — the sim path doesn't need the wholesale public_snapshot half
-      // of the wire protocol; sim_state.viz is already maintained by
-      // do_action_fast and node-player masking happens via
-      // make_masked_state directly.
-      if (state_before) {
-        std::vector<PublicEvent> events = cfg_.events_only_extractor(
-            *state_before, final_action, *sim_state, root_player);
-        sim_tracker->observe_public_event(
-            actor_for_event, rules.public_action(*state_before, final_action), events);
+      if (sim_tracker && has_events_only) {
+        if (state_before) {
+          std::vector<PublicEvent> events = cfg_.events_only_extractor(
+              *state_before, final_action, *sim_state, root_player);
+          sim_tracker->observe_public_event(
+              actor_for_event, observed_for_event, events);
+        } else {
+          sim_tracker->observe_public_event(
+              actor_for_event, observed_for_event, {});
+        }
       }
 
       if (cfg_.on_sim_step) {
@@ -1570,10 +1985,8 @@ static ActionId run_tree_search(
       // the encoder actually needs the masked clone for expansion.
       const StateHash64 next_hash =
           sim_state->state_hash_for_perspective(sim_state->current_player());
-      int next_idx = -1;
-      auto it = node_index.find(next_hash);
-      if (it != node_index.end()) {
-        next_idx = it->second;
+      int next_idx = node_index.find(next_hash);
+      if (next_idx >= 0) {
         ++dag_reuse_hits;
         // DAG hit — skip materialize_masked entirely.
         step_masked.reset();
@@ -1583,7 +1996,7 @@ static ActionId run_tree_search(
         step_masked = materialize_masked(*sim_state);
         nodes.push_back(Node{sim_state->current_player(), false, 0, 0.0f, {}});
         next_idx = static_cast<int>(nodes.size()) - 1;
-        node_index[next_hash] = next_idx;
+        node_index.insert(next_hash, next_idx);
       }
 
       // Update this edge's `child` field to the resolved target. Since the
@@ -1592,13 +2005,22 @@ static ActionId run_tree_search(
       // overwrite — but for correctness we expect the same (edge, sim world)
       // to produce the same hash, so this is typically stable.
       Edge& traversed_edge = nodes[cur_idx].edges[best_edge];
-      if (turn_aware) {
+      const bool track_det = turn_aware || (!gumbel && (turn_puct_cfg.turn_c_puct > 0.0f ||
+                                                        turn_puct_cfg.turn_dag_dedup > 0.0f ||
+                                                        turn_puct_cfg.turn_collision_flush));
+      if (track_det) {
         if (traversed_edge.first_child < 0) {
           traversed_edge.first_child = next_idx;
           traversed_edge.det_same_player =
               (nodes[next_idx].to_play == nodes[cur_idx].to_play);
         } else if (traversed_edge.first_child != next_idx) {
           traversed_edge.det_same_player = false;
+        }
+      }
+      if (in_root_turn) {
+        if (nodes[next_idx].to_play != root_player ||
+            (track_det && !traversed_edge.det_same_player)) {
+          in_root_turn = false;
         }
       }
       traversed_edge.child = next_idx;
@@ -1612,10 +2034,10 @@ static ActionId run_tree_search(
       // (in-flight ones included, like every other count used by selection);
       // the edge's own count also covers its other outcomes.
       if (cfg_.uct2_arrival_visits) {
-        const auto ait =
+        const ArrivalCount* ac =
             arrivals.find(ArrivalKey{parent_idx, best_edge, cur_idx});
-        incoming_edge_visits = ait == arrivals.end()
-            ? 0 : ait->second.visit_count + ait->second.virtual_loss;
+        incoming_edge_visits = ac == nullptr
+            ? 0 : ac->visit_count + ac->virtual_loss;
       } else {
         const Edge& traversed = nodes[parent_idx].edges[best_edge];
         incoming_edge_visits = traversed.visit_count + traversed.virtual_loss;
@@ -1629,7 +2051,11 @@ static ActionId run_tree_search(
     if (depth > max_depth_reached_local) max_depth_reached_local = depth;
 
     if (leaf_pending) {
-      if (inflight_sims >= leaf_batch || gumbel_round_ends(sim)) flush_pending();
+      if (gumbel_round_ends(sim)) {
+        flush_pending(/*sync_drain=*/true);
+      } else if (inflight_sims >= leaf_batch) {
+        flush_pending(/*sync_drain=*/false);
+      }
       continue;
     }
 
@@ -1646,9 +2072,9 @@ static ActionId run_tree_search(
     }
     validate_leaf_values(leaf_values, np, "leaf evaluation");
     backup(path_nodes, path_edges, leaf_values);
-    if (gumbel_round_ends(sim)) flush_pending();
+    if (gumbel_round_ends(sim)) flush_pending(/*sync_drain=*/true);
   }  // simulation loop
-  flush_pending();
+  flush_pending(/*sync_drain=*/true);
 
   const Node& root_node = nodes[0];
   // Tie-break random selection when multiple edges share max visit count.
@@ -1678,8 +2104,10 @@ static ActionId run_tree_search(
   // Sequential Halving) the best gumbel + logit + sigma(completedQ); the
   // training target is softmax(logit + sigma(completedQ)) over every root action.
   std::vector<float> gumbel_target;
+  bool custom_root_select = false;
   if (gumbel) {
-    gumbel_sigma_q(root_node, gumbel_cfg, cfg_.value_clip, false, &gumbel_scratch);
+    gumbel_sigma_q(nodes, root_node, gumbel_cfg, cfg_.value_clip, false,
+                   &gumbel_scratch, &gumbel_completed_buf);
     double best_score = -std::numeric_limits<double>::infinity();
     std::vector<double> z(root_node.edges.size());
     for (size_t i = 0; i < root_node.edges.size(); ++i) {
@@ -1692,6 +2120,37 @@ static ActionId run_tree_search(
       }
     }
     detail::softmax_into(z, &gumbel_target);
+  } else if (turn_puct_cfg.turn_root_select != "visits") {
+    custom_root_select = true;
+    const std::string& mode = turn_puct_cfg.turn_root_select;
+    double best_score = -std::numeric_limits<double>::infinity();
+    int best_vc_tie = -1;
+    const int min_q_visits = (mode == "q_filtered")
+        ? std::max(1, static_cast<int>(std::ceil(
+              static_cast<double>(turn_puct_cfg.turn_q_filter_alpha) *
+              static_cast<double>(std::max(1, best_visit)))))
+        : 1;
+    for (size_t i = 0; i < root_node.edges.size(); ++i) {
+      const Edge& e = root_node.edges[i];
+      if (e.visit_count < min_q_visits) continue;
+      const double q_i = resolve_live_edge_q(nodes, e, use_dag_share, use_turn_max);
+      double sc = q_i;
+      if (mode == "lcb") {
+        sc = q_i - static_cast<double>(turn_puct_cfg.turn_lcb_z) /
+                   std::sqrt(static_cast<double>(e.visit_count));
+      } else if (mode == "var_lcb") {
+        const double sample_var = (e.visit_count > 1)
+            ? std::max(0.0, root_welford_m2[i] / static_cast<double>(e.visit_count - 1))
+            : 1.0;
+        sc = q_i - static_cast<double>(turn_puct_cfg.turn_lcb_z) *
+                   std::sqrt((sample_var + 1e-4) / static_cast<double>(e.visit_count));
+      }
+      if (sc > best_score || (sc == best_score && e.visit_count > best_vc_tie)) {
+        best_score = sc;
+        best_vc_tie = e.visit_count;
+        best_edge = static_cast<int>(i);
+      }
+    }
   }
 
   if (stats) {
@@ -1699,6 +2158,8 @@ static ActionId run_tree_search(
     if (gumbel) {
       stats->selected_action = root_node.edges[best_edge].action;
       stats->root_policy_target = std::move(gumbel_target);
+    } else if (custom_root_select) {
+      stats->selected_action = root_node.edges[best_edge].action;
     }
     const auto t1 = std::chrono::steady_clock::now();
     const double sec = std::max(1e-9, std::chrono::duration<double>(t1 - t0).count());
@@ -1719,7 +2180,11 @@ static ActionId run_tree_search(
     stats->root_priors = std::move(raw_root_priors);
     const Edge& best = root_node.edges[best_edge];
     float q = 0.0f;
-    if (best.visit_count > 0) q = best.value_sum / static_cast<float>(best.visit_count);
+    if (best.visit_count > 0) {
+      q = turn_aware
+          ? static_cast<float>(resolve_live_edge_q(nodes, best, use_dag_share, use_turn_max))
+          : (best.value_sum / static_cast<float>(best.visit_count));
+    }
     stats->best_action_value = static_cast<double>(clip_value(q, cfg_.value_clip));
     stats->root_values.resize(static_cast<size_t>(np));
     if (best.visit_count > 0) {
@@ -1758,7 +2223,8 @@ static ActionId run_tree_search(
       int best_ce = 0;
       if (gumbel) {
         std::vector<float> child_sigma;
-        gumbel_sigma_q(child_node, gumbel_cfg, cfg_.value_clip, false, &child_sigma);
+        gumbel_sigma_q(nodes, child_node, gumbel_cfg, cfg_.value_clip, false,
+                       &child_sigma, &gumbel_completed_buf);
         double best_cscore = -std::numeric_limits<double>::infinity();
         bool any_visited = false;
         for (const Edge& ce : child_node.edges) {
@@ -1766,7 +2232,7 @@ static ActionId run_tree_search(
         }
         for (size_t i = 0; i < child_node.edges.size(); ++i) {
           if (any_visited && child_node.edges[i].visit_count <= 0) continue;
-          const double sc = safe_log(child_node.edges[i].prior) + child_sigma[i];
+          const double sc = static_cast<double>(child_node.edges[i].log_prior) + child_sigma[i];
           if (sc > best_cscore) {
             best_cscore = sc;
             best_ce = static_cast<int>(i);
@@ -1873,7 +2339,8 @@ class TurnGumbelSearchAlgorithm final : public ISearchAlgorithm {
     if (g.num_considered < 1 || !(std::isfinite(g.c_visit) && g.c_visit >= 0.0f) ||
         !(std::isfinite(g.c_scale) && g.c_scale > 0.0f) ||
         !(std::isfinite(g.turn_max_tau) && g.turn_max_tau >= 0.0f) ||
-        !(std::isfinite(g.turn_max_mix) && g.turn_max_mix >= 0.0f && g.turn_max_mix <= 1.0f)) {
+        !(std::isfinite(g.turn_max_mix) && g.turn_max_mix >= 0.0f && g.turn_max_mix <= 1.0f) ||
+        !(std::isfinite(g.turn_max_shrink) && g.turn_max_shrink >= 0.0f)) {
       throw std::invalid_argument(
           "NetMctsConfig.turn_gumbel: invalid parameter range");
     }
@@ -1885,6 +2352,43 @@ class TurnGumbelSearchAlgorithm final : public ISearchAlgorithm {
   }
 };
 
+class TurnPuctSearchAlgorithm final : public ISearchAlgorithm {
+ public:
+  std::string name() const override { return "turn_puct"; }
+  bool supports_selfplay() const override { return true; }
+
+  void validate(const NetMctsConfig& /*cfg*/, const SearchAlgorithmSpec& spec) const override {
+    const TurnPuctParams p = parse_turn_puct_params(spec);
+    if (!(std::isfinite(p.turn_max_tau) && p.turn_max_tau >= 0.0f) ||
+        !(std::isfinite(p.turn_max_mix) && p.turn_max_mix >= 0.0f && p.turn_max_mix <= 1.0f) ||
+        !(std::isfinite(p.turn_max_shrink) && p.turn_max_shrink >= 0.0f) ||
+        !(std::isfinite(p.turn_c_puct) && p.turn_c_puct >= 0.0f) ||
+        !(std::isfinite(p.turn_dag_dedup) && p.turn_dag_dedup >= 0.0f && p.turn_dag_dedup <= 1.0f) ||
+        p.turn_root_warmstart_k < 0 ||
+        p.turn_root_warmstart_visits < 1 ||
+        !(std::isfinite(p.turn_lcb_z) && p.turn_lcb_z >= 0.0f) ||
+        !(std::isfinite(p.turn_q_filter_alpha) && p.turn_q_filter_alpha > 0.0f &&
+          p.turn_q_filter_alpha <= 1.0f)) {
+      throw std::invalid_argument(
+          "NetMctsConfig.turn_puct: invalid parameter range");
+    }
+    if (p.turn_root_select != "visits" &&
+        p.turn_root_select != "lcb" &&
+        p.turn_root_select != "var_lcb" &&
+        p.turn_root_select != "q_filtered") {
+      throw std::invalid_argument(
+          "NetMctsConfig.turn_puct: turn_root_select must be one of "
+          "['visits', 'lcb', 'var_lcb', 'q_filtered'], got '" +
+          p.turn_root_select + "'");
+    }
+  }
+
+  ActionId search(const SearchContext& ctx) const override {
+    const TurnPuctParams p = parse_turn_puct_params(ctx.cfg.search_spec);
+    return run_tree_search(ctx, false, GumbelParams{}, p);
+  }
+};
+
 }  // namespace
 
 namespace detail {
@@ -1893,6 +2397,7 @@ void register_builtin_tree_searches() {
   register_search_algorithm(std::make_shared<PuctSearchAlgorithm>());
   register_search_algorithm(std::make_shared<GumbelSearchAlgorithm>());
   register_search_algorithm(std::make_shared<TurnGumbelSearchAlgorithm>());
+  register_search_algorithm(std::make_shared<TurnPuctSearchAlgorithm>());
 }
 
 }  // namespace detail

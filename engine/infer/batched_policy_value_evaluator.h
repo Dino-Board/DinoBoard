@@ -40,6 +40,12 @@
 
 namespace board_ai::infer {
 
+// Resolves `<dir>/fp16/<name>` when DINO_PREFER_FP16=1 with CUDA EP and an
+// up-to-date FP16 sidecar exists; otherwise returns `model_path` unchanged.
+std::string resolve_preferred_model_path(
+    const std::string& model_path,
+    const std::vector<std::string>& providers);
+
 struct BatchedEvaluatorConfig {
   // Inference-thread Run() trigger: fire when queue size hits this OR oldest
   // request waited >= batch_timeout_us, whichever first.
@@ -84,6 +90,12 @@ struct BatchedEvaluatorConfig {
   // Sessions on different GPUs run in parallel; on one GPU they serialize.
   // Empty means device 0.
   std::vector<int> devices{};
+
+  // Explicitly disable ORT CUDA Graph capture even when devices.size() == 1
+  // (e.g., when multiple single-device evaluators run concurrently across GPUs
+  // in multi-GPU CPO or alongside PyTorch training in async_selfplay, where
+  // ORT's cudaStreamCaptureModeGlobal would conflict with other CUDA streams).
+  bool disable_cuda_graph = false;
 };
 
 class BatchedPolicyValueEvaluator final : public search::IPolicyValueEvaluator {
@@ -109,6 +121,8 @@ class BatchedPolicyValueEvaluator final : public search::IPolicyValueEvaluator {
       std::vector<float>* priors,
       std::vector<float>* values) const override;
 
+  bool supports_evaluate_with_features() const override { return true; }
+
   bool evaluate_with_features(
       const std::vector<float>& features,
       int num_players,
@@ -120,6 +134,13 @@ class BatchedPolicyValueEvaluator final : public search::IPolicyValueEvaluator {
 
   // Encodes every item, enqueues them under one lock, then waits on all.
   void evaluate_batch(const std::vector<BatchItem>& items) const override;
+
+  // Non-blocking submit for CPU-GPU double-buffered pipelining. Encodes items
+  // (using parallel helpers when this is the sole active caller), enqueues
+  // them onto the inference queue, and returns immediately; call token->wait()
+  // to collect priors/values.
+  std::unique_ptr<AsyncBatchToken> start_evaluate_batch(
+      std::vector<BatchItem> items) const override;
 
  private:
   // Completion state shared by the requests of one submit_and_wait call.
@@ -145,14 +166,31 @@ class BatchedPolicyValueEvaluator final : public search::IPolicyValueEvaluator {
     std::chrono::steady_clock::time_point enqueued_at;
   };
 
-  // Worker entry point — spins until shutdown_, draining queue_ and firing
-  // run_batch on each collected batch.
+  // Per-device queue shard: eliminates cross-GPU mutex contention when many
+  // worker threads feed multiple GPUs concurrently (single GPU uses 1 shard).
+  struct QueueShard {
+    mutable std::mutex mu;
+    mutable std::condition_variable cv;
+    std::deque<Request> queue;
+  };
+
+  // Worker entry point — spins until shutdown_, draining its device shard and
+  // firing run_batch on each collected batch.
   void inference_loop(int session_index);
 
-  // Push `reqs` onto queue_ atomically (all or none), wake an inference
+  // Push `reqs` onto one shard atomically (all or none) and wake an inference
+  // thread without waiting. Caller must wait on `group.cv` before destroying
+  // `group` or output buffers.
+  void submit_async(std::vector<Request>& reqs) const;
+
+  // Push `reqs` onto one shard atomically (all or none), wake an inference
   // thread, block until every request of `group` is served, rethrow its
   // first error. Throws on shutdown or max_queue_size overflow.
   void submit_and_wait(std::vector<Request>& reqs, Group& group) const;
+
+  // Count of concurrent callers currently encoding a batch; when == 1 and
+  // batch is large enough, parallel helper threads assist leaf encoding.
+  mutable std::atomic<int> active_encode_callers_{0};
 
   // Pack `batch` into a single ONNX Run() and write each request's outputs.
   void run_batch(const std::vector<Request>& batch, int session_index);
@@ -167,10 +205,10 @@ class BatchedPolicyValueEvaluator final : public search::IPolicyValueEvaluator {
   bool ready_ = false;
   std::string last_error_{};
 
-  // queue + cv for inference thread coordination
-  mutable std::mutex mu_;
-  mutable std::condition_variable cv_;
-  std::deque<Request> queue_;
+  // Sharded queues (one per device) for low-contention multi-GPU dispatch.
+  std::vector<std::unique_ptr<QueueShard>> shards_;
+  mutable std::atomic<std::size_t> next_shard_{0};
+  mutable std::atomic<std::size_t> pending_total_{0};
   std::atomic<bool> shutdown_{false};
   std::vector<std::thread> inference_threads_;
 

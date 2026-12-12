@@ -1,0 +1,14 @@
+{
+  "web_expert": {
+    "simulations": 100,
+    "world_cap": 16
+  },
+  "web_casual": {
+    "simulations": 64,
+    "world_cap": 16
+  },
+  "analysis": {
+    "simulations": 100,
+    "world_cap": 16
+  }
+}

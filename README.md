@@ -64,6 +64,7 @@ algorithm walkthrough.
 | Brass: Birmingham | random + hidden info | ✗ | — | — | — |
 | The Castles of Burgundy | random (dice + bag draw) | ✓ | — | — | ✓ |
 | Forest Shuffle | random + hidden info | ✓ | — | — | — |
+| 7 Wonders Duel (Pantheon + Agora) | random + hidden info | ✗ | — | — | — |
 
 > Cell legend: ✓ = trained network available (or built-in Web UI), ✗ = supported variant without a trained network yet, — = not supported / no built-in Web UI.
 
@@ -154,4 +155,4 @@ schema. Two structural mismatches don't fit:
 - [docs/INFERENCE_OPTIMIZATION.md](docs/INFERENCE_OPTIMIZATION.md) — ONNX opset 17, fused attention, CUDA Graphs, IoBinding & FP16 sidecar
 - [docs/FRAMEWORK_DESIGN_RATIONALE.md](docs/FRAMEWORK_DESIGN_RATIONALE.md) — design motivation
 - [docs/experiments/](docs/experiments/README.md) — reproducible experiment bundles (Splendor KLENT 1h & 12h, CRN Gumbel 4-game tuning, Gumbel/world_cap Q-fluctuation analysis, Harmonies multi-action search)
-- `docs/games/<game>_api.md` — per-game API integration docs (including `brass_api.md`, `burgundy_api.md`, `forestshuffle_api.md`)
+- `docs/games/<game>_api.md` — per-game API integration docs (including `brass_api.md`, `burgundy_api.md`, `forestshuffle_api.md`, `sevenwondersduel_api.md`)

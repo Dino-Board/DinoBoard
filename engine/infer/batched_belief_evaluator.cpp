@@ -142,7 +142,8 @@ BatchedBeliefEvaluator::BatchedBeliefEvaluator(
               "BatchedBeliefEvaluator: cuda provider requested but "
               "onnxruntime build does not export CUDA EP");
         }
-        throw_on_ort_error_b(cuda_append(impl->opts.get(), /*device_id=*/0));
+        const int dev_id = cfg_.devices.empty() ? 0 : cfg_.devices[0];
+        throw_on_ort_error_b(cuda_append(impl->opts.get(), dev_id));
         continue;
       }
       throw std::runtime_error(

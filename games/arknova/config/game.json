@@ -13,21 +13,21 @@
       "num_players": 2,
       "feature_dim": 0,
       "action_space": 1961,
-      "belief_feature_dim": 1538,
+      "belief_feature_dim": 1648,
       "belief_logit_count": 304
     },
     "arknova_bga": {
       "num_players": 2,
       "feature_dim": 0,
       "action_space": 1961,
-      "belief_feature_dim": 1538,
+      "belief_feature_dim": 1648,
       "belief_logit_count": 304
     },
     "arknova_mw": {
       "num_players": 2,
       "feature_dim": 0,
       "action_space": 1961,
-      "belief_feature_dim": 1538,
+      "belief_feature_dim": 1648,
       "belief_logit_count": 304
     }
   }

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re
 
-_VARIANT_RE = re.compile(r"(_bga|_[a-z])?(_[rv]?tok(?:_v\d+)?)?(_\d+p)?$")
+_VARIANT_RE = re.compile(r"(_bga|_mw|_[a-z])?(_[rv]?tok(?:_v\d+)?)?(_\d+p)?$")
 
 
 def base_game_id(game_id: str) -> str:

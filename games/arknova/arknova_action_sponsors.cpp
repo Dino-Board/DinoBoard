@@ -252,9 +252,11 @@ void paid_options(State& s, int fi, std::vector<Option>& out) {
 }
 
 void paid_apply(State& s, int fi, const Option& o, Chance& ch) {
-  int p = frame(s, fi).player;
+  const Frame f = frame(s, fi);
+  int p = f.player;
   pop(s, fi);
   if (o.head != Head::play) return;
+  if (f.d[0] == 1) s.players[p].gray_tiles &= static_cast<std::uint8_t>(~(1u << kGraySponsor));
   s.players[p].money -= sr::sponsor_level(s, p, o.a[0]);
   remove_from_hand(s, p, o.a[0]);
   play_sponsor(s, p, o.a[0], ch);

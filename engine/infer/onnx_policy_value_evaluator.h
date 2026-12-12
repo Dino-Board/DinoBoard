@@ -35,6 +35,8 @@ class OnnxPolicyValueEvaluator final : public search::IPolicyValueEvaluator {
       std::vector<float>* priors,
       std::vector<float>* values) const override;
 
+  bool supports_evaluate_with_features() const override { return true; }
+
   bool evaluate_with_features(
       const std::vector<float>& features,
       int num_players,

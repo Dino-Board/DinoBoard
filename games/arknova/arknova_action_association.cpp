@@ -370,6 +370,7 @@ void run_task_effects(State& s, int p, const TaskEffects& e, Chance& ch) {
   ProjectTokens* t = s.tokens_of(e.project);
   if (!t) engine_error("project not in play");
   t->slot[e.position - 1] = static_cast<std::int8_t>(p);
+  const int token_from = s.stack_n;
   take_map_token(s, p, e.token);
   const ProjectSlot& slot = pj.slots[e.position - 1];
   for (int i = 0; i < slot.n_rewards; ++i) {
@@ -377,7 +378,12 @@ void run_task_effects(State& s, int p, const TaskEffects& e, Chance& ch) {
     gain(s, p, k, slot.rewards[i].amount);
   }
   if (pj.proj_category == ProjCategory::kProjPlan) {
+    const int slot_bonus_from = s.stack_n;
     mw::resolve_plan_slot_bonus(s, p, e.project, e.position - 1, ch);
+    // BGA resolves conservation rewards & map tokens before Management Plan slot abilities (e.g. P134 Hunter).
+    if (!g_upstream_rules && slot_bonus_from > token_from && s.stack_n > slot_bonus_from) {
+      std::rotate(s.stack + token_from, s.stack + slot_bonus_from, s.stack + s.stack_n);
+    }
   }
   if (pj.proj_category == ProjCategory::kProjRelease) sr::release_bonus(s, p);
 }

@@ -71,6 +71,7 @@ class ArknovaState final : public CloneableState<ArknovaState> {
 
   StateHash64 state_hash() const override;
   void hash_field_slot(Hasher& h, viz::FieldId fid, const std::vector<int>& idx) const override;
+  void hash_field_bulk(Hasher& h, viz::FieldId fid, const viz::VizTensor& v, int perspective) const override;
   std::any read_field_slot(viz::FieldId fid, const std::vector<int>& idx) const override;
   void write_field_slot(viz::FieldId fid, const std::vector<int>& idx, const std::any& value) override;
   void mask_field_slot(viz::FieldId fid, const std::vector<int>& idx) override;

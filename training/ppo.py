@@ -224,7 +224,7 @@ class PpoTrainer:
                  use_amp: bool | None = None,
                  amp_mode: str = "auto",
                  microbatch_cap: int = _VAR_TOKEN_MICROBATCH_CAP,
-                 use_gpu_store: bool = False):
+                 use_gpu_store: bool = True):
         self.cfg = cfg
         self.num_players = num_players
         self.action_space = action_space
@@ -526,6 +526,10 @@ class PpoTrainer:
             est_bytes = (total_elems + td) * np.dtype(dtype).itemsize + mask_all.numel()
             if est_bytes > _GPU_FLAT_STORE_MAX_BYTES:
                 return None
+            for d in devices:
+                free_bytes, _ = torch.cuda.mem_get_info(d)
+                if est_bytes > int(free_bytes * 0.45):
+                    return None
             total_tokens = total_elems // td
             flat_np = np.empty((total_tokens + 1, td), dtype=dtype)
             # Single C-level concatenation into the first `total_tokens` rows; last row = 0 sentinel.
@@ -543,8 +547,13 @@ class PpoTrainer:
             fixed_cpu = None
         else:
             assert feats_fixed is not None
-            if feats_fixed.nbytes + mask_all.numel() > _GPU_FLAT_STORE_MAX_BYTES:
+            est_bytes = feats_fixed.nbytes + mask_all.numel()
+            if est_bytes > _GPU_FLAT_STORE_MAX_BYTES:
                 return None
+            for d in devices:
+                free_bytes, _ = torch.cuda.mem_get_info(d)
+                if est_bytes > int(free_bytes * 0.45):
+                    return None
             flat_cpu = None
             tok_starts_cpu = None
             tok_lens_cpu = None
@@ -763,6 +772,7 @@ class PpoTrainer:
         stopped_early = False
         inv_t = 1.0 / cfg.policy_temperature
         td = self.variable_token_dim
+        total_mb_planned = cfg.epochs * ((n + cfg.minibatch_size - 1) // cfg.minibatch_size)
 
         for _epoch in range(cfg.epochs):
             perm_np = torch.randperm(n).numpy()
@@ -801,12 +811,13 @@ class PpoTrainer:
                             for i in range(active_gpus)
                         ]
                         gpu_accs = [f.result() for f in futs]
-                        mgpu.reduce_grads_to_master(active_gpus)
+                        mgpu.reduce_grads_to_master(active_gpus, grad_clip_norm=grad_clip_norm)
                         with torch.cuda.device(self.device):
-                            if grad_clip_norm > 0:
-                                torch.nn.utils.clip_grad_norm_(master_params, grad_clip_norm)
                             optimizer.step()
-                        mgpu.broadcast_params_from_master()
+                            if ema_update_fn is not None:
+                                ema_update_fn()
+                        if batches + 1 < total_mb_planned:
+                            mgpu.broadcast_params_from_master()
                         mb_metrics = {k: sum(a[k] for a in gpu_accs) / logical_m for k in gpu_accs[0]}
                     else:
                         acc = self._run_gpu_microbatches_resident(
@@ -817,6 +828,8 @@ class PpoTrainer:
                         if grad_clip_norm > 0:
                             torch.nn.utils.clip_grad_norm_(master_params, grad_clip_norm)
                         optimizer.step()
+                        if ema_update_fn is not None:
+                            ema_update_fn()
                         mb_metrics = {k: v / logical_m for k, v in acc.items()}
 
                     totals["policy_loss"] += mb_metrics["policy_loss"]
@@ -859,12 +872,11 @@ class PpoTrainer:
                             for i in range(active_gpus)
                         ]
                         gpu_accs = [f.result() for f in futs]
-                        mgpu.reduce_grads_to_master(active_gpus)
+                        mgpu.reduce_grads_to_master(active_gpus, grad_clip_norm=grad_clip_norm)
                         with torch.cuda.device(self.device):
-                            if grad_clip_norm > 0:
-                                torch.nn.utils.clip_grad_norm_(master_params, grad_clip_norm)
                             optimizer.step()
-                        mgpu.broadcast_params_from_master()
+                        if batches + 1 < total_mb_planned:
+                            mgpu.broadcast_params_from_master()
 
                         mb_metrics = {k: sum(a[k] for a in gpu_accs) / logical_m for k in gpu_accs[0]}
                     else:
@@ -1435,14 +1447,14 @@ class PpoTrainer:
                         st = f.result()
                         for k, v in st.items():
                             mb_acc[k] += v
-                    mgpu.reduce_grads_to_master(len(active_gpus))
+                    mgpu.reduce_grads_to_master(len(active_gpus), grad_clip_norm=grad_clip_norm)
 
-                if grad_clip_norm > 0:
+                if mgpu is None and grad_clip_norm > 0:
                     torch.nn.utils.clip_grad_norm_(master_params, grad_clip_norm)
                 optimizer.step()
                 if ema_update_fn is not None:
                     ema_update_fn()
-                if mgpu is not None:
+                if mgpu is not None and batches + 1 < cfg.epochs * ((n + cfg.minibatch_size - 1) // cfg.minibatch_size):
                     mgpu.broadcast_params_from_master()
 
                 for k in ("policy_loss", "value_loss", "entropy", "magnet_kl", "approx_kl", "clip_frac", "cpo_f_loss"):

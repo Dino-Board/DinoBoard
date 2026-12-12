@@ -32,7 +32,10 @@ Performance architecture (shared `on_policy_runtime`):
 """
 from __future__ import annotations
 
+import logging
 import math
+import os
+import threading
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
@@ -41,6 +44,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+
+logger = logging.getLogger(__name__)
 
 from .config import parse_algorithm
 from .cpo import (
@@ -51,10 +56,12 @@ from .cpo import (
     compute_ess_and_is_dev,
     parse_cpo_config,
 )
-from .model import TokenTransformerPVNet
+from .model import TokenTransformerPVNet, padded_token_count
 from .on_policy_runtime import (
     DEFAULT_VAR_TOKEN_MICROBATCH_CAP,
+    GpuStepBuffer,
     MultiGpuReplicas,
+    build_gpu_step_buffers,
     pack_variable_feats,
     plan_microbatches,
     resolve_amp_mode,
@@ -235,12 +242,26 @@ class KlentTrainer:
         )
         self._mgpu: MultiGpuReplicas | None = None
         self._mgpu_ids: tuple[int, int, int] | None = None
+        # Opt-in torch.compile (DINO_ENABLE_COMPILE=1): on multi-GPU or variable-length
+        # token models, TorchDynamo caches per code object with device-index and size
+        # threshold guards, triggering multi-minute recompilation stalls.
+        self._compile_enabled = (
+            self.device.type == "cuda"
+            and hasattr(torch, "compile")
+            and os.environ.get("DINO_ENABLE_COMPILE", "0") == "1"
+            and os.environ.get("DINO_DISABLE_COMPILE", "0") != "1"
+        )
+        self._compile_lock = threading.Lock()
+        self._compiled_klent: dict[tuple[int, int, int], list[Any]] = {}
+        self._compiled_cpo: dict[tuple[int, int, int, int], list[Any]] = {}
 
     def close(self) -> None:
         if self._mgpu is not None:
             self._mgpu.close()
             self._mgpu = None
             self._mgpu_ids = None
+        self._compiled_klent.clear()
+        self._compiled_cpo.clear()
 
     def _ensure_mgpu(
         self, net: nn.Module, q_head: KlentQHead, cpo_heads: CpoFollowerHeads | None = None
@@ -251,9 +272,161 @@ class KlentTrainer:
         if self._mgpu is None or self._mgpu_ids != key:
             if self._mgpu is not None:
                 self._mgpu.close()
+            self._compiled_klent.clear()
+            self._compiled_cpo.clear()
             self._mgpu = MultiGpuReplicas(self.devices, net, [q_head, self.score_head, cpo_heads])
             self._mgpu_ids = key
         return self._mgpu
+
+    def _get_compiled_klent_fn(
+        self, net: nn.Module, q_head: KlentQHead, score_head: nn.Module | None
+    ) -> list[Any] | None:
+        if not self._compile_enabled:
+            return None
+        key = (id(net), id(q_head), id(score_head) if score_head is not None else 0)
+        entry = self._compiled_klent.get(key)
+        if entry is not None:
+            return entry
+        with self._compile_lock:
+            entry = self._compiled_klent.get(key)
+            if entry is not None:
+                return entry
+            use_amp = self.use_amp
+            q_w = float(self.cfg.q_loss_weight)
+            v_w = float(self.cfg.value_loss_weight)
+            s_w = float(self.score_loss_weight)
+
+            def _fwd_loss(feats, mask, target_p, actions, g_t, vt, score_t):
+                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    logits, value_pred, embedding, q_pred = q_head.forward_all(net, feats)
+                    score_pred = score_head(embedding) if score_head is not None else None
+                logits = logits.float()
+                value_pred = value_pred.float()
+                q_pred = q_pred.float()
+                masked_logits = logits.masked_fill(~mask, -1e9)
+                log_probs = F.log_softmax(masked_logits, dim=-1)
+                policy_loss = -(torch.where(mask, target_p * log_probs, torch.zeros_like(log_probs))).sum(dim=-1).mean()
+                q_taken = q_pred.gather(1, actions.unsqueeze(1)).squeeze(1)
+                q_loss = F.mse_loss(q_taken, g_t)
+                value_loss = F.mse_loss(value_pred, vt)
+                loss = policy_loss + q_w * q_loss + v_w * value_loss
+                if score_pred is not None and score_t is not None:
+                    score_loss = F.mse_loss(score_pred.float(), score_t)
+                    loss = loss + s_w * score_loss
+                else:
+                    score_loss = loss.new_zeros(())
+                return loss, policy_loss, q_loss, value_loss, score_loss
+
+            try:
+                compiled = torch.compile(_fwd_loss, dynamic=True)
+            except Exception as exc:
+                logger.warning("KLENT torch.compile disabled (falling back to eager): %s", exc)
+                self._compile_enabled = False
+                return None
+            entry = [compiled, False]
+            self._compiled_klent[key] = entry
+            return entry
+
+    def _get_compiled_cpo_fn(
+        self,
+        net: nn.Module,
+        q_head: KlentQHead,
+        score_head: nn.Module | None,
+        cpo_heads: CpoFollowerHeads,
+    ) -> list[Any] | None:
+        if not self._compile_enabled:
+            return None
+        key = (id(net), id(q_head), id(score_head) if score_head is not None else 0, id(cpo_heads))
+        entry = self._compiled_cpo.get(key)
+        if entry is not None:
+            return entry
+        with self._compile_lock:
+            entry = self._compiled_cpo.get(key)
+            if entry is not None:
+                return entry
+            use_amp = self.use_amp
+            cfg = self.cfg
+            cpo = cfg.cpo
+            assert cpo is not None
+            k_followers = cpo.num_followers
+            q_w = float(cfg.q_loss_weight)
+            v_w = float(cfg.value_loss_weight)
+            s_w = float(self.score_loss_weight)
+            f_on_l_w = float(cpo.follower_on_leader_weight)
+            f_loss_w = float(cpo.follower_loss_weight)
+            div_coef = float(cpo.diversity_coef)
+            use_jsd = div_coef > 0.0 and k_followers >= 2
+
+            def _fwd_loss_cpo(
+                feats, mask, target_l, target_f, actions, g_t, vt, score_t,
+                beh, w_l_pi, w_l, f_pi_den, f_q_den, k_ids, scalars_t,
+            ):
+                # scalars_t = [leader_pi_w_sum, leader_w_sum, logical_m, active_f_pi, active_f_q]
+                with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
+                    l_logits, l_value, emb, l_q, f_logits, f_q, trunk_cache = (
+                        cpo_heads.forward_all_klent(net, q_head, feats)
+                    )
+                    score_pred = score_head(emb) if score_head is not None else None
+                    f_logits_det = (
+                        cpo_heads.forward_follower_logits_detached_trunk(net, trunk_cache)
+                        if use_jsd else None
+                    )
+
+                l_logits = l_logits.float()
+                l_value = l_value.float()
+                l_q = l_q.float()
+                f_logits = f_logits.float()
+                f_q = f_q.float()
+
+                log_p_l = F.log_softmax(l_logits.masked_fill(~mask, -1e9), dim=-1)
+                ce_l_row = -torch.where(mask, target_l * log_p_l, torch.zeros_like(log_p_l)).sum(dim=-1)
+                q_l_taken = l_q.gather(1, actions.unsqueeze(1)).squeeze(1)
+                q_l_row = (q_l_taken - g_t) ** 2
+                v_l_row = ((l_value - vt) ** 2).mean(dim=-1)
+
+                policy_loss_l = (w_l_pi * ce_l_row).sum() / scalars_t[0]
+                q_loss_l = (w_l * q_l_row).sum() / scalars_t[1]
+                value_loss_l = (w_l * v_l_row).sum() / scalars_t[1]
+                loss = policy_loss_l + q_w * q_loss_l + v_w * value_loss_l
+
+                if score_pred is not None and score_t is not None:
+                    sc_row = ((score_pred.float() - score_t) ** 2).mean(dim=-1)
+                    score_loss = (w_l * sc_row).sum() / scalars_t[1]
+                    loss = loss + s_w * score_loss
+                else:
+                    score_loss = loss.new_zeros(())
+
+                mask_f = mask.unsqueeze(1)
+                log_p_f = F.log_softmax(f_logits.masked_fill(~mask_f, -1e9), dim=-1)
+                ce_f = -torch.where(mask_f, target_f * log_p_f, torch.zeros_like(log_p_f)).sum(dim=-1)
+                act_exp = actions.view(-1, 1, 1).expand(-1, k_followers, 1)
+                q_f_taken = f_q.gather(2, act_exp).squeeze(2)
+                q_f_err = (q_f_taken - g_t.unsqueeze(1)) ** 2
+
+                own_mask = (beh.unsqueeze(1) == k_ids).float()
+                on_leader_mask = (beh == -1).float().unsqueeze(1)
+                f_pi_weights = own_mask + f_on_l_w * on_leader_mask
+
+                f_pi_loss = ((f_pi_weights * ce_f).sum(dim=0) / f_pi_den).sum() / scalars_t[3]
+                f_q_loss = ((own_mask * q_f_err).sum(dim=0) / f_q_den).sum() / scalars_t[4]
+                f_total_loss = f_pi_loss + q_w * f_q_loss
+                loss = loss + f_loss_w * f_total_loss
+
+                if f_logits_det is not None:
+                    jsd_bonus = compute_discrete_jsd(f_logits_det.float(), mask).sum() / scalars_t[2]
+                    loss = loss - div_coef * jsd_bonus
+
+                return loss, policy_loss_l, q_loss_l, value_loss_l, score_loss, f_total_loss
+
+            try:
+                compiled = torch.compile(_fwd_loss_cpo, dynamic=True)
+            except Exception as exc:
+                logger.warning("KLENT+CPO torch.compile disabled (falling back to eager): %s", exc)
+                self._compile_enabled = False
+                return None
+            entry = [compiled, False]
+            self._compiled_cpo[key] = entry
+            return entry
 
     def _collect_episodes(self, episodes: list[dict[str, Any]]) -> tuple[list[dict], list[tuple[int, int, dict]]]:
         """Flatten kept samples while tracking episode slices for lambda-returns."""
@@ -292,6 +465,7 @@ class KlentTrainer:
         stats = {"ent0": 0.0, "ent1": 0.0, "kl": 0.0, "ret0": 0.0, "ret1": 0.0}
 
         def _run() -> None:
+            acc = torch.zeros(5, device=dev, dtype=torch.float64)
             with torch.no_grad():
                 for idx_np, feats_cpu, mask_cpu in chunks:
                     feats = feats_cpu.to(dev, non_blocking=non_blocking)
@@ -317,11 +491,13 @@ class KlentTrainer:
                     outputs.append((idx_np, pi_imp.cpu(), v_exp.cpu().numpy()))
 
                     zero = torch.zeros_like(pi)
-                    stats["ent0"] += (-torch.where(mask, pi * log_pi, zero).sum(dim=-1)).sum().item()
-                    stats["ent1"] += (-torch.where(mask, pi_imp * log_pi_imp, zero).sum(dim=-1)).sum().item()
-                    stats["kl"] += (torch.where(mask, pi_imp * (log_pi_imp - log_pi), zero).sum(dim=-1)).sum().item()
-                    stats["ret0"] += (pi * q_vals).sum(dim=-1).sum().item()
-                    stats["ret1"] += v_exp.sum().item()
+                    acc[0] += (-torch.where(mask, pi * log_pi, zero).sum(dim=-1)).sum().to(torch.float64)
+                    acc[1] += (-torch.where(mask, pi_imp * log_pi_imp, zero).sum(dim=-1)).sum().to(torch.float64)
+                    acc[2] += (torch.where(mask, pi_imp * (log_pi_imp - log_pi), zero).sum(dim=-1)).sum().to(torch.float64)
+                    acc[3] += (pi * q_vals).sum(dim=-1).sum().to(torch.float64)
+                    acc[4] += v_exp.sum().to(torch.float64)
+            vals = acc.cpu().tolist()
+            stats["ent0"], stats["ent1"], stats["kl"], stats["ret0"], stats["ret1"] = vals
 
         if dev.type == "cuda":
             with torch.cuda.device(dev):
@@ -344,6 +520,7 @@ class KlentTrainer:
         totals = {"policy_loss": 0.0, "q_loss": 0.0, "value_loss": 0.0, "score_loss": 0.0}
 
         def _run() -> None:
+            loss_acc = torch.zeros(4, device=dev, dtype=torch.float64)
             for (m_size, feats_cpu, mask_cpu, target_p_cpu,
                  actions_cpu, g_cpu, vt_cpu, score_cpu) in microbatches:
                 feats = feats_cpu.to(dev, non_blocking=non_blocking)
@@ -380,20 +557,190 @@ class KlentTrainer:
                 if score_pred is not None and score_t is not None:
                     score_loss = F.mse_loss(score_pred.float(), score_t)
                     loss = loss + self.score_loss_weight * score_loss
-                    totals["score_loss"] += score_loss.item() * m_size
+                    loss_acc[3] += score_loss.detach().to(torch.float64) * m_size
 
                 weight = m_size / logical_m
                 (loss * weight).backward()
 
-                totals["policy_loss"] += policy_loss.item() * m_size
-                totals["q_loss"] += q_loss.item() * m_size
-                totals["value_loss"] += value_loss.item() * m_size
+                loss_acc[0] += policy_loss.detach().to(torch.float64) * m_size
+                loss_acc[1] += q_loss.detach().to(torch.float64) * m_size
+                loss_acc[2] += value_loss.detach().to(torch.float64) * m_size
+
+            vals = loss_acc.cpu().tolist()
+            totals["policy_loss"], totals["q_loss"], totals["value_loss"], totals["score_loss"] = vals
 
         if dev.type == "cuda":
             with torch.cuda.device(dev):
                 _run()
         else:
             _run()
+        return totals
+
+    def _eval_targets_resident(
+        self,
+        dev: torch.device,
+        net: nn.Module,
+        q_head: KlentQHead,
+        store: GpuStepBuffer,
+        chunks: list[tuple[np.ndarray, int]],
+        target_p_gpu: torch.Tensor | None = None,
+    ) -> tuple[list[tuple[np.ndarray, torch.Tensor | None, np.ndarray]], dict[str, float]]:
+        cfg = self.cfg
+        denom = cfg.alpha + cfg.beta + 1e-12
+        outputs: list[tuple[np.ndarray, torch.Tensor | None, np.ndarray]] = []
+        stats = {"ent0": 0.0, "ent1": 0.0, "kl": 0.0, "ret0": 0.0, "ret1": 0.0}
+        mask_all = store.tensors["mask"]
+        assert mask_all is not None
+
+        with torch.cuda.device(dev):
+            acc = torch.zeros(5, device=dev, dtype=torch.float64)
+            with torch.no_grad():
+                for idx_np, s_pad in chunks:
+                    c_t = torch.from_numpy(idx_np).to(dev, dtype=torch.long, non_blocking=True)
+                    feats = store.gather_feats(c_t, s_pad)
+                    mask = mask_all[c_t]
+                    with torch.amp.autocast(
+                        device_type="cuda",
+                        dtype=torch.bfloat16,
+                        enabled=self.use_amp,
+                    ):
+                        logits, _, _, q_vals = q_head.forward_all(net, feats)
+                    logits = logits.float()
+                    q_vals = q_vals.float()
+                    masked_logits = logits.masked_fill(~mask, -1e9)
+                    log_pi = F.log_softmax(masked_logits, dim=-1)
+                    pi = log_pi.exp()
+                    imp_logits = ((cfg.beta * logits + q_vals) / denom).masked_fill(~mask, -1e9)
+                    log_pi_imp = F.log_softmax(imp_logits, dim=-1)
+                    pi_imp = log_pi_imp.exp()
+
+                    v_exp = (pi_imp * q_vals).sum(dim=-1)
+                    if target_p_gpu is not None:
+                        target_p_gpu[c_t] = pi_imp.to(target_p_gpu.dtype)
+                        outputs.append((idx_np, None, v_exp))
+                    else:
+                        outputs.append((idx_np, pi_imp.cpu(), v_exp.cpu().numpy()))
+
+                    zero = torch.zeros_like(pi)
+                    acc[0] += (-torch.where(mask, pi * log_pi, zero).sum(dim=-1)).sum().to(torch.float64)
+                    acc[1] += (-torch.where(mask, pi_imp * log_pi_imp, zero).sum(dim=-1)).sum().to(torch.float64)
+                    acc[2] += (torch.where(mask, pi_imp * (log_pi_imp - log_pi), zero).sum(dim=-1)).sum().to(torch.float64)
+                    acc[3] += (pi * q_vals).sum(dim=-1).sum().to(torch.float64)
+                    acc[4] += v_exp.sum().to(torch.float64)
+            if target_p_gpu is not None and outputs:
+                cat_v = torch.cat([o[2] for o in outputs], dim=0).cpu().numpy()
+                off = 0
+                new_out = []
+                for idx_np, _, v_t in outputs:
+                    sz = len(idx_np)
+                    new_out.append((idx_np, None, cat_v[off:off + sz]))
+                    off += sz
+                outputs = new_out
+            vals = acc.cpu().tolist()
+            stats["ent0"], stats["ent1"], stats["kl"], stats["ret0"], stats["ret1"] = vals
+        return outputs, stats
+
+    def _run_train_microbatches_resident(
+        self,
+        dev: torch.device,
+        net: nn.Module,
+        q_head: KlentQHead,
+        score_head: nn.Module | None,
+        store: GpuStepBuffer,
+        chunks: list[tuple[np.ndarray, int]],
+        logical_m: int,
+        step_loss_acc: torch.Tensor | None = None,
+    ) -> dict[str, float]:
+        cfg = self.cfg
+        totals = {"policy_loss": 0.0, "q_loss": 0.0, "value_loss": 0.0, "score_loss": 0.0}
+        if not chunks:
+            return totals
+        mask_all = store.tensors["mask"]
+        target_p_all = store.tensors["target_p"]
+        actions_all = store.tensors["actions"]
+        g_all = store.tensors["g"]
+        vt_all = store.tensors["vt"]
+        score_all = store.tensors["score"]
+        assert mask_all is not None and target_p_all is not None
+        assert actions_all is not None and g_all is not None and vt_all is not None
+
+        with torch.cuda.device(dev):
+            loss_acc = step_loss_acc if step_loss_acc is not None else torch.zeros(4, device=dev, dtype=torch.float64)
+            compiled_entry = self._get_compiled_klent_fn(net, q_head, score_head)
+            for c_idx_np, s_pad in chunks:
+                m_size = len(c_idx_np)
+                c_t = torch.from_numpy(c_idx_np).to(dev, dtype=torch.long, non_blocking=True)
+                feats = store.gather_feats(c_t, s_pad)
+                mask = mask_all[c_t]
+                target_p = target_p_all[c_t]
+                if target_p.dtype != torch.float32:
+                    target_p = target_p.float()
+                actions = actions_all[c_t]
+                g_t = g_all[c_t]
+                vt = vt_all[c_t]
+                score_t = score_all[c_t] if score_all is not None else None
+                weight = m_size / logical_m
+                scale = weight if step_loss_acc is not None else float(m_size)
+
+                ran_compiled = False
+                if compiled_entry is not None and self._compile_enabled:
+                    try:
+                        if not compiled_entry[1]:
+                            with self._compile_lock:
+                                loss, policy_loss, q_loss, value_loss, score_loss = compiled_entry[0](
+                                    feats, mask, target_p, actions, g_t, vt, score_t
+                                )
+                                (loss * weight).backward()
+                                compiled_entry[1] = True
+                        else:
+                            loss, policy_loss, q_loss, value_loss, score_loss = compiled_entry[0](
+                                feats, mask, target_p, actions, g_t, vt, score_t
+                            )
+                            (loss * weight).backward()
+                        if score_head is not None and score_t is not None:
+                            loss_acc[3] += score_loss.detach().to(torch.float64) * scale
+                        ran_compiled = True
+                    except Exception as exc:
+                        logger.warning("KLENT torch.compile runtime fallback to eager: %s", exc)
+                        self._compile_enabled = False
+                        compiled_entry = None
+
+                if not ran_compiled:
+                    with torch.amp.autocast(
+                        device_type="cuda",
+                        dtype=torch.bfloat16,
+                        enabled=self.use_amp,
+                    ):
+                        logits, value_pred, embedding, q_pred = q_head.forward_all(net, feats)
+                        score_pred = score_head(embedding) if score_head is not None else None
+
+                    logits = logits.float()
+                    value_pred = value_pred.float()
+                    q_pred = q_pred.float()
+
+                    masked_logits = logits.masked_fill(~mask, -1e9)
+                    log_probs = F.log_softmax(masked_logits, dim=-1)
+                    policy_loss = -(torch.where(mask, target_p * log_probs, torch.zeros_like(log_probs))).sum(dim=-1).mean()
+
+                    q_taken = q_pred.gather(1, actions.unsqueeze(1)).squeeze(1)
+                    q_loss = F.mse_loss(q_taken, g_t)
+                    value_loss = F.mse_loss(value_pred, vt)
+                    loss = policy_loss + cfg.q_loss_weight * q_loss + cfg.value_loss_weight * value_loss
+
+                    if score_pred is not None and score_t is not None:
+                        score_loss = F.mse_loss(score_pred.float(), score_t)
+                        loss = loss + self.score_loss_weight * score_loss
+                        loss_acc[3] += score_loss.detach().to(torch.float64) * scale
+
+                    (loss * weight).backward()
+
+                loss_acc[0] += policy_loss.detach().to(torch.float64) * scale
+                loss_acc[1] += q_loss.detach().to(torch.float64) * scale
+                loss_acc[2] += value_loss.detach().to(torch.float64) * scale
+
+            if step_loss_acc is None:
+                vals = loss_acc.cpu().tolist()
+                totals["policy_loss"], totals["q_loss"], totals["value_loss"], totals["score_loss"] = vals
         return totals
 
     def update(
@@ -419,81 +766,11 @@ class KlentTrainer:
         if not flat_samples:
             raise ValueError(f"KLENT step {step}: no decisions to train on")
 
-        total_n = len(flat_samples)
-        use_var_bucket = self.variable_token_dim > 0
-        raw_feats_all: list | None = None
-        feats_fixed_all: torch.Tensor | None = None
-        lengths_all: np.ndarray | None = None
-        if use_var_bucket:
-            raw_feats_all = [s["features"] for s in flat_samples]
-            lengths_all = np.fromiter((len(f) for f in raw_feats_all), dtype=np.int32, count=total_n)
-        else:
-            feats_fixed_all = self.features_to_tensor([s["features"] for s in flat_samples])
-        mask_all_cpu = stack_bool_masks([s["legal_mask"] for s in flat_samples])
-
-        mgpu = self._ensure_mgpu(net, q_head)
-        num_devices = len(self.devices) if mgpu is not None else 1
-        if mgpu is not None:
-            mgpu.sync_all_from_master()
-            mgpu.set_eval()
-        else:
-            net.eval()
-            q_head.eval()
-
-        # Step 1: evaluate current (net, q_head) over all collected states to compute
-        # exact analytical targets pi'(a|s) and expected values V(s) = sum_a pi'(a|s) Q(s, a).
-        # Uses length-bucketed microbatches and multi-GPU parallelism when available.
-        all_idx_np = np.arange(total_n, dtype=np.int64)
-        infer_cap = max(cfg.minibatch_size, self.microbatch_cap) if not use_var_bucket else self.microbatch_cap
-        per_gpu_eval_idx = plan_microbatches(
-            all_idx_np, lengths_all, num_devices, infer_cap, self.variable_token_dim
-        )
-        per_gpu_eval_chunks: list[list[tuple[np.ndarray, torch.Tensor, torch.Tensor]]] = [
-            [] for _ in range(num_devices)
-        ]
-        for dev_i, idx_list in enumerate(per_gpu_eval_idx):
-            for c_idx in idx_list:
-                c_t = torch.from_numpy(c_idx)
-                if raw_feats_all is not None:
-                    f_cpu = pack_variable_feats(raw_feats_all, c_idx, self.variable_token_dim)
-                else:
-                    assert feats_fixed_all is not None
-                    f_cpu = feats_fixed_all[c_t]
-                per_gpu_eval_chunks[dev_i].append((c_idx, f_cpu, mask_all_cpu[c_t]))
-
-        target_p_cpu = torch.empty((total_n, self.action_space), dtype=torch.float32)
-        v_exp_list = np.empty(total_n, dtype=np.float64)
-        stat_totals = {"ent0": 0.0, "ent1": 0.0, "kl": 0.0, "ret0": 0.0, "ret1": 0.0}
-
-        if mgpu is None:
-            outs, st = self._eval_targets_on_device(self.device, net, q_head, per_gpu_eval_chunks[0])
-            eval_results = [(outs, st)]
-        else:
-            futs = [
-                mgpu.pool.submit(
-                    self._eval_targets_on_device,
-                    mgpu.devices[i],
-                    mgpu.nets[i],
-                    mgpu.aux_replicas[0][i],
-                    per_gpu_eval_chunks[i],
-                )
-                for i in range(num_devices)
-                if per_gpu_eval_chunks[i]
-            ]
-            eval_results = [f.result() for f in futs]
-
-        for outs, st in eval_results:
-            for k, v in st.items():
-                stat_totals[k] += v
-            for c_idx, pi_imp_cpu, v_exp_np in outs:
-                target_p_cpu[torch.from_numpy(c_idx)] = pi_imp_cpu
-                v_exp_list[c_idx] = v_exp_np
-
-        # Step 2: assign pure terminal outcome z and keep learner-seat rows.
+        # Filter to learner-seat rows BEFORE Step 1 target inference so opponent
+        # seats in pool games pay zero forward-pass or tensor-copy cost.
         keep_indices: list[int] = []
         keep_actions: list[int] = []
         keep_g: list[float] = []
-        keep_vt: list[list[float]] = []
         keep_scores: list[list[float]] = []
 
         for start, end, ep in ep_slices:
@@ -509,8 +786,6 @@ class KlentTrainer:
                 keep_indices.append(idx)
                 keep_actions.append(int(flat_samples[idx]["action_id"]))
                 keep_g.append(g)
-                other = -g / max(1, self.num_players - 1)
-                keep_vt.append([g] + [other] * (self.num_players - 1))
                 if self.score_head is not None and self.score_targets is not None:
                     if p not in score_cache:
                         score_cache[p] = self.score_targets(ep, p)
@@ -520,30 +795,191 @@ class KlentTrainer:
         if n == 0:
             raise ValueError(f"KLENT step {step}: no learner-seat decisions to train on")
 
-        keep_idx_t = torch.as_tensor(keep_indices, dtype=torch.long)
+        use_var_bucket = self.variable_token_dim > 0
         raw_feats_keep: list | None = None
         feats_fixed_keep: torch.Tensor | None = None
         lengths_keep: np.ndarray | None = None
-        if raw_feats_all is not None:
-            raw_feats_keep = [raw_feats_all[i] for i in keep_indices]
-            assert lengths_all is not None
-            lengths_keep = lengths_all[keep_indices]
+        if use_var_bucket:
+            raw_feats_keep = [flat_samples[i]["features"] for i in keep_indices]
+            lengths_keep = np.fromiter((len(f) for f in raw_feats_keep), dtype=np.int32, count=n)
         else:
-            assert feats_fixed_all is not None
-            feats_fixed_keep = feats_fixed_all.index_select(0, keep_idx_t)
-
-        mask_keep = mask_all_cpu.index_select(0, keep_idx_t)
-        target_p_keep = target_p_cpu.index_select(0, keep_idx_t)
+            feats_fixed_keep = self.features_to_tensor([flat_samples[i]["features"] for i in keep_indices])
+        mask_keep = stack_bool_masks([flat_samples[i]["legal_mask"] for i in keep_indices])
         actions_keep = torch.as_tensor(keep_actions, dtype=torch.long)
         g_keep = torch.as_tensor(keep_g, dtype=torch.float32)
-        vt_keep = torch.as_tensor(keep_vt, dtype=torch.float32)
+        if self.num_players == 2:
+            vt_keep = torch.stack((g_keep, -g_keep), dim=1)
+        else:
+            other_col = (-g_keep / max(1, self.num_players - 1)).unsqueeze(1).expand(-1, self.num_players - 1)
+            vt_keep = torch.cat((g_keep.unsqueeze(1), other_col), dim=1)
         score_keep = (
             torch.as_tensor(keep_scores, dtype=torch.float32)
             if self.score_head is not None else None
         )
 
-        # Explained variance of pre-update expected V against G^lambda.
-        v_kept = torch.as_tensor(v_exp_list[keep_indices], dtype=torch.float32)
+        mgpu = self._ensure_mgpu(net, q_head)
+        num_devices = len(self.devices) if mgpu is not None else 1
+        active_devs = mgpu.devices if mgpu is not None else [self.device]
+        if mgpu is not None:
+            mgpu.sync_all_from_master()
+            mgpu.set_eval()
+        else:
+            net.eval()
+            q_head.eval()
+
+        # Upload step features + static targets once onto each training GPU when
+        # VRAM headroom allows (eliminates CPU packing & H2D traffic across epochs).
+        td = self.variable_token_dim
+        target_dtype = torch.float16 if self.use_amp else torch.float32
+        target_elem_bytes = 2 if target_dtype == torch.float16 else 4
+        gpu_stores = build_gpu_step_buffers(
+            active_devs,
+            raw_feats_keep,
+            feats_fixed_keep,
+            lengths_keep,
+            td,
+            {
+                "mask": mask_keep,
+                "actions": actions_keep,
+                "g": g_keep,
+                "vt": vt_keep,
+                "score": score_keep,
+            },
+            pool=mgpu.pool if mgpu is not None else None,
+            extra_reserved_bytes=n * self.action_space * target_elem_bytes,
+        )
+
+        # Step 1: evaluate current (net, q_head) over kept states to compute
+        # exact analytical targets pi'(a|s) and expected values V(s) = sum_a pi'(a|s) Q(s, a).
+        all_idx_np = np.arange(n, dtype=np.int64)
+        infer_cap = max(cfg.minibatch_size, self.microbatch_cap) if not use_var_bucket else self.microbatch_cap
+        per_gpu_eval_idx = plan_microbatches(
+            all_idx_np, lengths_keep, num_devices, infer_cap, td
+        )
+        v_exp_list = np.empty(n, dtype=np.float64)
+        stat_totals = {"ent0": 0.0, "ent1": 0.0, "kl": 0.0, "ret0": 0.0, "ret1": 0.0}
+        target_p_keep: torch.Tensor | None = None
+
+        if gpu_stores is not None:
+            per_gpu_eval_res: list[list[tuple[np.ndarray, int]]] = [
+                [
+                    (c, padded_token_count(int(lengths_keep[c[-1]]) // td) if lengths_keep is not None else 0)
+                    for c in idx_list
+                ]
+                for idx_list in per_gpu_eval_idx
+            ]
+            if mgpu is None:
+                with torch.cuda.device(self.device):
+                    target_p_gpu = torch.empty((n, self.action_space), device=self.device, dtype=target_dtype)
+                outs, st = self._eval_targets_resident(
+                    self.device, net, q_head, gpu_stores[0], per_gpu_eval_res[0],
+                    target_p_gpu=target_p_gpu,
+                )
+                gpu_stores[0].attach("target_p", target_p_gpu)
+                eval_results = [(outs, st)]
+            elif mgpu._use_nccl:
+                target_p_devs = [
+                    torch.zeros((n, self.action_space), device=d, dtype=target_dtype)
+                    for d in mgpu.devices
+                ]
+                futs = [
+                    mgpu.pool.submit(
+                        self._eval_targets_resident,
+                        mgpu.devices[i],
+                        mgpu.nets[i],
+                        mgpu.aux_replicas[0][i],
+                        gpu_stores[i],
+                        per_gpu_eval_res[i],
+                        target_p_devs[i],
+                    )
+                    for i in range(num_devices)
+                    if per_gpu_eval_res[i]
+                ]
+                eval_results = [f.result() for f in futs]
+                if not mgpu.all_reduce_sum(target_p_devs):
+                    for d in mgpu.devices:
+                        torch.cuda.synchronize(d)
+                    acc_tp = target_p_devs[0]
+                    for i in range(1, num_devices):
+                        acc_tp.add_(target_p_devs[i].to(mgpu.devices[0]))
+                    for i in range(1, num_devices):
+                        target_p_devs[i].copy_(acc_tp, non_blocking=True)
+                for i in range(num_devices):
+                    gpu_stores[i].attach("target_p", target_p_devs[i])
+            else:
+                futs = [
+                    mgpu.pool.submit(
+                        self._eval_targets_resident,
+                        mgpu.devices[i],
+                        mgpu.nets[i],
+                        mgpu.aux_replicas[0][i],
+                        gpu_stores[i],
+                        per_gpu_eval_res[i],
+                    )
+                    for i in range(num_devices)
+                    if per_gpu_eval_res[i]
+                ]
+                eval_results = [f.result() for f in futs]
+                target_p_keep = torch.empty((n, self.action_space), dtype=target_dtype)
+            for outs, st in eval_results:
+                for k, v in st.items():
+                    stat_totals[k] += v
+                for c_idx, pi_imp_cpu, v_exp_np in outs:
+                    if target_p_keep is not None and pi_imp_cpu is not None:
+                        target_p_keep[torch.from_numpy(c_idx)] = pi_imp_cpu.to(target_dtype)
+                    v_exp_list[c_idx] = v_exp_np
+            if mgpu is not None and target_p_keep is not None:
+                def _upload_tp(dev_i: int) -> None:
+                    with torch.cuda.device(mgpu.devices[dev_i]):
+                        gpu_stores[dev_i].attach(
+                            "target_p", target_p_keep.to(mgpu.devices[dev_i], non_blocking=True)
+                        )
+                futs_u = [mgpu.pool.submit(_upload_tp, i) for i in range(num_devices)]
+                for f in futs_u:
+                    f.result()
+                for d in mgpu.devices:
+                    torch.cuda.synchronize(d)
+        else:
+            per_gpu_eval_chunks: list[list[tuple[np.ndarray, torch.Tensor, torch.Tensor]]] = [
+                [] for _ in range(num_devices)
+            ]
+            for dev_i, idx_list in enumerate(per_gpu_eval_idx):
+                for c_idx in idx_list:
+                    c_t = torch.from_numpy(c_idx)
+                    if raw_feats_keep is not None:
+                        f_cpu = pack_variable_feats(raw_feats_keep, c_idx, td)
+                    else:
+                        assert feats_fixed_keep is not None
+                        f_cpu = feats_fixed_keep[c_t]
+                    per_gpu_eval_chunks[dev_i].append((c_idx, f_cpu, mask_keep[c_t]))
+
+            target_p_keep = torch.empty((n, self.action_space), dtype=torch.float32)
+            if mgpu is None:
+                outs, st = self._eval_targets_on_device(self.device, net, q_head, per_gpu_eval_chunks[0])
+                eval_results = [(outs, st)]
+            else:
+                futs = [
+                    mgpu.pool.submit(
+                        self._eval_targets_on_device,
+                        mgpu.devices[i],
+                        mgpu.nets[i],
+                        mgpu.aux_replicas[0][i],
+                        per_gpu_eval_chunks[i],
+                    )
+                    for i in range(num_devices)
+                    if per_gpu_eval_chunks[i]
+                ]
+                eval_results = [f.result() for f in futs]
+
+            for outs, st in eval_results:
+                for k, v in st.items():
+                    stat_totals[k] += v
+                for c_idx, pi_imp_cpu, v_exp_np in outs:
+                    target_p_keep[torch.from_numpy(c_idx)] = pi_imp_cpu
+                    v_exp_list[c_idx] = v_exp_np
+
+        # Explained variance of pre-update expected V against pure terminal z.
+        v_kept = torch.as_tensor(v_exp_list, dtype=torch.float32)
         var_g = g_keep.var(unbiased=False).item()
         q_ev = 1.0 - (g_keep - v_kept).var(unbiased=False).item() / var_g if var_g > 0 else 0.0
 
@@ -560,7 +996,12 @@ class KlentTrainer:
                   + (list(self.score_head.parameters()) if self.score_head is not None else []))
 
         totals: dict[str, float] = defaultdict(float)
+        step_loss_accs = (
+            [torch.zeros(4, device=d, dtype=torch.float64) for d in active_devs]
+            if gpu_stores is not None else None
+        )
         batches = 0
+        total_mb_planned = cfg.epochs * ((n + cfg.minibatch_size - 1) // cfg.minibatch_size)
         for _epoch in range(cfg.epochs):
             perm = torch.randperm(n).numpy()
             for b0 in range(0, n, cfg.minibatch_size):
@@ -571,82 +1012,138 @@ class KlentTrainer:
                     lengths_keep,
                     num_devices,
                     self.microbatch_cap,
-                    self.variable_token_dim,
+                    td,
                 )
-                per_gpu_batches: list[list[tuple]] = [[] for _ in range(num_devices)]
-                for dev_i, idx_list in enumerate(per_gpu_indices):
-                    for c_idx in idx_list:
-                        c_t = torch.from_numpy(c_idx)
-                        if raw_feats_keep is not None:
-                            f_cpu = pack_variable_feats(raw_feats_keep, c_idx, self.variable_token_dim)
-                        else:
-                            assert feats_fixed_keep is not None
-                            f_cpu = feats_fixed_keep[c_t]
-                        per_gpu_batches[dev_i].append((
-                            len(c_idx),
-                            f_cpu,
-                            mask_keep[c_t],
-                            target_p_keep[c_t],
-                            actions_keep[c_t],
-                            g_keep[c_t],
-                            vt_keep[c_t],
-                            score_keep[c_t] if score_keep is not None else None,
-                        ))
 
-                if mgpu is None:
-                    optimizer.zero_grad(set_to_none=True)
-                    mb_stats = self._run_train_microbatches(
-                        self.device, net, q_head, self.score_head,
-                        per_gpu_batches[0], logical_m,
-                    )
-                else:
-                    active_gpus = [i for i in range(num_devices) if per_gpu_batches[i]]
-                    for i in active_gpus:
-                        with torch.cuda.device(mgpu.devices[i]):
-                            for p in mgpu.param_lists[i]:
-                                p.grad = None
-                    futs = [
-                        mgpu.pool.submit(
-                            self._run_train_microbatches,
-                            mgpu.devices[i],
-                            mgpu.nets[i],
-                            mgpu.aux_replicas[0][i],
-                            mgpu.aux_replicas[1][i],
-                            per_gpu_batches[i],
-                            logical_m,
-                        )
-                        for i in active_gpus
+                mb_stats: dict[str, float] | None = None
+                if gpu_stores is not None:
+                    assert step_loss_accs is not None
+                    per_gpu_chunks: list[list[tuple[np.ndarray, int]]] = [
+                        [
+                            (c, padded_token_count(int(lengths_keep[c[-1]]) // td) if lengths_keep is not None else 0)
+                            for c in idx_list
+                        ]
+                        for idx_list in per_gpu_indices
                     ]
-                    mb_stats = {"policy_loss": 0.0, "q_loss": 0.0, "value_loss": 0.0, "score_loss": 0.0}
-                    for f in futs:
-                        st = f.result()
-                        for k, v in st.items():
-                            mb_stats[k] += v
-                    mgpu.reduce_grads_to_master(len(active_gpus))
+                    if mgpu is None:
+                        optimizer.zero_grad(set_to_none=True)
+                        self._run_train_microbatches_resident(
+                            self.device, net, q_head, self.score_head,
+                            gpu_stores[0], per_gpu_chunks[0], logical_m,
+                            step_loss_acc=step_loss_accs[0],
+                        )
+                    else:
+                        active_gpus = [i for i in range(num_devices) if per_gpu_chunks[i]]
+                        for i in active_gpus:
+                            with torch.cuda.device(mgpu.devices[i]):
+                                for p in mgpu.param_lists[i]:
+                                    p.grad = None
+                        futs = [
+                            mgpu.pool.submit(
+                                self._run_train_microbatches_resident,
+                                mgpu.devices[i],
+                                mgpu.nets[i],
+                                mgpu.aux_replicas[0][i],
+                                mgpu.aux_replicas[1][i],
+                                gpu_stores[i],
+                                per_gpu_chunks[i],
+                                logical_m,
+                                step_loss_accs[i],
+                            )
+                            for i in active_gpus
+                        ]
+                        for f in futs:
+                            f.result()
+                        mgpu.reduce_grads_to_master(len(active_gpus), grad_clip_norm=grad_clip_norm)
+                else:
+                    assert target_p_keep is not None
+                    per_gpu_batches: list[list[tuple]] = [[] for _ in range(num_devices)]
+                    for dev_i, idx_list in enumerate(per_gpu_indices):
+                        for c_idx in idx_list:
+                            c_t = torch.from_numpy(c_idx)
+                            if raw_feats_keep is not None:
+                                f_cpu = pack_variable_feats(raw_feats_keep, c_idx, td)
+                            else:
+                                assert feats_fixed_keep is not None
+                                f_cpu = feats_fixed_keep[c_t]
+                            per_gpu_batches[dev_i].append((
+                                len(c_idx),
+                                f_cpu,
+                                mask_keep[c_t],
+                                target_p_keep[c_t],
+                                actions_keep[c_t],
+                                g_keep[c_t],
+                                vt_keep[c_t],
+                                score_keep[c_t] if score_keep is not None else None,
+                            ))
 
-                if grad_clip_norm > 0:
+                    if mgpu is None:
+                        optimizer.zero_grad(set_to_none=True)
+                        mb_stats = self._run_train_microbatches(
+                            self.device, net, q_head, self.score_head,
+                            per_gpu_batches[0], logical_m,
+                        )
+                    else:
+                        active_gpus = [i for i in range(num_devices) if per_gpu_batches[i]]
+                        for i in active_gpus:
+                            with torch.cuda.device(mgpu.devices[i]):
+                                for p in mgpu.param_lists[i]:
+                                    p.grad = None
+                        futs = [
+                            mgpu.pool.submit(
+                                self._run_train_microbatches,
+                                mgpu.devices[i],
+                                mgpu.nets[i],
+                                mgpu.aux_replicas[0][i],
+                                mgpu.aux_replicas[1][i],
+                                per_gpu_batches[i],
+                                logical_m,
+                            )
+                            for i in active_gpus
+                        ]
+                        mb_stats = {"policy_loss": 0.0, "q_loss": 0.0, "value_loss": 0.0, "score_loss": 0.0}
+                        for f in futs:
+                            st = f.result()
+                            for k, v in st.items():
+                                mb_stats[k] += v
+                        mgpu.reduce_grads_to_master(len(active_gpus), grad_clip_norm=grad_clip_norm)
+
+                if mgpu is None and grad_clip_norm > 0:
                     torch.nn.utils.clip_grad_norm_(params, grad_clip_norm)
                 optimizer.step()
                 if ema_update_fn is not None:
                     ema_update_fn()
-                if mgpu is not None:
+                batches += 1
+                if mgpu is not None and batches < total_mb_planned:
                     mgpu.broadcast_params_from_master()
 
-                totals["policy_loss"] += mb_stats["policy_loss"] / logical_m
-                totals["q_loss"] += mb_stats["q_loss"] / logical_m
-                totals["value_loss"] += mb_stats["value_loss"] / logical_m
-                if self.score_head is not None:
-                    totals["score_loss"] += mb_stats["score_loss"] / logical_m
-                batches += 1
+                if mb_stats is not None:
+                    totals["policy_loss"] += mb_stats["policy_loss"] / logical_m
+                    totals["q_loss"] += mb_stats["q_loss"] / logical_m
+                    totals["value_loss"] += mb_stats["value_loss"] / logical_m
+                    if self.score_head is not None:
+                        totals["score_loss"] += mb_stats["score_loss"] / logical_m
+
+        if step_loss_accs is not None:
+            summed = [0.0, 0.0, 0.0, 0.0]
+            for acc_d in step_loss_accs:
+                vals = acc_d.cpu().tolist()
+                for j in range(4):
+                    summed[j] += vals[j]
+            totals["policy_loss"] = summed[0]
+            totals["q_loss"] = summed[1]
+            totals["value_loss"] = summed[2]
+            if self.score_head is not None:
+                totals["score_loss"] = summed[3]
 
         out = {k: v / max(1, batches) for k, v in totals.items()}
         out.update({
             "samples": float(n),
-            "ent0": stat_totals["ent0"] / total_n,
-            "ent1": stat_totals["ent1"] / total_n,
-            "kl": stat_totals["kl"] / total_n,
-            "ret0": stat_totals["ret0"] / total_n,
-            "ret1": stat_totals["ret1"] / total_n,
+            "ent0": stat_totals["ent0"] / n,
+            "ent1": stat_totals["ent1"] / n,
+            "kl": stat_totals["kl"] / n,
+            "ret0": stat_totals["ret0"] / n,
+            "ret1": stat_totals["ret1"] / n,
             "q_ev": q_ev,
             "minibatches": float(batches),
         })
@@ -880,8 +1377,13 @@ class KlentTrainer:
 
                 # Optional exact discrete JSD diversity bonus (trunk-detached).
                 if cpo.diversity_coef > 0.0 and k_followers >= 2:
-                    f_logits_det = cpo_heads.forward_follower_logits_detached_trunk(net, trunk_cache).float()
-                    jsd_bonus = compute_discrete_jsd(f_logits_det, mask).sum() / logical_m
+                    with torch.amp.autocast(
+                        device_type="cuda",
+                        dtype=torch.bfloat16,
+                        enabled=self.use_amp and dev.type == "cuda",
+                    ):
+                        f_logits_det = cpo_heads.forward_follower_logits_detached_trunk(net, trunk_cache)
+                    jsd_bonus = compute_discrete_jsd(f_logits_det.float(), mask).sum() / logical_m
                     loss = loss - cpo.diversity_coef * jsd_bonus
 
                 loss.backward()
@@ -903,6 +1405,311 @@ class KlentTrainer:
                 _run()
         else:
             _run()
+        return totals
+
+    def _eval_targets_cpo_resident(
+        self,
+        dev: torch.device,
+        net: nn.Module,
+        q_head: KlentQHead,
+        cpo_heads: CpoFollowerHeads,
+        store: GpuStepBuffer,
+        chunks: list[tuple[np.ndarray, int]],
+        target_l_gpu: torch.Tensor | None = None,
+        target_f_gpu: torch.Tensor | None = None,
+    ) -> tuple[list[tuple[np.ndarray, torch.Tensor | None, torch.Tensor | None, np.ndarray, np.ndarray]], dict[str, float]]:
+        cfg = self.cfg
+        cpo = cfg.cpo
+        assert cpo is not None
+        denom_l = cfg.alpha + cfg.beta + 1e-12
+        k_followers = cpo.num_followers
+        mask_all = store.tensors["mask"]
+        actions_all = store.tensors["actions"]
+        beh_all = store.tensors["beh"]
+        assert mask_all is not None and actions_all is not None and beh_all is not None
+        outputs: list[tuple[np.ndarray, torch.Tensor | None, torch.Tensor | None, np.ndarray, np.ndarray]] = []
+        stats = {
+            "ent0": 0.0, "ent1": 0.0, "kl": 0.0, "ret0": 0.0, "ret1": 0.0,
+            "cpo_kl_fl_sum": 0.0, "cpo_kl_fl_cnt": 0.0, "cpo_jsd_sum": 0.0,
+        }
+
+        with torch.cuda.device(dev):
+            alphas_f = torch.tensor(
+                [cfg.alpha * s for s in cpo.follower_scales()],
+                device=dev, dtype=torch.float32,
+            )
+            denoms_f = (alphas_f + cfg.beta + cpo.kl_to_leader + 1e-12).view(1, k_followers, 1)
+            acc = torch.zeros(7, device=dev, dtype=torch.float64)
+            cpo_kl_fl_cnt = 0.0
+            with torch.no_grad():
+                for idx_np, s_pad in chunks:
+                    c_t = torch.from_numpy(idx_np).to(dev, dtype=torch.long, non_blocking=True)
+                    feats = store.gather_feats(c_t, s_pad)
+                    mask = mask_all[c_t]
+                    actions = actions_all[c_t]
+                    beh = beh_all[c_t]
+
+                    with torch.amp.autocast(
+                        device_type="cuda",
+                        dtype=torch.bfloat16,
+                        enabled=self.use_amp,
+                    ):
+                        l_logits, _, _, l_q, f_logits, f_q, _ = cpo_heads.forward_all_klent(net, q_head, feats)
+
+                    l_logits = l_logits.float()
+                    l_q = l_q.float()
+                    f_logits = f_logits.float()
+                    f_q = f_q.float()
+
+                    masked_l = l_logits.masked_fill(~mask, -1e9)
+                    log_pi_l = F.log_softmax(masked_l, dim=-1)
+                    pi_l = log_pi_l.exp()
+                    imp_l = ((cfg.beta * l_logits + l_q) / denom_l).masked_fill(~mask, -1e9)
+                    log_pi_l_imp = F.log_softmax(imp_l, dim=-1)
+                    pi_l_imp = log_pi_l_imp.exp()
+
+                    mask_f = mask.unsqueeze(1)
+                    imp_f = (
+                        (cfg.beta * f_logits + cpo.kl_to_leader * l_logits.unsqueeze(1) + f_q) / denoms_f
+                    ).masked_fill(~mask_f, -1e9)
+                    log_pi_f_imp = F.log_softmax(imp_f, dim=-1)
+                    pi_f_imp = log_pi_f_imp.exp()
+
+                    b_size = feats.shape[0]
+                    ar = torch.arange(b_size, device=dev)
+                    p_l_taken = pi_l_imp[ar, actions]
+                    is_ratios = torch.ones(b_size, device=dev, dtype=torch.float32)
+                    f_mask_rows = beh >= 0
+                    if f_mask_rows.any():
+                        f_rows = ar[f_mask_rows]
+                        f_ids = beh[f_mask_rows]
+                        f_acts = actions[f_mask_rows]
+                        p_f_taken = pi_f_imp[f_rows, f_ids, f_acts].clamp_min(1e-8)
+                        is_ratios[f_mask_rows] = p_l_taken[f_mask_rows] / p_f_taken
+
+                        m_sub = mask[f_rows]
+                        pf_sub = pi_f_imp[f_rows, f_ids]
+                        lpf_sub = log_pi_f_imp[f_rows, f_ids]
+                        lpl_sub = log_pi_l_imp[f_rows]
+                        kl_fl = torch.where(m_sub, pf_sub * (lpf_sub - lpl_sub), torch.zeros_like(pf_sub)).sum(dim=-1)
+                        acc[5] += kl_fl.sum().to(torch.float64)
+                        cpo_kl_fl_cnt += float(f_rows.numel())
+
+                    v_exp = (pi_l_imp * l_q).sum(dim=-1)
+                    if target_l_gpu is not None and target_f_gpu is not None:
+                        target_l_gpu[c_t] = pi_l_imp.to(target_l_gpu.dtype)
+                        target_f_gpu[c_t] = pi_f_imp.to(target_f_gpu.dtype)
+                        outputs.append((idx_np, None, None, v_exp, is_ratios))
+                    else:
+                        outputs.append((
+                            idx_np,
+                            pi_l_imp.cpu(),
+                            pi_f_imp.cpu(),
+                            v_exp.cpu().numpy(),
+                            is_ratios.cpu().numpy(),
+                        ))
+
+                    zero = torch.zeros_like(pi_l)
+                    acc[0] += (-torch.where(mask, pi_l * log_pi_l, zero).sum(dim=-1)).sum().to(torch.float64)
+                    acc[1] += (-torch.where(mask, pi_l_imp * log_pi_l_imp, zero).sum(dim=-1)).sum().to(torch.float64)
+                    acc[2] += (torch.where(mask, pi_l_imp * (log_pi_l_imp - log_pi_l), zero).sum(dim=-1)).sum().to(torch.float64)
+                    acc[3] += (pi_l * l_q).sum(dim=-1).sum().to(torch.float64)
+                    acc[4] += v_exp.sum().to(torch.float64)
+                    acc[6] += compute_discrete_jsd(f_logits, mask).sum().to(torch.float64)
+            if target_l_gpu is not None and target_f_gpu is not None and outputs:
+                cat_v = torch.cat([o[3] for o in outputs], dim=0).cpu().numpy()
+                cat_is = torch.cat([o[4] for o in outputs], dim=0).cpu().numpy()
+                off = 0
+                new_out = []
+                for idx_np, _, _, _, _ in outputs:
+                    sz = len(idx_np)
+                    new_out.append((idx_np, None, None, cat_v[off:off + sz], cat_is[off:off + sz]))
+                    off += sz
+                outputs = new_out
+            vals = acc.cpu().tolist()
+            stats["ent0"] = vals[0]
+            stats["ent1"] = vals[1]
+            stats["kl"] = vals[2]
+            stats["ret0"] = vals[3]
+            stats["ret1"] = vals[4]
+            stats["cpo_kl_fl_sum"] = vals[5]
+            stats["cpo_kl_fl_cnt"] = cpo_kl_fl_cnt
+            stats["cpo_jsd_sum"] = vals[6]
+        return outputs, stats
+
+    def _run_train_microbatches_cpo_resident(
+        self,
+        dev: torch.device,
+        net: nn.Module,
+        q_head: KlentQHead,
+        score_head: nn.Module | None,
+        cpo_heads: CpoFollowerHeads,
+        store: GpuStepBuffer,
+        chunks: list[tuple[np.ndarray, int]],
+        logical_m: int,
+        leader_pi_w_sum: float,
+        leader_w_sum: float,
+        f_pi_w_sums: list[float],
+        f_q_w_sums: list[float],
+        step_loss_acc: torch.Tensor | None = None,
+    ) -> dict[str, float]:
+        cfg = self.cfg
+        cpo = cfg.cpo
+        assert cpo is not None
+        k_followers = cpo.num_followers
+        totals = {
+            "policy_loss": 0.0, "q_loss": 0.0, "value_loss": 0.0,
+            "score_loss": 0.0, "cpo_f_loss": 0.0,
+        }
+        if not chunks:
+            return totals
+        active_f_pi = max(1, sum(1 for w in f_pi_w_sums if w > 0.0))
+        active_f_q = max(1, sum(1 for w in f_q_w_sums if w > 0.0))
+        mask_all = store.tensors["mask"]
+        target_l_all = store.tensors["target_l"]
+        target_f_all = store.tensors["target_f"]
+        actions_all = store.tensors["actions"]
+        g_all = store.tensors["g"]
+        vt_all = store.tensors["vt"]
+        score_all = store.tensors["score"]
+        beh_all = store.tensors["beh"]
+        w_l_pi_all = store.tensors["w_l_pi"]
+        w_l_all = store.tensors["w_l"]
+        assert mask_all is not None and target_l_all is not None and target_f_all is not None
+        assert actions_all is not None and g_all is not None and vt_all is not None
+        assert beh_all is not None and w_l_pi_all is not None and w_l_all is not None
+
+        with torch.cuda.device(dev):
+            f_pi_den = torch.tensor(
+                [w if w > 0.0 else 1.0 for w in f_pi_w_sums], device=dev, dtype=torch.float32
+            )
+            f_q_den = torch.tensor(
+                [w if w > 0.0 else 1.0 for w in f_q_w_sums], device=dev, dtype=torch.float32
+            )
+            k_ids = torch.arange(k_followers, device=dev).unsqueeze(0)
+            scalars_t = torch.tensor(
+                [leader_pi_w_sum, leader_w_sum, float(logical_m), float(active_f_pi), float(active_f_q)],
+                device=dev, dtype=torch.float32,
+            )
+            loss_acc = step_loss_acc if step_loss_acc is not None else torch.zeros(5, device=dev, dtype=torch.float64)
+            compiled_entry = self._get_compiled_cpo_fn(net, q_head, score_head, cpo_heads)
+            for c_idx_np, s_pad in chunks:
+                c_t = torch.from_numpy(c_idx_np).to(dev, dtype=torch.long, non_blocking=True)
+                feats = store.gather_feats(c_t, s_pad)
+                mask = mask_all[c_t]
+                target_l = target_l_all[c_t]
+                if target_l.dtype != torch.float32:
+                    target_l = target_l.float()
+                target_f = target_f_all[c_t]
+                if target_f.dtype != torch.float32:
+                    target_f = target_f.float()
+                actions = actions_all[c_t]
+                g_t = g_all[c_t]
+                vt = vt_all[c_t]
+                score_t = score_all[c_t] if score_all is not None else None
+                beh = beh_all[c_t]
+                w_l_pi = w_l_pi_all[c_t]
+                w_l = w_l_all[c_t]
+
+                ran_compiled = False
+                if compiled_entry is not None and self._compile_enabled:
+                    try:
+                        if not compiled_entry[1]:
+                            with self._compile_lock:
+                                loss, policy_loss_l, q_loss_l, value_loss_l, score_loss, f_total_loss = compiled_entry[0](
+                                    feats, mask, target_l, target_f, actions, g_t, vt, score_t,
+                                    beh, w_l_pi, w_l, f_pi_den, f_q_den, k_ids, scalars_t,
+                                )
+                                loss.backward()
+                                compiled_entry[1] = True
+                        else:
+                            loss, policy_loss_l, q_loss_l, value_loss_l, score_loss, f_total_loss = compiled_entry[0](
+                                feats, mask, target_l, target_f, actions, g_t, vt, score_t,
+                                beh, w_l_pi, w_l, f_pi_den, f_q_den, k_ids, scalars_t,
+                            )
+                            loss.backward()
+                        if score_head is not None and score_t is not None:
+                            loss_acc[3] += score_loss.detach().to(torch.float64)
+                        ran_compiled = True
+                    except Exception as exc:
+                        logger.warning("KLENT+CPO torch.compile runtime fallback to eager: %s", exc)
+                        self._compile_enabled = False
+                        compiled_entry = None
+
+                if not ran_compiled:
+                    with torch.amp.autocast(
+                        device_type="cuda",
+                        dtype=torch.bfloat16,
+                        enabled=self.use_amp,
+                    ):
+                        l_logits, l_value, emb, l_q, f_logits, f_q, trunk_cache = (
+                            cpo_heads.forward_all_klent(net, q_head, feats)
+                        )
+                        score_pred = score_head(emb) if score_head is not None else None
+
+                    l_logits = l_logits.float()
+                    l_value = l_value.float()
+                    l_q = l_q.float()
+                    f_logits = f_logits.float()
+                    f_q = f_q.float()
+
+                    log_p_l = F.log_softmax(l_logits.masked_fill(~mask, -1e9), dim=-1)
+                    ce_l_row = -torch.where(mask, target_l * log_p_l, torch.zeros_like(log_p_l)).sum(dim=-1)
+                    q_l_taken = l_q.gather(1, actions.unsqueeze(1)).squeeze(1)
+                    q_l_row = (q_l_taken - g_t) ** 2
+                    v_l_row = ((l_value - vt) ** 2).mean(dim=-1)
+
+                    policy_loss_l = (w_l_pi * ce_l_row).sum() / leader_pi_w_sum
+                    q_loss_l = (w_l * q_l_row).sum() / leader_w_sum
+                    value_loss_l = (w_l * v_l_row).sum() / leader_w_sum
+                    loss = policy_loss_l + cfg.q_loss_weight * q_loss_l + cfg.value_loss_weight * value_loss_l
+
+                    if score_pred is not None and score_t is not None:
+                        sc_row = ((score_pred.float() - score_t) ** 2).mean(dim=-1)
+                        score_loss = (w_l * sc_row).sum() / leader_w_sum
+                        loss = loss + self.score_loss_weight * score_loss
+                        loss_acc[3] += score_loss.detach().to(torch.float64)
+
+                    mask_f = mask.unsqueeze(1)
+                    log_p_f = F.log_softmax(f_logits.masked_fill(~mask_f, -1e9), dim=-1)
+                    ce_f = -torch.where(mask_f, target_f * log_p_f, torch.zeros_like(log_p_f)).sum(dim=-1)
+                    act_exp = actions.view(-1, 1, 1).expand(-1, k_followers, 1)
+                    q_f_taken = f_q.gather(2, act_exp).squeeze(2)
+                    q_f_err = (q_f_taken - g_t.unsqueeze(1)) ** 2
+
+                    own_mask = (beh.unsqueeze(1) == k_ids).float()
+                    on_leader_mask = (beh == -1).float().unsqueeze(1)
+                    f_pi_weights = own_mask + cpo.follower_on_leader_weight * on_leader_mask
+
+                    f_pi_loss = ((f_pi_weights * ce_f).sum(dim=0) / f_pi_den).sum() / active_f_pi
+                    f_q_loss = ((own_mask * q_f_err).sum(dim=0) / f_q_den).sum() / active_f_q
+                    f_total_loss = f_pi_loss + cfg.q_loss_weight * f_q_loss
+                    loss = loss + cpo.follower_loss_weight * f_total_loss
+
+                    if cpo.diversity_coef > 0.0 and k_followers >= 2:
+                        with torch.amp.autocast(
+                            device_type="cuda",
+                            dtype=torch.bfloat16,
+                            enabled=self.use_amp,
+                        ):
+                            f_logits_det = cpo_heads.forward_follower_logits_detached_trunk(net, trunk_cache)
+                        jsd_bonus = compute_discrete_jsd(f_logits_det.float(), mask).sum() / logical_m
+                        loss = loss - cpo.diversity_coef * jsd_bonus
+
+                    loss.backward()
+
+                loss_acc[0] += policy_loss_l.detach().to(torch.float64)
+                loss_acc[1] += q_loss_l.detach().to(torch.float64)
+                loss_acc[2] += value_loss_l.detach().to(torch.float64)
+                loss_acc[4] += f_total_loss.detach().to(torch.float64)
+
+            if step_loss_acc is None:
+                vals = loss_acc.cpu().tolist()
+                totals["policy_loss"] = vals[0]
+                totals["q_loss"] = vals[1]
+                totals["value_loss"] = vals[2]
+                totals["score_loss"] = vals[3]
+                totals["cpo_f_loss"] = vals[4]
         return totals
 
     def _update_cpo(
@@ -1000,6 +1807,7 @@ class KlentTrainer:
 
         mgpu = self._ensure_mgpu(net, q_head, cpo_heads)
         num_devices = len(self.devices) if mgpu is not None else 1
+        active_devs = mgpu.devices if mgpu is not None else [self.device]
         if mgpu is not None:
             mgpu.sync_all_from_master()
             mgpu.set_eval()
@@ -1008,90 +1816,202 @@ class KlentTrainer:
             q_head.eval()
             cpo_heads.eval()
 
+        td = self.variable_token_dim
+        target_dtype = torch.float16 if self.use_amp else torch.float32
+        target_elem_bytes = 2 if target_dtype == torch.float16 else 4
+        gpu_stores = build_gpu_step_buffers(
+            active_devs,
+            raw_feats_keep,
+            feats_fixed_keep,
+            lengths_keep,
+            td,
+            {
+                "mask": mask_keep,
+                "actions": actions_keep,
+                "g": g_keep,
+                "vt": vt_keep,
+                "beh": beh_keep,
+                "score": score_keep,
+            },
+            pool=mgpu.pool if mgpu is not None else None,
+            extra_reserved_bytes=n * (1 + k_followers) * self.action_space * target_elem_bytes + n * 8,
+        )
+
         # Step 1: evaluate Leader + all K Followers over kept states.
         all_idx_np = np.arange(n, dtype=np.int64)
         infer_cap = max(cfg.minibatch_size, self.microbatch_cap) if not use_var_bucket else self.microbatch_cap
         per_gpu_eval_idx = plan_microbatches(
-            all_idx_np, lengths_keep, num_devices, infer_cap, self.variable_token_dim
+            all_idx_np, lengths_keep, num_devices, infer_cap, td
         )
-        per_gpu_eval_chunks: list[list[tuple]] = [[] for _ in range(num_devices)]
-        for dev_i, idx_list in enumerate(per_gpu_eval_idx):
-            for c_idx in idx_list:
-                is_contig = (
-                    raw_feats_keep is None
-                    and len(c_idx) > 0
-                    and int(c_idx[-1]) - int(c_idx[0]) == len(c_idx) - 1
-                )
-                if is_contig:
-                    s0, s1 = int(c_idx[0]), int(c_idx[-1]) + 1
-                    assert feats_fixed_keep is not None
-                    per_gpu_eval_chunks[dev_i].append((
-                        c_idx,
-                        feats_fixed_keep[s0:s1],
-                        mask_keep[s0:s1],
-                        actions_keep[s0:s1],
-                        beh_keep[s0:s1],
-                    ))
-                else:
-                    c_t = torch.from_numpy(c_idx)
-                    if raw_feats_keep is not None:
-                        f_cpu = pack_variable_feats(raw_feats_keep, c_idx, self.variable_token_dim)
-                    else:
-                        assert feats_fixed_keep is not None
-                        f_cpu = feats_fixed_keep[c_t]
-                    per_gpu_eval_chunks[dev_i].append(
-                        (c_idx, f_cpu, mask_keep[c_t], actions_keep[c_t], beh_keep[c_t])
-                    )
-
-        target_l_keep = torch.empty((n, self.action_space), dtype=torch.float32)
-        target_f_keep = torch.empty((n, k_followers, self.action_space), dtype=torch.float32)
         v_exp_np = np.empty(n, dtype=np.float64)
         is_ratio_np = np.ones(n, dtype=np.float64)
         stat_totals = {
             "ent0": 0.0, "ent1": 0.0, "kl": 0.0, "ret0": 0.0, "ret1": 0.0,
             "cpo_kl_fl_sum": 0.0, "cpo_kl_fl_cnt": 0.0, "cpo_jsd_sum": 0.0,
         }
+        target_l_keep: torch.Tensor | None = None
+        target_f_keep: torch.Tensor | None = None
 
-        if mgpu is None:
-            outs, st = self._eval_targets_cpo_on_device(
-                self.device, net, q_head, cpo_heads, per_gpu_eval_chunks[0]
-            )
-            eval_results = [(outs, st)]
-        else:
-            futs = [
-                mgpu.pool.submit(
-                    self._eval_targets_cpo_on_device,
-                    mgpu.devices[i],
-                    mgpu.nets[i],
-                    mgpu.aux_replicas[0][i],
-                    mgpu.aux_replicas[2][i],
-                    per_gpu_eval_chunks[i],
-                )
-                for i in range(num_devices)
-                if per_gpu_eval_chunks[i]
+        if gpu_stores is not None:
+            per_gpu_eval_res: list[list[tuple[np.ndarray, int]]] = [
+                [
+                    (c, padded_token_count(int(lengths_keep[c[-1]]) // td) if lengths_keep is not None else 0)
+                    for c in idx_list
+                ]
+                for idx_list in per_gpu_eval_idx
             ]
-            eval_results = [f.result() for f in futs]
+            if mgpu is None:
+                with torch.cuda.device(self.device):
+                    target_l_gpu = torch.empty((n, self.action_space), device=self.device, dtype=target_dtype)
+                    target_f_gpu = torch.empty(
+                        (n, k_followers, self.action_space), device=self.device, dtype=target_dtype
+                    )
+                outs, st = self._eval_targets_cpo_resident(
+                    self.device, net, q_head, cpo_heads, gpu_stores[0], per_gpu_eval_res[0],
+                    target_l_gpu=target_l_gpu, target_f_gpu=target_f_gpu,
+                )
+                gpu_stores[0].attach("target_l", target_l_gpu)
+                gpu_stores[0].attach("target_f", target_f_gpu)
+                eval_results = [(outs, st)]
+            elif mgpu._use_nccl:
+                target_l_devs = [
+                    torch.zeros((n, self.action_space), device=d, dtype=target_dtype)
+                    for d in mgpu.devices
+                ]
+                target_f_devs = [
+                    torch.zeros((n, k_followers, self.action_space), device=d, dtype=target_dtype)
+                    for d in mgpu.devices
+                ]
+                futs = [
+                    mgpu.pool.submit(
+                        self._eval_targets_cpo_resident,
+                        mgpu.devices[i],
+                        mgpu.nets[i],
+                        mgpu.aux_replicas[0][i],
+                        mgpu.aux_replicas[2][i],
+                        gpu_stores[i],
+                        per_gpu_eval_res[i],
+                        target_l_devs[i],
+                        target_f_devs[i],
+                    )
+                    for i in range(num_devices)
+                    if per_gpu_eval_res[i]
+                ]
+                eval_results = [f.result() for f in futs]
+                ok_l = mgpu.all_reduce_sum(target_l_devs)
+                ok_f = mgpu.all_reduce_sum(target_f_devs) if ok_l else False
+                if not (ok_l and ok_f):
+                    for d in mgpu.devices:
+                        torch.cuda.synchronize(d)
+                    for devs_buf in (target_l_devs, target_f_devs):
+                        acc_t = devs_buf[0]
+                        for i in range(1, num_devices):
+                            acc_t.add_(devs_buf[i].to(mgpu.devices[0]))
+                        for i in range(1, num_devices):
+                            devs_buf[i].copy_(acc_t, non_blocking=True)
+                for i in range(num_devices):
+                    gpu_stores[i].attach("target_l", target_l_devs[i])
+                    gpu_stores[i].attach("target_f", target_f_devs[i])
+            else:
+                futs = [
+                    mgpu.pool.submit(
+                        self._eval_targets_cpo_resident,
+                        mgpu.devices[i],
+                        mgpu.nets[i],
+                        mgpu.aux_replicas[0][i],
+                        mgpu.aux_replicas[2][i],
+                        gpu_stores[i],
+                        per_gpu_eval_res[i],
+                    )
+                    for i in range(num_devices)
+                    if per_gpu_eval_res[i]
+                ]
+                eval_results = [f.result() for f in futs]
+                target_l_keep = torch.empty((n, self.action_space), dtype=target_dtype)
+                target_f_keep = torch.empty((n, k_followers, self.action_space), dtype=target_dtype)
 
-        for outs, st in eval_results:
-            for k, v in st.items():
-                stat_totals[k] += v
-            for c_idx, pl_cpu, pf_cpu, ve, isr in outs:
-                if (
-                    raw_feats_keep is None
-                    and len(c_idx) > 0
-                    and int(c_idx[-1]) - int(c_idx[0]) == len(c_idx) - 1
-                ):
-                    s0, s1 = int(c_idx[0]), int(c_idx[-1]) + 1
-                    target_l_keep[s0:s1] = pl_cpu
-                    target_f_keep[s0:s1] = pf_cpu
-                    v_exp_np[s0:s1] = ve
-                    is_ratio_np[s0:s1] = isr
-                else:
-                    c_t = torch.from_numpy(c_idx)
-                    target_l_keep[c_t] = pl_cpu
-                    target_f_keep[c_t] = pf_cpu
+            for outs, st in eval_results:
+                for k, v in st.items():
+                    stat_totals[k] += v
+                for c_idx, pl_cpu, pf_cpu, ve, isr in outs:
+                    if target_l_keep is not None and pl_cpu is not None and pf_cpu is not None:
+                        c_t = torch.from_numpy(c_idx)
+                        target_l_keep[c_t] = pl_cpu.to(target_dtype)
+                        target_f_keep[c_t] = pf_cpu.to(target_dtype)
                     v_exp_np[c_idx] = ve
                     is_ratio_np[c_idx] = isr
+        else:
+            per_gpu_eval_chunks: list[list[tuple]] = [[] for _ in range(num_devices)]
+            for dev_i, idx_list in enumerate(per_gpu_eval_idx):
+                for c_idx in idx_list:
+                    is_contig = (
+                        raw_feats_keep is None
+                        and len(c_idx) > 0
+                        and int(c_idx[-1]) - int(c_idx[0]) == len(c_idx) - 1
+                    )
+                    if is_contig:
+                        s0, s1 = int(c_idx[0]), int(c_idx[-1]) + 1
+                        assert feats_fixed_keep is not None
+                        per_gpu_eval_chunks[dev_i].append((
+                            c_idx,
+                            feats_fixed_keep[s0:s1],
+                            mask_keep[s0:s1],
+                            actions_keep[s0:s1],
+                            beh_keep[s0:s1],
+                        ))
+                    else:
+                        c_t = torch.from_numpy(c_idx)
+                        if raw_feats_keep is not None:
+                            f_cpu = pack_variable_feats(raw_feats_keep, c_idx, td)
+                        else:
+                            assert feats_fixed_keep is not None
+                            f_cpu = feats_fixed_keep[c_t]
+                        per_gpu_eval_chunks[dev_i].append(
+                            (c_idx, f_cpu, mask_keep[c_t], actions_keep[c_t], beh_keep[c_t])
+                        )
+
+            target_l_keep = torch.empty((n, self.action_space), dtype=torch.float32)
+            target_f_keep = torch.empty((n, k_followers, self.action_space), dtype=torch.float32)
+            if mgpu is None:
+                outs, st = self._eval_targets_cpo_on_device(
+                    self.device, net, q_head, cpo_heads, per_gpu_eval_chunks[0]
+                )
+                eval_results = [(outs, st)]
+            else:
+                futs = [
+                    mgpu.pool.submit(
+                        self._eval_targets_cpo_on_device,
+                        mgpu.devices[i],
+                        mgpu.nets[i],
+                        mgpu.aux_replicas[0][i],
+                        mgpu.aux_replicas[2][i],
+                        per_gpu_eval_chunks[i],
+                    )
+                    for i in range(num_devices)
+                    if per_gpu_eval_chunks[i]
+                ]
+                eval_results = [f.result() for f in futs]
+
+            for outs, st in eval_results:
+                for k, v in st.items():
+                    stat_totals[k] += v
+                for c_idx, pl_cpu, pf_cpu, ve, isr in outs:
+                    if (
+                        raw_feats_keep is None
+                        and len(c_idx) > 0
+                        and int(c_idx[-1]) - int(c_idx[0]) == len(c_idx) - 1
+                    ):
+                        s0, s1 = int(c_idx[0]), int(c_idx[-1]) + 1
+                        target_l_keep[s0:s1] = pl_cpu
+                        target_f_keep[s0:s1] = pf_cpu
+                        v_exp_np[s0:s1] = ve
+                        is_ratio_np[s0:s1] = isr
+                    else:
+                        c_t = torch.from_numpy(c_idx)
+                        target_l_keep[c_t] = pl_cpu
+                        target_f_keep[c_t] = pf_cpu
+                        v_exp_np[c_idx] = ve
+                        is_ratio_np[c_idx] = isr
 
         is_ratio_t = torch.as_tensor(is_ratio_np, dtype=torch.float32)
         follower_rows = beh_keep >= 0
@@ -1106,6 +2026,23 @@ class KlentTrainer:
             cpo.off_policy_weight * is_ratio_t.clamp(0.0, cpo.is_clip),
             torch.ones_like(is_ratio_t),
         )
+        if gpu_stores is not None:
+            def _attach_cpo_targets(dev_i: int) -> None:
+                d = active_devs[dev_i]
+                with torch.cuda.device(d):
+                    if mgpu is not None and target_l_keep is not None and target_f_keep is not None:
+                        gpu_stores[dev_i].attach("target_l", target_l_keep.to(d, non_blocking=True))
+                        gpu_stores[dev_i].attach("target_f", target_f_keep.to(d, non_blocking=True))
+                    gpu_stores[dev_i].attach("w_l_pi", w_l_pi_keep.to(d, non_blocking=True))
+                    gpu_stores[dev_i].attach("w_l", w_l_keep.to(d, non_blocking=True))
+            if mgpu is None:
+                _attach_cpo_targets(0)
+            else:
+                futs_a = [mgpu.pool.submit(_attach_cpo_targets, i) for i in range(num_devices)]
+                for f in futs_a:
+                    f.result()
+                for d in mgpu.devices:
+                    torch.cuda.synchronize(d)
 
         v_kept = torch.as_tensor(v_exp_np, dtype=torch.float32)
         var_g = g_keep.var(unbiased=False).item()
@@ -1127,7 +2064,12 @@ class KlentTrainer:
         )
 
         totals: dict[str, float] = defaultdict(float)
+        step_loss_accs = (
+            [torch.zeros(5, device=d, dtype=torch.float64) for d in active_devs]
+            if gpu_stores is not None else None
+        )
         batches = 0
+        total_mb_planned = cfg.epochs * ((n + cfg.minibatch_size - 1) // cfg.minibatch_size)
         for _epoch in range(cfg.epochs):
             perm = torch.randperm(n).numpy()
             for b0 in range(0, n, cfg.minibatch_size):
@@ -1145,85 +2087,147 @@ class KlentTrainer:
                 ]
 
                 per_gpu_indices = plan_microbatches(
-                    mb_idx_np, lengths_keep, num_devices, self.microbatch_cap, self.variable_token_dim
+                    mb_idx_np, lengths_keep, num_devices, self.microbatch_cap, td
                 )
-                per_gpu_batches: list[list[tuple]] = [[] for _ in range(num_devices)]
-                for dev_i, idx_list in enumerate(per_gpu_indices):
-                    for c_idx in idx_list:
-                        c_t = torch.from_numpy(c_idx)
-                        if raw_feats_keep is not None:
-                            f_cpu = pack_variable_feats(raw_feats_keep, c_idx, self.variable_token_dim)
-                        else:
-                            assert feats_fixed_keep is not None
-                            f_cpu = feats_fixed_keep[c_t]
-                        per_gpu_batches[dev_i].append((
-                            len(c_idx),
-                            f_cpu,
-                            mask_keep[c_t],
-                            target_l_keep[c_t],
-                            target_f_keep[c_t],
-                            actions_keep[c_t],
-                            g_keep[c_t],
-                            vt_keep[c_t],
-                            score_keep[c_t] if score_keep is not None else None,
-                            beh_keep[c_t],
-                            w_l_pi_keep[c_t],
-                            w_l_keep[c_t],
-                        ))
-
-                if mgpu is None:
-                    optimizer.zero_grad(set_to_none=True)
-                    mb_stats = self._run_train_microbatches_cpo(
-                        self.device, net, q_head, self.score_head, cpo_heads,
-                        per_gpu_batches[0], logical_m, leader_pi_w_sum, leader_w_sum,
-                        f_pi_w_sums, f_q_w_sums,
-                    )
-                else:
-                    active_gpus = [i for i in range(num_devices) if per_gpu_batches[i]]
-                    for i in active_gpus:
-                        with torch.cuda.device(mgpu.devices[i]):
-                            for p in mgpu.param_lists[i]:
-                                p.grad = None
-                    futs = [
-                        mgpu.pool.submit(
-                            self._run_train_microbatches_cpo,
-                            mgpu.devices[i],
-                            mgpu.nets[i],
-                            mgpu.aux_replicas[0][i],
-                            mgpu.aux_replicas[1][i],
-                            mgpu.aux_replicas[2][i],
-                            per_gpu_batches[i],
-                            logical_m,
-                            leader_pi_w_sum,
-                            leader_w_sum,
-                            f_pi_w_sums,
-                            f_q_w_sums,
-                        )
-                        for i in active_gpus
+                mb_stats: dict[str, float] | None = None
+                if gpu_stores is not None:
+                    assert step_loss_accs is not None
+                    per_gpu_chunks: list[list[tuple[np.ndarray, int]]] = [
+                        [
+                            (c, padded_token_count(int(lengths_keep[c[-1]]) // td) if lengths_keep is not None else 0)
+                            for c in idx_list
+                        ]
+                        for idx_list in per_gpu_indices
                     ]
-                    mb_stats = {
-                        "policy_loss": 0.0, "q_loss": 0.0, "value_loss": 0.0,
-                        "score_loss": 0.0, "cpo_f_loss": 0.0,
-                    }
-                    for f in futs:
-                        st = f.result()
-                        for k, v in st.items():
-                            mb_stats[k] += v
-                    mgpu.reduce_grads_to_master(len(active_gpus))
+                    if mgpu is None:
+                        optimizer.zero_grad(set_to_none=True)
+                        self._run_train_microbatches_cpo_resident(
+                            self.device, net, q_head, self.score_head, cpo_heads,
+                            gpu_stores[0], per_gpu_chunks[0], logical_m,
+                            leader_pi_w_sum, leader_w_sum, f_pi_w_sums, f_q_w_sums,
+                            step_loss_acc=step_loss_accs[0],
+                        )
+                    else:
+                        active_gpus = [i for i in range(num_devices) if per_gpu_chunks[i]]
+                        for i in active_gpus:
+                            with torch.cuda.device(mgpu.devices[i]):
+                                for p in mgpu.param_lists[i]:
+                                    p.grad = None
+                        futs = [
+                            mgpu.pool.submit(
+                                self._run_train_microbatches_cpo_resident,
+                                mgpu.devices[i],
+                                mgpu.nets[i],
+                                mgpu.aux_replicas[0][i],
+                                mgpu.aux_replicas[1][i],
+                                mgpu.aux_replicas[2][i],
+                                gpu_stores[i],
+                                per_gpu_chunks[i],
+                                logical_m,
+                                leader_pi_w_sum,
+                                leader_w_sum,
+                                f_pi_w_sums,
+                                f_q_w_sums,
+                                step_loss_accs[i],
+                            )
+                            for i in active_gpus
+                        ]
+                        for f in futs:
+                            f.result()
+                        mgpu.reduce_grads_to_master(len(active_gpus), grad_clip_norm=grad_clip_norm)
+                else:
+                    assert target_l_keep is not None and target_f_keep is not None
+                    per_gpu_batches: list[list[tuple]] = [[] for _ in range(num_devices)]
+                    for dev_i, idx_list in enumerate(per_gpu_indices):
+                        for c_idx in idx_list:
+                            c_t = torch.from_numpy(c_idx)
+                            if raw_feats_keep is not None:
+                                f_cpu = pack_variable_feats(raw_feats_keep, c_idx, td)
+                            else:
+                                assert feats_fixed_keep is not None
+                                f_cpu = feats_fixed_keep[c_t]
+                            per_gpu_batches[dev_i].append((
+                                len(c_idx),
+                                f_cpu,
+                                mask_keep[c_t],
+                                target_l_keep[c_t],
+                                target_f_keep[c_t],
+                                actions_keep[c_t],
+                                g_keep[c_t],
+                                vt_keep[c_t],
+                                score_keep[c_t] if score_keep is not None else None,
+                                beh_keep[c_t],
+                                w_l_pi_keep[c_t],
+                                w_l_keep[c_t],
+                            ))
 
-                if grad_clip_norm > 0:
+                    if mgpu is None:
+                        optimizer.zero_grad(set_to_none=True)
+                        mb_stats = self._run_train_microbatches_cpo(
+                            self.device, net, q_head, self.score_head, cpo_heads,
+                            per_gpu_batches[0], logical_m, leader_pi_w_sum, leader_w_sum,
+                            f_pi_w_sums, f_q_w_sums,
+                        )
+                    else:
+                        active_gpus = [i for i in range(num_devices) if per_gpu_batches[i]]
+                        for i in active_gpus:
+                            with torch.cuda.device(mgpu.devices[i]):
+                                for p in mgpu.param_lists[i]:
+                                    p.grad = None
+                        futs = [
+                            mgpu.pool.submit(
+                                self._run_train_microbatches_cpo,
+                                mgpu.devices[i],
+                                mgpu.nets[i],
+                                mgpu.aux_replicas[0][i],
+                                mgpu.aux_replicas[1][i],
+                                mgpu.aux_replicas[2][i],
+                                per_gpu_batches[i],
+                                logical_m,
+                                leader_pi_w_sum,
+                                leader_w_sum,
+                                f_pi_w_sums,
+                                f_q_w_sums,
+                            )
+                            for i in active_gpus
+                        ]
+                        mb_stats = {
+                            "policy_loss": 0.0, "q_loss": 0.0, "value_loss": 0.0,
+                            "score_loss": 0.0, "cpo_f_loss": 0.0,
+                        }
+                        for f in futs:
+                            st = f.result()
+                            for k, v in st.items():
+                                mb_stats[k] += v
+                        mgpu.reduce_grads_to_master(len(active_gpus), grad_clip_norm=grad_clip_norm)
+
+                if mgpu is None and grad_clip_norm > 0:
                     torch.nn.utils.clip_grad_norm_(params, grad_clip_norm)
                 optimizer.step()
                 if ema_update_fn is not None:
                     ema_update_fn()
-                if mgpu is not None:
+                batches += 1
+                if mgpu is not None and batches < total_mb_planned:
                     mgpu.broadcast_params_from_master()
 
-                for k, v in mb_stats.items():
-                    if k == "score_loss" and self.score_head is None:
-                        continue
-                    totals[k] += v
-                batches += 1
+                if mb_stats is not None:
+                    for k, v in mb_stats.items():
+                        if k == "score_loss" and self.score_head is None:
+                            continue
+                        totals[k] += v
+
+        if step_loss_accs is not None:
+            summed = [0.0, 0.0, 0.0, 0.0, 0.0]
+            for acc_d in step_loss_accs:
+                vals = acc_d.cpu().tolist()
+                for j in range(5):
+                    summed[j] += vals[j]
+            totals["policy_loss"] = summed[0]
+            totals["q_loss"] = summed[1]
+            totals["value_loss"] = summed[2]
+            if self.score_head is not None:
+                totals["score_loss"] = summed[3]
+            totals["cpo_f_loss"] = summed[4]
 
         out = {k: v / max(1, batches) for k, v in totals.items()}
         kl_fl_cnt = stat_totals["cpo_kl_fl_cnt"]

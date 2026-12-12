@@ -427,6 +427,99 @@ void ArknovaBeliefFeatureExtractor::extract(const IGameState& masked_state, int 
   *x++ = opp.xtokens / 5.0f;
   *x++ = opp.n_zoo_cards / 30.0f;
   for (int a = 0; a < kNumActions; ++a) *x++ = opp.is_upgraded(a) ? 1.0f : 0.0f;
+
+  // BGA community hand-reading signals (+86 dims -> kScalars = 104, kFeatureDim = 1624):
+  // 1. Active Conservation Projects icons (16 dims): icons rewarded by open projects opp can still support
+  std::array<float, kNumIcons> proj_icons{};
+  for (int i = 0; i < s.n_projects; ++i) {
+    const CardIdx pc = s.projects[i];
+    if (!valid_card(pc)) continue;
+    const ProjectTokens* pt = s.tokens_of(pc);
+    bool opp_open = true;
+    if (pt) {
+      bool any_free = false;
+      for (int k = 0; k < 3; ++k) {
+        if (pt->slot[k] == q) opp_open = false;
+        if (pt->slot[k] == -1) any_free = true;
+      }
+      if (!any_free) opp_open = false;
+    }
+    if (!opp_open) continue;
+    const ProjIcon pi = card(pc).proj_icon;
+    if (project_icon_is_plain(pi)) {
+      const int ic = static_cast<int>(project_icon(pi));
+      if (ic >= 0 && ic < kNumIcons) proj_icons[static_cast<std::size_t>(ic)] += 1.0f;
+    }
+  }
+  for (int i = 0; i < kNumIcons; ++i) *x++ = std::min(1.0f, proj_icons[static_cast<std::size_t>(i)] / 2.0f);
+
+  // 2. Opponent Action Row strengths (5 dims — BGA #1 tell for what cards opp is lining up to play!)
+  for (int a = 0; a < kNumActions; ++a) *x++ = opp.strength(a) / 5.0f;
+
+  // 3. Opponent Empty Enclosures (10 dims: std sizes 1..5, rock-adj, water-adj, reptile/aviary/aquarium free cap)
+  std::array<int, 5> empty_std{};
+  bool has_rock_empty = false, has_water_empty = false;
+  int rep_free = 0, avi_free = 0, aqu_free = 0;
+  for (int bi = 0; bi < opp.zoo.n_buildings; ++bi) {
+    const Building& b = opp.zoo.buildings[bi];
+    if (b.kind == BuildingKind::kEnclosure) {
+      if (!b.occupied) {
+        const int sz = std::clamp(effective_capacity(opp, b), 1, 5);
+        ++empty_std[static_cast<std::size_t>(sz - 1)];
+        if (opp.zoo.adjacent_terrain(b.cells, Terrain::kRock) > 0) has_rock_empty = true;
+        if (opp.zoo.adjacent_terrain(b.cells, Terrain::kWater) > 0) has_water_empty = true;
+      }
+    } else if (b.kind == BuildingKind::kReptileHouse) {
+      rep_free += std::max(0, effective_capacity(opp, b) - b.used);
+    } else if (b.kind == BuildingKind::kAviary) {
+      avi_free += std::max(0, effective_capacity(opp, b) - b.used);
+    } else if (b.kind == BuildingKind::kSmallAquarium || b.kind == BuildingKind::kLargeAquarium) {
+      aqu_free += std::max(0, effective_capacity(opp, b) - b.used);
+    }
+  }
+  for (int sz = 0; sz < 5; ++sz) *x++ = std::min(1.0f, empty_std[static_cast<std::size_t>(sz)] / 3.0f);
+  *x++ = has_rock_empty ? 1.0f : 0.0f;
+  *x++ = has_water_empty ? 1.0f : 0.0f;
+  *x++ = std::min(1.0f, rep_free / 5.0f);
+  *x++ = std::min(1.0f, avi_free / 5.0f);
+  *x++ = std::min(1.0f, aqu_free / 5.0f);
+
+  // 4. Opponent Zoo Icons (16), Partner Zoos (5), Universities (9) — prerequisites & Final Scoring direction!
+  const IconCounts opp_ic = icons(opp);
+  for (int i = 0; i < kNumIcons; ++i) *x++ = opp_ic[i] / 10.0f;
+  for (int c = 0; c < kNumContinents; ++c) *x++ = opp.has_partner_zoo(c) ? 1.0f : 0.0f;
+  for (int u = 0; u < kNumUniversities; ++u) *x++ = opp.has_university(static_cast<University>(u)) ? 1.0f : 0.0f;
+
+  // 5. Display icons (16 dims — what cards sit on the display vs what opp ignored/snapped)
+  std::array<float, kNumIcons> disp_ic{};
+  for (int i = 0; i < kDisplaySize; ++i) {
+    if (!valid_card(s.display[i])) continue;
+    const CardDef& cd = card(s.display[i]);
+    for (int k = 0; k < kNumIcons; ++k) disp_ic[static_cast<std::size_t>(k)] += cd.tags[k];
+  }
+  for (int i = 0; i < kNumIcons; ++i) *x++ = std::min(1.0f, disp_ic[static_cast<std::size_t>(i)] / 4.0f);
+
+  // 6. Marine Worlds & Race context (33 dims -> total kScalars = 128, kFeatureDim = 1648)
+  for (int g = 0; g < kNumGrayTiles; ++g) *x++ = (opp.gray_tiles >> g & 1) ? 1.0f : 0.0f;
+  *x++ = s.final_card_discarded ? 1.0f : 0.0f;
+  *x++ = s.marine_worlds ? 1.0f : 0.0f;
+  *x++ = opp.projects_supported() / 5.0f;
+  *x++ = opp.donations_made / 5.0f;
+  *x++ = std::clamp((mine.victory_points() - opp.victory_points()) / 30.0f, -1.0f, 1.0f);
+  // Opponent's 5 public Marine Worlds asymmetric action variants (5 * 4 = 20 dims)
+  for (int a = 0; a < kNumActions; ++a) {
+    const int var = s.marine_worlds ? std::clamp<int>(opp.action_variant[a], 0, 4) : 0;
+    for (int v = 1; v <= 4; ++v) *x++ = (var == v) ? 1.0f : 0.0f;
+  }
+  // Opponent workers / reef engine & own project pace (4 dims)
+  *x++ = opp.workers / static_cast<float>(kMaxWorkers);
+  *x++ = opp.active_workers() / static_cast<float>(kMaxWorkers);
+  int opp_reef = 0;
+  for (int i = 0; i < opp.n_zoo_cards; ++i) {
+    if (card(opp.zoo_cards[i]).reef != ReefKind::kReefNone) ++opp_reef;
+  }
+  *x++ = std::min(1.0f, opp_reef / 6.0f);
+  *x++ = mine.projects_supported() / 5.0f;
   if (x != out->data() + kFeatureDim) throw std::logic_error("arknova belief features: layout mismatch");
 }
 

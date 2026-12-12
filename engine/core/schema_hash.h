@@ -76,6 +76,14 @@ inline StateHash64 IGameState::state_hash_for_perspective(int player) const {
           field.name + "' (viewer_count=" +
           std::to_string(v.viewer_count()) + ")");
     }
+    if (v.is_all_hidden_for(player)) {
+      // O(1) skip for fields completely hidden from `player` (decks, bags,
+      // opponent-only hands). Depends strictly on viewer `player`'s column.
+      h.combine((static_cast<std::uint64_t>(field.id) << 32) ^
+                static_cast<std::uint64_t>(v.data.size()));
+      h.combine(kHiddenHashSentinel);
+      continue;
+    }
     hash_field_bulk(h, field.id, v, player);
   }
   return h.finalize();

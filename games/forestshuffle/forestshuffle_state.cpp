@@ -303,119 +303,122 @@ void ForestShuffleState::hash_field_bulk(Hasher& h, viz::FieldId fid, const viz:
   const auto& d = data;
   switch (fid) {
     case kClearing:
-      for (int c = 0; c < kNumCards; ++c) { h.add(fid); h.add(c); h.add(d.clearing[at(c)] + 7); }
+      h.add(fid);
+      h.add_pod_array(d.clearing.data(), d.clearing.size());
       return;
     case kDiscardPublic:
-      for (int c = 0; c < kNumCards; ++c) { h.add(fid); h.add(c); h.add(d.discard_public[at(c)] + 11); }
+      h.add(fid);
+      h.add_pod_array(d.discard_public.data(), d.discard_public.size());
       return;
     case kCavePublic:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int c = 0; c < kNumCards; ++c) { h.add(fid); h.add(p); h.add(c); h.add(d.cave_public[at(p)][at(c)] + 13); }
+      static_assert(sizeof(d.cave_public) == kNumPlayers * kNumCards * sizeof(std::int8_t));
+      h.add(fid);
+      h.add_pod_array(&d.cave_public[0][0], kNumPlayers * kNumCards);
       return;
     case kHandKnownPublic:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int c = 0; c < kNumCards; ++c) { h.add(fid); h.add(p); h.add(c); h.add(d.hand_known_public[at(p)][at(c)] + 17); }
+      static_assert(sizeof(d.hand_known_public) == kNumPlayers * kNumCards * sizeof(std::int8_t));
+      h.add(fid);
+      h.add_pod_array(&d.hand_known_public[0][0], kNumPlayers * kNumCards);
       return;
     case kHandMaybeFacedown:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int c = 0; c < kNumCards; ++c) { h.add(fid); h.add(p); h.add(c); h.add(d.hand_maybe_facedown[at(p)][at(c)] + 19); }
+      static_assert(sizeof(d.hand_maybe_facedown) == kNumPlayers * kNumCards * sizeof(std::int8_t));
+      h.add(fid);
+      h.add_pod_array(&d.hand_maybe_facedown[0][0], kNumPlayers * kNumCards);
       return;
     case kTreeSpecies:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int t = 0; t < kMaxTreesPerPlayer; ++t) { h.add(fid); h.add(p); h.add(t); h.add(d.tree_species[at(p)][at(t)] + 23); }
+      static_assert(sizeof(d.tree_species) == kNumPlayers * kMaxTreesPerPlayer * sizeof(std::int8_t));
+      h.add(fid);
+      h.add_pod_array(&d.tree_species[0][0], kNumPlayers * kMaxTreesPerPlayer);
       return;
     case kTreeFaceupCard:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int t = 0; t < kMaxTreesPerPlayer; ++t) { h.add(fid); h.add(p); h.add(t); h.add(d.tree_faceup_card[at(p)][at(t)] + 29); }
+      static_assert(sizeof(d.tree_faceup_card) == kNumPlayers * kMaxTreesPerPlayer * sizeof(std::int16_t));
+      h.add(fid);
+      h.add_pod_array(&d.tree_faceup_card[0][0], kNumPlayers * kMaxTreesPerPlayer);
       return;
     case kSlotTopCount:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int t = 0; t < kMaxTreesPerPlayer; ++t) { h.add(fid); h.add(p); h.add(t); h.add(d.slot_top_count[at(p)][at(t)] + 31); }
+      static_assert(sizeof(d.slot_top_count) == kNumPlayers * kMaxTreesPerPlayer * sizeof(std::int8_t));
+      h.add(fid);
+      h.add_pod_array(&d.slot_top_count[0][0], kNumPlayers * kMaxTreesPerPlayer);
       return;
     case kSlotTopCards:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int t = 0; t < kMaxTreesPerPlayer; ++t)
-          for (int k = 0; k < kMaxTopStack; ++k) {
-            h.add(fid); h.add(p); h.add(t); h.add(k); h.add(d.slot_top_cards[at(p)][at(t)][at(k)] + 37);
-          }
+      static_assert(sizeof(d.slot_top_cards) == kNumPlayers * kMaxTreesPerPlayer * kMaxTopStack * sizeof(std::int16_t));
+      h.add(fid);
+      h.add_pod_array(&d.slot_top_cards[0][0][0], kNumPlayers * kMaxTreesPerPlayer * kMaxTopStack);
       return;
     case kSlotBotCount:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int t = 0; t < kMaxTreesPerPlayer; ++t) { h.add(fid); h.add(p); h.add(t); h.add(d.slot_bot_count[at(p)][at(t)] + 41); }
+      static_assert(sizeof(d.slot_bot_count) == kNumPlayers * kMaxTreesPerPlayer * sizeof(std::int8_t));
+      h.add(fid);
+      h.add_pod_array(&d.slot_bot_count[0][0], kNumPlayers * kMaxTreesPerPlayer);
       return;
     case kSlotBotCards:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int t = 0; t < kMaxTreesPerPlayer; ++t)
-          for (int k = 0; k < kMaxToadsPerSlot; ++k) {
-            h.add(fid); h.add(p); h.add(t); h.add(k); h.add(d.slot_bot_cards[at(p)][at(t)][at(k)] + 43);
-          }
+      static_assert(sizeof(d.slot_bot_cards) == kNumPlayers * kMaxTreesPerPlayer * kMaxToadsPerSlot * sizeof(std::int16_t));
+      h.add(fid);
+      h.add_pod_array(&d.slot_bot_cards[0][0][0], kNumPlayers * kMaxTreesPerPlayer * kMaxToadsPerSlot);
       return;
     case kSlotLeftCount:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int t = 0; t < kMaxTreesPerPlayer; ++t) { h.add(fid); h.add(p); h.add(t); h.add(d.slot_left_count[at(p)][at(t)] + 47); }
+      static_assert(sizeof(d.slot_left_count) == kNumPlayers * kMaxTreesPerPlayer * sizeof(std::int8_t));
+      h.add(fid);
+      h.add_pod_array(&d.slot_left_count[0][0], kNumPlayers * kMaxTreesPerPlayer);
       return;
     case kSlotLeftCards:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int t = 0; t < kMaxTreesPerPlayer; ++t)
-          for (int k = 0; k < kMaxHaresPerSlot; ++k) {
-            h.add(fid); h.add(p); h.add(t); h.add(k); h.add(d.slot_left_cards[at(p)][at(t)][at(k)] + 53);
-          }
+      static_assert(sizeof(d.slot_left_cards) == kNumPlayers * kMaxTreesPerPlayer * kMaxHaresPerSlot * sizeof(std::int16_t));
+      h.add(fid);
+      h.add_pod_array(&d.slot_left_cards[0][0][0], kNumPlayers * kMaxTreesPerPlayer * kMaxHaresPerSlot);
       return;
     case kSlotRightCount:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int t = 0; t < kMaxTreesPerPlayer; ++t) { h.add(fid); h.add(p); h.add(t); h.add(d.slot_right_count[at(p)][at(t)] + 59); }
+      static_assert(sizeof(d.slot_right_count) == kNumPlayers * kMaxTreesPerPlayer * sizeof(std::int8_t));
+      h.add(fid);
+      h.add_pod_array(&d.slot_right_count[0][0], kNumPlayers * kMaxTreesPerPlayer);
       return;
     case kSlotRightCards:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int t = 0; t < kMaxTreesPerPlayer; ++t)
-          for (int k = 0; k < kMaxHaresPerSlot; ++k) {
-            h.add(fid); h.add(p); h.add(t); h.add(k); h.add(d.slot_right_cards[at(p)][at(t)][at(k)] + 61);
-          }
+      static_assert(sizeof(d.slot_right_cards) == kNumPlayers * kMaxTreesPerPlayer * kMaxHaresPerSlot * sizeof(std::int16_t));
+      h.add(fid);
+      h.add_pod_array(&d.slot_right_cards[0][0][0], kNumPlayers * kMaxTreesPerPlayer * kMaxHaresPerSlot);
       return;
     case kHandCards:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int c = 0; c < kNumCards; ++c) {
-          h.add(fid); h.add(p); h.add(c);
-          if (p == perspective) h.add(d.hand_cards[at(p)][at(c)] + 67);
-          else h.combine(kHiddenHashSentinel);
-        }
+      h.add(fid);
+      for (int p = 0; p < kNumPlayers; ++p) {
+        h.add(p);
+        if (p == perspective) h.add_pod_array(d.hand_cards[at(p)].data(), kNumCards);
+        else h.combine(kHiddenHashSentinel);
+      }
       return;
     case kTreeSaplingCard:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int t = 0; t < kMaxTreesPerPlayer; ++t) {
-          h.add(fid); h.add(p); h.add(t);
-          if (p == perspective) h.add(d.tree_sapling_card[at(p)][at(t)] + 71);
-          else h.combine(kHiddenHashSentinel);
-        }
+      h.add(fid);
+      for (int p = 0; p < kNumPlayers; ++p) {
+        h.add(p);
+        if (p == perspective) h.add_pod_array(d.tree_sapling_card[at(p)].data(), kMaxTreesPerPlayer);
+        else h.combine(kHiddenHashSentinel);
+      }
       return;
     case kCaveSecret:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int c = 0; c < kNumCards; ++c) {
-          h.add(fid); h.add(p); h.add(c);
-          if (p == perspective) h.add(d.cave_secret[at(p)][at(c)] + 73);
-          else h.combine(kHiddenHashSentinel);
-        }
+      h.add(fid);
+      for (int p = 0; p < kNumPlayers; ++p) {
+        h.add(p);
+        if (p == perspective) h.add_pod_array(d.cave_secret[at(p)].data(), kNumCards);
+        else h.combine(kHiddenHashSentinel);
+      }
       return;
     case kRaccoonMinKind:
+      h.add(fid);
       for (int p = 0; p < kNumPlayers; ++p) {
-        h.add(fid); h.add(p);
+        h.add(p);
         if (p == perspective) h.add(d.raccoon_min_kind[at(p)] + 79);
         else h.combine(kHiddenHashSentinel);
       }
       return;
     case kVoleAllowed:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int c = 0; c < kNumCards; ++c) {
-          h.add(fid); h.add(p); h.add(c);
-          if (p == perspective) h.add(d.vole_allowed[at(p)][at(c)] + 83);
-          else h.combine(kHiddenHashSentinel);
-        }
+      h.add(fid);
+      for (int p = 0; p < kNumPlayers; ++p) {
+        h.add(p);
+        if (p == perspective) h.add_pod_array(d.vole_allowed[at(p)].data(), kNumCards);
+        else h.combine(kHiddenHashSentinel);
+      }
       return;
     case kDeck:
-      for (int i = 0; i < kDeckInitSize; ++i) { h.add(fid); h.add(i); h.combine(kHiddenHashSentinel); }
-      return;
     case kInitialRemoved:
-      for (int c = 0; c < kNumCards; ++c) { h.add(fid); h.add(c); h.combine(kHiddenHashSentinel); }
+      h.add(fid);
+      h.combine(kHiddenHashSentinel);
       return;
     default:
       break;
