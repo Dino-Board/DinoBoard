@@ -494,6 +494,9 @@ void animals_apply(State& s, int fi, const Option& o, Chance& ch) {
     advance(s, fi);
   }
   const CardDef& c = card(m.card);
+  // Official Ark Nova rules & BGA allow resolving interactive attack abilities (Venom,
+  // Constriction, Pilfering, Hypnosis) before gaining the animal's own appeal/conservation.
+  if (!g_upstream_rules) resolve_interactive_abilities(s, p, m.card, ch);
   const int gains_from = s.stack_n;
   gain(s, p, EffectKind::kEffAppeal, c.appeal);
   gain(s, p, EffectKind::kEffConservation, c.conservation);
@@ -520,10 +523,15 @@ void animals_apply(State& s, int fi, const Option& o, Chance& ch) {
   if (!g_upstream_rules && abilities_from > gains_from && s.stack_n > abilities_from) {
     std::rotate(s.stack + gains_from, s.stack + abilities_from, s.stack + s.stack_n);
   }
+  const int icons_from = s.stack_n;
   IconCounts added{};
   const auto& ci = card_icons(m.card);
   for (int k = 0; k < kNumIcons; ++k) added[k] = ci[k];
   icons_played(s, p, added, before, ch);
+  // BGA resolves the animal's own gains & abilities before passive icon triggers (e.g. S270 Expedition).
+  if (!g_upstream_rules && icons_from > gains_from && s.stack_n > icons_from) {
+    std::rotate(s.stack + gains_from, s.stack + icons_from, s.stack + s.stack_n);
+  }
 }
 
 }  // namespace

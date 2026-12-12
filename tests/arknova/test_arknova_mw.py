@@ -188,12 +188,8 @@ def test_mw_aquarium_side1_and_reef_chain():
     if _core(gs2)["stack"][-1]["kind"] == "act_animals":
         play_key = next(k for k, _ in gs2.external_options() if json.loads(k)[0] == "play" and json.loads(k)[1] == "534")
         _step_key(gs2, play_key)
-    # Should now be on ab_reef choosing order of A530 & A534!
-    c_mid = _core(gs2)
-    assert c_mid["stack"][-1]["kind"] == "ab_reef", f"expected ab_reef, got {c_mid['stack']}"
-    reef_opts = [json.loads(k) for k, _ in gs2.external_options()]
-    assert {o[1] for o in reef_opts if o[0] == "reef"} == {"530", "534"}
-    # Resolve both reef dwellers
+    # BGA auto-resolves unconditional +3 money (A534) immediately, and with only A530 left
+    # auto-resolves A530 (+2 appeal) too without prompting an ab_reef choice.
     while _core(gs2)["stack"] and _core(gs2)["stack"][-1]["kind"] == "ab_reef":
         k = gs2.external_options()[0][0]
         _step_key(gs2, k)
@@ -283,3 +279,212 @@ def test_mw_greedy_and_beam_heuristics():
         h = "beam_3x8" if gs.current_player == 0 else "greedy"
         gs.apply_action(gs.get_heuristic_action(h)["action"])
     assert gs.is_terminal
+
+
+def test_bga_audit_interactive_attack_before_appeal():
+    """BGA shadow-audit regression: interactive attacks (e.g. Venom 2 on A470) evaluate target
+    appeal BEFORE adding the played animal's own appeal."""
+    st = _core(_play_to_turn(seed=710))
+    p = st["current"]
+    opp = 1 - p
+    pl = st["players"][p]
+    # Attacker appeal=10, opponent appeal=12; A470 (Western Green Mamba) has size=2, appeal=5, VENOM 2.
+    # Before playing A470: 12 > 10 -> Venom MUST trigger; after playing: 15 > 12 (old bug skipped Venom).
+    pl["appeal"] = 10
+    st["players"][opp]["appeal"] = 12
+    pl["money"] = 40
+    pl["reputation"] = 5
+    pl["upgraded"] = ["animals"]
+    pl["slots"] = ["build", "cards", "association", "sponsors", "animals"]
+    pl["hand"] = ["470"]
+    pl["partner_zoos"] = ["africa"]
+    pl["universities"] = ["uni_reptile"]
+    st["deck"] = [c for c in st["deck"] if c != "470"]
+    st["discard"] = [c for c in st["discard"] if c != "470"]
+    st["display"] = [st["deck"].pop() if c == "470" else c for c in st["display"]]
+    st["players"][opp]["hand"] = [c for c in st["players"][opp]["hand"] if c != "470"]
+    pl["buildings"] = [{
+        "id": 0, "kind": "enclosure", "size": 2, "occupied": False, "name": None, "used": 0, "extra_size": 0,
+        "cells": [[0, 0], [0, 1]],
+    }]
+    pl["housing"] = {}
+    st["players"][opp]["action_tokens"] = {}
+
+    gs = engine.GameSession(GAME, 0, "")
+    gs.load_external_state(json.dumps(st))
+    _step_key(gs, '["act","animals",0]')
+    if _core(gs)["stack"][-1]["kind"] == "act_animals":
+        play_key = next(k for k, _ in gs.external_options() if json.loads(k)[:2] == ["play", "470"])
+        _step_key(gs, play_key)
+    c = _core(gs)
+    opp_tokens = c["players"][opp]["action_tokens"]
+    venom_cnt = sum(toks.count("venom") for toks in opp_tokens.values())
+    assert venom_cnt == 2, f"Expected 2 Venom tokens before appeal gain, got {opp_tokens}"
+    assert c["players"][p]["appeal"] == 16
+
+
+def test_bga_audit_dual_conservation_tiles_any_order():
+    """BGA shadow-audit regression: crossing conservation 5 and 8 in one step offers tiles from
+    both bonus slots simultaneously and lets the player pick either slot first."""
+    st = _core(_play_to_turn(seed=711))
+    p = st["current"]
+    pl = st["players"][p]
+    pl["conservation"] = 8
+    st["bonus_tiles"] = {
+        "5": ["university", "adapt3"],
+        "8": ["ignore3", "multiplier"],
+    }
+    st["stack"] = [
+        {"kind": "turn", "player": p, "data": {}},
+        {"kind": "conservation_tile", "player": p, "data": {"space": 8}},
+        {"kind": "conservation_tile", "player": p, "data": {"space": 5}},
+    ]
+    gs = engine.GameSession(GAME, 0, "")
+    gs.load_external_state(json.dumps(st))
+    keys = [json.loads(k) for k, _ in gs.external_options()]
+    assert ["tile", "ignore3"] in keys
+    assert ["tile", "adapt3"] in keys
+    # Pick slot-8 tile FIRST -> slot 8 frame pops, slot 5 frame remains!
+    _step_key(gs, '["tile","ignore3"]')
+    c = _core(gs)
+    assert c["stack"][-1]["kind"] == "conservation_tile"
+    assert c["stack"][-1]["data"]["space"] == 5
+    keys2 = [json.loads(k) for k, _ in gs.external_options()]
+    assert ["tile", "adapt3"] in keys2
+    assert ["tile", "multiplier"] not in keys2
+
+
+def test_bga_audit_gray_sponsor_immediate_use_and_skip_keeps():
+    """BGA shadow-audit regression: gaining sponsor_gray bonus tile immediately offers paid_sponsor;
+    skipping preserves the gray tile, while playing consumes it."""
+    st = _core(_play_to_turn(seed=712))
+    p = st["current"]
+    pl = st["players"][p]
+    pl["conservation"] = 5
+    pl["money"] = 40
+    pl["hand"] = ["203"]  # Veterinarian (level 4, zero requirements)
+    for z in ("deck", "discard", "display"):
+        st[z] = [c for c in st[z] if c != "203"]
+    st["players"][1 - p]["hand"] = [c for c in st["players"][1 - p]["hand"] if c != "203"]
+    pl["marine_worlds"]["gray_tiles"] = 0
+    st["bonus_tiles"] = {"5": ["sponsor_gray"], "8": []}
+    st["stack"] = [
+        {"kind": "turn", "player": p, "data": {}},
+        {"kind": "conservation_tile", "player": p, "data": {"space": 5}},
+    ]
+
+    # Branch 1: pick sponsor_gray -> immediately enters paid_sponsor -> skip keeps gray_tiles bit 0!
+    gs = engine.GameSession(GAME, 0, "")
+    gs.load_external_state(json.dumps(st))
+    _step_key(gs, '["tile","sponsor_gray"]')
+    c1 = _core(gs)
+    assert c1["stack"][-1]["kind"] == "paid_sponsor", f"stack={c1['stack']}"
+    assert c1["stack"][-1]["data"].get("from_gray") is True
+    assert (c1["players"][p]["marine_worlds"]["gray_tiles"] & 1) == 1
+    _step_key(gs, '["skip"]')
+    c1_after = _core(gs)
+    assert c1_after["stack"][-1]["kind"] == "turn"
+    assert (c1_after["players"][p]["marine_worlds"]["gray_tiles"] & 1) == 1
+
+    # Branch 2: pick sponsor_gray -> play sponsor 203 immediately -> consumes gray_tiles bit 0!
+    gs2 = engine.GameSession(GAME, 0, "")
+    gs2.load_external_state(json.dumps(st))
+    _step_key(gs2, '["tile","sponsor_gray"]')
+    play_k = next(k for k, _ in gs2.external_options() if json.loads(k)[:2] == ["play", "203"])
+    _step_key(gs2, play_k)
+    c2_after = _core(gs2)
+    assert "203" in c2_after["players"][p]["zoo_cards"]
+    assert (c2_after["players"][p]["marine_worlds"]["gray_tiles"] & 1) == 0
+
+
+def test_bga_audit_boost_before_extra_action_order():
+    """BGA shadow-audit regression: when both Boost/Clever and Extra Action are queued for after-turn,
+    Boost/Clever resolves before Extra Action."""
+    st = _core(_play_to_turn(seed=713))
+    p = st["current"]
+    pl = st["players"][p]
+    pl["money"] = 40
+    pl["slots"] = ["sponsors", "build", "cards", "association", "animals"]
+    st["turn_flags"] = {}
+    st["turn"] = {
+        "action": "animals", "strength": 5, "base_strength": 5, "upgraded": False, "xtoken": False,
+        "after": [
+            ["extra_action", p, {"actions": ["cards", "build"], "optional": True, "owner": p}],
+            ["ab_boost", p, {"action": "sponsors"}],
+        ],
+    }
+    st["stack"] = [
+        {"kind": "turn_end", "player": p, "data": {"phase": 0}},
+        {"kind": "act_animals", "player": p, "data": {"phase": "play", "remaining": 0, "played": 0, "all_small": True, "upgraded": False}},
+    ]
+    gs = engine.GameSession(GAME, 0, "")
+    gs.load_external_state(json.dumps(st))
+    _step_key(gs, '["done"]')
+    c = _core(gs)
+    # settle() runs turn_end -> pushes extra_action below ab_boost -> top frame MUST be ab_boost!
+    assert c["stack"][-1]["kind"] == "ab_boost", f"Expected ab_boost on top, got {c['stack']}"
+    assert any(fr["kind"] == "extra_action" for fr in c["stack"][:-1])
+
+
+def test_mw_encoder_and_belief_features():
+    """Verify Marine Worlds encoder features (8-aligned 264-dim tokens, draft pool/kept, asymmetric
+    action_variant, wave/reef, MW global flags) and upgraded 1648-dim belief features are active."""
+    import sys
+    from pathlib import Path
+    import numpy as np
+
+    sys.path.insert(0, str(Path(__file__).parent))
+    from arknova_reference import decode
+
+    meta = engine.game_metadata(GAME)
+    token_dim = meta["token_layout"]["token_dim"]
+    assert token_dim == 264 and token_dim % 8 == 0
+    assert meta["belief_feature_dim"] == 1648 and meta["belief_feature_dim"] % 8 == 0
+
+    seen_mw_global = False
+    seen_draft = False
+    seen_variant_nz = False
+    seen_wave_or_reef = False
+    seen_belief_extra_nz = False
+    seen_mw_belief_nz = False
+
+    import random
+    for seed in (101, 102, 103):
+        rng = random.Random(seed)
+        gs = engine.GameSession(GAME, seed=seed)
+        for _ in range(180):
+            if gs.is_terminal:
+                break
+            p = gs.current_player
+            raw = gs._encode(p)["features"]
+            arr = np.asarray(raw, dtype=np.float32)
+            assert arr.size % token_dim == 0 and np.all(np.isfinite(arr))
+            for tok in decode(raw):
+                if tok.type == "global":
+                    if tok["marine_worlds"] > 0.5:
+                        seen_mw_global = True
+                elif tok.type == "player":
+                    if sum(tok["draft_pool"]) > 0 or sum(tok["draft_kept"]) > 0:
+                        seen_draft = True
+                elif tok.type == "action_card":
+                    if sum(tok["variant"][1:]) > 0:
+                        seen_variant_nz = True
+                elif tok.type == "card":
+                    if tok["wave"] > 0.5 or sum(tok["reef"]) > 0:
+                        seen_wave_or_reef = True
+            bf = np.asarray(gs.belief_features(p), dtype=np.float32)
+            if bf.size > 0:
+                assert bf.shape == (1648,) and np.all(np.isfinite(bf))
+                if np.any(bf[1538:1624] != 0):
+                    seen_belief_extra_nz = True
+                if np.any(bf[1624:1644] != 0):
+                    seen_mw_belief_nz = True
+            gs.apply_action(rng.choice(gs.get_legal_actions()))
+
+    assert seen_mw_global, "marine_worlds global flag never active in arknova_mw"
+    assert seen_draft, "draft_pool/draft_kept never active during arknova_mw setup draft"
+    assert seen_variant_nz, "asymmetric action_card.variant (1..4) never active in arknova_mw"
+    assert seen_wave_or_reef, "wave/reef card features never active in arknova_mw"
+    assert seen_belief_extra_nz, "upgraded BGA hand-reading belief features [1538:1624] all zero"
+    assert seen_mw_belief_nz, "Marine Worlds opp action_variant belief features [1624:1644] all zero"
+

@@ -347,6 +347,7 @@ def _run_selfplay_batch_concurrent(
         uct2_arrival_visits=train_cfg["uct2_arrival_visits"],
         exploration=selfplay_exploration_args(train_cfg),
         search=train_cfg.get("search", {}),
+        disable_cuda_graph=bool(ev_cfg.get("disable_cuda_graph", False)),
     )
     episodes = out["episodes"]
     # Pipeline downstream expects latest_seat=None for mirror, int>=0 for pool.

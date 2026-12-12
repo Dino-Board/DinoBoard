@@ -1,0 +1,1137 @@
+/* 7 Wonders Duel (Base + Pantheon + Agora) — BGA-grade high-clarity tabletop UI */
+
+.swd-board-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 1096px;
+  max-width: 100%;
+  user-select: none;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+/* ── Top Phase Banner & Utilities ────────────────────────────────────────── */
+.swd-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 700;
+  color: #fff;
+  background: linear-gradient(135deg, #1e293b 0%, #334155 100%);
+  box-shadow: 0 3px 10px rgba(15, 23, 42, 0.16);
+}
+.swd-banner.turn-p0 { background: linear-gradient(135deg, #1d4ed8 0%, #2563eb 100%); }
+.swd-banner.turn-p1 { background: linear-gradient(135deg, #b91c1c 0%, #dc2626 100%); }
+.swd-banner.is-setup { background: linear-gradient(135deg, #92400e 0%, #d97706 100%); }
+.swd-banner.is-done  { background: linear-gradient(135deg, #065f46 0%, #059669 100%); }
+
+.swd-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.swd-banner-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.swd-age-badge {
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  background: rgba(15, 23, 42, 0.34);
+  border: 1px solid rgba(255, 255, 255, 0.28);
+}
+.swd-wonder-cap-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  background: rgba(251, 191, 36, 0.22);
+  border: 1px solid rgba(251, 191, 36, 0.55);
+  color: #fef3c7;
+}
+.swd-wonder-cap-badge.cap-warn {
+  background: rgba(239, 68, 68, 0.38);
+  border-color: #fca5a5;
+  color: #fff;
+}
+.swd-extra-badge {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  background: #fde047;
+  color: #713f12;
+}
+.swd-banner-btn {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  cursor: pointer;
+}
+.swd-banner-btn:hover { background: rgba(255, 255, 255, 0.28); }
+
+.swd-seat-pill {
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  background: rgba(255, 255, 255, 0.18);
+  border: 1px solid rgba(255, 255, 255, 0.32);
+}
+.swd-seat-pill.p0 { background: #1d4ed8; }
+.swd-seat-pill.p1 { background: #dc2626; }
+
+/* ── Shared Panel ────────────────────────────────────────────────────────── */
+.swd-panel {
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  padding: 7px 10px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+}
+.swd-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 11px;
+  font-weight: 800;
+  color: #1e293b;
+}
+.swd-panel-sub {
+  font-size: 11px;
+  font-weight: 600;
+  color: #64748b;
+}
+
+/* ── Military Track (BGA style with VP zones & Looting tokens) ───────────── */
+.swd-mil-header-ends {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 11px;
+  font-weight: 800;
+  margin-bottom: 4px;
+}
+.swd-mil-end-left { color: #b91c1c; }
+.swd-mil-end-right { color: #1d4ed8; }
+.swd-mil-end-left.is-p0 { color: #1d4ed8; }
+.swd-mil-end-right.is-p1 { color: #b91c1c; }
+
+.swd-mil-track {
+  display: grid;
+  grid-template-columns: repeat(19, 1fr);
+  gap: 3px;
+  align-items: stretch;
+}
+.swd-mil-cell {
+  position: relative;
+  min-height: 36px;
+  border-radius: 6px;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  font-size: 10px;
+  font-weight: 800;
+  color: #475569;
+  padding: 2px 1px;
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+.swd-mil-cell.zone-zero { background: #e2e8f0; border-color: #94a3b8; color: #0f172a; }
+.swd-mil-cell.zone-left  { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+.swd-mil-cell.zone-right { background: #eff6ff; border-color: #bfdbfe; color: #1e40af; }
+.swd-mil-cell.zone-left.is-p0  { background: #eff6ff; border-color: #bfdbfe; color: #1e40af; }
+.swd-mil-cell.zone-right.is-p1 { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+.swd-mil-cell.zone-cap   { background: #fee2e2; border-color: #ef4444; color: #991b1b; }
+.swd-mil-cell.has-pawn {
+  background: linear-gradient(135deg, #dc2626 0%, #ef4444 100%) !important;
+  border-color: #7f1d1d !important;
+  color: #fff !important;
+  box-shadow: 0 2px 8px rgba(220, 38, 38, 0.45);
+  transform: scale(1.06);
+  z-index: 2;
+}
+.swd-mil-cell.has-minerva {
+  background: #ede9fe !important;
+  border-color: #7c3aed !important;
+  color: #5b21b6 !important;
+}
+.swd-mil-cell.is-legal {
+  cursor: pointer;
+  border-color: #f59e0b !important;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.45);
+}
+.swd-mil-cell.is-legal:hover { transform: translateY(-2px); }
+
+.swd-mil-vp-tag {
+  font-size: 9px;
+  font-weight: 700;
+  opacity: 0.78;
+  line-height: 1;
+}
+.swd-mil-loot {
+  font-size: 9px;
+  font-weight: 800;
+  padding: 0 3px;
+  border-radius: 4px;
+  background: #fef08a;
+  color: #854d0e;
+  border: 1px solid #eab308;
+  line-height: 1.25;
+}
+.swd-mil-loot.spent {
+  background: #f1f5f9;
+  color: #94a3b8;
+  border-color: #cbd5e1;
+  text-decoration: line-through;
+  opacity: 0.55;
+}
+
+.swd-chamber-acts {
+  display: flex;
+  gap: 3px;
+  margin-top: 2px;
+}
+.swd-chamber-btn {
+  flex: 1;
+  border: 0;
+  border-radius: 5px;
+  padding: 2px 3px;
+  font-size: 9.5px;
+  font-weight: 800;
+  cursor: pointer;
+  color: #fff;
+}
+.swd-chamber-btn.place { background: #16a34a; }
+.swd-chamber-btn.move { background: #0284c7; }
+.swd-chamber-btn:hover { filter: brightness(1.08); }
+
+/* ── Progress Tokens Strip + Divinity Decks ──────────────────────────────── */
+.swd-prog-strip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed #e2e8f0;
+}
+.swd-prog-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 700;
+  background: #ecfdf5;
+  border: 1.5px solid #6ee7b7;
+  color: #065f46;
+  cursor: default;
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+.swd-prog-chip .swd-prog-short {
+  font-size: 10px;
+  font-weight: 600;
+  color: #047857;
+  background: rgba(255, 255, 255, 0.75);
+  padding: 0 4px;
+  border-radius: 4px;
+}
+.swd-prog-chip.locked {
+  opacity: 0.45;
+  text-decoration: line-through;
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #64748b;
+}
+.swd-prog-chip.is-legal {
+  cursor: pointer;
+  border-color: #f59e0b;
+  background: #fef3c7;
+  color: #92400e;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35);
+}
+.swd-prog-chip.is-legal:hover { transform: translateY(-1px); }
+
+.swd-decks-bar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+  flex-wrap: wrap;
+}
+.swd-deck-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 800;
+  border: 1px solid #cbd5e1;
+  background: #f8fafc;
+  color: #334155;
+}
+.swd-deck-pill.clickable {
+  cursor: pointer;
+  background: #fff7ed;
+  border-color: #fb923c;
+  color: #9a3412;
+}
+.swd-deck-pill.clickable:hover { background: #ffedd5; }
+
+/* ── Pantheon + Agora Senate Side-by-Side (Expanded & BGA-grouped) ───────── */
+.swd-tracks-grid {
+  display: grid;
+  grid-template-columns: 1.05fr 1.15fr;
+  gap: 8px;
+}
+
+/* Pantheon 6 Shrines */
+.swd-pantheon-row {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 4px;
+}
+.swd-shrine {
+  border-radius: 8px;
+  border: 1.5px solid #cbd5e1;
+  background: #f8fafc;
+  padding: 4px 4px 5px;
+  min-height: 78px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 2px;
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+.swd-shrine.is-legal {
+  cursor: pointer;
+  border-color: #f59e0b !important;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.48);
+}
+.swd-shrine.is-legal:hover { transform: translateY(-2px); }
+.swd-shrine-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 800;
+  color: #475569;
+}
+.swd-shrine-name {
+  font-size: 11px;
+  font-weight: 800;
+  color: #0f172a;
+  line-height: 1.15;
+}
+.swd-shrine-eff {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: #334155;
+  line-height: 1.15;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+}
+.swd-shrine-costs {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 9.5px;
+  font-weight: 800;
+  padding-top: 2px;
+  border-top: 1px solid rgba(15, 23, 42, 0.08);
+}
+.swd-shrine-cost-me  { color: #1d4ed8; }
+.swd-shrine-cost-opp { color: #b91c1c; opacity: 0.85; }
+
+/* Agora Senate 3 Zones x 2 Chambers */
+.swd-senate-zones {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 5px;
+}
+.swd-senate-zone {
+  background: #f8fafc;
+  border: 1px solid #cbd5e1;
+  border-radius: 8px;
+  padding: 3px 4px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.swd-senate-zone-lbl {
+  font-size: 9.5px;
+  font-weight: 800;
+  text-align: center;
+  color: #475569;
+  letter-spacing: 0.02em;
+}
+.swd-senate-pair {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+}
+.swd-chamber {
+  border-radius: 7px;
+  border: 1.5px solid #cbd5e1;
+  background: #ffffff;
+  padding: 4px;
+  min-height: 70px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 3px;
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+.swd-chamber.ctrl-p0 { border-color: #2563eb; background: #eff6ff; }
+.swd-chamber.ctrl-p1 { border-color: #dc2626; background: #fef2f2; }
+.swd-chamber.is-legal {
+  cursor: pointer;
+  border-color: #f59e0b !important;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.5);
+}
+.swd-chamber.is-legal:hover { transform: translateY(-2px); }
+
+.swd-chamber-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 10px;
+  font-weight: 800;
+  color: #334155;
+}
+.swd-chamber-cubes-viz {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.swd-cube-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-wrap: wrap;
+  font-size: 10px;
+  font-weight: 800;
+}
+.swd-cube-pip {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+}
+.swd-cube-pip.p0 { background: #2563eb; box-shadow: 0 1px 2px rgba(37, 99, 235, 0.45); }
+.swd-cube-pip.p1 { background: #dc2626; box-shadow: 0 1px 2px rgba(220, 38, 38, 0.45); }
+.swd-cube-num.p0 { color: #1d4ed8; }
+.swd-cube-num.p1 { color: #b91c1c; }
+
+.swd-decree-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 2px 4px;
+  border-radius: 4px;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  color: #475569;
+  text-align: center;
+  line-height: 1.15;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.swd-decree-tag.face-up {
+  background: #fef3c7;
+  border-color: #f59e0b;
+  color: #92400e;
+}
+.swd-decree-tag.is-legal {
+  cursor: pointer;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.55);
+}
+
+/* ── Contextual Action Tray (Special Nodes / Multi-Step Sub-choices) ─────── */
+.swd-action-tray {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  background: linear-gradient(135deg, #fffbeb 0%, #fef3c7 100%);
+  border: 1.5px solid #f59e0b;
+  border-radius: 10px;
+  box-shadow: 0 2px 8px rgba(245, 158, 11, 0.16);
+}
+.swd-tray-label {
+  font-size: 12px;
+  font-weight: 800;
+  color: #92400e;
+  margin-right: 4px;
+}
+.swd-act-btn {
+  height: auto;
+  min-height: 28px;
+  padding: 4px 11px;
+  border-radius: 7px;
+  font-size: 12px;
+  font-weight: 700;
+  background: #ffffff;
+  color: #1e293b;
+  border: 1.5px solid #94a3b8;
+  cursor: pointer;
+  transition: transform 0.1s, border-color 0.1s, background 0.1s;
+}
+.swd-act-btn:hover { border-color: #2563eb; background: #eff6ff; transform: translateY(-1px); }
+.swd-act-btn.primary { background: #16a34a; color: #fff; border-color: #15803d; }
+.swd-act-btn.primary:hover { background: #15803d; }
+.swd-act-btn.accent { background: #7c3aed; color: #fff; border-color: #6d28d9; }
+.swd-act-btn.accent:hover { background: #6d28d9; }
+
+/* ── Wonder Draft / Active Selection Panel ───────────────────────────────── */
+.swd-selection-panel {
+  background: linear-gradient(135deg, #fefce8 0%, #fffbeb 100%);
+  border: 2px solid #eab308;
+  border-radius: 11px;
+  padding: 10px 12px;
+  box-shadow: 0 4px 14px rgba(234, 179, 8, 0.18);
+}
+.swd-sel-title {
+  font-size: 13px;
+  font-weight: 800;
+  color: #854d0e;
+  margin-bottom: 8px;
+}
+.swd-sel-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
+  gap: 8px;
+}
+.swd-sel-card {
+  background: #ffffff;
+  border: 1.5px solid #cbd5e1;
+  border-radius: 9px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+.swd-sel-card.is-legal {
+  cursor: pointer;
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35);
+}
+.swd-sel-card.is-legal:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 6px 14px rgba(245, 158, 11, 0.35);
+}
+.swd-sel-name { font-size: 13px; font-weight: 800; color: #0f172a; }
+.swd-sel-meta { font-size: 11px; font-weight: 700; color: #475569; }
+.swd-sel-desc { font-size: 11.5px; color: #334155; line-height: 1.35; }
+
+/* ── Age Pyramid Board (BGA wide generous layout) ────────────────────────── */
+.swd-pyramid-wrap {
+  position: relative;
+  background: radial-gradient(ellipse at 50% 35%, #fdf8ec 0%, #f0e3c6 100%);
+  border: 1.5px solid #c9b58c;
+  border-radius: 12px;
+  padding: 12px 10px 14px;
+  box-shadow: inset 0 2px 10px rgba(120, 90, 40, 0.12), 0 4px 14px rgba(15, 23, 42, 0.08);
+  overflow: hidden;
+}
+.swd-pyramid-stage {
+  position: relative;
+  width: 1072px;
+  margin: 0 auto;
+}
+
+.swd-card {
+  position: absolute;
+  width: 138px;
+  height: 92px;
+  border-radius: 8px;
+  border: 1.5px solid #94a3b8;
+  background: #ffffff;
+  box-shadow: 0 3px 8px rgba(15, 23, 42, 0.16);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transition: transform 0.14s, box-shadow 0.14s, border-color 0.14s;
+}
+.swd-card.is-covered {
+  filter: brightness(0.95);
+  border-color: #94a3b8;
+}
+.swd-card.is-exposed {
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.42), 0 5px 14px rgba(15, 23, 42, 0.22);
+}
+.swd-card.is-exposed:hover {
+  transform: translateY(-3px);
+  z-index: 60 !important;
+  box-shadow: 0 0 0 2.5px #f59e0b, 0 10px 22px rgba(15, 23, 42, 0.28);
+}
+.swd-card.is-covered:hover {
+  z-index: 55 !important;
+  filter: brightness(1);
+}
+.swd-card.is-direct-legal {
+  cursor: pointer;
+  border-color: #ef4444;
+  box-shadow: 0 0 0 2.5px rgba(239, 68, 68, 0.55);
+}
+
+/* Face-down card backs */
+.swd-card.is-facedown {
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  color: #f8fafc;
+  font-weight: 800;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+}
+.swd-card.is-facedown.age-1 { background: linear-gradient(135deg, #92400e 0%, #b45309 100%); border-color: #78350f; }
+.swd-card.is-facedown.age-2 { background: linear-gradient(135deg, #1e3a8a 0%, #2563eb 100%); border-color: #172554; }
+.swd-card.is-facedown.age-3 { background: linear-gradient(135deg, #581c87 0%, #7e22ce 100%); border-color: #3b0764; }
+.swd-card.is-facedown.age-4 { background: linear-gradient(135deg, #4c1d95 0%, #6d28d9 100%); border-color: #2e1065; }
+.swd-card.is-facedown.age-5 { background: linear-gradient(135deg, #1e293b 0%, #334155 100%); border-color: #0f172a; }
+.swd-card.is-facedown.age-6 { background: linear-gradient(135deg, #701a75 0%, #a21caf 100%); border-color: #4a044e; }
+
+/* Card header colored by building type */
+.swd-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+  padding: 3px 5px;
+  font-size: 10.5px;
+  font-weight: 800;
+  color: #fff;
+  line-height: 1.15;
+  flex-shrink: 0;
+}
+.bt-brown   { background: #854d0e; }
+.bt-grey    { background: #64748b; }
+.bt-blue    { background: #2563eb; }
+.bt-green   { background: #15803d; }
+.bt-yellow  { background: #ca8a04; }
+.bt-red     { background: #dc2626; }
+.bt-purple  { background: #7e22ce; }
+.bt-senator { background: #1e293b; }
+
+.swd-card-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.swd-cost-pill {
+  flex-shrink: 0;
+  font-size: 9.5px;
+  font-weight: 800;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(15, 23, 42, 0.35);
+  color: #fff;
+}
+.swd-cost-pill.free  { background: #16a34a; color: #fff; }
+.swd-cost-pill.chain { background: #facc15; color: #713f12; }
+.swd-cost-pill.cant  { background: rgba(127, 29, 29, 0.85); color: #fecaca; }
+
+.swd-card-body {
+  flex: 1;
+  padding: 3px 5px 2px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 2px;
+  font-size: 10px;
+  color: #1e293b;
+}
+.swd-card-eff-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+}
+.swd-card-eff {
+  font-size: 11px;
+  font-weight: 800;
+  color: #0f172a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.swd-card-rawcost {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #64748b;
+  flex-shrink: 0;
+}
+.swd-card-sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+  font-size: 9px;
+  font-weight: 700;
+}
+.swd-chain-tag {
+  color: #b45309;
+  background: #fef3c7;
+  padding: 0 3px;
+  border-radius: 3px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 82px;
+}
+.swd-opp-cost {
+  color: #b91c1c;
+  background: #fee2e2;
+  padding: 0 3px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+
+.swd-card-actions {
+  display: flex;
+  gap: 2px;
+  padding: 0 4px 4px;
+  flex-shrink: 0;
+}
+.swd-mini-btn {
+  flex: 1;
+  height: 20px;
+  padding: 0 2px;
+  border-radius: 4px;
+  font-size: 9.5px;
+  font-weight: 800;
+  border: none;
+  cursor: pointer;
+  color: #fff;
+  line-height: 1;
+  white-space: nowrap;
+}
+.swd-mini-btn.build   { background: #16a34a; }
+.swd-mini-btn.build:hover { background: #15803d; }
+.swd-mini-btn.discard { background: #d97706; }
+.swd-mini-btn.discard:hover { background: #b45309; }
+.swd-mini-btn.wonder  { background: #7c3aed; }
+.swd-mini-btn.wonder:hover { background: #6d28d9; }
+.swd-mini-btn.consp   { background: #334155; }
+.swd-mini-btn.consp:hover { background: #0f172a; }
+
+/* Mythology / Offering pin on pyramid card */
+.swd-token-pin {
+  position: absolute;
+  top: -2px;
+  right: 2px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  font-size: 9.5px;
+  font-weight: 800;
+  background: #fffbeb;
+  border: 1.5px solid #d97706;
+  color: #78350f;
+  box-shadow: 0 2px 5px rgba(0, 0, 0, 0.25);
+  z-index: 4;
+  pointer-events: none;
+}
+
+/* ── Player Area: BGA Structured Dual Empires ────────────────────────────── */
+.swd-player-root {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  width: 1096px;
+  max-width: 100%;
+}
+.swd-empires-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.swd-empire {
+  background: #ffffff;
+  border: 2px solid #cbd5e1;
+  border-radius: 12px;
+  padding: 9px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+}
+.swd-empire.is-p0 { border-left: 5px solid #2563eb; }
+.swd-empire.is-p1 { border-left: 5px solid #dc2626; }
+.swd-empire.is-active {
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35), 0 4px 12px rgba(15, 23, 42, 0.09);
+}
+
+.swd-emp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.swd-emp-title {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: #0f172a;
+}
+.swd-emp-stats {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.swd-stat-chip {
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 800;
+  background: #f1f5f9;
+  color: #334155;
+}
+.swd-stat-chip.vp   { background: #fef3c7; color: #92400e; }
+.swd-stat-chip.coin { background: #fef9c3; color: #854d0e; }
+.swd-stat-chip.sci  { background: #dcfce7; color: #166534; }
+.swd-stat-chip.disc { background: #ffedd5; color: #9a3412; }
+
+/* Resource & Bank Trade Price Bar */
+.swd-economy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  padding: 5px 7px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+}
+.swd-res-grid {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.swd-res-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: #ffffff;
+  border: 1px solid #cbd5e1;
+  font-size: 10.5px;
+  font-weight: 800;
+  color: #1e293b;
+}
+.swd-res-buy {
+  font-size: 9.5px;
+  font-weight: 700;
+  color: #64748b;
+  padding-left: 2px;
+  border-left: 1px solid #e2e8f0;
+}
+.swd-res-buy.cheap { color: #15803d; font-weight: 800; }
+.swd-res-buy.pricey { color: #b91c1c; }
+
+.swd-sci-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.swd-sci-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+  padding: 1px 5px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 800;
+  background: #dcfce7;
+  border: 1px solid #86efac;
+  color: #166534;
+}
+.swd-sci-badge.pair {
+  background: #fef08a;
+  border-color: #eab308;
+  color: #854d0e;
+}
+
+/* 4 Wonders Grid (full visible cost + effect!) */
+.swd-wonders-row {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 5px;
+}
+.swd-wonder-mini {
+  border-radius: 8px;
+  border: 1.5px solid #cbd5e1;
+  background: #fafaf9;
+  padding: 5px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  transition: transform 0.12s, box-shadow 0.12s;
+}
+.swd-wonder-mini.built {
+  background: linear-gradient(135deg, #fefce8 0%, #fef3c7 100%);
+  border-color: #eab308;
+}
+.swd-wonder-mini.locked-cap {
+  opacity: 0.55;
+  background: #f1f5f9;
+  border-style: dashed;
+}
+.swd-wonder-mini.is-legal {
+  cursor: pointer;
+  border-color: #f59e0b !important;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.5);
+}
+.swd-wonder-mini.is-legal:hover { transform: translateY(-1px); }
+
+.swd-wonder-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px;
+}
+.swd-wonder-mini-name {
+  font-size: 11px;
+  font-weight: 800;
+  color: #0f172a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.swd-wonder-status {
+  font-size: 10px;
+  font-weight: 800;
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #e2e8f0;
+  color: #334155;
+}
+.swd-wonder-mini.built .swd-wonder-status { background: #16a34a; color: #fff; }
+.swd-wonder-status.affordable { background: #dbeafe; color: #1d4ed8; }
+.swd-wonder-status.cant { background: #fee2e2; color: #b91c1c; }
+
+.swd-wonder-mini-desc {
+  font-size: 10px;
+  color: #475569;
+  line-height: 1.25;
+}
+
+/* BGA 7-Column Color-Grouped Built City */
+.swd-city-cols {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+.swd-city-col {
+  flex: 0 1 124px;
+  min-width: 96px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.swd-city-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 3px;
+  padding: 2px 5px;
+  border-radius: 5px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #fff;
+  cursor: default;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.16);
+}
+.swd-city-card.is-legal {
+  cursor: pointer;
+  outline: 2px solid #f59e0b;
+  outline-offset: 1px;
+}
+.swd-city-card-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.swd-city-card-eff {
+  flex-shrink: 0;
+  font-size: 9.5px;
+  opacity: 0.95;
+}
+
+/* Extras (Progress / Divinities / Mythology / Offerings / Conspiracies) */
+.swd-chips-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.swd-extra-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  font-size: 10.5px;
+  font-weight: 700;
+  background: #f1f5f9;
+  border: 1px solid #cbd5e1;
+  color: #1e293b;
+}
+.swd-extra-chip.prog  { background: #ecfdf5; border-color: #6ee7b7; color: #065f46; }
+.swd-extra-chip.div   { background: #f3e8ff; border-color: #c084fc; color: #6b21a8; }
+.swd-extra-chip.myth  { background: #fffbeb; border-color: #fcd34d; color: #92400e; }
+.swd-extra-chip.consp { background: #1e293b; border-color: #475569; color: #f8fafc; }
+.swd-extra-chip.consp.prepared { border-color: #f59e0b; background: #451a03; color: #fef3c7; }
+.swd-extra-chip.is-legal {
+  cursor: pointer;
+  outline: 2px solid #f59e0b;
+  outline-offset: 1px;
+}
+
+/* 10-Category Live Score Breakdown */
+.swd-score-bd {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-top: 5px;
+  border-top: 1px dashed #e2e8f0;
+  font-size: 10px;
+  font-weight: 700;
+  color: #475569;
+}
+.swd-bd-pill {
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+.swd-bd-pill.nonzero {
+  background: #eff6ff;
+  border-color: #bfdbfe;
+  color: #1e40af;
+}
+
+/* ── Instant BGA Rich Hover Card Tooltip ─────────────────────────────────── */
+#swd-hover-card {
+  position: fixed;
+  z-index: 99999;
+  pointer-events: none;
+  width: 268px;
+  background: #ffffff;
+  border: 2px solid #1e293b;
+  border-radius: 11px;
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.34);
+  overflow: hidden;
+  display: none;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+#swd-hover-card.visible { display: block; }
+.swd-hc-head {
+  padding: 7px 10px;
+  color: #fff;
+  font-size: 13px;
+  font-weight: 800;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: #1e293b;
+}
+.swd-hc-body {
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  color: #1e293b;
+  line-height: 1.4;
+}
+.swd-hc-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #475569;
+}
+.swd-hc-chain {
+  padding: 3px 6px;
+  border-radius: 5px;
+  background: #fef3c7;
+  color: #92400e;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+/* ── Discard Pile Viewer Modal ───────────────────────────────────────────── */
+.swd-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 99990;
+  background: rgba(15, 23, 42, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.swd-modal-box {
+  width: min(720px, 94vw);
+  max-height: 82vh;
+  overflow-y: auto;
+  background: #ffffff;
+  border: 2px solid #cbd5e1;
+  border-radius: 14px;
+  padding: 14px 16px;
+  box-shadow: 0 20px 50px rgba(15, 23, 42, 0.35);
+}
+.swd-modal-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 10px;
+  font-size: 15px;
+  font-weight: 800;
+  color: #0f172a;
+}
+.swd-modal-close {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 7px;
+  background: #e2e8f0;
+  color: #1e293b;
+  font-size: 12px;
+  font-weight: 800;
+  border: none;
+  cursor: pointer;
+}
+.swd-modal-close:hover { background: #cbd5e1; }

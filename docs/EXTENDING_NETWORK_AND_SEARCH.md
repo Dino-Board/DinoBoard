@@ -100,6 +100,7 @@ get_search_algorithm(cfg_.search_spec.algorithm).search(ctx)
    ├── "puct"        (engine/search/net_mcts.cpp)         训练 + 推理
    ├── "gumbel"      (engine/search/net_mcts.cpp)         训练 + 推理
    ├── "turn_gumbel" (engine/search/net_mcts.cpp)         训练 + 推理（多步连续确定性回合）
+   ├── "turn_puct"   (engine/search/net_mcts.cpp)         训练 + 推理（多步连续确定性回合 + 实时 DAG 共享 + CRN + 墙钟控时）
    ├── "turn_beam"   (engine/search/turn_beam_search.cpp) 仅推理 (supports_selfplay()=false)
    ├── "exact_bag"   (engine/search/exact_bag_search.cpp) 训练 + 推理
    └── "rollout"     (engine/search/rollout_search.cpp)   仅推理 (supports_selfplay()=false)
@@ -110,7 +111,7 @@ get_search_algorithm(cfg_.search_spec.algorithm).search(ctx)
 同一个 `ISearchAlgorithm` 实现**天然同时服务训练与推理**：
 
 - **接口契约**（`engine/search/search_algorithm.h`）：
-  - `name()`：唯一算法名（如 `"puct"`, `"gumbel"`, `"turn_gumbel"`, `"turn_beam"`, `"exact_bag"`, `"rollout"`）。
+  - `name()`：唯一算法名（如 `"puct"`, `"gumbel"`, `"turn_gumbel"`, `"turn_puct"`, `"turn_beam"`, `"exact_bag"`, `"rollout"`）。
   - `supports_selfplay()`：是否允许用于自弈训练（例如需要产出完整根节点策略分布 `root_policy_target` 或 `root_action_visits`）。
   - `validate(cfg, spec)`：解析并严格校验自有参数；任何未知键（`validate_allowed_search_keys`）或非法值立即抛 `std::invalid_argument`。
   - `search(ctx)`：接收已完成 belief hook、tail solver 与根节点评估的 `SearchContext`，写入 `ctx.stats`（含 `selected_action`、`root_policy_target` / `root_action_visits`、`root_values`、`network_evaluations` 等）并返回落子 `ActionId`。
@@ -167,7 +168,7 @@ register_search_schema(
 | `training/model.py` | `MaskBuilder` / `BiasBuilder` / `ReadoutHead` 模块化组件与 `register_network()` 注册表 |
 | `training/search_schema.py` | Python 侧搜索参数唯一真源（`register_search_schema` / `validate_search_dict`，封禁 `value_target_td_lambda`） |
 | `engine/search/search_algorithm.h/.cpp` | `SearchAlgorithmSpec`、`ISearchAlgorithm`、全局注册表、JSON 解析与公共批处理工具 |
-| `engine/search/net_mcts.h/.cpp` | 共享搜索前置（belief / tail solver / root eval / forced move）+ 内置 `"puct"` / `"gumbel"` / `"turn_gumbel"` |
+| `engine/search/net_mcts.h/.cpp` | 共享搜索前置（belief / tail solver / root eval / forced move）+ 内置 `"puct"` / `"gumbel"` / `"turn_gumbel"` / `"turn_puct"` |
 | `engine/search/turn_beam_search.cpp` | 内置 `"turn_beam"` 多步确定性整回合去重波束 + CRN 多世界重排搜索 |
 | `engine/search/exact_bag_search.cpp` | 内置 `"exact_bag"` 精确袋子枚举 Expectimax 搜索 |
 | `engine/search/rollout_search.cpp` | 内置 `"rollout"` Ataraxos-style 推理期 rollout 搜索 |

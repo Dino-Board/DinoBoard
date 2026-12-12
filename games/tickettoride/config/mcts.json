@@ -1,0 +1,6 @@
+{
+  "world_cap": 32,
+  "c_puct": 1.5,
+  "fpu_reduction": 0.2,
+  "opponent_selection": "puct"
+}

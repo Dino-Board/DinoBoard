@@ -70,6 +70,7 @@ from .mcts_profile import MctsProfile, apply_profile_overrides, max_game_plies, 
 from .model import (
     BELIEF_SEQUENCE_LOSS,
     AuxHead,
+    FastOnnxExporter,
     PVNet,
     convert_onnx_fp16,
     create_belief_model_from_config,
@@ -78,11 +79,13 @@ from .model import (
     export_onnx,
     padded_token_count,
 )
+from .on_policy_runtime import resolve_amp_mode
 from .opponent_pool import OpponentPool, format_pool_step, parse_pool_config
 from .optimizer import (
     _LEGACY_GROUP_NAMES,
     _OPTIMIZER_KEYS,
     MuonAdamW,
+    _supports_fused_adamw,
     build_optimizer,
     build_pv_optimizer,
     compute_lr,
@@ -182,7 +185,7 @@ def densify_policies(rows: list[tuple[np.ndarray, np.ndarray]], action_space: in
 
 
 def rows_to_tensor(rows: np.ndarray, device) -> torch.Tensor:
-    return torch.from_numpy(rows).to(device=device, dtype=torch.float32)
+    return torch.from_numpy(rows).to(device=device, dtype=torch.float32, non_blocking=(torch.device(device).type == "cuda"))
 
 
 def valid_feature_length(n: int, feature_dim: int, variable_token_dim: int) -> bool:
@@ -203,6 +206,54 @@ def pad_token_rows(rows, token_dim: int) -> np.ndarray:
     return out
 
 
+def _forward_az_losses(
+    net: PVNet,
+    features: torch.Tensor,
+    policy_targets: torch.Tensor,
+    value_targets: torch.Tensor,
+    legal_mask: torch.Tensor | None,
+    *,
+    score_head: AuxHead | None,
+    score_targets: torch.Tensor | None,
+    score_loss_weight: float,
+    breakdown_head: AuxHead | None,
+    breakdown_targets: torch.Tensor | None,
+    breakdown_loss_weight: float,
+    use_amp: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    amp_enabled = use_amp and features.is_cuda
+    has_aux = score_head is not None or breakdown_head is not None
+    with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
+        if has_aux:
+            policy_logits, value_pred, embedding = net.forward_with_embedding(features)
+            score_pred = score_head(embedding) if score_head is not None else None
+            breakdown_pred = breakdown_head(embedding) if breakdown_head is not None else None
+        else:
+            policy_logits, value_pred = net(features)
+            score_pred = None
+            breakdown_pred = None
+
+    policy_logits = policy_logits.float()
+    value_pred = value_pred.float()
+    if legal_mask is not None:
+        policy_logits = policy_logits.masked_fill(legal_mask == 0, -1e9)
+
+    value_loss = torch.nn.functional.mse_loss(value_pred, value_targets)
+    policy_loss = -(policy_targets * torch.nn.functional.log_softmax(policy_logits, dim=-1)).sum(dim=-1).mean()
+    loss = policy_loss + value_loss
+    score_loss = None
+    if score_head is not None:
+        assert score_pred is not None and score_targets is not None
+        score_loss = torch.nn.functional.mse_loss(score_pred.float(), score_targets)
+        loss = loss + score_loss_weight * score_loss
+    breakdown_loss = None
+    if breakdown_head is not None:
+        assert breakdown_pred is not None and breakdown_targets is not None
+        breakdown_loss = torch.nn.functional.mse_loss(breakdown_pred.float(), breakdown_targets)
+        loss = loss + breakdown_loss_weight * breakdown_loss
+    return loss, policy_loss, value_loss, score_loss, breakdown_loss
+
+
 def train_step(
     net: PVNet,
     optimizer: torch.optim.Optimizer,
@@ -218,6 +269,7 @@ def train_step(
     breakdown_head: AuxHead | None = None,
     breakdown_targets: torch.Tensor | None = None,
     breakdown_loss_weight: float = 0.0,
+    use_amp: bool = False,
 ) -> dict[str, float]:
     if (score_head is None) != (score_targets is None):
         raise ValueError("train_step: score_head and score_targets must be passed together")
@@ -227,27 +279,15 @@ def train_step(
     aux_heads = [h for h in (score_head, breakdown_head) if h is not None]
     for h in aux_heads:
         h.train()
-    if aux_heads:
-        policy_logits, value_pred, embedding = net.forward_with_embedding(features)
-    else:
-        policy_logits, value_pred = net(features)
 
-    if legal_mask is not None:
-        policy_logits = policy_logits.masked_fill(legal_mask == 0, -1e9)
+    loss, policy_loss, value_loss, score_loss, breakdown_loss = _forward_az_losses(
+        net, features, policy_targets, value_targets, legal_mask,
+        score_head=score_head, score_targets=score_targets, score_loss_weight=score_loss_weight,
+        breakdown_head=breakdown_head, breakdown_targets=breakdown_targets, breakdown_loss_weight=breakdown_loss_weight,
+        use_amp=use_amp,
+    )
 
-    value_loss = torch.nn.functional.mse_loss(value_pred, value_targets)
-    policy_loss = -(policy_targets * torch.nn.functional.log_softmax(policy_logits, dim=-1)).sum(dim=-1).mean()
-    loss = policy_loss + value_loss
-    score_loss = None
-    if score_head is not None:
-        score_loss = torch.nn.functional.mse_loss(score_head(embedding), score_targets)
-        loss = loss + score_loss_weight * score_loss
-    breakdown_loss = None
-    if breakdown_head is not None:
-        breakdown_loss = torch.nn.functional.mse_loss(breakdown_head(embedding), breakdown_targets)
-        loss = loss + breakdown_loss_weight * breakdown_loss
-
-    optimizer.zero_grad()
+    optimizer.zero_grad(set_to_none=True)
     loss.backward()
     if grad_clip_norm > 0:
         params = list(net.parameters())
@@ -380,6 +420,8 @@ def run_training_loop(
     sp_cuda_indices: list[int] = [int(d) for d in ev_devices_orig]
 
     if torch.cuda.is_available():
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
         # Explicit index: the ORT CUDA EP switches the calling thread's current
         # device to the last selfplay device, which a bare "cuda" would follow.
         if explicit_train_devices:
@@ -421,6 +463,11 @@ def run_training_loop(
                     f"to match {n_sp} selfplay device(s) {sp_cuda_indices}"
                 )
                 ev_block["num_inference_threads"] = aligned
+            if ppo_async_selfplay:
+                # Background selfplay shares the process with concurrent PyTorch
+                # CUDA training on train_devices; ORT's cudaStreamCaptureModeGlobal
+                # would conflict with concurrent PyTorch kernels/cuBLAS calls.
+                ev_block["disable_cuda_graph"] = True
     elif hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
         device = torch.device("mps")
         train_devices = [device]
@@ -667,21 +714,36 @@ def run_training_loop(
         logger.info("Resume: PV optimizer state restored")
     lr_schedule = train_cfg.get("lr_schedule")  # None = constant lr
 
+    make_fp16 = inference_precision == "fp16"
+
+    def _fp16_sidecar(p: Path) -> Path | None:
+        return (p.parent / "fp16" / p.name) if make_fp16 else None
+
+    latest_exporter = FastOnnxExporter(export_onnx, make_fp16=make_fp16)
+    klent_exporter = (
+        FastOnnxExporter(export_onnx, make_fp16=make_fp16)
+        if klent_cfg is not None and export_klent_q_head is not None else None
+    )
+    cpo_exporters = (
+        [FastOnnxExporter(export_onnx, make_fp16=make_fp16) for _ in range(cpo_cfg.num_followers)]
+        if cpo_cfg is not None and export_cpo_heads is not None else []
+    )
+
     initial_onnx = models_dir / "model_init.onnx"
     if resume_from:
         # Selfplay of the first resumed step must use the restored weights,
         # not the original run's random-init export.
         resumed_onnx = models_dir / "model_latest.onnx"
-        export_onnx(export_net, resumed_onnx, feature_dim)
+        latest_exporter.export(export_net, resumed_onnx, feature_dim, _fp16_sidecar(resumed_onnx))
         current_model_path = str(resumed_onnx)
     else:
-        export_onnx(export_net, initial_onnx, feature_dim)
+        latest_exporter.export(export_net, initial_onnx, feature_dim, _fp16_sidecar(initial_onnx))
         current_model_path = str(initial_onnx)
     klent_selfplay_onnx = models_dir / "model_klent_selfplay.onnx"
-    if klent_cfg is not None and export_klent_q_head is not None:
-        export_onnx(
+    if klent_exporter is not None and klent_cfg is not None and export_klent_q_head is not None:
+        klent_exporter.export(
             KlentSelfplayWrapper(export_net, export_klent_q_head, klent_cfg.alpha, klent_cfg.beta),
-            klent_selfplay_onnx, feature_dim)
+            klent_selfplay_onnx, feature_dim, _fp16_sidecar(klent_selfplay_onnx))
 
     def _export_cpo_followers_onnx() -> list[str]:
         if cpo_cfg is None or export_cpo_heads is None:
@@ -699,7 +761,7 @@ def run_training_loop(
                 )
             else:
                 wrapper = PpoCpoFollowerSelfplayWrapper(export_net, export_cpo_heads, fi)
-            export_onnx(wrapper, fp, feature_dim)
+            cpo_exporters[fi].export(wrapper, fp, feature_dim, _fp16_sidecar(fp))
             paths.append(str(fp))
         return paths
 
@@ -851,6 +913,8 @@ def run_training_loop(
         def _ppo_features(rows: list) -> torch.Tensor:
             if variable_token_dim:
                 return torch.from_numpy(pad_token_rows(rows, variable_token_dim))
+            if rows and isinstance(rows[0], np.ndarray):
+                return torch.from_numpy(np.stack(rows, axis=0))
             return torch.from_numpy(np.asarray(rows, dtype=np.float32))
 
         ppo_trainer = PpoTrainer(
@@ -862,7 +926,13 @@ def run_training_loop(
             devices=train_devices,
             variable_token_dim=variable_token_dim,
             amp_mode=str(train_cfg.get("on_policy_amp", train_cfg.get("ppo_amp", "auto"))),
-            microbatch_cap=int(train_cfg.get("on_policy_microbatch_size", train_cfg.get("ppo_microbatch_size", 512))))
+            microbatch_cap=int(train_cfg.get(
+                "on_policy_microbatch_size",
+                train_cfg.get(
+                    "ppo_microbatch_size",
+                    512 if variable_token_dim > 0 else max(ppo_cfg.minibatch_size, 512),
+                ),
+            )))
         if resume_ckpt is not None and "ppo_state" in resume_ckpt:
             ppo_trainer.load_state_dict(resume_ckpt["ppo_state"], net)
             logger.info(f"Resume: PPO state restored (started at step {ppo_trainer.start_step})")
@@ -894,6 +964,8 @@ def run_training_loop(
         def _klent_features(rows: list) -> torch.Tensor:
             if variable_token_dim:
                 return torch.from_numpy(pad_token_rows(rows, variable_token_dim))
+            if rows and isinstance(rows[0], np.ndarray):
+                return torch.from_numpy(np.stack(rows, axis=0))
             return torch.from_numpy(np.asarray(rows, dtype=np.float32))
 
         klent_trainer = KlentTrainer(
@@ -905,8 +977,20 @@ def run_training_loop(
             devices=train_devices,
             variable_token_dim=variable_token_dim,
             amp_mode=str(train_cfg.get("on_policy_amp", train_cfg.get("klent_amp", "auto"))),
-            microbatch_cap=int(train_cfg.get("on_policy_microbatch_size", train_cfg.get("klent_microbatch_size", 512))))
+            microbatch_cap=int(train_cfg.get(
+                "on_policy_microbatch_size",
+                train_cfg.get(
+                    "klent_microbatch_size",
+                    512 if variable_token_dim > 0 else max(klent_cfg.minibatch_size, 512),
+                ),
+            )))
     klent_search = {"policy_sampling": True, "policy_sampling_temperature": 1.0} if klent_cfg is not None else {}
+    az_use_amp = resolve_amp_mode(
+        device,
+        amp_mode=str(train_cfg.get("alphazero_amp", train_cfg.get("on_policy_amp", "auto"))),
+        label="AlphaZero",
+    )
+    az_mb_cap = max(1, int(train_cfg.get("alphazero_microbatch_size", 256)))
 
     if resume_from and ppo_trainer is None and klent_trainer is None:
         buf_path = Path(resume_from) / REPLAY_BUFFER_FILENAME
@@ -969,11 +1053,14 @@ def run_training_loop(
         belief_batches_per_step = int(train_cfg["train_batches_per_step"])
         belief_loss_kind = str(b_train["loss"])
         belief_weight_decay = weight_decay
+        belief_params = list(belief_net.parameters())
         belief_optimizer = torch.optim.AdamW(
-            belief_net.parameters(),
+            belief_params,
             lr=belief_lr_init,
             weight_decay=belief_weight_decay,
+            fused=_supports_fused_adamw([{"params": belief_params}]),
         )
+        belief_exporter = FastOnnxExporter(export_belief_onnx, make_fp16=False)
         belief_buffer = deque(maxlen=replay_buffer_size)
         belief_expected_step = start_step - 1
         if resume_belief_path is not None:
@@ -1022,7 +1109,7 @@ def run_training_loop(
         # Random-init for fresh runs; restored weights on resume — either way
         # the file reflects belief_net's current state_dict.
         belief_init_path = models_dir / "belief_init.onnx"
-        export_belief_onnx(belief_net, belief_init_path, belief_in)
+        belief_exporter.export(belief_net, belief_init_path, belief_in)
         current_belief_model_path = str(belief_init_path)
         # Per-opp character count K (kCharacterCount in C++).
         # logit_count = (N-1) * K, so K = logit_count // (N-1).
@@ -1033,6 +1120,7 @@ def run_training_loop(
             f"batches/step={belief_batches_per_step})"
         )
     else:
+        belief_exporter = None
         belief_K = 0
         belief_loss_kind = "ce"
         logger.info(f"  belief: disabled (no extractor or no 'belief' block)")
@@ -1086,7 +1174,11 @@ def run_training_loop(
         f"  algorithm: {_algo_desc}"
         + (f" [devices={[str(d) for d in ppo_trainer.devices]}, amp={'bf16' if ppo_trainer.use_amp else 'fp32'}, "
            f"bucketed={ppo_trainer.variable_token_dim > 0}, microbatch_cap={ppo_trainer.microbatch_cap}]"
-           if ppo_trainer is not None else "")
+           if ppo_trainer is not None else
+           (f" [devices={[str(d) for d in klent_trainer.devices]}, amp={'bf16' if klent_trainer.use_amp else 'fp32'}, "
+            f"bucketed={klent_trainer.variable_token_dim > 0}, microbatch_cap={klent_trainer.microbatch_cap}]"
+            if klent_trainer is not None else
+            f" [amp={'bf16' if az_use_amp else 'fp32'}, bucketed={variable_token_dim > 0}, microbatch_cap={az_mb_cap}]"))
     )
     logger.info(f"  tail_solve (selfplay): enabled={selfplay_profile.tail_solve_enabled}")
     logger.info(f"  opponent_selection (selfplay): {selfplay_profile.opponent_selection}")
@@ -1144,7 +1236,7 @@ def run_training_loop(
         return slot_path
 
     def _publish_to_slot(onnx_path: str, slot_path: Path | None) -> str:
-        infer_path = inference_model(onnx_path)
+        infer_path = inference_model(onnx_path, use_cache=True)
         if slot_path is None:
             return infer_path
         tmp_path = slot_path.with_name(slot_path.name + ".tmp")
@@ -1295,7 +1387,10 @@ def run_training_loop(
         cfg_d["search"] = ppo_search if is_ppo_step else (klent_search if is_klent_step else selfplay_search)
         if _sc_cfg:
             cfg_d["selfplay_concurrency"] = _sc_cfg
-        cfg_d["compact_samples"] = compact_dtype is not None
+        # On-policy trainers (PPO / KLENT / CPO) always benefit from C++ compact
+        # ndarray transfer (eliminating tens of millions of PyFloat allocations
+        # per step) even when off-policy `compact_replay` is not configured.
+        cfg_d["compact_samples"] = True
         return cfg_d, is_ppo_step, is_klent_step
 
     def _run_sp_timed(
@@ -1353,6 +1448,11 @@ def run_training_loop(
                     dev_ev = dev_sp_cfg["selfplay_concurrency"]["evaluator"]
                     dev_ev["devices"] = [dev_id]
                     dev_ev["num_inference_threads"] = dev_ith
+                    # Multiple single-device ORT evaluators run concurrently across
+                    # GPUs in this ThreadPoolExecutor; disable ORT CUDA Graph capture
+                    # (which uses cudaStreamCaptureModeGlobal and conflicts with
+                    # concurrent CUDA/cuBLAS calls & cudaGraphExecDestroy on peer GPUs).
+                    dev_ev["disable_cuda_graph"] = True
                     done: list[tuple[int, list[dict[str, Any]], dict[str, Any]]] = []
                     while True:
                         try:
@@ -1563,18 +1663,30 @@ def run_training_loop(
                             raise ValueError(
                                 f"step {step}: feature length {len(feats)} is not a whole encoding "
                                 f"(feature_dim {feature_dim}, variable token_dim {variable_token_dim})")
-                        to_policy = sparse_policy if compact_dtype is not None else normalize_policy
                         if compact_dtype is not None:
-                            feats = feats.astype(compact_dtype)
-                        policy = to_policy(
-                            sample["policy_action_ids"],
-                            sample["policy_action_visits"],
-                            action_space,
-                        )
+                            feats = np.asarray(feats, dtype=compact_dtype)
+                            policy = sparse_policy(
+                                sample["policy_action_ids"],
+                                sample["policy_action_visits"],
+                                action_space,
+                            )
+                        else:
+                            if not isinstance(feats, np.ndarray):
+                                feats = np.asarray(feats, dtype=np.float32)
+                            policy = np.asarray(
+                                normalize_policy(
+                                    sample["policy_action_ids"],
+                                    sample["policy_action_visits"],
+                                    action_space,
+                                ),
+                                dtype=np.float32,
+                            )
                         z_vals = sample["z_values"]
                         player = sample["player"]
                         z_rotated = rotate_z_values(z_vals, player, num_players)
                         mask = sample["legal_mask"]
+                        if not isinstance(mask, np.ndarray):
+                            mask = np.asarray(mask, dtype=np.uint8)
                         score_target = (
                             score_margin_targets(ep["final_scores"], player, num_players, score_scale)
                             if score_head is not None else None)
@@ -1639,83 +1751,109 @@ def run_training_loop(
                 n = len(buf)
                 grad_clip = train_cfg.get("grad_clip_norm", 1.0)
                 train_batches = train_cfg["train_batches_per_step"]
-                total_loss = 0.0
-                total_policy_loss = 0.0
-                total_value_loss = 0.0
-                total_score_loss = 0.0
-                total_breakdown_loss = 0.0
+                net.train()
+                if score_head is not None:
+                    score_head.train()
+                if breakdown_head is not None:
+                    breakdown_head.train()
+                az_all_params = list(net.parameters())
+                if score_head is not None:
+                    az_all_params.extend(score_head.parameters())
+                if breakdown_head is not None:
+                    az_all_params.extend(breakdown_head.parameters())
+                acc_t = torch.zeros(5, device=device, dtype=torch.float64)
                 t_train_start = time.perf_counter()
                 for b in range(train_batches):
                     idx = torch.randint(n, (min(batch_size, n),)).tolist()
                     batch = [buf[i] for i in idx]
-                    # One random board symmetry per example, applied to its
-                    # features and to every action-indexed row (policy, legal
-                    # mask); values and scores are invariant.
-                    sym = augmenter.sample(augment_rng, len(batch)) if augmenter is not None else None
-                    as_arrays = compact_dtype is not None or sym is not None
-                    feats_np = policy_np = mask_np = None
-                    if variable_token_dim:
-                        feats_np = pad_token_rows([s[0] for s in batch], variable_token_dim)
-                    elif compact_dtype is not None:
-                        feats_np = np.stack([s[0] for s in batch])
-                    elif sym is not None:
-                        feats_np = np.asarray([s[0] for s in batch], dtype=np.float32)
-                    if compact_dtype is not None:
-                        policy_np = densify_policies([s[1] for s in batch], action_space)
-                        mask_np = np.stack([s[3] for s in batch])
-                    elif sym is not None:
-                        policy_np = np.asarray([s[1] for s in batch], dtype=np.float32)
-                        mask_np = np.asarray([s[3] for s in batch], dtype=np.float32)
-                    if sym is not None:
-                        feats_np, (policy_np, mask_np) = augmenter.transform(
-                            feats_np, [policy_np, mask_np], sym)
-                    if feats_np is not None:
-                        feat_tensor = rows_to_tensor(feats_np, device)
+                    if variable_token_dim and len(batch) > az_mb_cap:
+                        batch.sort(key=lambda s: len(s[0]))
+                        sub_batches = [
+                            batch[i:i + az_mb_cap]
+                            for i in range(0, len(batch), az_mb_cap)
+                        ]
                     else:
-                        feat_tensor = torch.tensor(
-                            [s[0] for s in batch], dtype=torch.float32, device=device)
-                    if as_arrays:
+                        sub_batches = [batch]
+                    optimizer.zero_grad(set_to_none=True)
+                    batch_n = float(len(batch))
+                    multi_sub = len(sub_batches) > 1
+                    for sub in sub_batches:
+                        # One random board symmetry per example, applied to its
+                        # features and to every action-indexed row (policy, legal
+                        # mask); values and scores are invariant.
+                        sym = augmenter.sample(augment_rng, len(sub)) if augmenter is not None else None
+                        if variable_token_dim:
+                            feats_np = pad_token_rows([s[0] for s in sub], variable_token_dim)
+                        elif isinstance(sub[0][0], np.ndarray):
+                            feats_np = np.stack([s[0] for s in sub])
+                        else:
+                            feats_np = np.asarray([s[0] for s in sub], dtype=np.float32)
+                        if compact_dtype is not None:
+                            policy_np = densify_policies([s[1] for s in sub], action_space)
+                        elif isinstance(sub[0][1], np.ndarray):
+                            policy_np = np.stack([s[1] for s in sub])
+                        else:
+                            policy_np = np.asarray([s[1] for s in sub], dtype=np.float32)
+                        if isinstance(sub[0][3], np.ndarray):
+                            mask_np = np.stack([s[3] for s in sub])
+                        else:
+                            mask_np = np.asarray([s[3] for s in sub], dtype=np.float32)
+                        if sym is not None:
+                            feats_np, (policy_np, mask_np) = augmenter.transform(
+                                feats_np, [policy_np, mask_np], sym)
+                        feat_tensor = rows_to_tensor(feats_np, device)
                         policy_tensor = rows_to_tensor(policy_np, device)
                         mask_tensor = rows_to_tensor(mask_np, device)
-                    else:
-                        policy_tensor = torch.tensor(
-                            [s[1] for s in batch], dtype=torch.float32, device=device)
-                        mask_tensor = torch.tensor(
-                            [s[3] for s in batch], dtype=torch.float32, device=device)
-                    value_tensor = torch.tensor(
-                        [s[2] for s in batch], dtype=torch.float32, device=device)
-                    score_tensor = None
-                    if score_head is not None:
-                        score_tensor = torch.tensor(
-                            [s[4] for s in batch], dtype=torch.float32, device=device)
-                    breakdown_tensor = None
-                    if breakdown_head is not None:
-                        breakdown_tensor = torch.tensor(
-                            [s[5] for s in batch], dtype=torch.float32, device=device)
-                    metrics = train_step(
-                        net, optimizer,
-                        feat_tensor, policy_tensor, value_tensor,
-                        legal_mask=mask_tensor,
-                        grad_clip_norm=grad_clip,
-                        score_head=score_head,
-                        score_targets=score_tensor,
-                        score_loss_weight=score_loss_weight,
-                        breakdown_head=breakdown_head,
-                        breakdown_targets=breakdown_tensor,
-                        breakdown_loss_weight=breakdown_loss_weight,
-                    )
+                        value_tensor = rows_to_tensor(
+                            np.asarray([s[2] for s in sub], dtype=np.float32), device)
+                        score_tensor = None
+                        if score_head is not None:
+                            score_tensor = rows_to_tensor(
+                                np.asarray([s[4] for s in sub], dtype=np.float32), device)
+                        breakdown_tensor = None
+                        if breakdown_head is not None:
+                            breakdown_tensor = rows_to_tensor(
+                                np.asarray([s[5] for s in sub], dtype=np.float32), device)
+                        loss, p_loss, v_loss, s_loss, bd_loss = _forward_az_losses(
+                            net,
+                            feat_tensor,
+                            policy_tensor,
+                            value_tensor,
+                            mask_tensor,
+                            score_head=score_head,
+                            score_targets=score_tensor,
+                            score_loss_weight=score_loss_weight,
+                            breakdown_head=breakdown_head,
+                            breakdown_targets=breakdown_tensor,
+                            breakdown_loss_weight=breakdown_loss_weight,
+                            use_amp=az_use_amp,
+                        )
+                        if multi_sub:
+                            weight = len(sub) / batch_n
+                            (loss * weight).backward()
+                        else:
+                            weight = 1.0
+                            loss.backward()
+                        with torch.no_grad():
+                            acc_t[0] += loss.detach() * weight
+                            acc_t[1] += p_loss.detach() * weight
+                            acc_t[2] += v_loss.detach() * weight
+                            if s_loss is not None:
+                                acc_t[3] += s_loss.detach() * weight
+                            if bd_loss is not None:
+                                acc_t[4] += bd_loss.detach() * weight
+                    if grad_clip > 0:
+                        torch.nn.utils.clip_grad_norm_(az_all_params, grad_clip)
+                    optimizer.step()
                     if ema_net is not None:
                         ema_update(ema_net, net, ema_decay)
-                    total_loss += metrics["loss"]
-                    total_policy_loss += metrics["policy_loss"]
-                    total_value_loss += metrics["value_loss"]
-                    total_score_loss += metrics.get("score_loss", 0.0)
-                    total_breakdown_loss += metrics.get("breakdown_loss", 0.0)
-                avg_loss = total_loss / max(1, train_batches)
-                avg_breakdown_loss = total_breakdown_loss / max(1, train_batches)
-                avg_policy_loss = total_policy_loss / max(1, train_batches)
-                avg_value_loss = total_value_loss / max(1, train_batches)
-                avg_score_loss = total_score_loss / max(1, train_batches)
+                totals = acc_t.cpu().tolist()
+                denom = max(1, train_batches)
+                avg_loss = totals[0] / denom
+                avg_policy_loss = totals[1] / denom
+                avg_value_loss = totals[2] / denom
+                avg_score_loss = totals[3] / denom
+                avg_breakdown_loss = totals[4] / denom
             elif ppo_step:
                 grad_clip = train_cfg.get("grad_clip_norm", 1.0)
                 t_train_start = time.perf_counter()
@@ -1765,25 +1903,33 @@ def run_training_loop(
                 or step == steps
                 or bool(stop_signal)
             )
-            # Move export modules to CPU once across all step ONNX exports to avoid
-            # repeated GPU<->CPU roundtrips per wrapper.
+            # Only relocate export modules to CPU if any active exporter fell back
+            # to full TorchScript export; verified FastOnnxExporter reads weights
+            # straight from state_dict without moving whole modules GPU<->CPU.
+            _need_cpu_move = (
+                (need_latest_onnx and not latest_exporter._verified)
+                or (klent_exporter is not None and not klent_exporter._verified)
+                or any(not ex._verified for ex in cpo_exporters)
+            )
             _export_mods: list[tuple[torch.nn.Module, torch.device]] = []
-            _seen_mod_ids: set[int] = set()
-            for _m in (export_net, export_klent_q_head, export_cpo_heads):
-                if _m is not None and id(_m) not in _seen_mod_ids:
-                    _seen_mod_ids.add(id(_m))
-                    _p = next(_m.parameters(), None)
-                    if _p is not None and _p.device.type != "cpu":
-                        _export_mods.append((_m, _p.device))
-                        _m.to("cpu")
+            if _need_cpu_move:
+                _seen_mod_ids: set[int] = set()
+                for _m in (export_net, export_klent_q_head, export_cpo_heads):
+                    if _m is not None and id(_m) not in _seen_mod_ids:
+                        _seen_mod_ids.add(id(_m))
+                        _p = next(_m.parameters(), None)
+                        if _p is not None and _p.device.type != "cpu":
+                            _export_mods.append((_m, _p.device))
+                            _m.to("cpu")
             try:
                 if need_latest_onnx:
-                    export_onnx(export_net, latest_onnx, feature_dim)
+                    latest_exporter.export(
+                        export_net, latest_onnx, feature_dim, _fp16_sidecar(latest_onnx))
                     current_model_path = str(latest_onnx)
-                if klent_cfg is not None and export_klent_q_head is not None:
-                    export_onnx(
+                if klent_exporter is not None and klent_cfg is not None and export_klent_q_head is not None:
+                    klent_exporter.export(
                         KlentSelfplayWrapper(export_net, export_klent_q_head, klent_cfg.alpha, klent_cfg.beta),
-                        klent_selfplay_onnx, feature_dim)
+                        klent_selfplay_onnx, feature_dim, _fp16_sidecar(klent_selfplay_onnx))
                 if cpo_cfg is not None and export_cpo_heads is not None:
                     cpo_follower_onnx_paths = _export_cpo_followers_onnx()
             finally:
@@ -1851,11 +1997,12 @@ def run_training_loop(
                         "prevent training-on-NaN drift (Plan §2.4)"
                     )
                 belief_latest = models_dir / "belief_latest.onnx"
-                export_belief_onnx(belief_net, belief_latest, belief_in)
+                assert belief_exporter is not None
+                belief_exporter.export(belief_net, belief_latest, belief_in)
                 current_belief_model_path = str(belief_latest)
                 if step % save_every == 0:
                     with atomic_write(models_dir / f"belief_step_{step:05d}.onnx") as tmp:
-                        export_belief_onnx(belief_net, tmp, belief_in)
+                        shutil.copy2(belief_latest, tmp)
 
             if device.type == "cuda" and not devices_disjoint:
                 # The search's ONNX sessions share this GPU and their arenas only grow: hand back
@@ -1977,7 +2124,7 @@ def run_training_loop(
 
             if eval_every > 0 and step % eval_every == 0:
                 eval_model = current_model_path
-                eval_infer = inference_model(eval_model)
+                eval_infer = inference_model(eval_model, use_cache=True)
                 h_temp = eval_constrained_temperature
                 free_h_temp = eval_free_temperature
                 benchmarks = eval_benchmarks or []
@@ -2118,7 +2265,8 @@ def run_training_loop(
                     torch.save(belief_checkpoint, tmp)
             if stop_signal:
                 if not need_latest_onnx:
-                    export_onnx(export_net, latest_onnx, feature_dim)
+                    latest_exporter.export(
+                        export_net, latest_onnx, feature_dim, _fp16_sidecar(latest_onnx))
                     current_model_path = str(latest_onnx)
                 if ppo_trainer is None and klent_trainer is None and replay_buffer:
                     save_replay_buffer(
@@ -2160,5 +2308,6 @@ def run_training_loop(
         for sig, handler in previous_handlers.items():
             signal.signal(sig, handler)
         worker_pool.close()
+        _engine.clear_evaluator_cache()
 
     logger.info(f"Training complete. Latest model: {current_model_path}")

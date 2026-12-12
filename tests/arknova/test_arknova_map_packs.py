@@ -129,7 +129,13 @@ def test_strength_of_the_action_cards():
 
     def check(before, key, after, own, gs):
         if key[0] == "hand_boost":
-            assert after["players"][before["current"]]["map_pack"]["hand_boost"] == "pending"
+            expected_hb = (
+                "used"
+                if before["stack"][-1]["kind"] == "multiplier_repeat"
+                and after["stack"][-1]["kind"] != "multiplier_repeat"
+                else "pending"
+            )
+            assert after["players"][before["current"]]["map_pack"]["hand_boost"] == expected_hb
             seen["boost"] += 1
         if key[0] != "act" or before["stack"][-1]["kind"] != "turn" or not after["turn"]:
             return

@@ -129,7 +129,9 @@ with an._Session("", game_id="arknova_mw") as sess:
 
             pkt_money_bonuses = Counter()
             pkt_pouch_counted = set()
-            pkt_has_discard_token = set()
+            pkt_has_ignore3 = set()
+            pkt_has_wild_icon = set()
+            pkt_breeding_tokens = Counter()
             pkt_end_cp = Counter()
             pkt_end_app = Counter()
             pkt_final_app = {}
@@ -146,12 +148,26 @@ with an._Session("", game_id="arknova_mw") as sess:
             for n in notifs:
                 nt = n.get('type'); args = n.get('args') or {}
                 if nt == 'discardTokens':
-                    pkt_has_discard_token.add(str(args.get('player_id') or ''))
+                    pid_t = str(args.get('player_id') or '')
+                    for m in (args.get('meeples') or []):
+                        mt = str(m.get('type') or '')
+                        ml = str(m.get('location') or '')
+                        if mt == 'bonus-ignore-conditions':
+                            pkt_has_ignore3.add(pid_t)
+                        elif mt == 'bonus-icon':
+                            pkt_has_wild_icon.add(pid_t)
+                        elif ml.startswith(('S215_', 'S218_')):
+                            pkt_breeding_tokens[(pid_t, card_number(ml))] += 1
                 if nt == 'getBonuses':
                     pid_b = str(args.get('player_id') or '')
                     bon = args.get('bonuses') or {}
                     src = str(args.get('source') or '')
                     if 'money' in bon and int(bon['money']) > 0 and src not in ('appeal income', 'kiosk income', 'Sponsors', 'Sponsors1', 'Sponsors2', 'Sponsors3', 'Sponsors4'):
+                        pkt_money_bonuses[pid_b] += int(bon['money'])
+                if nt == 'gainMarked':
+                    pid_b = str(args.get('player_id') or '')
+                    bon = args.get('bonuses') or {}
+                    if 'money' in bon and int(bon['money']) > 0:
                         pkt_money_bonuses[pid_b] += int(bon['money'])
                 if nt == 'discardCards' and args.get('pouch'):
                     pid_b = str(args.get('player_id') or '')
@@ -173,6 +189,10 @@ with an._Session("", game_id="arknova_mw") as sess:
                     bon2 = args.get('bonuses2') or {}
                     if pid_b in pids and 'conservation' in bon2:
                         last_cp[pid_b] += int(bon2['conservation'])
+                elif nt == 'midmessage':
+                    pid_b = str(args.get('player_id') or '')
+                    if pid_b in pids and 'may ignore one condition for the next animal' in str(n.get('log') or ''):
+                        camo_active[pid_b] = camo_active.get(pid_b, 0) + 1
 
                 if nt == 'chooseActionCard':
                     ac = args.get('actionCard') or {}
@@ -251,15 +271,15 @@ with an._Session("", game_id="arknova_mw") as sess:
                         var = pl.get('marine_worlds', {}).get('action_variant', [0]*5)[0]
                         if borrowed == 0:
                             var = sd['players'][1 - seat].get('marine_worlds', {}).get('action_variant', [0]*5)[0]
-                        can_a1 = (var == 1 and cur_ac and cur_ac[0] == pid and 'Animals' in cur_ac[1] and cur_ac[3] >= 5 and animals_played_in_ac == 0)
+                        can_a1 = (var == 1 and cur_ac and cur_ac[0] == pid and 'Animals' in cur_ac[1] and ((upg and cur_ac[3] >= 3) or cur_ac[3] >= 5) and animals_played_in_ac == 0)
 
                         pl['money'] = 99
                         pl['reputation'] = max(15, last_rep[pid]) if (from_disp and dslot is not None) else last_rep[pid]
                         pl['xtokens'] = last_xt[pid]
                         if camo_active.get(pid, 0) > 0:
                             pl.setdefault('marine_worlds', {})['camouflage_left'] = camo_active[pid]
-                        if ignore3_active or (pid in pkt_has_discard_token):
-                            sd['ignore3_active'] = True
+                        if ignore3_active or (pid in pkt_has_ignore3):
+                            sd.setdefault('marine_worlds', {})['ignore3_active'] = True
                         if borrowed >= 0:
                             sd['borrowed_action'] = borrowed
                         sd['turn'] = {'action': 'animals', 'xtoken': False, 'after': []}
@@ -309,8 +329,8 @@ with an._Session("", game_id="arknova_mw") as sess:
                                 # Allow S262 Explorer (+2 per new icon) / S275 HorseWhisperer (+2) / S238/S205/etc that BGA grants in next packet
                                 ok_cost = (int(bga_amt) in costs) or (net_bga in costs) or ((int(bga_amt) - ab_money) in costs) or ((net_bga - ab_money) in costs)
                                 if not ok_cost and any(c in pl['zoo_cards'] for c in ('262', '275', '257', '252', '240')):
-                                    # Check if diff is a clean passive money bonus (2, 4, 6, 3)
-                                    if any((int(bga_amt) - c) in (2, 3, 4, 6) for c in costs):
+                                    # Check if diff vs bga_amt or net_bga is a clean passive money bonus (2, 3, 4, 6)
+                                    if any((int(bga_amt) - c) in (2, 3, 4, 6) or (net_bga - c) in (2, 3, 4, 6) for c in costs):
                                         ok_cost = True
                                 if ok_cost:
                                     anim_cost_ok += 1
@@ -352,7 +372,7 @@ with an._Session("", game_id="arknova_mw") as sess:
                         is_extra_b12 = (bvar == 1 and btype == 'pavilion' and int(amt) == 3) or (bvar == 2 and btype == 'kiosk' and int(amt) == 3)
                         if sd['map'] == 'plan13':
                             # mark already covered quarters on Drawing Board so we don't re-trigger +3 money bonus
-                            pl['quarters'] = [0, 1, 2, 3]
+                            pl.setdefault('map_pack', {})['quarters'] = [0, 1, 2, 3]
                         sd['turn'] = {'action': 'build', 'xtoken': False, 'after': []}
                         sd['stack'] = [
                             {'kind': 'turn', 'player': seat, 'data': {}},
@@ -452,6 +472,11 @@ with an._Session("", game_id="arknova_mw") as sess:
                                     in_hand = pnum in pl.get('hand', [])
                                     if pnum not in board_ids and not in_hand:
                                         pl['hand'] = list(pl.get('hand', [])) + [pnum]
+                                    if pid in pkt_has_wild_icon:
+                                        sd.setdefault('marine_worlds', {})['wild_icon_active'] = True
+                                    for (bp, bc), cnt in pkt_breeding_tokens.items():
+                                        if bp == pid and cnt > 0:
+                                            pl.setdefault('card_tokens', {})[bc] = int(pl.get('card_tokens', {}).get(bc, 0)) + cnt
                                     pl['money'] = 99
                                     pl['workers'] = max(pl.get('workers', 1), 2)
                                     pl['workers_out'] = {}

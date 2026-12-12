@@ -1,0 +1,21 @@
+{
+  "_doc": "rule_v1 ports titanxxh/7wd DuelHeuristic with 1-step core-action lookahead over a consistent sampled world, evaluating immediate supremacy wins/threats, military/science/senate/economy/wonder tempo and civilian VP.",
+  "named": {
+    "rule_v1": {
+      "type": "rule"
+    },
+    "random": {
+      "type": "rule"
+    }
+  },
+  "selectors": {
+    "eval_vs_heuristic": {
+      "name": "rule_v1",
+      "temperature": 0.0
+    },
+    "web": {
+      "name": "rule_v1",
+      "temperature": 0.0
+    }
+  }
+}

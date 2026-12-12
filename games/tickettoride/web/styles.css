@@ -1,0 +1,846 @@
+/* Ticket to Ride (USA Base, 2p) Web Frontend Styles */
+
+.ttr-board-root {
+  width: 960px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  user-select: none;
+  color: #1e293b;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+/* ── Top Contextual Action Banner ─────────────────────────────────────────── */
+.ttr-banner {
+  min-height: 44px;
+  padding: 6px 14px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #1e293b 0%, #334155 100%);
+  color: #f8fafc;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.18);
+  box-sizing: border-box;
+}
+
+.ttr-banner.is-my-turn {
+  background: linear-gradient(135deg, #1e3a8a 0%, #1d4ed8 100%);
+  box-shadow: 0 2px 12px rgba(29, 78, 216, 0.35);
+}
+
+.ttr-banner.is-subphase {
+  background: linear-gradient(135deg, #92400e 0%, #d97706 100%);
+  box-shadow: 0 2px 12px rgba(217, 119, 6, 0.35);
+}
+
+.ttr-banner.is-terminal {
+  background: linear-gradient(135deg, #065f46 0%, #059669 100%);
+}
+
+.ttr-banner-text {
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.3;
+  flex: 1;
+}
+
+.ttr-banner-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ttr-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 700;
+  background: rgba(255, 255, 255, 0.16);
+  color: #ffffff;
+  white-space: nowrap;
+}
+
+.ttr-badge.ttr-badge-final {
+  background: #dc2626;
+  color: #ffffff;
+  animation: ttr-pulse-red 1.2s ease-in-out infinite;
+}
+
+.ttr-badge.ttr-badge-p0 {
+  background: #2563eb;
+  color: #ffffff;
+}
+
+.ttr-badge.ttr-badge-p1 {
+  background: #dc2626;
+  color: #ffffff;
+}
+
+.ttr-pass-btn {
+  padding: 5px 12px;
+  border-radius: 6px;
+  border: 1px solid #fbbf24;
+  background: #f59e0b;
+  color: #1e293b;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.ttr-pass-btn:hover {
+  background: #fbbf24;
+}
+
+@keyframes ttr-pulse-red {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.65); }
+  50% { box-shadow: 0 0 0 6px rgba(220, 38, 38, 0); }
+}
+
+/* ── Main Stage: Map + Right Supply Column ────────────────────────────────── */
+.ttr-main-row {
+  display: flex;
+  gap: 10px;
+  align-items: stretch;
+  height: 492px;
+}
+
+.ttr-map-wrap {
+  position: relative;
+  width: 742px;
+  height: 492px;
+  border-radius: 12px;
+  overflow: hidden;
+  background: #f3ead3;
+  border: 2px solid #8b6f47;
+  box-shadow: inset 0 0 28px rgba(101, 67, 33, 0.18), 0 4px 12px rgba(15, 23, 42, 0.15);
+  flex-shrink: 0;
+}
+
+.ttr-map-svg {
+  width: 100%;
+  height: 100%;
+  display: block;
+}
+
+/* SVG Route styling */
+.ttr-route-group {
+  transition: opacity 0.15s ease;
+}
+
+.ttr-route-group.is-legal {
+  cursor: pointer;
+}
+
+.ttr-route-group.is-legal .ttr-route-glow {
+  stroke: #f59e0b;
+  stroke-width: 11px;
+  stroke-linecap: round;
+  opacity: 0.42;
+  animation: ttr-route-breathe 1.6s ease-in-out infinite;
+}
+
+.ttr-route-group.is-legal:hover .ttr-route-glow {
+  stroke: #facc15;
+  stroke-width: 14px;
+  opacity: 0.85;
+  animation: none;
+}
+
+.ttr-route-group.is-pending .ttr-route-glow {
+  stroke: #f97316;
+  stroke-width: 15px;
+  opacity: 0.9;
+  animation: none;
+}
+
+.ttr-route-group.is-locked {
+  opacity: 0.25;
+}
+
+@keyframes ttr-route-breathe {
+  0%, 100% { opacity: 0.30; }
+  50% { opacity: 0.68; }
+}
+
+/* SVG City styling */
+.ttr-city-node {
+  pointer-events: none;
+}
+
+.ttr-city-ring-highlight {
+  fill: none;
+  stroke: #f59e0b;
+  stroke-width: 3.5px;
+  animation: ttr-city-ping 1.0s ease-in-out infinite;
+}
+
+@keyframes ttr-city-ping {
+  0%, 100% { r: 10; opacity: 1; }
+  50% { r: 16; opacity: 0.35; }
+}
+
+.ttr-city-label {
+  font-size: 11px;
+  font-weight: 700;
+  fill: #1e293b;
+  paint-order: stroke;
+  stroke: rgba(248, 244, 232, 0.94);
+  stroke-width: 3.2px;
+  stroke-linejoin: round;
+  pointer-events: none;
+}
+
+.ttr-city-label.is-highlighted {
+  fill: #b45309;
+  font-size: 12.5px;
+  stroke: #fef3c7;
+  stroke-width: 4px;
+}
+
+/* Map floating tooltip */
+.ttr-map-tooltip {
+  position: absolute;
+  left: 10px;
+  bottom: 10px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.88);
+  color: #f8fafc;
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+  min-height: 24px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  visibility: hidden;
+  z-index: 5;
+}
+
+.ttr-map-tooltip.visible {
+  visibility: visible;
+}
+
+/* ── Map Subphase Drawer (ABOVE map — NEVER covers Southern US cities!) ───── */
+.ttr-ref-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 12px;
+  border-radius: 8px;
+  background: #f8f4e8;
+  border: 1px solid #d6c5a3;
+  font-size: 11.5px;
+  color: #475569;
+}
+.ttr-ref-strip strong {
+  color: #7c2d12;
+}
+
+.ttr-drawer-slot:empty {
+  display: none;
+}
+
+.ttr-submodal {
+  position: relative;
+  width: 100%;
+  box-sizing: border-box;
+  background: #fffdf7;
+  color: #1e293b;
+  border: 2px solid #d97706;
+  border-radius: 12px;
+  padding: 10px 14px;
+  box-shadow: 0 4px 14px rgba(15, 23, 42, 0.14);
+}
+
+.ttr-ticket-arc {
+  fill: none;
+  stroke: #d97706;
+  stroke-width: 3px;
+  stroke-dasharray: 7 5;
+  stroke-linecap: round;
+  pointer-events: none;
+  filter: drop-shadow(0 1px 2px rgba(255, 255, 255, 0.9));
+}
+
+.ttr-discard-pill {
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #e2e8f0;
+  color: #334155;
+  font-size: 11px;
+  font-weight: 700;
+  cursor: help;
+}
+
+.ttr-ticket-chip {
+  cursor: pointer;
+}
+.ttr-ticket-chip.is-pinned {
+  border-color: #d97706 !important;
+  background: #fffbeb !important;
+  box-shadow: 0 0 0 2px rgba(217, 119, 6, 0.25);
+}
+.ttr-ticket-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.ttr-ticket-dist {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #475569;
+  background: #f1f5f9;
+  padding: 0 5px;
+  border-radius: 999px;
+}
+.ttr-ticket-dist.blocked {
+  background: #fee2e2;
+  color: #b91c1c;
+}
+
+.ttr-submodal-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: #0f172a;
+  margin-bottom: 8px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.ttr-submodal-hint {
+  font-size: 12px;
+  font-weight: 500;
+  color: #64748b;
+}
+
+.ttr-ticket-offer-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.ttr-offer-card {
+  border: 2px solid #cbd5e1;
+  border-radius: 9px;
+  padding: 8px 10px;
+  background: #ffffff;
+  color: #1e293b;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-height: 68px;
+  transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.ttr-offer-card:hover {
+  transform: translateY(-2px);
+  border-color: #f59e0b;
+  box-shadow: 0 4px 10px rgba(245, 158, 11, 0.25);
+}
+
+.ttr-offer-card.selected {
+  border-color: #16a34a;
+  background: #f0fdf4;
+  box-shadow: 0 0 0 2px rgba(22, 163, 74, 0.25);
+}
+
+.ttr-offer-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.ttr-offer-pts {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: #fef3c7;
+  color: #92400e;
+  border: 1px solid #f59e0b;
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.ttr-offer-cities {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: #0f172a;
+  line-height: 1.25;
+}
+
+.ttr-offer-status {
+  font-size: 11px;
+  color: #64748b;
+}
+
+.ttr-offer-status.done {
+  color: #15803d;
+  font-weight: 700;
+}
+
+.ttr-submodal-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 10px;
+}
+
+.ttr-confirm-btn {
+  min-height: 36px;
+  padding: 6px 18px;
+  border-radius: 8px;
+  border: none;
+  background: #16a34a;
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.ttr-confirm-btn:hover:not(:disabled) {
+  background: #15803d;
+}
+
+.ttr-confirm-btn:disabled {
+  background: #cbd5e1;
+  color: #64748b;
+  cursor: not-allowed;
+}
+
+/* Payment choice grid */
+.ttr-pay-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.ttr-pay-btn {
+  min-height: 44px;
+  padding: 6px 12px;
+  border-radius: 8px;
+  border: 2px solid #94a3b8;
+  background: #ffffff;
+  color: #0f172a;
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  transition: transform 0.12s ease, border-color 0.12s ease;
+}
+
+.ttr-pay-btn:hover {
+  transform: translateY(-2px);
+  border-color: #d97706;
+  background: #fffbeb;
+}
+
+/* ── Right Supply Column (Decks + 5 Face-Up Cards) ────────────────────────── */
+.ttr-supply-col {
+  width: 208px;
+  height: 492px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 8px;
+  border-radius: 12px;
+  background: #f8fafc;
+  border: 1.5px solid #cbd5e1;
+  box-sizing: border-box;
+  flex-shrink: 0;
+}
+
+.ttr-deck-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.ttr-deck-card {
+  min-height: 62px;
+  border-radius: 9px;
+  padding: 6px 7px;
+  border: 2px solid #475569;
+  background: linear-gradient(145deg, #334155 0%, #1e293b 100%);
+  color: #f8fafc;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  align-items: center;
+  text-align: center;
+  position: relative;
+  box-sizing: border-box;
+}
+
+.ttr-deck-card.ttr-ticket-deck {
+  background: linear-gradient(145deg, #78350f 0%, #451a03 100%);
+  border-color: #92400e;
+}
+
+.ttr-deck-card.is-legal {
+  cursor: pointer;
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35);
+}
+
+.ttr-deck-card.is-legal:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 4px 12px rgba(245, 158, 11, 0.45);
+}
+
+.ttr-deck-card.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ttr-deck-title {
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.15;
+}
+
+.ttr-deck-count {
+  font-size: 15px;
+  font-weight: 800;
+  color: #fde68a;
+}
+
+.ttr-deck-sub {
+  font-size: 10px;
+  color: #cbd5e1;
+}
+
+.ttr-supply-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #475569;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0 2px;
+}
+
+.ttr-faceup-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+}
+
+.ttr-faceup-slot {
+  height: 70px;
+  border-radius: 9px;
+  border: 2px dashed #cbd5e1;
+  background: #f1f5f9;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  position: relative;
+}
+
+.ttr-train-card {
+  width: 100%;
+  height: 100%;
+  border-radius: 8px;
+  padding: 6px 10px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  border: 2px solid rgba(15, 23, 42, 0.35);
+  box-shadow: 0 2px 5px rgba(15, 23, 42, 0.16);
+  transition: transform 0.12s ease, box-shadow 0.12s ease;
+}
+
+.ttr-train-card.is-legal {
+  cursor: pointer;
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.45);
+}
+
+.ttr-train-card.is-legal:hover {
+  transform: translateX(-3px) scale(1.02);
+  box-shadow: 0 4px 12px rgba(245, 158, 11, 0.55);
+}
+
+.ttr-train-card.is-disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.ttr-card-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.ttr-card-swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.85);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+}
+
+.ttr-card-name {
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.ttr-card-tag {
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.22);
+}
+
+/* Color card palettes (high contrast, colorblind-safe) */
+.ttr-col-0 { background: #ec4899; color: #ffffff; }                          /* pink */
+.ttr-col-1 { background: #ffffff; color: #0f172a; border-color: #64748b; }   /* white */
+.ttr-col-2 { background: #2563eb; color: #ffffff; }                          /* blue */
+.ttr-col-3 { background: #facc15; color: #1e293b; }                          /* yellow */
+.ttr-col-4 { background: #f97316; color: #ffffff; }                          /* orange */
+.ttr-col-5 { background: #1e293b; color: #f8fafc; }                          /* black */
+.ttr-col-6 { background: #dc2626; color: #ffffff; }                          /* red */
+.ttr-col-7 { background: #16a34a; color: #ffffff; }                          /* green */
+.ttr-col-8 {                                                                  /* wild rainbow */
+  background: linear-gradient(120deg, #ef4444 0%, #f59e0b 24%, #22c55e 48%, #3b82f6 72%, #a855f7 100%);
+  color: #ffffff;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.65);
+}
+
+/* ── Player Area (Below Board, Fixed Height) ──────────────────────────────── */
+.ttr-player-root {
+  width: 960px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  color: #1e293b;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+}
+
+.ttr-seats-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.ttr-seat-card {
+  min-height: 76px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 2px solid #cbd5e1;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  box-sizing: border-box;
+}
+
+.ttr-seat-card.is-p0 { border-left: 6px solid #2563eb; }
+.ttr-seat-card.is-p1 { border-left: 6px solid #dc2626; }
+
+.ttr-seat-card.is-active {
+  border-color: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.35);
+  background: #fffbeb;
+}
+
+.ttr-seat-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ttr-seat-name {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: #0f172a;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ttr-seat-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+}
+
+.ttr-stat-pill {
+  padding: 2px 7px;
+  border-radius: 6px;
+  background: #f1f5f9;
+  color: #0f172a;
+}
+
+.ttr-stat-pill.warn {
+  background: #fee2e2;
+  color: #991b1b;
+  font-weight: 800;
+}
+
+.ttr-seat-breakdown {
+  font-size: 11.5px;
+  color: #475569;
+  font-weight: 600;
+}
+
+/* My Hand + My Tickets panel */
+.ttr-hand-tickets-row {
+  display: grid;
+  grid-template-columns: 520px 1fr;
+  gap: 10px;
+  align-items: stretch;
+}
+
+.ttr-panel-box {
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1.5px solid #cbd5e1;
+  padding: 8px 10px;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ttr-panel-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: #475569;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.ttr-hand-grid {
+  display: grid;
+  grid-template-columns: repeat(9, 1fr);
+  gap: 5px;
+  min-height: 62px;
+}
+
+.ttr-hand-slot {
+  height: 62px;
+  border-radius: 8px;
+  border: 1.5px solid rgba(15, 23, 42, 0.28);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  box-sizing: border-box;
+}
+
+.ttr-hand-slot.is-zero {
+  opacity: 0.30;
+  border-style: dashed;
+}
+
+.ttr-hand-slot-cnt {
+  font-size: 17px;
+  font-weight: 800;
+  line-height: 1;
+}
+
+.ttr-hand-slot-lbl {
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.ttr-tickets-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-height: 62px;
+  align-content: flex-start;
+}
+
+.ttr-ticket-chip {
+  padding: 5px 9px;
+  border-radius: 8px;
+  border: 1.5px solid #cbd5e1;
+  background: #f8fafc;
+  color: #0f172a;
+  font-size: 11.5px;
+  font-weight: 700;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background 0.12s ease;
+}
+
+.ttr-ticket-chip:hover {
+  border-color: #f59e0b;
+  background: #fffbeb;
+}
+
+.ttr-ticket-chip.is-done {
+  border-color: #16a34a;
+  background: #f0fdf4;
+  color: #14532d;
+}
+
+.ttr-ticket-chip.is-opp {
+  border-style: dashed;
+  background: #fef2f2;
+  border-color: #fca5a5;
+  color: #7f1d1d;
+}
+
+.ttr-ticket-pts-mini {
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: #fde68a;
+  color: #78350f;
+  font-size: 11px;
+  font-weight: 800;
+}
+
+.ttr-opp-hidden-note {
+  font-size: 11.5px;
+  color: #64748b;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+/* Flying animation sprite explicit colors (never inherit dark theme) */
+.ttr-fly-sprite {
+  border-radius: 8px;
+  border: 2px solid #0f172a;
+  box-shadow: 0 6px 16px rgba(15, 23, 42, 0.35);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 800;
+  font-size: 12px;
+  box-sizing: border-box;
+}

@@ -244,6 +244,17 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
         ck.eq(g, "unseen_" + name, v)
     ck.eq(g, "unseen_final", [c not in known for c in final_scoring_cards()])
     ck.eq(g, "trade_used", core["turn_flags"].get("harbor", False))
+    mw_g = core.get("marine_worlds")
+    ck.eq(g, "marine_worlds", bool(mw_g))
+    ck.eq(g, "generic_uni_available", bool(mw_g and mw_g.get("generic_uni_available", False)))
+    ck.eq(g, "new_unis_available", [False] * 6 if not mw_g else [u in mw_g.get("new_unis_available", []) for u in e["universities"][3:]])
+    ck.eq(g, "rep_bonus_tile", bool(mw_g and mw_g.get("rep_bonus_tile") is not None))
+    ck.eq(g, "partner_zoo_supply", [0] * 5 if not mw_g else [v / 3 for v in mw_g["partner_zoo_supply"]])
+    ck.eq(g, "base_uni_supply", [0] * 3 if not mw_g else [v / 3 for v in mw_g["base_uni_supply"]])
+    ck.eq(g, "mw_turn_flags", [0] * 5 if not mw_g else [
+        mw_g.get("sponsors2_money_gained", False), mw_g.get("sponsors3_discount", 0) / 2,
+        mw_g.get("ignore3_active", False), mw_g.get("wild_icon_active", False),
+        mw_g.get("build4_terrain_used", False)])
 
     # ---- decision ----
     d = by_type["decision"][0]
@@ -311,7 +322,7 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
     for name, value in exp.items():
         ck.eq(d, name, value)
     chosen = dict(chosen_verb=[0] * 4, chosen_type=[0] * len(BUILDING_TYPES), chosen_position=[0] * 3, chosen_map_token=[0] * 7,
-                  chosen_harbor=0)
+                  chosen_harbor=0, draft_phase=[0] * 3, mw_stage=[0] * 3, mw_variant=[0] * 5, mw_extra_cost=0)
     for atom in prefix:
         head, _, arg = atom.partition(":")
         if head == "harbor":
@@ -440,6 +451,15 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
         ck.eq(tok, "quarters", [a in pack["quarters"] for a in range(4)])
         ck.eq(tok, "hand_boost", zm["rule"] == "tournament" and not pl["tokens"][0] and pack["hand_boost"] == "free")
         ck.eq(tok, "hand_boost_pending", pack["hand_boost"] == "pending")
+        mw_p = pl.get("marine_worlds")
+        ck.eq(tok, "gray_tiles", [0] * 4 if not mw_p else [(mw_p.get("gray_tiles", 0) >> i) & 1 for i in range(4)])
+        ck.eq(tok, "hand_plus1", bool(mw_p and mw_p.get("hand_plus1", False)))
+        ck.eq(tok, "no_placement_bonuses", bool(mw_p and mw_p.get("no_placement_bonuses", False)))
+        ck.eq(tok, "donations_made", 0 if not mw_p else mw_p.get("donations_made", 0) / 5)
+        ck.eq(tok, "camouflage_left", 0 if not mw_p else mw_p.get("camouflage_left", 0) / 3)
+        ck.eq(tok, "landscape_xtoken_used", bool(mw_p and mw_p.get("landscape_xtoken_used", False)))
+        ck.eq(tok, "draft_pool", [0] * 20 if not mw_p else [1 if i in mw_p.get("draft_pool", []) else 0 for i in range(20)])
+        ck.eq(tok, "draft_kept", [0] * 20 if not mw_p else [1 if i in mw_p.get("draft_kept", []) else 0 for i in range(20)])
 
     # ---- action cards ----
     for i, tok in enumerate(by_type["action_card"]):
@@ -463,6 +483,8 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
         ck.eq(tok, "multiplier", on_card.count("multiplier") / 4)
         ck.eq(tok, "venom_cost", poisoned and "venom" not in on_card)
         ck.eq(tok, "in_use", bool(turn) and turn["action"] == name and p == (1 - core["current"] if borrowed else core["current"]))
+        av = (pl.get("marine_worlds") or {}).get("action_variant", [0] * 5)[a]
+        ck.eq(tok, "variant", onehot(5, av))
 
     # ---- cards and projects, by location ----
     card_base = lay.entities["card"][0]
@@ -711,6 +733,12 @@ def check_card(ck, t, loc, display_i, take, discard, *, me, core, prefix, top):
         ck.eq(t, "marked_opp", marker == 1 - me)
         owner = mine if loc == "my_zoo" else theirs if loc == "opp_zoo" else None
         ck.eq(t, "rescued", owner is not None and c["id_str"] in owner["map_pack"]["rescued"])
+        ck.eq(t, "wave", bool(c.get("wave", False)))
+        reef_names = ["kReefHelpful", "kReefMark", "kReefAppeal2", "kReefTrade", "kReefPosturing1",
+                      "kReefMoney3", "kReefBoostSponsors", "kReefDraw1", "kReefInventive1",
+                      "kReefClever", "kReefReputation1", "kReefDigging1", "kReefExtraShift",
+                      "kReefConservation1", "kReefSharkAttack1"]
+        ck.eq(t, "reef", [c.get("reef") == rn for rn in reef_names])
     folder = display_i + 1 if display_i >= 0 else 0
     if c["type"] == "project":
         ck.eq(t, "category", onehot(len(e["proj_categories"]), e["proj_categories"].index(c["proj_category"])))

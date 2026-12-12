@@ -504,39 +504,79 @@ void BurgundyState::hash_field_slot(Hasher& h, viz::FieldId fid, const std::vect
 
 void BurgundyState::hash_field_bulk(Hasher& h, viz::FieldId fid,
                                     const viz::VizTensor& v, int perspective) const {
+  const std::size_t np = static_cast<std::size_t>(v.viewer_count());
+  const std::size_t p_off = static_cast<std::size_t>(perspective);
+  const auto fid_s = static_cast<std::size_t>(fid);
+  auto hash_scalar = [&](int val) {
+    h.add(fid_s);
+    if (v.data[p_off]) h.add(val);
+    else h.combine(kHiddenHashSentinel);
+  };
+  auto hash_1d = [&](int n, auto&& getter) {
+    for (int i = 0; i < n; ++i) {
+      h.add(fid_s);
+      h.add(i);
+      if (v.data[static_cast<std::size_t>(i) * np + p_off]) h.add(getter(i));
+      else h.combine(kHiddenHashSentinel);
+    }
+  };
+  auto hash_2d = [&](int d0, int d1, auto&& getter) {
+    std::size_t row_base = 0;
+    const std::size_t row_stride = static_cast<std::size_t>(d1) * np;
+    for (int i = 0; i < d0; ++i, row_base += row_stride) {
+      std::size_t off = row_base + p_off;
+      for (int j = 0; j < d1; ++j, off += np) {
+        h.add(fid_s);
+        h.add(i);
+        h.add(j);
+        if (v.data[off]) h.add(getter(i, j));
+        else h.combine(kHiddenHashSentinel);
+      }
+    }
+  };
   switch (fid) {
-    case kFPlayerDuchy:
-      for (int p = 0; p < kNumPlayers; ++p)
-        for (int i = 0; i < kNumHexes; ++i) {
-          h.add(static_cast<std::size_t>(fid)); h.add(p); h.add(i);
-          h.add(static_cast<int>(data.players[at(p)].duchy[at(i)]));
-        }
-      return;
-    case kFRegularBag:
-      for (int i = 0; i < kNumTileKinds; ++i) {
-        h.add(static_cast<std::size_t>(fid)); h.add(i);
-        h.add(static_cast<int>(data.regular_bag[at(i)]));
-      }
-      return;
-    case kFBlackBag:
-      for (int i = 0; i < kNumTileKinds; ++i) {
-        h.add(static_cast<std::size_t>(fid)); h.add(i);
-        h.add(static_cast<int>(data.black_bag[at(i)]));
-      }
-      return;
-    case kFDepotTiles:
-      for (int i = 0; i < kTotalDepotSlots; ++i) {
-        h.add(static_cast<std::size_t>(fid)); h.add(i);
-        h.add(static_cast<int>(data.depot_tiles[at(i)]));
-      }
-      return;
-    case kFDepotGoods:
-      for (int dep = 0; dep < kNumDepots; ++dep)
-        for (int c = 0; c < kNumGoodsColors; ++c) {
-          h.add(static_cast<std::size_t>(fid)); h.add(dep); h.add(c);
-          h.add(static_cast<int>(data.depot_goods[at(dep)][at(c)]));
-        }
-      return;
+    case kFBoardId: hash_scalar(static_cast<int>(data.board_id)); return;
+    case kFCurrentPlayer: hash_scalar(static_cast<int>(data.current_player)); return;
+    case kFGameFirstPlayer: hash_scalar(static_cast<int>(data.game_first_player)); return;
+    case kFWinner: hash_scalar(static_cast<int>(data.winner)); return;
+    case kFTerminal: hash_scalar(data.terminal ? 1 : 0); return;
+    case kFPhase: hash_scalar(static_cast<int>(data.phase)); return;
+    case kFRound: hash_scalar(static_cast<int>(data.round)); return;
+    case kFTurnInRound: hash_scalar(static_cast<int>(data.turn_in_round)); return;
+    case kFWhiteDie: hash_scalar(static_cast<int>(data.white_die)); return;
+    case kFRoundOrder: hash_1d(kNumPlayers, [&](int i) { return static_cast<int>(data.round_order[at(i)]); }); return;
+    case kFDice: hash_2d(kNumPlayers, 2, [&](int p, int d) { return static_cast<int>(data.dice[at(p)][at(d)]); }); return;
+    case kFFreeActions: hash_scalar(static_cast<int>(data.free_actions)); return;
+    case kFBoughtThisTurn: hash_scalar(static_cast<int>(data.bought_this_turn)); return;
+    case kFPendingLen: hash_scalar(static_cast<int>(data.pending_len)); return;
+    case kFPendingKind: hash_1d(kPendingCap, [&](int i) { return static_cast<int>(data.pending[at(i)].kind); }); return;
+    case kFPendingParam0: hash_1d(kPendingCap, [&](int i) { return static_cast<int>(data.pending[at(i)].param0); }); return;
+    case kFPendingParam1: hash_1d(kPendingCap, [&](int i) { return static_cast<int>(data.pending[at(i)].param1); }); return;
+    case kFDepotTiles: hash_1d(kTotalDepotSlots, [&](int i) { return static_cast<int>(data.depot_tiles[at(i)]); }); return;
+    case kFBlackTiles: hash_1d(kBlackSlots2P, [&](int i) { return static_cast<int>(data.black_tiles[at(i)]); }); return;
+    case kFDepotGoods: hash_2d(kNumDepots, kNumGoodsColors, [&](int dep, int c) { return static_cast<int>(data.depot_goods[at(dep)][at(c)]); }); return;
+    case kFPhaseRoundGoods: hash_1d(kNumRounds, [&](int i) { return static_cast<int>(data.phase_round_goods[at(i)]); }); return;
+    case kFColorBonusClaimed: hash_1d(kNumColors, [&](int i) { return static_cast<int>(data.color_bonus_claimed[at(i)]); }); return;
+    case kFColorBonusFirstSeat: hash_1d(kNumColors, [&](int i) { return static_cast<int>(data.color_bonus_first_seat[at(i)]); }); return;
+    case kFColorBonusSecondSeat: hash_1d(kNumColors, [&](int i) { return static_cast<int>(data.color_bonus_second_seat[at(i)]); }); return;
+    case kFRegularBag: hash_1d(kNumTileKinds, [&](int i) { return static_cast<int>(data.regular_bag[at(i)]); }); return;
+    case kFBlackBag: hash_1d(kNumTileKinds, [&](int i) { return static_cast<int>(data.black_bag[at(i)]); }); return;
+    case kFGoodsBag: hash_1d(kNumGoodsColors, [&](int i) { return static_cast<int>(data.goods_bag[at(i)]); }); return;
+    case kFNextBridgePrio: hash_scalar(static_cast<int>(data.next_bridge_prio)); return;
+    case kFPlayerDuchy: hash_2d(kNumPlayers, kNumHexes, [&](int p, int i) { return static_cast<int>(data.players[at(p)].duchy[at(i)]); }); return;
+    case kFPlayerStorage: hash_2d(kNumPlayers, kStorageCap, [&](int p, int i) { return static_cast<int>(data.players[at(p)].storage[at(i)]); }); return;
+    case kFPlayerGoods: hash_2d(kNumPlayers, kNumGoodsColors, [&](int p, int i) { return static_cast<int>(data.players[at(p)].goods[at(i)]); }); return;
+    case kFPlayerSoldGoods: hash_2d(kNumPlayers, kNumGoodsColors, [&](int p, int i) { return static_cast<int>(data.players[at(p)].sold_goods[at(i)]); }); return;
+    case kFPlayerKnowledgeMask: hash_1d(kNumPlayers, [&](int p) { return static_cast<int>(data.players[at(p)].knowledge_mask); }); return;
+    case kFPlayerVp: hash_1d(kNumPlayers, [&](int p) { return static_cast<int>(data.players[at(p)].vp); }); return;
+    case kFPlayerSilver: hash_1d(kNumPlayers, [&](int p) { return static_cast<int>(data.players[at(p)].silver); }); return;
+    case kFPlayerWorkers: hash_1d(kNumPlayers, [&](int p) { return static_cast<int>(data.players[at(p)].workers); }); return;
+    case kFPlayerBridgePos: hash_1d(kNumPlayers, [&](int p) { return static_cast<int>(data.players[at(p)].bridge_pos); }); return;
+    case kFPlayerBridgePrio: hash_1d(kNumPlayers, [&](int p) { return static_cast<int>(data.players[at(p)].bridge_prio); }); return;
+    case kFPlayerBonusCount: hash_1d(kNumPlayers, [&](int p) { return static_cast<int>(data.players[at(p)].bonus_tiles_count); }); return;
+    case kFPlayerMinesCount: hash_1d(kNumPlayers, [&](int p) { return static_cast<int>(data.players[at(p)].mines_count); }); return;
+    case kFPlayerScoreCat: hash_2d(kNumPlayers, 6, [&](int p, int i) { return static_cast<int>(data.players[at(p)].score_cat[at(i)]); }); return;
+    case kFPlayerBoardId: hash_1d(kNumPlayers, [&](int p) { return static_cast<int>(data.player_board_id[at(p)]); }); return;
     default:
       IGameState::hash_field_bulk(h, fid, v, perspective);
       return;

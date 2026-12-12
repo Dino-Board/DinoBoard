@@ -504,7 +504,7 @@ python -m training.cli \
 }
 ```
 
-- 合法 `algorithm`：`"puct"` / `"gumbel"` / `"turn_gumbel"` / `"turn_beam"` / `"exact_bag"` / `"rollout"`；其余合法键统一由 `training/search_schema.py` 校验（含 `gumbel_*`、`turn_*`、`turn_beam_*`、`exact_bag_*`、`rollout_*`；未知键或非法类型启动即报错，不做静默降级）。
+- 合法 `algorithm`：`"puct"` / `"gumbel"` / `"turn_gumbel"` / `"turn_puct"` / `"turn_beam"` / `"exact_bag"` / `"rollout"`；其余合法键统一由 `training/search_schema.py` 校验（含 `gumbel_*`、`turn_*`、`turn_beam_*`、`exact_bag_*`、`rollout_*`；未知键或非法类型启动即报错，不做静默降级）。
 - 评测与对局工具共享 `scripts/arena_utils.py`（批量并发对局、单步时间校准、paired bootstrap 95% CI、Bradley-Terry Elo、原子写盘）。
 
 ### 5.6 优雅停训与 Replay Buffer 持久化续训

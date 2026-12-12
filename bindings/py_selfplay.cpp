@@ -373,7 +373,7 @@ py::dict run_selfplay_episodes_batch_py(
     auto bundle = GameRegistry::instance().create_game(game_id, seed);
     if (!belief_model_path.empty()) bundle.belief_model_path = belief_model_path;
 
-    auto pp = create_per_seat_bundles(game_id, seed, num_players);
+    auto pp = clone_per_seat_from_bundle(bundle, num_players);
 
     auto result = runtime::run_selfplay_episode(
         *bundle.state, *bundle.rules, *bundle.value_model, eval_factory, cfg, seed,
@@ -479,7 +479,8 @@ py::dict run_concurrent_selfplay_step_py(
     bool compact_samples,
     bool uct2_arrival_visits,
     const py::dict& exploration,
-    const py::dict& search_options) {
+    const py::dict& search_options,
+    bool disable_cuda_graph) {
   const auto opp_sel = parse_opponent_selection(opponent_selection);
   const auto exploration_args = parse_selfplay_exploration(exploration);
   const auto search_args = parse_selfplay_search(search_options);
@@ -566,9 +567,11 @@ py::dict run_concurrent_selfplay_step_py(
     }
   }
 
-  // Construct shared evaluator pool. Build latest + active opp evaluators
-  // up front so failures surface before threads spin up.
-  infer::EvaluatorPool eval_pool;
+  // Acquire shared cached evaluators (cross-step / cross-CPO-block LRU cache
+  // validated by file inode/size/mtime). Unchanged opponent pool, CPO leader,
+  // and belief models reuse their ORT CUDA sessions, pinned buffers, and
+  // captured CUDA Graphs instead of recreating them every step.
+  infer::EvaluatorPool guidance_eval_pool;
   infer::BatchedEvaluatorConfig batched_cfg{};
   batched_cfg.batch_size = batch_size;
   batched_cfg.batch_timeout_us = batch_timeout_us;
@@ -578,13 +581,26 @@ py::dict run_concurrent_selfplay_step_py(
   batched_cfg.inter_op_num_threads = 1;
   batched_cfg.providers = providers;
   batched_cfg.devices = devices;
+  batched_cfg.disable_cuda_graph = disable_cuda_graph;
+  auto& eval_cache = infer::SharedEvaluatorCache::instance();
+  auto encoder_factory = [&game_id, seed0 = seeds[0]]() -> std::shared_ptr<IFeatureEncoder> {
+    auto b = GameRegistry::instance().create_game(game_id, seed0);
+    return std::shared_ptr<IFeatureEncoder>(std::move(b.encoder));
+  };
+  std::shared_ptr<infer::BatchedPolicyValueEvaluator> latest_eval_guard;
+  std::vector<std::shared_ptr<infer::BatchedPolicyValueEvaluator>> opp_eval_guards;
   search::IPolicyValueEvaluator* latest_eval = nullptr;
   std::vector<search::IPolicyValueEvaluator*> opp_evals;
   try {
-    latest_eval = eval_pool.get_or_create(
-        latest_model_path, master.encoder.get(), batched_cfg);
+    latest_eval_guard = eval_cache.get_or_create_pv(
+        game_id, latest_model_path, encoder_factory, batched_cfg);
+    latest_eval = latest_eval_guard.get();
+    opp_eval_guards.reserve(active_opp_paths.size());
+    opp_evals.reserve(active_opp_paths.size());
     for (const auto& p : active_opp_paths) {
-      opp_evals.push_back(eval_pool.get_or_create(p, master.encoder.get(), batched_cfg));
+      auto g = eval_cache.get_or_create_pv(game_id, p, encoder_factory, batched_cfg);
+      opp_evals.push_back(g.get());
+      opp_eval_guards.push_back(std::move(g));
     }
   } catch (const std::exception& e) {
     py::gil_scoped_acquire acquire;
@@ -619,7 +635,7 @@ py::dict run_concurrent_selfplay_step_py(
               "); the evaluator queue would overflow");
         }
         try {
-          guidance_eval = eval_pool.get_or_create(
+          guidance_eval = guidance_eval_pool.get_or_create(
               mp, pvh->encoder_hint(), batched_cfg);
           guidance_model_path = mp;
         } catch (const std::exception& e) {
@@ -644,13 +660,13 @@ py::dict run_concurrent_selfplay_step_py(
   // baked into the constructor though, so we'll build one *per (opp, seat)*
   // lazily inside the worker. For now just keep opp evaluators ready.
 
-  // Belief evaluator: BatchedBeliefEvaluator so all sampling threads
-  // share one queue + EP path (CPU or CoreML matching the PV evaluators).
-  std::unique_ptr<infer::BatchedBeliefEvaluator> belief_evaluator;
+  // Belief evaluator: shared cached BatchedBeliefEvaluator so all sampling
+  // threads share one queue + EP path and unchanged belief models stay warm.
+  std::shared_ptr<infer::BatchedBeliefEvaluator> belief_evaluator;
   const IBeliefEvaluator* belief_evaluator_ptr = nullptr;
   if (master.belief_feature_extractor && !master.belief_model_path.empty()) {
     try {
-      belief_evaluator = std::make_unique<infer::BatchedBeliefEvaluator>(
+      belief_evaluator = eval_cache.get_or_create_belief(
           master.belief_model_path, batched_cfg);
     } catch (const std::exception& e) {
       py::gil_scoped_acquire acquire;
@@ -661,10 +677,9 @@ py::dict run_concurrent_selfplay_step_py(
     belief_evaluator_ptr = belief_evaluator.get();
   }
 
-  // Pool-opponent belief evaluators: one BatchedBeliefEvaluator per distinct
-  // belief_model_path across pool opponents. Dedup'd so two opponents
-  // sharing the same belief.onnx share one evaluator.
-  std::unordered_map<std::string, std::unique_ptr<infer::BatchedBeliefEvaluator>>
+  // Pool-opponent belief evaluators: one cached BatchedBeliefEvaluator per
+  // distinct belief_model_path across pool opponents.
+  std::unordered_map<std::string, std::shared_ptr<infer::BatchedBeliefEvaluator>>
       pool_belief_evaluators;
   // opp_belief_eval_ptrs[i] = evaluator for active_opp_belief_paths[i],
   // nullptr if that opponent has no belief model.
@@ -684,8 +699,7 @@ py::dict run_concurrent_selfplay_step_py(
         opp_belief_eval_ptrs[i] = it->second.get();
       } else {
         try {
-          auto be = std::make_unique<infer::BatchedBeliefEvaluator>(
-              bp, batched_cfg);
+          auto be = eval_cache.get_or_create_belief(bp, batched_cfg);
           opp_belief_eval_ptrs[i] = be.get();
           pool_belief_evaluators.emplace(bp, std::move(be));
         } catch (const std::exception& e) {
@@ -754,7 +768,7 @@ py::dict run_concurrent_selfplay_step_py(
       }
     }
 
-    auto pp = create_per_seat_bundles(game_id, seed, num_players);
+    auto pp = clone_per_seat_from_bundle(bundle, num_players);
 
     // Decide per-seat evaluator routing.
     // Mirror: every seat uses latest_eval.
@@ -1012,7 +1026,13 @@ void register_selfplay_bindings(py::module_& m) {
       py::arg("compact_samples") = false,
       py::arg("uct2_arrival_visits").noconvert() = true,
       py::arg("exploration") = py::dict(),
-      py::arg("search") = py::dict());
+      py::arg("search") = py::dict(),
+      py::arg("disable_cuda_graph") = false);
+
+  m.def("clear_evaluator_cache", []() {
+    py::gil_scoped_release release;
+    infer::SharedEvaluatorCache::instance().clear();
+  });
 }
 
 }  // namespace dinoboard_py

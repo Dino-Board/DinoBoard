@@ -25,12 +25,11 @@ namespace board_ai {
 
 void IGameState::mask_all_hidden_slots(
     const viz::VisibilitySchema& schema, int perspective) {
-  // Per-field bulk dispatch. Games override `mask_field_bulk` per-field
-  // to memset-style fill; the default body below replicates the
-  // historic per-slot walk.
+  // Per-field bulk dispatch. Public fields (all slots visible to `perspective`)
+  // are skipped in O(1) via VizTensor's exact per-viewer bitmask.
   for (const auto& f : schema.fields) {
     const viz::VizTensor& v = viz::viz_get_by_id(*this, f.id);
-    if (v.empty()) continue;
+    if (v.empty() || v.is_all_visible_for(perspective)) continue;
     this->mask_field_bulk(f.id, v, perspective);
   }
 }
@@ -38,96 +37,98 @@ void IGameState::mask_all_hidden_slots(
 void IGameState::mask_field_bulk(viz::FieldId fid,
                                  const viz::VizTensor& v,
                                  int perspective) {
-  // Default: walk hidden slots in this single field and dispatch each
-  // to `mask_field_slot`. Bit-equal to the previous schema-wide walk.
+  if (v.is_all_visible_for(perspective)) return;
   const int data_rank = v.rank() - 1;
+  const std::size_t p_off = static_cast<std::size_t>(perspective);
   if (data_rank == 0) {
-    const std::size_t off = static_cast<std::size_t>(perspective);
-    if (v.data[off] == 0) {
-      std::vector<int> empty_idx;
-      this->mask_field_slot(fid, empty_idx);
+    if (v.data[p_off] == 0) {
+      static const std::vector<int> kEmptyIdx;
+      this->mask_field_slot(fid, kEmptyIdx);
     }
     return;
   }
-  std::vector<int> idx(static_cast<std::size_t>(data_rank), 0);
-  std::vector<std::size_t> strides(static_cast<std::size_t>(v.rank()));
-  strides.back() = 1;
-  for (int i = v.rank() - 2; i >= 0; --i) {
-    strides[static_cast<std::size_t>(i)] =
-        strides[static_cast<std::size_t>(i + 1)] *
-        static_cast<std::size_t>(v.shape[i + 1]);
-  }
+  thread_local std::vector<int> idx;
+  idx.assign(static_cast<std::size_t>(data_rank), 0);
   const std::size_t row_stride = static_cast<std::size_t>(v.viewer_count());
-  // Row-major iteration over data axes.
+  const std::uint8_t* vdata = v.data.data() + p_off;
+  const bool all_hidden = v.is_all_hidden_for(perspective);
+  // Row-major iteration over data axes: flat offset advances by row_stride.
+  std::size_t base = 0;
   while (true) {
-    std::size_t base = 0;
-    for (int i = 0; i < data_rank; ++i) {
-      base +=
-          static_cast<std::size_t>(idx[static_cast<std::size_t>(i)]) *
-          strides[static_cast<std::size_t>(i)];
-    }
-    if (v.data[base + static_cast<std::size_t>(perspective)] == 0) {
+    if (all_hidden || vdata[base] == 0) {
       this->mask_field_slot(fid, idx);
     }
+    base += row_stride;
     int dim = data_rank - 1;
     while (dim >= 0) {
       ++idx[static_cast<std::size_t>(dim)];
-      if (idx[static_cast<std::size_t>(dim)] < v.shape[dim]) break;
+      if (idx[static_cast<std::size_t>(dim)] < v.shape[static_cast<std::size_t>(dim)]) break;
       idx[static_cast<std::size_t>(dim)] = 0;
       --dim;
     }
     if (dim < 0) break;
-    (void)row_stride;
   }
 }
 
 void IGameState::hash_field_bulk(Hasher& h, viz::FieldId fid,
                                  const viz::VizTensor& v,
                                  int perspective) const {
-  // Default: walk every slot in this single field and replicate the
-  // per-slot framework hash protocol exactly. Visible → game's
-  // `hash_field_slot` (value mix); hidden → kHiddenHashSentinel.
+  // Default per-field walker: zero heap allocations (reuses thread_local idx
+  // and advances flat viz offset incrementally) and packs (fid, linear_slot)
+  // into a single structural tag per slot instead of (1 + rank) separate mixes.
   const int data_rank = v.rank() - 1;
+  const std::size_t p_off = static_cast<std::size_t>(perspective);
+  const std::uint64_t fid_hi = static_cast<std::uint64_t>(fid) << 32;
   if (data_rank == 0) {
-    const std::size_t off = static_cast<std::size_t>(perspective);
-    h.add(static_cast<std::size_t>(fid));
-    if (v.data[off]) {
-      this->hash_field_slot(h, fid, std::vector<int>{});
+    h.combine(fid_hi);
+    if (v.data[p_off]) {
+      static const std::vector<int> kEmptyIdx;
+      this->hash_field_slot(h, fid, kEmptyIdx);
     } else {
       h.combine(kHiddenHashSentinel);
     }
     return;
   }
-  std::vector<int> idx(static_cast<std::size_t>(data_rank), 0);
-  std::vector<std::size_t> strides(static_cast<std::size_t>(v.rank()));
-  strides.back() = 1;
-  for (int i = v.rank() - 2; i >= 0; --i) {
-    strides[static_cast<std::size_t>(i)] =
-        strides[static_cast<std::size_t>(i + 1)] *
-        static_cast<std::size_t>(v.shape[i + 1]);
-  }
-  while (true) {
-    std::size_t base = 0;
-    for (int i = 0; i < data_rank; ++i) {
-      base +=
-          static_cast<std::size_t>(idx[static_cast<std::size_t>(i)]) *
-          strides[static_cast<std::size_t>(i)];
-    }
-    h.add(static_cast<std::size_t>(fid));
-    for (int x : idx) h.add(x);
-    if (v.data[base + static_cast<std::size_t>(perspective)]) {
+  thread_local std::vector<int> idx;
+  idx.assign(static_cast<std::size_t>(data_rank), 0);
+  const std::size_t row_stride = static_cast<std::size_t>(v.viewer_count());
+  const std::uint8_t* vdata = v.data.data() + p_off;
+  const bool all_visible = v.is_all_visible_for(perspective);
+  std::size_t base = 0;
+  std::uint64_t slot_k = 0;
+  if (all_visible) {
+    while (true) {
+      h.combine(fid_hi | slot_k);
       this->hash_field_slot(h, fid, idx);
-    } else {
-      h.combine(kHiddenHashSentinel);
+      ++slot_k;
+      int dim = data_rank - 1;
+      while (dim >= 0) {
+        ++idx[static_cast<std::size_t>(dim)];
+        if (idx[static_cast<std::size_t>(dim)] < v.shape[static_cast<std::size_t>(dim)]) break;
+        idx[static_cast<std::size_t>(dim)] = 0;
+        --dim;
+      }
+      if (dim < 0) break;
     }
-    int dim = data_rank - 1;
-    while (dim >= 0) {
-      ++idx[static_cast<std::size_t>(dim)];
-      if (idx[static_cast<std::size_t>(dim)] < v.shape[dim]) break;
-      idx[static_cast<std::size_t>(dim)] = 0;
-      --dim;
+  } else {
+    while (true) {
+      h.combine(fid_hi | slot_k);
+      if (vdata[base]) {
+        this->hash_field_slot(h, fid, idx);
+      } else {
+        h.combine(kHiddenHashSentinel);
+      }
+      base += row_stride;
+      ++slot_k;
+      int dim = data_rank - 1;
+      while (dim >= 0) {
+        ++idx[static_cast<std::size_t>(dim)];
+        if (idx[static_cast<std::size_t>(dim)] < v.shape[static_cast<std::size_t>(dim)]) break;
+        idx[static_cast<std::size_t>(dim)] = 0;
+        --dim;
+      }
+      if (dim < 0) break;
     }
-    if (dim < 0) break;
   }
 }
 

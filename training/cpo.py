@@ -339,6 +339,78 @@ class CpoFollowerHeads(nn.Module):
         emb_i = self._modulate_emb(emb, idx)
         return self.policy_heads[idx](emb_i), torch.tanh(self.value_heads[idx](emb_i))
 
+    def _project_token_followers_fused(
+        self,
+        net: nn.Module,
+        h: torch.Tensor,
+        g: torch.Tensor,
+        n: int,
+        anchor: torch.Tensor | None,
+        ptr_heads: list[nn.Linear],
+        glob_heads: list[nn.Linear],
+        scales: torch.Tensor,
+        shifts: torch.Tensor,
+    ) -> torch.Tensor:
+        """Algebraically fuse FiLM `(h * s_i + t_i) @ W_i^T + b_i` across M
+        heads into two batched GEMMs + one batched anchor scatter.
+
+        Identical gradients to looping per follower, without materializing M
+        copies of `[B, S, D]` token activations.
+        """
+        m = len(ptr_heads)
+        b_size, seq_len, d_model = h.shape
+        n_ptr = ptr_heads[0].out_features
+        a_space = glob_heads[0].out_features
+        has_static_ptr = bool(getattr(net, "has_static_ptr", True))
+
+        w_glob = torch.stack([mod.weight for mod in glob_heads], dim=0)  # [M, A, D]
+        b_glob = torch.stack([mod.bias for mod in glob_heads], dim=0)    # [M, A]
+        w_glob_eff = (w_glob * scales.unsqueeze(1)).reshape(m * a_space, d_model)
+        b_glob_eff = (torch.einsum("md,mad->ma", shifts, w_glob) + b_glob).reshape(m * a_space)
+        g_in = g if (torch.is_autocast_enabled() or g.dtype == w_glob_eff.dtype) else g.to(w_glob_eff.dtype)
+        out = F.linear(g_in, w_glob_eff, b_glob_eff).reshape(b_size * m, a_space)
+
+        if not has_static_ptr and not net.num_anchors:
+            return out.reshape(b_size, m, a_space)
+
+        w_ptr = torch.stack([mod.weight for mod in ptr_heads], dim=0)  # [M, H, D]
+        b_ptr = torch.stack([mod.bias for mod in ptr_heads], dim=0)    # [M, H]
+        w_ptr_eff = (w_ptr * scales.unsqueeze(1)).reshape(m * n_ptr, d_model)
+        b_ptr_eff = (torch.einsum("md,mhd->mh", shifts, w_ptr) + b_ptr).reshape(m * n_ptr)
+        h_in = h if (torch.is_autocast_enabled() or h.dtype == w_ptr_eff.dtype) else h.to(w_ptr_eff.dtype)
+        ptr_all = F.linear(h_in, w_ptr_eff, b_ptr_eff)  # [B, S, M*H]
+        ptr_bm = ptr_all.reshape(b_size, seq_len, m, n_ptr).permute(0, 2, 1, 3).reshape(b_size * m, seq_len, n_ptr)
+
+        if has_static_ptr:
+            ptr_logits = ptr_bm.flatten(1).index_select(1, net.ptr_index)
+            out = torch.where(net.ptr_mask, ptr_logits, out)
+        if net.num_anchors:
+            assert anchor is not None
+            anchor_bm = anchor.unsqueeze(1).expand(-1, m, -1).reshape(b_size * m, n)
+            anchor_logits = ptr_bm.new_zeros(b_size * m, net.num_anchors + 1, n_ptr).scatter(
+                1, anchor_bm.unsqueeze(-1).expand(-1, -1, n_ptr), ptr_bm[:, 1:1 + n]
+            )[:, 1:].flatten(1)
+            out = torch.where(net.anchor_mask, anchor_logits.index_select(1, net.anchor_index), out)
+        return out.reshape(b_size, m, a_space)
+
+    def _project_mlp_followers_fused(
+        self,
+        emb: torch.Tensor,
+        heads: list[nn.Linear],
+        scales: torch.Tensor,
+        shifts: torch.Tensor,
+    ) -> torch.Tensor:
+        """Fuse FiLM + M linear heads over `[B, D]` into one `F.linear` call."""
+        m = len(heads)
+        out_dim = heads[0].out_features
+        d_model = emb.shape[-1]
+        w = torch.stack([mod.weight for mod in heads], dim=0)  # [M, O, D]
+        b = torch.stack([mod.bias for mod in heads], dim=0)    # [M, O]
+        w_eff = (w * scales.unsqueeze(1)).reshape(m * out_dim, d_model)
+        b_eff = (torch.einsum("md,mod->mo", shifts, w) + b).reshape(m * out_dim)
+        emb_in = emb if (torch.is_autocast_enabled() or emb.dtype == w_eff.dtype) else emb.to(w_eff.dtype)
+        return F.linear(emb_in, w_eff, b_eff).reshape(emb.shape[0], m, out_dim)
+
     def forward_all_klent(
         self, net: nn.Module, q_head: nn.Module, x: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple]:
@@ -347,38 +419,40 @@ class CpoFollowerHeads(nn.Module):
         Returns `(l_logits[B,A], l_value[B,P], emb[B,D], l_q[B,A], f_logits[B,K,A], f_q[B,K,A], trunk_cache)`.
         """
         assert self.with_q_heads
+        k = self.num_followers
+        scales = 1.0 + self.film_scale  # [K, D]
+        shifts = self.film_shift        # [K, D]
+        ones_l = scales.new_ones((2, scales.shape[1]))
+        zeros_l = shifts.new_zeros((2, shifts.shape[1]))
+        all_scales = torch.cat((ones_l, scales, scales), dim=0)
+        all_shifts = torch.cat((zeros_l, shifts, shifts), dim=0)
         if self.is_token_transformer:
             h, g, n, anchor = net.forward_tokens(x)
-            l_logits = net.project_action_head(h, g, n, anchor, net.pointer_head, net.global_policy)
             l_value = net.value_head(g)
-            l_q = torch.tanh(net.project_action_head(h, g, n, anchor, q_head.pointer_head, q_head.global_head))
-            fl_list = []
-            fq_list = []
-            for i in range(self.num_followers):
-                h_i, g_i = self._modulate_tokens(h, g, i)
-                fl_list.append(net.project_action_head(
-                    h_i, g_i, n, anchor, self.policy_pointer_heads[i], self.policy_global_heads[i]
-                ))
-                fq_list.append(torch.tanh(net.project_action_head(
-                    h_i, g_i, n, anchor, self.q_pointer_heads[i], self.q_global_heads[i]
-                )))
-            return (
-                l_logits, l_value, g, l_q,
-                torch.stack(fl_list, dim=1), torch.stack(fq_list, dim=1),
-                (h, g, n, anchor),
+            # Fuse Leader (policy, Q) + all K Followers (policy, Q) into one batched projection.
+            all_out = self._project_token_followers_fused(
+                net, h, g, n, anchor,
+                [net.pointer_head, q_head.pointer_head, *self.policy_pointer_heads, *self.q_pointer_heads],
+                [net.global_policy, q_head.global_head, *self.policy_global_heads, *self.q_global_heads],
+                all_scales, all_shifts,
             )
+            l_logits = all_out[:, 0]
+            l_q = torch.tanh(all_out[:, 1])
+            f_logits = all_out[:, 2:2 + k]
+            f_q = torch.tanh(all_out[:, 2 + k:])
+            return l_logits, l_value, g, l_q, f_logits, f_q, (h, g, n, anchor)
         l_logits, l_value, emb = net.forward_with_embedding(x)
-        l_q = torch.tanh(q_head.head(emb))
-        fl_list = []
-        fq_list = []
-        for i in range(self.num_followers):
-            emb_i = self._modulate_emb(emb, i)
-            fl_list.append(self.policy_heads[i](emb_i))
-            fq_list.append(torch.tanh(self.q_heads[i](emb_i)))
+        ones_q = scales.new_ones((1, scales.shape[1]))
+        zeros_q = shifts.new_zeros((1, shifts.shape[1]))
+        all_out = self._project_mlp_followers_fused(
+            emb,
+            [q_head.head, *self.policy_heads, *self.q_heads],
+            torch.cat((ones_q, scales, scales), dim=0),
+            torch.cat((zeros_q, shifts, shifts), dim=0),
+        )
         return (
-            l_logits, l_value, emb, l_q,
-            torch.stack(fl_list, dim=1), torch.stack(fq_list, dim=1),
-            (emb,),
+            l_logits, l_value, emb, torch.tanh(all_out[:, 0]),
+            all_out[:, 1:1 + k], torch.tanh(all_out[:, 1 + k:]), (emb,),
         )
 
     def forward_all_ppo(
@@ -389,55 +463,46 @@ class CpoFollowerHeads(nn.Module):
         Returns `(l_logits[B,A], l_value[B,P], emb[B,D], f_logits[B,K,A], f_values[B,K,P], trunk_cache)`.
         """
         assert not self.with_q_heads
+        scales = 1.0 + self.film_scale
+        shifts = self.film_shift
+        ones_l = scales.new_ones((1, scales.shape[1]))
+        zeros_l = shifts.new_zeros((1, shifts.shape[1]))
+        all_scales = torch.cat((ones_l, scales), dim=0)
+        all_shifts = torch.cat((zeros_l, shifts), dim=0)
         if self.is_token_transformer:
             h, g, n, anchor = net.forward_tokens(x)
-            l_logits = net.project_action_head(h, g, n, anchor, net.pointer_head, net.global_policy)
             l_value = net.value_head(g)
-            fl_list = []
-            fv_list = []
-            for i in range(self.num_followers):
-                h_i, g_i = self._modulate_tokens(h, g, i)
-                fl_list.append(net.project_action_head(
-                    h_i, g_i, n, anchor, self.policy_pointer_heads[i], self.policy_global_heads[i]
-                ))
-                fv_list.append(torch.tanh(self.value_heads[i](g_i)))
-            return (
-                l_logits, l_value, g,
-                torch.stack(fl_list, dim=1), torch.stack(fv_list, dim=1),
-                (h, g, n, anchor),
+            all_logits = self._project_token_followers_fused(
+                net, h, g, n, anchor,
+                [net.pointer_head, *self.policy_pointer_heads],
+                [net.global_policy, *self.policy_global_heads],
+                all_scales, all_shifts,
             )
+            l_logits = all_logits[:, 0]
+            f_logits = all_logits[:, 1:]
+            f_values = torch.tanh(self._project_mlp_followers_fused(g, list(self.value_heads), scales, shifts))
+            return l_logits, l_value, g, f_logits, f_values, (h, g, n, anchor)
         l_logits, l_value, emb = net.forward_with_embedding(x)
-        fl_list = []
-        fv_list = []
-        for i in range(self.num_followers):
-            emb_i = self._modulate_emb(emb, i)
-            fl_list.append(self.policy_heads[i](emb_i))
-            fv_list.append(torch.tanh(self.value_heads[i](emb_i)))
-        return (
-            l_logits, l_value, emb,
-            torch.stack(fl_list, dim=1), torch.stack(fv_list, dim=1),
-            (emb,),
-        )
+        f_logits = self._project_mlp_followers_fused(emb, list(self.policy_heads), scales, shifts)
+        f_values = torch.tanh(self._project_mlp_followers_fused(emb, list(self.value_heads), scales, shifts))
+        return l_logits, l_value, emb, f_logits, f_values, (emb,)
 
     def forward_follower_logits_detached_trunk(
         self, net: nn.Module, trunk_cache: tuple
     ) -> torch.Tensor:
         """Re-project Follower policy logits with detached trunk features for pure
         head-level JSD diversity repulsion (never distorts the shared Leader trunk)."""
+        scales = 1.0 + self.film_scale
+        shifts = self.film_shift
         if self.is_token_transformer:
             h, g, n, anchor = trunk_cache
-            hd = h.detach()
-            gd = g.detach()
-            fl_list = []
-            for i in range(self.num_followers):
-                h_i, g_i = self._modulate_tokens(hd, gd, i)
-                fl_list.append(net.project_action_head(
-                    h_i, g_i, n, anchor, self.policy_pointer_heads[i], self.policy_global_heads[i]
-                ))
-            return torch.stack(fl_list, dim=1)
+            return self._project_token_followers_fused(
+                net, h.detach(), g.detach(), n, anchor,
+                list(self.policy_pointer_heads), list(self.policy_global_heads),
+                scales, shifts,
+            )
         (emb,) = trunk_cache
-        ed = emb.detach()
-        return torch.stack([self.policy_heads[i](self._modulate_emb(ed, i)) for i in range(self.num_followers)], dim=1)
+        return self._project_mlp_followers_fused(emb.detach(), list(self.policy_heads), scales, shifts)
 
 
 class KlentCpoFollowerSelfplayWrapper(nn.Module):

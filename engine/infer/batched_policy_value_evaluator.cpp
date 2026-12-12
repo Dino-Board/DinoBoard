@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #if !defined(_WIN32)
 #include <sys/stat.h>
 #endif
@@ -29,6 +30,43 @@
 #endif
 
 namespace board_ai::infer {
+
+// Optional transparent FP16 sidecar lookup: when DINO_PREFER_FP16=1 and using
+// CUDA EP (not CPU-only or TensorRT), prefer `<dir>/fp16/<name>` if it exists
+// and is at least as new as the source FP32 model. Keeps original FP32 paths
+// and external SHA256/layout checks completely untouched.
+std::string resolve_preferred_model_path(const std::string& model_path,
+                                         const std::vector<std::string>& providers) {
+#if !defined(_WIN32)
+  const char* env = std::getenv("DINO_PREFER_FP16");
+  if (!env || env[0] == '\0' || std::strcmp(env, "0") == 0) {
+    return model_path;
+  }
+  bool has_cuda = false;
+  for (const auto& prov : providers) {
+    if (prov == "tensorrt") return model_path;
+    if (prov == "cuda") has_cuda = true;
+  }
+  if (!has_cuda) return model_path;
+
+  const auto slash = model_path.find_last_of('/');
+  const std::string dir = (slash == std::string::npos) ? std::string(".") : model_path.substr(0, slash);
+  const std::string base = (slash == std::string::npos) ? model_path : model_path.substr(slash + 1);
+  if (dir.size() >= 5 && dir.compare(dir.size() - 5, 5, "/fp16") == 0) {
+    return model_path;
+  }
+  const std::string fp16_path = dir + "/fp16/" + base;
+  struct stat st_fp16 {}, st_src {};
+  if (::stat(fp16_path.c_str(), &st_fp16) == 0 && S_ISREG(st_fp16.st_mode)) {
+    if (::stat(model_path.c_str(), &st_src) != 0 || st_fp16.st_mtime >= st_src.st_mtime) {
+      return fp16_path;
+    }
+  }
+#else
+  (void)providers;
+#endif
+  return model_path;
+}
 
 namespace {
 
@@ -105,12 +143,21 @@ struct CudaRuntimeApi {
   StreamCreateWithFlagsFn stream_create = nullptr;
   StreamDestroyFn stream_destroy = nullptr;
   StreamSynchronizeFn stream_sync = nullptr;
-  bool disabled_by_env = false;
-  bool forced_by_env = false;
+  bool graph_disabled_by_env = false;
+  bool graph_forced_by_env = false;
+  bool iobinding_disabled_by_env = false;
 
-  bool available() const noexcept {
-    return !disabled_by_env && set_device && memcpy_async && host_alloc && free_host &&
+  bool symbols_available() const noexcept {
+    return set_device && memcpy_async && host_alloc && free_host &&
            stream_create && stream_destroy && stream_sync;
+  }
+
+  bool iobinding_available() const noexcept {
+    return !iobinding_disabled_by_env && symbols_available();
+  }
+
+  bool graph_available() const noexcept {
+    return !graph_disabled_by_env && iobinding_available();
   }
 
   static const CudaRuntimeApi& get() {
@@ -118,13 +165,19 @@ struct CudaRuntimeApi {
       CudaRuntimeApi r;
       if (const char* env = std::getenv("DINO_DISABLE_CUDA_GRAPH")) {
         if (env[0] != '\0' && std::strcmp(env, "0") != 0) {
-          r.disabled_by_env = true;
-          return r;
+          r.graph_disabled_by_env = true;
         }
       }
       if (const char* env = std::getenv("DINO_ENABLE_CUDA_GRAPH")) {
         if (env[0] != '\0' && std::strcmp(env, "0") != 0) {
-          r.forced_by_env = true;
+          r.graph_forced_by_env = true;
+        }
+      }
+      if (const char* env = std::getenv("DINO_DISABLE_CUDA_IOBINDING")) {
+        if (env[0] != '\0' && std::strcmp(env, "0") != 0) {
+          r.iobinding_disabled_by_env = true;
+          r.graph_disabled_by_env = true;
+          return r;
         }
       }
 #if !defined(_WIN32)
@@ -138,12 +191,12 @@ struct CudaRuntimeApi {
         if (!r.stream_sync) r.stream_sync = reinterpret_cast<StreamSynchronizeFn>(dlsym(handle, "cudaStreamSynchronize"));
       };
       resolve(RTLD_DEFAULT);
-      if (!r.available()) {
+      if (!r.symbols_available()) {
         for (const char* soname : {"libcudart.so.13", "libcudart.so.12", "libcudart.so.11", "libcudart.so"}) {
           void* h = dlopen(soname, RTLD_LAZY | RTLD_GLOBAL);
           if (h) {
             resolve(h);
-            if (r.available()) break;
+            if (r.symbols_available()) break;
           }
         }
       }
@@ -165,57 +218,37 @@ std::shared_mutex& cuda_graph_rw_mutex() {
   return mu;
 }
 
-
-// Optional transparent FP16 sidecar lookup: when DINO_PREFER_FP16=1 and using
-// CUDA EP (not CPU-only or TensorRT), prefer `<dir>/fp16/<name>` if it exists
-// and is at least as new as the source FP32 model. Keeps original FP32 paths
-// and external SHA256/layout checks completely untouched.
-std::string resolve_preferred_model_path(const std::string& model_path,
-                                         const std::vector<std::string>& providers) {
-#if !defined(_WIN32)
-  const char* env = std::getenv("DINO_PREFER_FP16");
-  if (!env || env[0] == '\0' || std::strcmp(env, "0") == 0) {
-    return model_path;
-  }
-  bool has_cuda = false;
-  for (const auto& prov : providers) {
-    if (prov == "tensorrt") return model_path;
-    if (prov == "cuda") has_cuda = true;
-  }
-  if (!has_cuda) return model_path;
-
-  const auto slash = model_path.find_last_of('/');
-  const std::string dir = (slash == std::string::npos) ? std::string(".") : model_path.substr(0, slash);
-  const std::string base = (slash == std::string::npos) ? model_path : model_path.substr(slash + 1);
-  if (dir.size() >= 5 && dir.compare(dir.size() - 5, 5, "/fp16") == 0) {
-    return model_path;
-  }
-  const std::string fp16_path = dir + "/fp16/" + base;
-  struct stat st_fp16 {}, st_src {};
-  if (::stat(fp16_path.c_str(), &st_fp16) == 0 && S_ISREG(st_fp16.st_mode)) {
-    if (::stat(model_path.c_str(), &st_src) != 0 || st_fp16.st_mtime >= st_src.st_mtime) {
-      return fp16_path;
-    }
-  }
-#else
-  (void)providers;
-#endif
-  return model_path;
-}
-
-bool wants_cuda_graph(const BatchedEvaluatorConfig& cfg) {
+// Fixed GPU IoBinding + pinned host staging + per-session non-blocking CUDA
+// stream. Safe and beneficial on BOTH single-GPU and multi-GPU servers (no
+// global stream-capture lock), so enable whenever CUDA EP + libcudart exist.
+bool wants_cuda_iobinding(const BatchedEvaluatorConfig& cfg) {
   bool has_cuda = false;
   for (const auto& p : cfg.providers) {
     if (p == "tensorrt") return false;
     if (p == "cuda") has_cuda = true;
   }
+  return has_cuda && CudaRuntimeApi::get().iobinding_available();
+}
+
+bool wants_cuda_graph(const BatchedEvaluatorConfig& cfg,
+                      const IFeatureEncoder* encoder) {
+  if (cfg.disable_cuda_graph) return false;
+  if (!wants_cuda_iobinding(cfg)) return false;
   const auto& cuda = CudaRuntimeApi::get();
-  if (!has_cuda || !cuda.available()) return false;
+  if (!cuda.graph_available()) return false;
+  // Variable-token models change sequence length T on almost every batch, so
+  // ORT CUDA Graph capture constantly misses/re-captures and triggers
+  // cudaGraphExecDestroy churn (plus CPU shape-massaging warnings).
+  if (encoder) {
+    const auto* layout = encoder->token_layout();
+    if (layout && layout->variable_tokens) return false;
+  }
   // Multi-GPU setups run many concurrent sessions across devices; ORT's global
   // capture mode serializes capture process-wide, which regresses throughput on
-  // 2-4x GPU servers compared to plain ORT_ENABLE_ALL. Default CUDA Graph ON
-  // for single-GPU (1.9-4.4x faster) and OFF for multi-GPU unless forced.
-  if (cfg.devices.size() > 1 && !cuda.forced_by_env) return false;
+  // 2-4x GPU servers compared to pinned-async IoBinding + ORT_ENABLE_ALL.
+  // Default CUDA Graph ON for single-GPU fixed-shape models (1.9-4.4x faster)
+  // and OFF for multi-GPU unless forced via DINO_ENABLE_CUDA_GRAPH=1.
+  if (cfg.devices.size() > 1 && !cuda.graph_forced_by_env) return false;
   return true;
 }
 
@@ -356,6 +389,7 @@ void append_tensorrt(OrtEnv* env, OrtSessionOptions* opts,
 // silently falling back.
 OrtSessionOptionsPtr2 make_session_options(OrtEnv* env, const BatchedEvaluatorConfig& cfg,
                                            const std::string& model_path, int device,
+                                           bool enable_cg,
                                            void* user_stream = nullptr) {
   OrtSessionOptions* raw_opts = nullptr;
   throw_on_ort_error_v2(ort_api_v2().CreateSessionOptions(&raw_opts));
@@ -366,7 +400,6 @@ OrtSessionOptionsPtr2 make_session_options(OrtEnv* env, const BatchedEvaluatorCo
       opts.get(), std::max(1, cfg.inter_op_num_threads)));
   throw_on_ort_error_v2(ort_api_v2().SetSessionGraphOptimizationLevel(
       opts.get(), GraphOptimizationLevel::ORT_ENABLE_ALL));
-  const bool enable_cg = wants_cuda_graph(cfg);
   for (const auto& provider : cfg.providers) {
     if (provider == "cpu") {
       // ORT's default CPU provider is always registered last; explicit
@@ -521,12 +554,16 @@ struct SessionState {
   OrtSessionPtr2 session{};
   int device_id = 0;
   void* stream = nullptr;
+  bool cuda_iobinding_enabled = false;
   bool cuda_graph_enabled = false;
   bool cuda_bufs_ready = false;
 
   // Fallback pageable buffer (always available for non-CUDA / rare-shape fallback).
   std::vector<float> input_buf;
   OrtRunOptionsPtr2 fallback_run_opts{};
+  // Reusable IoBinding for non-graph pinned-async GPU runs (multi-GPU default
+  // and cold variable-token shapes).
+  OrtIoBindingPtr2 plain_binding{};
 
   // Fixed GPU + pinned host staging buffers for CUDA Graph IoBinding.
   // Never reallocated once created, so captured graph pointers stay valid forever.
@@ -556,6 +593,7 @@ struct SessionState {
 
   void release_cuda_resources() noexcept {
     graphs.clear();
+    plain_binding.reset();
     const auto& cuda = CudaRuntimeApi::get();
     if (cuda.free_host) {
       if (cuda.set_device) cuda.set_device(device_id);
@@ -677,10 +715,12 @@ BatchedPolicyValueEvaluator::BatchedPolicyValueEvaluator(
     impl->env.reset(raw_env);
 
     const int n_inf = cfg_.num_inference_threads;
-    const bool enable_cg = wants_cuda_graph(cfg_);
-    if (!enable_cg) {
+    const bool enable_iobinding = wants_cuda_iobinding(cfg_);
+    const bool enable_cg = wants_cuda_graph(cfg_, encoder_);
+    if (!enable_iobinding) {
       for (const int device : devices) {
-        impl->opts.push_back(make_session_options(impl->env.get(), cfg_, model_path_, device));
+        impl->opts.push_back(
+            make_session_options(impl->env.get(), cfg_, model_path_, device, enable_cg));
       }
     }
     const auto& cuda = CudaRuntimeApi::get();
@@ -688,21 +728,24 @@ BatchedPolicyValueEvaluator::BatchedPolicyValueEvaluator(
       auto st = std::make_unique<SessionState>();
       const std::size_t dev_idx = static_cast<std::size_t>(i) % devices.size();
       st->device_id = devices[dev_idx];
+      st->cuda_iobinding_enabled = enable_iobinding;
       st->cuda_graph_enabled = enable_cg;
-      if (enable_cg) {
+      if (enable_iobinding) {
         std::unique_lock<std::shared_mutex> dev_lk(cuda_graph_rw_mutex());
         if (cuda.set_device(st->device_id) != 0 ||
             cuda.stream_create(&st->stream, CudaRuntimeApi::kStreamNonBlocking) != 0) {
           throw std::runtime_error("BatchedPolicyValueEvaluator: cudaStreamCreateWithFlags failed");
         }
         st->session_opts = make_session_options(
-            impl->env.get(), cfg_, model_path_, st->device_id, st->stream);
+            impl->env.get(), cfg_, model_path_, st->device_id, enable_cg, st->stream);
         st->session.reset(create_session(impl->env.get(), model_path_, st->session_opts.get()));
-        OrtRunOptions* raw_ro = nullptr;
-        throw_on_ort_error_v2(ort_api_v2().CreateRunOptions(&raw_ro));
-        st->fallback_run_opts.reset(raw_ro);
-        throw_on_ort_error_v2(ort_api_v2().AddRunConfigEntry(
-            st->fallback_run_opts.get(), "gpu_graph_id", "-1"));
+        if (enable_cg) {
+          OrtRunOptions* raw_ro = nullptr;
+          throw_on_ort_error_v2(ort_api_v2().CreateRunOptions(&raw_ro));
+          st->fallback_run_opts.reset(raw_ro);
+          throw_on_ort_error_v2(ort_api_v2().AddRunConfigEntry(
+              st->fallback_run_opts.get(), "gpu_graph_id", "-1"));
+        }
       } else {
         st->session.reset(create_session(impl->env.get(), model_path_, impl->opts[dev_idx].get()));
       }
@@ -724,6 +767,10 @@ BatchedPolicyValueEvaluator::BatchedPolicyValueEvaluator(
         OrtArenaAllocator, OrtMemTypeDefault, &raw_meminfo));
     impl->cpu_meminfo.reset(raw_meminfo);
 
+    shards_.reserve(devices.size());
+    for (std::size_t d = 0; d < devices.size(); ++d) {
+      shards_.push_back(std::make_unique<QueueShard>());
+    }
     impl_ = impl.release();
     ready_ = true;
     for (int i = 0; i < n_inf; ++i) {
@@ -746,21 +793,32 @@ BatchedPolicyValueEvaluator::BatchedPolicyValueEvaluator(
 
 BatchedPolicyValueEvaluator::~BatchedPolicyValueEvaluator() {
   shutdown_.store(true, std::memory_order_release);
-  cv_.notify_all();
+  for (auto& shard : shards_) {
+    shard->cv.notify_all();
+  }
   for (auto& th : inference_threads_) {
     if (th.joinable()) th.join();
   }
   // Drain any remaining requests with errors, in case shutdown raced.
-  {
-    std::unique_lock<std::mutex> lk(mu_);
-    const std::vector<Request> rest(queue_.begin(), queue_.end());
-    queue_.clear();
-    finish(rest, std::make_exception_ptr(std::runtime_error(
-        "BatchedPolicyValueEvaluator: shutdown before request served")));
+  for (auto& shard : shards_) {
+    std::unique_lock<std::mutex> lk(shard->mu);
+    if (!shard->queue.empty()) {
+      const std::vector<Request> rest(shard->queue.begin(), shard->queue.end());
+      shard->queue.clear();
+      pending_total_.fetch_sub(rest.size(), std::memory_order_acq_rel);
+      finish(rest, std::make_exception_ptr(std::runtime_error(
+          "BatchedPolicyValueEvaluator: shutdown before request served")));
+    }
   }
 #if defined(BOARD_AI_WITH_ONNX) && BOARD_AI_WITH_ONNX
-  delete impl_;
-  impl_ = nullptr;
+  {
+    // Serialize OrtSession destruction against any concurrent CUDA Graph capture
+    // in another evaluator (ReleaseSession invokes cudaGraphExecDestroy, which
+    // raises cudaErrorStreamCaptureUnsupported under global stream capture).
+    std::unique_lock<std::shared_mutex> lk(cuda_graph_rw_mutex());
+    delete impl_;
+    impl_ = nullptr;
+  }
 #endif
 }
 
@@ -835,6 +893,128 @@ bool BatchedPolicyValueEvaluator::evaluate_with_features(
   return true;
 }
 
+namespace {
+
+// Lightweight 3-helper persistent thread pool (caller + 3 helpers = 4 threads)
+// used to parallelize feature encoding when a single table flushes a large
+// leaf batch (n >= 32 and active_encode_callers_ == 1). Allocated immortally
+// so process exit never races static destruction.
+class ParallelEncodePool {
+ public:
+  static ParallelEncodePool& instance() {
+    static auto* pool = new ParallelEncodePool();
+    return *pool;
+  }
+
+  void run(std::size_t n, const std::function<void(std::size_t, std::size_t)>& fn) {
+    if (n < 32 || num_helpers_ == 0) {
+      fn(0, n);
+      return;
+    }
+    // Single-flight mutex so concurrent callers fall back to serial encoding
+    // instead of queuing behind the helper pool.
+    std::unique_lock<std::mutex> call_lk(call_mu_, std::try_to_lock);
+    if (!call_lk.owns_lock()) {
+      fn(0, n);
+      return;
+    }
+    const std::size_t total_workers = static_cast<std::size_t>(num_helpers_) + 1;
+    const std::size_t chunk = (n + total_workers - 1) / total_workers;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      job_fn_ = &fn;
+      job_n_ = n;
+      job_chunk_ = chunk;
+      job_err_ = nullptr;
+      remaining_.store(num_helpers_, std::memory_order_relaxed);
+      ++gen_;
+    }
+    cv_.notify_all();
+    // Caller processes slice 0 directly.
+    std::exception_ptr caller_err;
+    try {
+      const std::size_t end0 = std::min(chunk, n);
+      if (end0 > 0) fn(0, end0);
+    } catch (...) {
+      caller_err = std::current_exception();
+    }
+    // Wait for helper slices 1..num_helpers_.
+    {
+      std::unique_lock<std::mutex> lk(done_mu_);
+      done_cv_.wait(lk, [this] { return remaining_.load(std::memory_order_acquire) == 0; });
+    }
+    std::exception_ptr err = caller_err ? caller_err : job_err_;
+    job_fn_ = nullptr;
+    if (err) std::rethrow_exception(err);
+  }
+
+ private:
+  ParallelEncodePool() {
+    const unsigned hw = std::thread::hardware_concurrency();
+    num_helpers_ = (hw >= 4) ? 3 : (hw >= 2 ? static_cast<int>(hw) - 1 : 0);
+    workers_.reserve(static_cast<std::size_t>(num_helpers_));
+    for (int id = 1; id <= num_helpers_; ++id) {
+      workers_.emplace_back([this, id] { worker_loop(id); });
+    }
+  }
+
+  void worker_loop(int slice_id) {
+    std::uint64_t seen_gen = 0;
+    while (true) {
+      const std::function<void(std::size_t, std::size_t)>* fn = nullptr;
+      std::size_t n = 0;
+      std::size_t chunk = 0;
+      {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [this, seen_gen] { return gen_ != seen_gen; });
+        seen_gen = gen_;
+        fn = job_fn_;
+        n = job_n_;
+        chunk = job_chunk_;
+      }
+      const std::size_t begin = static_cast<std::size_t>(slice_id) * chunk;
+      const std::size_t end = std::min(begin + chunk, n);
+      if (fn && begin < end) {
+        try {
+          (*fn)(begin, end);
+        } catch (...) {
+          std::lock_guard<std::mutex> elk(err_mu_);
+          if (!job_err_) job_err_ = std::current_exception();
+        }
+      }
+      if (remaining_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        std::lock_guard<std::mutex> dlk(done_mu_);
+        done_cv_.notify_one();
+      }
+    }
+  }
+
+  int num_helpers_ = 0;
+  std::vector<std::thread> workers_;
+  std::mutex call_mu_;
+  std::mutex mu_;
+  std::condition_variable cv_;
+  std::uint64_t gen_ = 0;
+  const std::function<void(std::size_t, std::size_t)>* job_fn_ = nullptr;
+  std::size_t job_n_ = 0;
+  std::size_t job_chunk_ = 0;
+  std::mutex err_mu_;
+  std::exception_ptr job_err_;
+  std::atomic<int> remaining_{0};
+  std::mutex done_mu_;
+  std::condition_variable done_cv_;
+};
+
+struct ActiveCallerGuard {
+  std::atomic<int>& counter;
+  int count_at_entry;
+  explicit ActiveCallerGuard(std::atomic<int>& c)
+      : counter(c), count_at_entry(c.fetch_add(1, std::memory_order_acq_rel) + 1) {}
+  ~ActiveCallerGuard() { counter.fetch_sub(1, std::memory_order_acq_rel); }
+};
+
+}  // namespace
+
 void BatchedPolicyValueEvaluator::evaluate_batch(
     const std::vector<BatchItem>& items) const {
   if (items.empty()) return;
@@ -862,14 +1042,32 @@ void BatchedPolicyValueEvaluator::evaluate_batch(
       throw std::runtime_error(
           "BatchedPolicyValueEvaluator::evaluate_batch: null pointer in batch item");
     }
-    if (!encoder_->encode_with_masked(
-            *it.masked_state, it.perspective_player, it.tracker,
-            *it.legal_actions, &features[i], &masks[i])) {
-      throw std::runtime_error(
-          "BatchedPolicyValueEvaluator::evaluate_batch: encoder.encode_with_masked() failed");
-    }
     value_offsets[i] = total_values;
     total_values += static_cast<std::size_t>(it.masked_state->num_players());
+  }
+  {
+    ActiveCallerGuard guard(active_encode_callers_);
+    // Capture explicit pointers to this thread's thread_local buffers so
+    // ParallelEncodePool worker threads write into the caller's vectors rather
+    // than resolving their own empty thread_local instances.
+    auto* feat_buf = &features;
+    auto* mask_buf = &masks;
+    auto encode_range = [this, &items, feat_buf, mask_buf](std::size_t begin, std::size_t end) {
+      for (std::size_t i = begin; i < end; ++i) {
+        const auto& it = items[i];
+        if (!encoder_->encode_with_masked(
+                *it.masked_state, it.perspective_player, it.tracker,
+                *it.legal_actions, &(*feat_buf)[i], &(*mask_buf)[i])) {
+          throw std::runtime_error(
+              "BatchedPolicyValueEvaluator::evaluate_batch: encoder.encode_with_masked() failed");
+        }
+      }
+    };
+    if (guard.count_at_entry == 1 && n >= 32) {
+      ParallelEncodePool::instance().run(n, encode_range);
+    } else {
+      encode_range(0, n);
+    }
   }
   logits.resize(n * action_space);
   raw_values.resize(total_values);
@@ -896,34 +1094,154 @@ void BatchedPolicyValueEvaluator::evaluate_batch(
   }
 }
 
-void BatchedPolicyValueEvaluator::submit_and_wait(
-    std::vector<Request>& reqs, Group& group) const {
+std::unique_ptr<search::IPolicyValueEvaluator::AsyncBatchToken>
+BatchedPolicyValueEvaluator::start_evaluate_batch(
+    std::vector<BatchItem> items) const {
+  if (items.empty()) return nullptr;
+  if (!encoder_) {
+    throw std::runtime_error("BatchedPolicyValueEvaluator::start_evaluate_batch: encoder is null");
+  }
+  struct BatchedAsyncToken final : public AsyncBatchToken {
+    const BatchedPolicyValueEvaluator* owner = nullptr;
+    std::vector<BatchItem> items;
+    std::vector<std::vector<float>> features;
+    std::vector<std::vector<float>> masks;
+    std::vector<float> logits;
+    std::vector<float> raw_values;
+    std::vector<std::size_t> value_offsets;
+    std::vector<Request> reqs;
+    Group group;
+    std::size_t action_space = 0;
+    bool enqueued = false;
+    bool waited = false;
+
+    ~BatchedAsyncToken() override {
+      if (enqueued && !waited) {
+        std::unique_lock<std::mutex> lk(group.mu);
+        group.cv.wait(lk, [this] { return group.done; });
+      }
+    }
+
+    void wait() override {
+      if (waited) return;
+      waited = true;
+      if (!enqueued) return;
+      {
+        std::unique_lock<std::mutex> lk(group.mu);
+        group.cv.wait(lk, [this] { return group.done; });
+      }
+      if (group.error) std::rethrow_exception(group.error);
+      const std::size_t n = items.size();
+      for (std::size_t i = 0; i < n; ++i) {
+        const auto& it = items[i];
+        finalize_leaf(logits.data() + i * action_space, action_space,
+                      raw_values.data() + value_offsets[i], it.masked_state->num_players(),
+                      it.perspective_player, masks[i], *it.legal_actions,
+                      it.priors, it.values);
+      }
+    }
+  };
+
+  auto tok = std::make_unique<BatchedAsyncToken>();
+  tok->owner = this;
+  tok->items = std::move(items);
+  const std::size_t n = tok->items.size();
+  tok->action_space = static_cast<std::size_t>(encoder_->action_space());
+  tok->features.resize(n);
+  tok->masks.resize(n);
+  tok->value_offsets.resize(n);
+  std::size_t total_values = 0;
+  for (std::size_t i = 0; i < n; ++i) {
+    const auto& it = tok->items[i];
+    if (!it.masked_state || !it.legal_actions || !it.priors || !it.values) {
+      throw std::runtime_error(
+          "BatchedPolicyValueEvaluator::start_evaluate_batch: null pointer in batch item");
+    }
+    tok->value_offsets[i] = total_values;
+    total_values += static_cast<std::size_t>(it.masked_state->num_players());
+  }
+  {
+    ActiveCallerGuard guard(active_encode_callers_);
+    auto encode_range = [&](std::size_t begin, std::size_t end) {
+      for (std::size_t i = begin; i < end; ++i) {
+        const auto& it = tok->items[i];
+        if (!encoder_->encode_with_masked(
+                *it.masked_state, it.perspective_player, it.tracker,
+                *it.legal_actions, &tok->features[i], &tok->masks[i])) {
+          throw std::runtime_error(
+              "BatchedPolicyValueEvaluator::start_evaluate_batch: encoder.encode_with_masked() failed");
+        }
+      }
+    };
+    if (guard.count_at_entry == 1 && n >= 32) {
+      ParallelEncodePool::instance().run(n, encode_range);
+    } else {
+      encode_range(0, n);
+    }
+  }
+  tok->logits.resize(n * tok->action_space);
+  tok->raw_values.resize(total_values);
+  tok->reqs.reserve(n);
+  for (std::size_t i = 0; i < n; ++i) {
+    Request r{};
+    r.features = tok->features[i].data();
+    r.num_features = tok->features[i].size();
+    r.logits_out = tok->logits.data() + i * tok->action_space;
+    r.values_out = tok->raw_values.data() + tok->value_offsets[i];
+    r.num_values = tok->items[i].masked_state->num_players();
+    r.group = &tok->group;
+    tok->reqs.push_back(r);
+  }
+  tok->group.remaining.store(n, std::memory_order_relaxed);
+  submit_async(tok->reqs);
+  tok->enqueued = true;
+  return tok;
+}
+
+void BatchedPolicyValueEvaluator::submit_async(
+    std::vector<Request>& reqs) const {
   if (!ready_) {
     throw std::runtime_error("BatchedPolicyValueEvaluator: not ready");
   }
   if (shutdown_.load(std::memory_order_acquire)) {
     throw std::runtime_error("BatchedPolicyValueEvaluator: evaluator shut down");
   }
-  const auto now = std::chrono::steady_clock::now();
-  // Cast away const because we own the queue mutation. The const on
-  // evaluate*() is a legacy interface contract — callers treat the evaluator
-  // as logically const (no externally-visible state mutation).
   auto* self = const_cast<BatchedPolicyValueEvaluator*>(this);
-  {
-    std::unique_lock<std::mutex> lk(self->mu_);
-    if (self->queue_.size() + reqs.size() > cfg_.max_queue_size) {
+  // Reserve global queue capacity lock-free before locking one device shard.
+  const std::size_t add_n = reqs.size();
+  std::size_t cur = self->pending_total_.load(std::memory_order_relaxed);
+  while (true) {
+    if (cur + add_n > cfg_.max_queue_size) {
       throw std::runtime_error(
           "BatchedPolicyValueEvaluator: queue overflow (max_queue_size=" +
           std::to_string(cfg_.max_queue_size) + ", pending=" +
-          std::to_string(self->queue_.size()) + ", adding=" +
-          std::to_string(reqs.size()) + ")");
+          std::to_string(cur) + ", adding=" +
+          std::to_string(add_n) + ")");
     }
-    for (auto& r : reqs) {
-      r.enqueued_at = now;
-      self->queue_.push_back(r);
+    if (self->pending_total_.compare_exchange_weak(
+            cur, cur + add_n, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+      break;
     }
   }
-  self->cv_.notify_one();
+  const auto now = std::chrono::steady_clock::now();
+  const std::size_t shard_idx =
+      (self->shards_.size() == 1)
+          ? 0
+          : (self->next_shard_.fetch_add(1, std::memory_order_relaxed) % self->shards_.size());
+  QueueShard& shard = *self->shards_[shard_idx];
+  {
+    std::unique_lock<std::mutex> lk(shard.mu);
+    for (auto& r : reqs) {
+      r.enqueued_at = now;
+      shard.queue.push_back(r);
+    }
+  }
+  shard.cv.notify_one();
+}
+
+void BatchedPolicyValueEvaluator::submit_and_wait(
+    std::vector<Request>& reqs, Group& group) const {
+  submit_async(reqs);
   {
     std::unique_lock<std::mutex> lk(group.mu);
     group.cv.wait(lk, [&group] { return group.done; });
@@ -957,33 +1275,87 @@ void BatchedPolicyValueEvaluator::finish(
 }
 
 void BatchedPolicyValueEvaluator::inference_loop(int session_index) {
+  QueueShard& shard = *shards_[static_cast<std::size_t>(session_index) % shards_.size()];
+  const bool variable_tokens = encoder_->variable_tokens();
+  const std::size_t token_dim =
+      variable_tokens ? static_cast<std::size_t>(encoder_->token_layout()->token_dim) : 0;
   std::vector<Request> batch;
   batch.reserve(cfg_.batch_size);
+  std::vector<std::uint8_t> taken;
+  std::vector<Request> kept;
   while (!shutdown_.load(std::memory_order_acquire)) {
     batch.clear();
     {
-      std::unique_lock<std::mutex> lk(mu_);
+      std::unique_lock<std::mutex> lk(shard.mu);
 
-      // Wait until queue not empty (or shutdown).
-      cv_.wait(lk, [this] {
-        return shutdown_.load(std::memory_order_acquire) || !queue_.empty();
+      // Wait until shard queue not empty (or shutdown).
+      shard.cv.wait(lk, [this, &shard] {
+        return shutdown_.load(std::memory_order_acquire) || !shard.queue.empty();
       });
-      if (shutdown_.load(std::memory_order_acquire) && queue_.empty()) break;
+      if (shutdown_.load(std::memory_order_acquire) && shard.queue.empty()) break;
 
-      // Now compute the timeout deadline based on oldest request's
-      // enqueued_at, and wait for batch_size or deadline (whichever first).
-      const auto deadline = queue_.front().enqueued_at +
+      // Compute timeout deadline based on oldest request's enqueued_at, and
+      // wait for batch_size or deadline (whichever first).
+      const auto deadline = shard.queue.front().enqueued_at +
           std::chrono::microseconds(cfg_.batch_timeout_us);
-      cv_.wait_until(lk, deadline, [this] {
+      shard.cv.wait_until(lk, deadline, [this, &shard] {
         return shutdown_.load(std::memory_order_acquire) ||
-               queue_.size() >= cfg_.batch_size;
+               shard.queue.size() >= cfg_.batch_size;
       });
 
-      // Drain up to batch_size; stop early if shutdown so destructor's
-      // drain-and-error path can run (we leave the rest in queue_).
-      const std::size_t take = std::min(queue_.size(), cfg_.batch_size);
-      batch.assign(queue_.begin(), queue_.begin() + static_cast<std::ptrdiff_t>(take));
-      queue_.erase(queue_.begin(), queue_.begin() + static_cast<std::ptrdiff_t>(take));
+      const std::size_t q_size = shard.queue.size();
+      const std::size_t take = std::min(q_size, cfg_.batch_size);
+      if (!variable_tokens || q_size <= cfg_.batch_size) {
+        batch.assign(shard.queue.begin(), shard.queue.begin() + static_cast<std::ptrdiff_t>(take));
+        shard.queue.erase(shard.queue.begin(), shard.queue.begin() + static_cast<std::ptrdiff_t>(take));
+      } else {
+        // Length-aware windowed bucketing for variable-length token models:
+        // always take queue.front() (starvation-free), then prefer requests in
+        // the same or shorter padded-token bucket within a bounded scan window
+        // so early-game and endgame states don't pay each other's O(S^2) padding.
+        const std::size_t window = std::min(q_size, cfg_.batch_size * 4);
+        taken.assign(window, 0);
+        auto bucket_of = [token_dim](std::size_t nf) -> int {
+          return padded_token_count(static_cast<int>(nf / token_dim));
+        };
+        const int head_bucket = bucket_of(shard.queue[0].num_features);
+        taken[0] = 1;
+        batch.push_back(shard.queue[0]);
+
+        // Pass 1: exact same padded bucket (zero extra padding, best Graph hit rate).
+        for (std::size_t i = 1; i < window && batch.size() < take; ++i) {
+          if (bucket_of(shard.queue[i].num_features) == head_bucket) {
+            taken[i] = 1;
+            batch.push_back(shard.queue[i]);
+          }
+        }
+        // Pass 2: shorter buckets (never increases this batch's padded length).
+        if (batch.size() < take) {
+          for (std::size_t i = 1; i < window && batch.size() < take; ++i) {
+            if (!taken[i] && bucket_of(shard.queue[i].num_features) < head_bucket) {
+              taken[i] = 1;
+              batch.push_back(shard.queue[i]);
+            }
+          }
+        }
+        // Pass 3: fill any remainder with nearest longer requests in FIFO order.
+        if (batch.size() < take) {
+          for (std::size_t i = 1; i < window && batch.size() < take; ++i) {
+            if (!taken[i]) {
+              taken[i] = 1;
+              batch.push_back(shard.queue[i]);
+            }
+          }
+        }
+        kept.clear();
+        kept.reserve(window - batch.size());
+        for (std::size_t i = 0; i < window; ++i) {
+          if (!taken[i]) kept.push_back(shard.queue[i]);
+        }
+        shard.queue.erase(shard.queue.begin(), shard.queue.begin() + static_cast<std::ptrdiff_t>(window));
+        shard.queue.insert(shard.queue.begin(), kept.begin(), kept.end());
+      }
+      pending_total_.fetch_sub(batch.size(), std::memory_order_acq_rel);
     }
 
     if (batch.empty()) continue;
@@ -1018,8 +1390,9 @@ void BatchedPolicyValueEvaluator::run_batch(
     feat_dim = static_cast<std::size_t>(padded_token_count(static_cast<int>(longest))) * token_dim;
   }
 
-  // Lazy one-time allocation of fixed GPU + pinned host buffers when CUDA Graph is enabled.
-  if (st.cuda_graph_enabled && !st.cuda_bufs_ready) {
+  // Lazy one-time allocation of fixed GPU + pinned host buffers when CUDA
+  // IoBinding (and optionally CUDA Graph) is enabled.
+  if (st.cuda_iobinding_enabled && !st.cuda_bufs_ready) {
     std::unique_lock<std::shared_mutex> init_lk(cuda_graph_rw_mutex());
     std::size_t vlen = impl_->static_value_len;
     if (vlen == 0 && !batch.empty()) {
@@ -1072,6 +1445,9 @@ void BatchedPolicyValueEvaluator::run_batch(
         st.release_cuda_resources();
         throw std::runtime_error("BatchedPolicyValueEvaluator: cudaHostAlloc failed");
       }
+      OrtIoBinding* raw_plain_bind = nullptr;
+      throw_on_ort_error_v2(ort_api_v2().CreateIoBinding(st.session.get(), &raw_plain_bind));
+      st.plain_binding.reset(raw_plain_bind);
       st.h_in = static_cast<float*>(pin_in);
       st.h_policy = static_cast<float*>(pin_p);
       st.h_value = static_cast<float*>(pin_v);
@@ -1194,6 +1570,88 @@ void BatchedPolicyValueEvaluator::run_batch(
       } else {
         std::shared_lock<std::shared_mutex> rep_lk(cuda_graph_rw_mutex());
         launch_on_stream(false);
+      }
+
+      for (std::size_t i = 0; i < batch_n; ++i) {
+        const Request& r = batch[i];
+        if (static_cast<std::size_t>(r.num_values) > st.value_len) {
+          throw std::runtime_error(
+              "BatchedPolicyValueEvaluator: value_len " + std::to_string(st.value_len) +
+              " < num_players " + std::to_string(r.num_values));
+        }
+        std::memcpy(r.logits_out, st.h_policy + i * st.action_space,
+                    st.action_space * sizeof(float));
+        std::memcpy(r.values_out, st.h_value + i * st.value_len,
+                    static_cast<std::size_t>(r.num_values) * sizeof(float));
+      }
+      return;
+    }
+  }
+
+  // Fast path 2: exact-shape fixed GPU IoBinding + pinned async H2D/D2H on
+  // per-session non-blocking stream (multi-GPU default, cold shapes, or when
+  // CUDA Graphs are disabled). Zero power-of-two batch padding and zero
+  // default-stream serialization.
+  if (st.cuda_iobinding_enabled && st.cuda_bufs_ready) {
+    const std::size_t total_floats = batch_n * feat_dim;
+    if (total_floats <= st.cap_in_floats &&
+        batch_n * st.action_space <= st.cap_policy_floats &&
+        batch_n * st.value_len <= st.cap_value_floats) {
+      for (std::size_t i = 0; i < batch_n; ++i) {
+        float* dst = st.h_in + i * feat_dim;
+        const std::size_t nf = batch[i].num_features;
+        std::memcpy(dst, batch[i].features, nf * sizeof(float));
+        if (nf < feat_dim) {
+          std::memset(dst + nf, 0, (feat_dim - nf) * sizeof(float));
+        }
+      }
+      std::array<int64_t, 2> si = {static_cast<int64_t>(batch_n), static_cast<int64_t>(feat_dim)};
+      std::array<int64_t, 2> sp = {static_cast<int64_t>(batch_n), static_cast<int64_t>(st.action_space)};
+      std::array<int64_t, 2> sv = {static_cast<int64_t>(batch_n), static_cast<int64_t>(st.value_len)};
+      OrtValue *raw_i = nullptr, *raw_p = nullptr, *raw_v = nullptr;
+      throw_on_ort_error_v2(ort_api_v2().CreateTensorWithDataAsOrtValue(
+          st.cuda_meminfo.get(), st.d_in, total_floats * sizeof(float),
+          si.data(), si.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &raw_i));
+      OrtValuePtr2 in_val(raw_i);
+      throw_on_ort_error_v2(ort_api_v2().CreateTensorWithDataAsOrtValue(
+          st.cuda_meminfo.get(), st.d_policy, batch_n * st.action_space * sizeof(float),
+          sp.data(), sp.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &raw_p));
+      OrtValuePtr2 p_val(raw_p);
+      throw_on_ort_error_v2(ort_api_v2().CreateTensorWithDataAsOrtValue(
+          st.cuda_meminfo.get(), st.d_value, batch_n * st.value_len * sizeof(float),
+          sv.data(), sv.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &raw_v));
+      OrtValuePtr2 v_val(raw_v);
+
+      ort_api_v2().ClearBoundInputs(st.plain_binding.get());
+      ort_api_v2().ClearBoundOutputs(st.plain_binding.get());
+      throw_on_ort_error_v2(ort_api_v2().BindInput(
+          st.plain_binding.get(), impl_->input_name.c_str(), in_val.get()));
+      throw_on_ort_error_v2(ort_api_v2().BindOutput(
+          st.plain_binding.get(), impl_->policy_output_name.c_str(), p_val.get()));
+      throw_on_ort_error_v2(ort_api_v2().BindOutput(
+          st.plain_binding.get(), impl_->value_output_name.c_str(), v_val.get()));
+
+      const auto& cuda = CudaRuntimeApi::get();
+      {
+        std::shared_lock<std::shared_mutex> run_lk(cuda_graph_rw_mutex());
+        if (cuda.set_device(st.device_id) != 0) {
+          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaSetDevice failed");
+        }
+        if (cuda.memcpy_async(st.d_in, st.h_in, total_floats * sizeof(float),
+                              CudaRuntimeApi::kMemcpyHostToDevice, st.stream) != 0) {
+          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaMemcpyAsync H2D failed");
+        }
+        throw_on_ort_error_v2(ort_api_v2().RunWithBinding(
+            st.session.get(), st.fallback_run_opts.get(), st.plain_binding.get()));
+        if (cuda.memcpy_async(st.h_policy, st.d_policy, batch_n * st.action_space * sizeof(float),
+                              CudaRuntimeApi::kMemcpyDeviceToHost, st.stream) != 0 ||
+            cuda.memcpy_async(st.h_value, st.d_value, batch_n * st.value_len * sizeof(float),
+                              CudaRuntimeApi::kMemcpyDeviceToHost, st.stream) != 0) {
+          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaMemcpyAsync D2H failed");
+        }
+        if (cuda.stream_sync(st.stream) != 0) {
+          throw std::runtime_error("BatchedPolicyValueEvaluator: cudaStreamSynchronize failed");
+        }
       }
 
       for (std::size_t i = 0; i < batch_n; ++i) {

@@ -72,7 +72,9 @@ namespace board_ai::arknova {
   X(partner_zoo_available, 5) X(university_available, 9) X(bonus_tiles, 32) X(base_pile, 1)        \
   X(stack_depth, 1) X(pending, 68) X(pending_opponent, 1) X(after_clever, 1) X(after_boost, 1)     \
   X(after_extra_action, 1) X(after_mark, 1) ARKNOVA_POOL_FEATURES(X, discard) ARKNOVA_POOL_FEATURES(X, unseen)      \
-  X(unseen_final, 17) X(trade_used, 1)
+  X(unseen_final, 17) X(trade_used, 1) X(marine_worlds, 1) X(generic_uni_available, 1)             \
+  X(new_unis_available, 6) X(rep_bonus_tile, 1) X(partner_zoo_supply, 5) X(base_uni_supply, 3)     \
+  X(mw_turn_flags, 5)
 
 // What a map reward gives (a placement bonus, a left-edge token, a side-panel slot): per
 // EffectKind its amount, money / 10, an enclosure's size / 5, anything else / 3.
@@ -86,7 +88,8 @@ namespace board_ai::arknova {
   X(optional, 1) X(extra_actions, 5) X(extra_from_opponent, 1) X(boost_action, 5)                  \
   X(tile_space, 2) X(can_replenish, 1) X(replenish_between, 1) X(only_one, 1) X(built, 13)         \
   X(offered, 13) X(list_len, 1) X(chosen_verb, 4) X(chosen_type, 13) X(chosen_position, 3)         \
-  X(chosen_map_token, 7) X(chosen_harbor, 1)
+  X(chosen_map_token, 7) X(chosen_harbor, 1) X(draft_phase, 3) X(mw_stage, 3) X(mw_variant, 5)     \
+  X(mw_extra_cost, 1)
 
 #define ARKNOVA_PLAYER_FEATURES(X)                                                                 \
   X(me, 1) X(opponent, 1) X(to_move, 1) X(appeal, 1) X(money, 1) X(conservation, 1)                \
@@ -101,11 +104,14 @@ namespace board_ai::arknova {
   X(best_project, 1) X(best_project_release, 1) X(best_animals, 1) X(best_turn_vp, 1)            \
   X(conservation_to_bonus, 1) X(reputation_to_bonus, 1) X(reputation_capped, 1) X(break_income, 1)  \
   X(continent_markers, 5) X(rescued, 1) X(stored, 1) X(concealed, 1) X(quarters, 4) X(hand_boost, 1) \
-  X(hand_boost_pending, 1)
+  X(hand_boost_pending, 1) X(gray_tiles, 4) X(hand_plus1, 1) X(no_placement_bonuses, 1)            \
+  X(donations_made, 1) X(camouflage_left, 1) X(landscape_xtoken_used, 1) X(draft_pool, 20)         \
+  X(draft_kept, 20)
 
 #define ARKNOVA_ACTION_CARD_FEATURES(X)                                                            \
   X(mine, 1) X(opponent, 1) X(action, 5) X(slot, 5) X(strength, 1) X(effective_strength, 1)        \
-  X(upgraded, 1) X(venom, 1) X(constriction, 1) X(multiplier, 1) X(venom_cost, 1) X(in_use, 1)
+  X(upgraded, 1) X(venom, 1) X(constriction, 1) X(multiplier, 1) X(venom_cost, 1) X(in_use, 1)     \
+  X(variant, 5)
 
 // Where a card is; shared by card and project tokens (same offsets). Only a card token can be
 // unknown, in a zoo, a final card or a sponsor placing its building; only a project can be in play.
@@ -123,7 +129,7 @@ namespace board_ai::arknova {
   X(effect, 5) X(building, 6) X(scoring, 8) X(yield, 2) X(tokens, 1) X(immediate, 6)               \
   X(income, 4) X(trigger_icon, 16) X(trigger_any, 1) X(trigger_gain, 8) X(strength_short, 1)       \
   X(opp_in_range, 1) X(opp_money_now, 1) X(opp_affordable, 1) X(opp_req_ok, 1) X(opp_has_place, 1) \
-  X(opp_strength_short, 1) X(marked_me, 1) X(marked_opp, 1) X(rescued, 1)
+  X(opp_strength_short, 1) X(marked_me, 1) X(marked_opp, 1) X(rescued, 1) X(wave, 1) X(reef, 15)
 
 #define ARKNOVA_PROJECT_FEATURES(X)                                                                \
   ARKNOVA_LOCATION_FEATURES(X)                                                                     \
@@ -182,7 +188,7 @@ class ArknovaTokenEncoder final : public IFeatureEncoder {
   static constexpr int kHeader = 7;
   static constexpr int kFeatures = max_width({gf::kCount, df::kCount, pf::kCount, af::kCount, cf::kCount, jf::kCount,
                                               xf::kCount, ef::kCount, rf::kCount});  // the widest token type
-  static constexpr int kTokenDim = kHeader + kFeatures;
+  static constexpr int kTokenDim = ((kHeader + kFeatures + 7) / 8) * 8;              // 8-aligned for FP16 Tensor Cores
 
   // Entity ids: 0 = none.
   static constexpr int kEntityCard = 1;                           // + CardIdx

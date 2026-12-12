@@ -87,12 +87,166 @@ def pack_variable_feats(raw_feats: list, indices: np.ndarray, token_dim: int) ->
     return torch.from_numpy(out)
 
 
+# Upper bound on per-GPU resident step buffer bytes (features + targets) so
+# multi-epoch on-policy training skips CPU packing & repeated H2D copies while
+# staying safely within VRAM budgets on both 16 GiB and 24 GiB cards.
+GPU_STEP_BUFFER_MAX_BYTES = 6 * 1024 ** 3
+
+
+class GpuStepBuffer:
+    """Per-GPU resident flat feature + tensor store for one on-policy step.
+
+    Uploads compact flat tokens (CSR with zero sentinel row) or fixed features
+    plus any per-sample auxiliary tensors once per step onto each training GPU.
+    Subsequent epochs gather length-bucketed microbatches directly on device
+    with zero CPU feature packing and zero H2D feature bandwidth.
+    """
+
+    def __init__(
+        self,
+        device: torch.device,
+        token_dim: int,
+        flat_tokens: torch.Tensor | None,
+        sentinel: int,
+        tok_starts: torch.Tensor | None,
+        tok_lens: torch.Tensor | None,
+        feats_fixed: torch.Tensor | None,
+        tensors: dict[str, torch.Tensor | None],
+        max_s_pad: int = 0,
+    ):
+        self.device = device
+        self.token_dim = token_dim
+        self.flat_tokens = flat_tokens
+        self.sentinel = sentinel
+        self.tok_starts = tok_starts
+        self.tok_lens = tok_lens
+        self.feats_fixed = feats_fixed
+        self.tensors = tensors
+        self._col_arange = (
+            torch.arange(max_s_pad, device=device, dtype=torch.long).unsqueeze(0)
+            if (flat_tokens is not None and max_s_pad > 0)
+            else None
+        )
+
+    def gather_feats(self, c_t: torch.Tensor, s_pad: int) -> torch.Tensor:
+        if self.flat_tokens is not None:
+            assert self.tok_starts is not None and self.tok_lens is not None
+            if self._col_arange is not None and s_pad <= self._col_arange.shape[1]:
+                col = self._col_arange[:, :s_pad]
+            else:
+                col = torch.arange(s_pad, device=self.device, dtype=torch.long).unsqueeze(0)
+            starts = self.tok_starts[c_t].unsqueeze(1)
+            lens = self.tok_lens[c_t].unsqueeze(1)
+            gather_idx = torch.where(col < lens, starts + col, self.sentinel)
+            out = self.flat_tokens[gather_idx].reshape(c_t.shape[0], s_pad * self.token_dim)
+            return out if out.dtype == torch.float32 else out.float()
+        assert self.feats_fixed is not None
+        out = self.feats_fixed[c_t]
+        return out if out.dtype == torch.float32 else out.float()
+
+    def attach(self, name: str, tensor: torch.Tensor | None) -> None:
+        self.tensors[name] = tensor
+
+
+def build_gpu_step_buffers(
+    devices: list[torch.device],
+    raw_feats: list | None,
+    feats_fixed: torch.Tensor | None,
+    lengths: np.ndarray | None,
+    token_dim: int,
+    extra_tensors: dict[str, torch.Tensor | None],
+    pool: concurrent.futures.ThreadPoolExecutor | None = None,
+    extra_reserved_bytes: int = 0,
+) -> list[GpuStepBuffer] | None:
+    """Upload one step's features and per-sample tensors once to each CUDA
+    device in `devices`. Returns `None` on CPU or when estimated VRAM exceeds
+    safe headroom (callers fall back to CPU microbatch packing)."""
+    if not devices or devices[0].type != "cuda":
+        return None
+
+    extra_bytes = sum(t.numel() * t.element_size() for t in extra_tensors.values() if t is not None)
+    max_s_pad = 0
+    if raw_feats is not None:
+        assert lengths is not None and token_dim > 0
+        first = raw_feats[0]
+        dtype = np.float16 if (isinstance(first, np.ndarray) and first.dtype == np.float16) else np.float32
+        total_elems = int(lengths.sum())
+        feat_bytes = (total_elems + token_dim) * np.dtype(dtype).itemsize
+        est_bytes = feat_bytes + extra_bytes + int(extra_reserved_bytes)
+        if est_bytes > GPU_STEP_BUFFER_MAX_BYTES:
+            return None
+        for d in devices:
+            free_bytes, _ = torch.cuda.mem_get_info(d)
+            if est_bytes > int(free_bytes * 0.45):
+                return None
+        total_tokens = total_elems // token_dim
+        flat_np = np.empty((total_tokens + 1, token_dim), dtype=dtype)
+        np.concatenate(raw_feats, out=flat_np[:total_tokens].reshape(-1), casting="unsafe")
+        flat_np[total_tokens].fill(0)
+        flat_cpu: torch.Tensor | None = torch.from_numpy(flat_np)
+        tok_lens_np = (lengths // token_dim).astype(np.int64, copy=False)
+        tok_starts_np = np.empty_like(tok_lens_np)
+        tok_starts_np[0] = 0
+        if len(tok_lens_np) > 1:
+            np.cumsum(tok_lens_np[:-1], out=tok_starts_np[1:])
+        tok_starts_cpu: torch.Tensor | None = torch.from_numpy(tok_starts_np)
+        tok_lens_cpu: torch.Tensor | None = torch.from_numpy(tok_lens_np)
+        sentinel = total_tokens
+        fixed_cpu: torch.Tensor | None = None
+        max_s_pad = padded_token_count(int(tok_lens_np.max())) if len(tok_lens_np) > 0 else 0
+    else:
+        assert feats_fixed is not None
+        est_bytes = feats_fixed.numel() * feats_fixed.element_size() + extra_bytes + int(extra_reserved_bytes)
+        if est_bytes > GPU_STEP_BUFFER_MAX_BYTES:
+            return None
+        for d in devices:
+            free_bytes, _ = torch.cuda.mem_get_info(d)
+            if est_bytes > int(free_bytes * 0.45):
+                return None
+        flat_cpu = None
+        tok_starts_cpu = None
+        tok_lens_cpu = None
+        sentinel = 0
+        fixed_cpu = feats_fixed
+
+    def _upload(dev: torch.device) -> GpuStepBuffer:
+        with torch.cuda.device(dev):
+            dev_tensors: dict[str, torch.Tensor | None] = {}
+            for k, t in extra_tensors.items():
+                dev_tensors[k] = t.to(dev, non_blocking=True) if t is not None else None
+            return GpuStepBuffer(
+                device=dev,
+                token_dim=token_dim,
+                flat_tokens=flat_cpu.to(dev, non_blocking=True) if flat_cpu is not None else None,
+                sentinel=sentinel,
+                tok_starts=tok_starts_cpu.to(dev, non_blocking=True) if tok_starts_cpu is not None else None,
+                tok_lens=tok_lens_cpu.to(dev, non_blocking=True) if tok_lens_cpu is not None else None,
+                feats_fixed=fixed_cpu.to(dev, non_blocking=True) if fixed_cpu is not None else None,
+                tensors=dev_tensors,
+                max_s_pad=max_s_pad,
+            )
+
+    if len(devices) == 1:
+        return [_upload(devices[0])]
+    if pool is not None:
+        futs = [pool.submit(_upload, d) for d in devices]
+        stores = [f.result() for f in futs]
+    else:
+        stores = [_upload(d) for d in devices]
+    for d in devices:
+        torch.cuda.synchronize(d)
+    return stores
+
+
 def stack_bool_masks(masks: list) -> torch.Tensor:
     if not masks:
         return torch.empty((0, 0), dtype=torch.bool)
     first = masks[0]
     if isinstance(first, np.ndarray):
-        return torch.from_numpy(np.stack(masks, axis=0)).bool()
+        stacked = np.stack(masks, axis=0)
+        if stacked.dtype == np.bool_:
+            return torch.from_numpy(stacked)
+        return torch.from_numpy(stacked.astype(np.bool_, copy=False))
     return torch.as_tensor(np.asarray(masks, dtype=np.bool_), dtype=torch.bool)
 
 
@@ -127,17 +281,42 @@ def plan_microbatches(
     order = np.argsort(lengths[mb_idx_np], kind="mergesort")
     sorted_idx = mb_idx_np[order]
     active = min(num_devices, m)
-    min_chunks = 2 * active if (active > 1 and m >= 2 * active) else active
-    n_chunks = max(min_chunks, math.ceil(m / microbatch_cap))
+    n_chunks = max(active, math.ceil(m / microbatch_cap))
     n_chunks = min(n_chunks, m)
-    chunks = [c for c in np.array_split(sorted_idx, n_chunks) if len(c)]
 
     if active == 1:
+        chunks = [c for c in np.array_split(sorted_idx, n_chunks) if len(c)]
         per_gpu = [[] for _ in range(num_devices)]
         per_gpu[0] = chunks
         return per_gpu
 
     td = variable_token_dim
+    if n_chunks == active:
+        # 1 contiguous length-sorted microbatch per GPU: halves Python/CUDA
+        # dispatch overhead vs 2*active microbatches while keeping tightest
+        # padding and balancing O(B * S^2) compute across GPUs via cumulative
+        # S^2 partitioning (clamped to <= microbatch_cap per chunk).
+        sorted_toks = lengths[sorted_idx] // td
+        costs = sorted_toks.astype(np.int64) * sorted_toks.astype(np.int64)
+        cum = np.cumsum(costs)
+        total_cost = int(cum[-1])
+        per_gpu = [[] for _ in range(num_devices)]
+        start = 0
+        for g in range(active):
+            rem_gpus = active - g - 1
+            if rem_gpus == 0:
+                end = m
+            else:
+                target = total_cost * (g + 1) / active
+                cut = int(np.searchsorted(cum, target, side="right"))
+                min_end = max(start + 1, m - rem_gpus * microbatch_cap)
+                max_end = min(start + microbatch_cap, m - rem_gpus)
+                end = max(min_end, min(max_end, cut))
+            per_gpu[g].append(sorted_idx[start:end])
+            start = end
+        return per_gpu
+
+    chunks = [c for c in np.array_split(sorted_idx, n_chunks) if len(c)]
     scored = []
     for c in chunks:
         max_tok = padded_token_count(int(lengths[c[-1]]) // td)
@@ -285,24 +464,28 @@ class MultiGpuReplicas:
             if src_grads:
                 torch._foreach_copy_(dst_views, src_grads)
 
-    def reduce_grads_to_master(self, active_count: int) -> None:
-        """Sum flat gradients from active GPUs onto GPU 0 and write back to
-        master parameter `.grad` tensors."""
+    def reduce_grads_to_master(self, active_count: int, grad_clip_norm: float = 0.0) -> None:
+        """Sum flat gradients from active GPUs onto GPU 0, optionally clip total
+        L2 norm in-place on the single flat buffer (no CPU sync), and write back
+        to master parameter `.grad` tensors."""
         with torch.no_grad():
             for i in range(active_count, len(self.devices)):
                 with torch.cuda.device(self.devices[i]):
                     self.flat_bufs[i].zero_()
             for i in range(active_count):
                 self._pack_grads_on_device(i)
-            for d in self.devices:
-                torch.cuda.synchronize(d)
 
             if self._use_nccl:
                 try:
-                    torch.cuda.nccl.reduce(self.flat_bufs, root=0)
+                    streams = [torch.cuda.current_stream(d) for d in self.devices]
+                    torch.cuda.nccl.reduce(self.flat_bufs, root=0, streams=streams)
                 except RuntimeError as exc:
+                    for d in self.devices:
+                        torch.cuda.synchronize(d)
                     self._fallback_to_p2p(exc)
             if not self._use_nccl:
+                for d in self.devices:
+                    torch.cuda.synchronize(d)
                 with torch.cuda.device(self.devices[0]):
                     for i in range(1, len(self.devices)):
                         self._p2p_recv[i - 1].copy_(self.flat_bufs[i], non_blocking=True)
@@ -310,6 +493,10 @@ class MultiGpuReplicas:
                         self.flat_bufs[0].add_(r)
 
             with torch.cuda.device(self.devices[0]):
+                if grad_clip_norm > 0.0:
+                    total_norm = torch.linalg.vector_norm(self.flat_bufs[0])
+                    clip_coef = torch.clamp(grad_clip_norm / (total_norm + 1e-6), max=1.0)
+                    self.flat_bufs[0].mul_(clip_coef)
                 master_ps = self.param_lists[0]
                 master_views = self.flat_views[0]
                 dst_grads = []
@@ -325,14 +512,16 @@ class MultiGpuReplicas:
         with torch.no_grad():
             with torch.cuda.device(self.devices[0]):
                 torch._foreach_copy_(self.flat_views[0], self.param_lists[0])
-            torch.cuda.synchronize(self.devices[0])
 
             if self._use_nccl:
                 try:
-                    torch.cuda.nccl.broadcast(self.flat_bufs, root=0)
+                    streams = [torch.cuda.current_stream(d) for d in self.devices]
+                    torch.cuda.nccl.broadcast(self.flat_bufs, root=0, streams=streams)
                 except RuntimeError as exc:
+                    torch.cuda.synchronize(self.devices[0])
                     self._fallback_to_p2p(exc)
             if not self._use_nccl:
+                torch.cuda.synchronize(self.devices[0])
                 for i in range(1, len(self.devices)):
                     with torch.cuda.device(self.devices[i]):
                         self.flat_bufs[i].copy_(self.flat_bufs[0], non_blocking=True)
@@ -340,8 +529,22 @@ class MultiGpuReplicas:
             for i in range(1, len(self.devices)):
                 with torch.cuda.device(self.devices[i]):
                     torch._foreach_copy_(self.param_lists[i], self.flat_views[i])
-            for d in self.devices:
-                torch.cuda.synchronize(d)
+            if not self._use_nccl:
+                for d in self.devices:
+                    torch.cuda.synchronize(d)
+
+    def all_reduce_sum(self, tensors: list[torch.Tensor]) -> bool:
+        """In-place GPU-to-GPU NCCL all-reduce (SUM) across `self.devices`.
+        Returns True on success, False if NCCL is unavailable."""
+        if not self._use_nccl:
+            return False
+        try:
+            streams = [torch.cuda.current_stream(d) for d in self.devices]
+            torch.cuda.nccl.all_reduce(tensors, streams=streams)
+            return True
+        except RuntimeError as exc:
+            self._fallback_to_p2p(exc)
+            return False
 
     def close(self) -> None:
         self.pool.shutdown(wait=False)

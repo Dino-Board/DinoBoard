@@ -82,7 +82,7 @@
 
 ### 2. 搜索算法真源：`games/<game>/config/mcts.json`
 - 无前端游戏的线上搜索算法与超参统一维护在 `games/<game>/config/mcts.json`（`config/web.json` 仅作占位，不作为外部推理服务真源）。
-- 支持字段包括但不限于：`algorithm`（如 `"puct"` / `"gumbel"` / `"turn_gumbel"`）、`c_puct`、`world_cap`、`opponent_selection`、`leaf_batch_size`、`gumbel_num_considered`、`gumbel_c_visit`、`gumbel_c_scale`、`gumbel_rescale_values`、`turn_batch_slices`、`turn_dag_share`、`turn_max_tau`、`turn_max_mix`。
+- 支持字段包括但不限于：`algorithm`（如 `"puct"` / `"gumbel"` / `"turn_gumbel"` / `"turn_puct"`）、`c_puct`、`world_cap`、`opponent_selection`、`leaf_batch_size`、`gumbel_num_considered`、`gumbel_c_visit`、`gumbel_c_scale`、`gumbel_rescale_values`、`gumbel_batch_slices`、`turn_batch_slices`、`turn_dag_share`、`turn_max_tau`、`turn_max_mix`、`turn_max_shrink`、`turn_c_puct`、`turn_crn_worlds`、`turn_collision_flush`、`turn_dag_dedup`、`turn_root_warmstart_k`、`turn_root_warmstart_visits`、`turn_root_select`（`visits`/`lcb`/`var_lcb`/`q_filtered`）、`turn_lcb_z`、`turn_q_filter_alpha`。
 - 外部推理服务（如 `bga-dinoboard`）直接从 `DINOBOARD_ROOT/games/<game>/config/mcts.json` 加载全部字段并透传给 `session.get_ai_action(...)`，环境变量仅保留作临时覆写。
 
 ### 3. 发版同步流

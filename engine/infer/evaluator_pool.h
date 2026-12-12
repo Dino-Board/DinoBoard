@@ -16,12 +16,16 @@
 // itself is thread-safe — multiple sampling workers calling evaluate() in
 // parallel is the intended use).
 
+#include <cstdint>
+#include <functional>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
 
+#include "batched_belief_evaluator.h"
 #include "batched_policy_value_evaluator.h"
 
 namespace board_ai::infer {
@@ -56,6 +60,80 @@ class EvaluatorPool {
  private:
   mutable std::mutex mu_;
   std::unordered_map<std::string, std::unique_ptr<BatchedPolicyValueEvaluator>> by_path_;
+};
+
+// Process-wide LRU cache of BatchedPolicyValueEvaluator and
+// BatchedBeliefEvaluator instances keyed by (game_id, resolved_path,
+// BatchedEvaluatorConfig) and validated against the model file's
+// (dev, inode, size, mtime). Avoids destroying and recreating ORT CUDA
+// sessions + pinned buffers + CUDA Graphs across training steps and across
+// CPO agent blocks for unchanged models (opponent pool, leader, belief).
+//
+// Each entry retains a shared_ptr<IFeatureEncoder> declared before the
+// evaluator so the encoder is guaranteed to outlive the evaluator.
+// Controlled by env `DINO_EVAL_CACHE_MAX` (default 8; 0 disables caching).
+class SharedEvaluatorCache {
+ public:
+  static SharedEvaluatorCache& instance();
+
+  std::shared_ptr<BatchedPolicyValueEvaluator> get_or_create_pv(
+      const std::string& game_id,
+      const std::string& model_path,
+      const std::function<std::shared_ptr<IFeatureEncoder>()>& encoder_factory,
+      const BatchedEvaluatorConfig& cfg);
+
+  std::shared_ptr<BatchedBeliefEvaluator> get_or_create_belief(
+      const std::string& model_path,
+      const BatchedEvaluatorConfig& cfg);
+
+  void clear();
+
+ private:
+  SharedEvaluatorCache();
+
+  struct FileStamp {
+    bool valid = false;
+    std::uint64_t dev = 0;
+    std::uint64_t ino = 0;
+    std::int64_t size = 0;
+    std::int64_t mtime_sec = 0;
+    std::int64_t mtime_nsec = 0;
+
+    bool operator==(const FileStamp& o) const noexcept {
+      return valid && o.valid && dev == o.dev && ino == o.ino &&
+             size == o.size && mtime_sec == o.mtime_sec &&
+             mtime_nsec == o.mtime_nsec;
+    }
+  };
+
+  struct PvEntry {
+    std::string key;
+    FileStamp stamp;
+    // Declaration order matters: encoder outlives evaluator on destruction.
+    std::shared_ptr<IFeatureEncoder> encoder;
+    std::shared_ptr<BatchedPolicyValueEvaluator> evaluator;
+  };
+
+  struct BeliefEntry {
+    std::string key;
+    FileStamp stamp;
+    std::shared_ptr<BatchedBeliefEvaluator> evaluator;
+  };
+
+  static FileStamp stat_file(const std::string& path);
+  static std::string make_pv_key(const std::string& game_id,
+                                 const std::string& resolved_path,
+                                 const BatchedEvaluatorConfig& cfg);
+  static std::string make_belief_key(const std::string& model_path,
+                                     const BatchedEvaluatorConfig& cfg);
+
+  std::size_t max_pv_entries_ = 8;
+  std::size_t max_belief_entries_ = 4;
+  std::mutex mu_;
+  std::list<PvEntry> pv_lru_;
+  std::unordered_map<std::string, std::list<PvEntry>::iterator> pv_index_;
+  std::list<BeliefEntry> belief_lru_;
+  std::unordered_map<std::string, std::list<BeliefEntry>::iterator> belief_index_;
 };
 
 }  // namespace board_ai::infer

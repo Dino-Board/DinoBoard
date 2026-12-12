@@ -46,12 +46,49 @@ namespace viz {
 // data field with NPlayers=N, shape={N} and data.size()=N. For a 1D
 // data field of length L, shape={L, N} and data.size()=L*N.
 struct VizTensor {
-  std::vector<int> shape;       // includes trailing NPlayers axis
-  std::vector<std::uint8_t> data;  // row-major, 0/1 bytes (not bit-packed yet)
+  std::vector<int> shape;          // includes trailing NPlayers axis
+  std::vector<std::uint8_t> data;  // row-major, 0/1 bytes
+  // Per-viewer uniformity bitmasks (exact for viewers p < 16):
+  //   bit p of all_visible_mask is 1 iff viz[..., p] != 0 for every data slot.
+  //   bit p of all_hidden_mask  is 1 iff viz[..., p] == 0 for every data slot.
+  // Because each bit depends ONLY on viewer p's own column, truth states,
+  // observer sessions, and masked clones always agree on bit p.
+  std::uint16_t all_visible_mask = 0;
+  std::uint16_t all_hidden_mask = 0;
 
   bool empty() const { return data.empty(); }
   int rank() const { return static_cast<int>(shape.size()); }
   int viewer_count() const { return shape.empty() ? 0 : shape.back(); }
+
+  bool is_all_visible_for(int p) const noexcept {
+    return p >= 0 && p < 16 && ((all_visible_mask >> p) & 1u) != 0;
+  }
+  bool is_all_hidden_for(int p) const noexcept {
+    return p >= 0 && p < 16 && ((all_hidden_mask >> p) & 1u) != 0;
+  }
+
+  void recompute_viewer_masks() noexcept {
+    all_visible_mask = 0;
+    all_hidden_mask = 0;
+    const int nv = viewer_count();
+    if (data.empty() || nv <= 0) return;
+    const int cap = nv < 16 ? nv : 16;
+    std::uint16_t vis = static_cast<std::uint16_t>((1u << cap) - 1u);
+    std::uint16_t hid = vis;
+    const std::size_t stride = static_cast<std::size_t>(nv);
+    const std::size_t n_slots = data.size() / stride;
+    const std::uint8_t* ptr = data.data();
+    for (std::size_t k = 0; k < n_slots; ++k, ptr += stride) {
+      for (int p = 0; p < cap; ++p) {
+        const std::uint16_t bit = static_cast<std::uint16_t>(1u << p);
+        if (ptr[p]) hid = static_cast<std::uint16_t>(hid & ~bit);
+        else        vis = static_cast<std::uint16_t>(vis & ~bit);
+      }
+      if ((vis | hid) == 0) break;
+    }
+    all_visible_mask = vis;
+    all_hidden_mask = hid;
+  }
 };
 
 // Builder helpers — small set of patterns that cover ~95% of fields.
@@ -65,6 +102,10 @@ inline VizTensor all_public(const std::vector<int>& data_shape, int n_players) {
   std::size_t total = 1;
   for (int d : v.shape) total *= static_cast<std::size_t>(d);
   v.data.assign(total, 1);
+  if (total > 0 && n_players > 0) {
+    const int cap = n_players < 16 ? n_players : 16;
+    v.all_visible_mask = static_cast<std::uint16_t>((1u << cap) - 1u);
+  }
   return v;
 }
 
@@ -79,6 +120,10 @@ inline VizTensor all_hidden(const std::vector<int>& data_shape, int n_players) {
   std::size_t total = 1;
   for (int d : v.shape) total *= static_cast<std::size_t>(d);
   v.data.assign(total, 0);
+  if (total > 0 && n_players > 0) {
+    const int cap = n_players < 16 ? n_players : 16;
+    v.all_hidden_mask = static_cast<std::uint16_t>((1u << cap) - 1u);
+  }
   return v;
 }
 
@@ -128,6 +173,7 @@ inline VizTensor owner_only_first_axis(const std::vector<int>& data_shape, int n
     }
     if (dim < 0) break;
   }
+  v.recompute_viewer_masks();
   return v;
 }
 
@@ -236,24 +282,17 @@ inline std::size_t flat_offset_data_only(const std::vector<int>& shape,
     throw std::invalid_argument(
         "viz::flat_offset_data_only: index rank does not match tensor rank");
   }
-  // Row-major strides for all axes; the viewer-axis stride is 1.
-  const int rank = static_cast<int>(shape.size());
-  std::size_t stride = 1;
-  std::vector<std::size_t> strides(rank);
-  for (int i = rank - 1; i >= 0; --i) {
-    strides[i] = stride;
-    stride *= static_cast<std::size_t>(shape[i]);
-  }
   std::size_t off = 0;
-  for (int i = 0; i < static_cast<int>(idx.size()); ++i) {
+  for (std::size_t i = 0; i < idx.size(); ++i) {
     if (idx[i] < 0 || idx[i] >= shape[i]) {
       throw std::out_of_range(
           "viz::flat_offset_data_only: index out of range on axis " +
           std::to_string(i));
     }
-    off += static_cast<std::size_t>(idx[i]) * strides[i];
+    off = off * static_cast<std::size_t>(shape[i]) +
+          static_cast<std::size_t>(idx[i]);
   }
-  return off;
+  return off * static_cast<std::size_t>(shape.back());
 }
 
 // init_viz / reveal_slot / reveal_slot_to / reset_to_base bodies live

@@ -1,11 +1,12 @@
 """Neural network model for policy-value prediction."""
 from __future__ import annotations
 
+import os
 import warnings
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 import torch
 import torch.nn as nn
@@ -871,6 +872,7 @@ class TokenTransformerPVNet(nn.Module):
                 raise ValueError(f"action {a}: token {t} / head {hd} out of range")
             ptr_mask.append(t >= 0)
             ptr_index.append((t + 1) * num_ptr_heads + hd if t >= 0 else 0)
+        self.has_static_ptr = any(ptr_mask)
         self.register_buffer("ptr_index", torch.tensor(ptr_index, dtype=torch.long), persistent=False)
         self.register_buffer("ptr_mask", torch.tensor(ptr_mask, dtype=torch.bool), persistent=False)
 
@@ -1011,9 +1013,13 @@ class TokenTransformerPVNet(nn.Module):
         self, h: torch.Tensor, g: torch.Tensor, n: int, anchor: torch.Tensor | None,
         pointer_head: nn.Linear, global_head: nn.Linear,
     ) -> torch.Tensor:
+        out = global_head(g)
+        if not self.has_static_ptr and not self.num_anchors:
+            return out
         ptr = pointer_head(h)
-        ptr_logits = ptr.flatten(1).index_select(1, self.ptr_index)
-        out = torch.where(self.ptr_mask, ptr_logits, global_head(g))
+        if self.has_static_ptr:
+            ptr_logits = ptr.flatten(1).index_select(1, self.ptr_index)
+            out = torch.where(self.ptr_mask, ptr_logits, out)
         if self.num_anchors:
             # Anchors are unique per state, so the scatter is well-defined; all
             # anchorless tokens collide on row 0, which is dropped.
@@ -1531,3 +1537,309 @@ def export_onnx(net: nn.Module, path: Path, input_dim: int) -> str:
         if saved_device.type != "cpu":
             net.to(saved_device)
     return str(path)
+
+
+def _fp32_to_fp16_array(arr: "np.ndarray") -> "np.ndarray":
+    """Convert a float32 numpy array to float16 matching onnxconverter_common's
+    default clamp rules (min_positive_val=1e-7, max_finite_val=1e4)."""
+    import numpy as np
+    a = arr.astype(np.float32, copy=False)
+    abs_a = np.abs(a)
+    clipped = np.clip(a, -1e4, 1e4)
+    small_pos = (abs_a > 0.0) & (abs_a < 1e-7)
+    if np.any(small_pos):
+        clipped = np.where(small_pos, np.where(a > 0.0, 1e-7, -1e-7), clipped)
+    return clipped.astype(np.float16)
+
+
+def _match_initializer_to_state(
+    arr: "np.ndarray",
+    probe_sd_np: dict[str, "np.ndarray"],
+) -> tuple[str, Any] | None:
+    """Match one changing ONNX initializer from a uniquely-fingerprinted probe
+    export back to `(state_dict_key, transform_fn)` with exact array equality."""
+    import numpy as np
+
+    # 1. Exact shape & values (most common: Linear/LayerNorm/Embedding/BN).
+    for k, want in probe_sd_np.items():
+        if arr.shape == want.shape and np.array_equal(arr, want):
+            return k, (lambda a: a)
+    # 2. 2D transpose (bias-free MatMul weights).
+    if arr.ndim == 2:
+        for k, want in probe_sd_np.items():
+            if want.ndim == 2 and arr.shape == want.T.shape and np.array_equal(arr, want.T):
+                return k, (lambda a: np.ascontiguousarray(a.T))
+    # 3. Flat/reshaped view (e.g. TokenTransformerPVNet.type_weight.flatten(0, 1)).
+    arr_flat = arr.ravel()
+    for k, want in probe_sd_np.items():
+        if arr.size == want.size and np.array_equal(arr_flat, want.ravel()):
+            shape = arr.shape
+            return k, (lambda a, s=shape: np.ascontiguousarray(a).reshape(s))
+    # 4. Leading-axis slice (e.g. fixed-token type_weight[k] / type_bias[k] / CPO film[idx]).
+    for k, want in probe_sd_np.items():
+        if want.ndim >= 2 and arr.shape == want.shape[1:]:
+            for idx in range(want.shape[0]):
+                if np.array_equal(arr, want[idx]):
+                    return k, (lambda a, i=idx: np.ascontiguousarray(a[i]))
+    # 5. Constant-folded `1.0 + param[idx]` or reshaped slice (CPO FiLM scale).
+    for k, want in probe_sd_np.items():
+        if want.ndim == 2 and arr.size == want.shape[1]:
+            shape = arr.shape
+            for idx in range(want.shape[0]):
+                if np.array_equal(arr_flat, want[idx]):
+                    return k, (lambda a, i=idx, s=shape: np.ascontiguousarray(a[i]).reshape(s))
+                if np.allclose(arr_flat, 1.0 + want[idx], rtol=0.0, atol=1e-6):
+                    return k, (lambda a, i=idx, s=shape: np.ascontiguousarray(1.0 + a[i]).reshape(s))
+    return None
+
+
+class FastOnnxExporter:
+    """Cached ONNX template updater for repeated training-step exports.
+
+    On first export for a given architecture/wrapper, runs the standard full
+    `export_fn` (plus optional `convert_onnx_fp16`), probes which initializers
+    depend on `module.state_dict()` via a uniquely-fingerprinted copy, and
+    verifies bit-exact reconstruction of every changing initializer.
+
+    Subsequent steps update only the changing initializer `raw_data` buffers
+    in memory and write atomically (skipping TorchScript tracing, graph
+    re-rewriting, and `onnxconverter_common` FP16 conversion — ~20–40× faster
+    and zero GPU<->CPU module relocation). If any changing initializer cannot
+    be verified bit-exact, transparently delegates to the full export path.
+    """
+
+    def __init__(self, export_fn=export_onnx, *, make_fp16: bool = False):
+        self._export_fn = export_fn
+        self._make_fp16 = bool(make_fp16)
+        self._initialized = False
+        self._verified = False
+        self._fp32_model = None
+        self._fp16_model = None
+        # list of (TensorProto, state_dict_key, transform_fn)
+        self._fp32_map: list[tuple[Any, str, Any]] = []
+        # list of (TensorProto, state_dict_key, transform_fn, is_fp16_tensor)
+        self._fp16_map: list[tuple[Any, str, Any, bool]] = []
+        self._needed_keys: set[str] = set()
+
+    @staticmethod
+    def _write_atomic(path: Path, data: bytes) -> str:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, path)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        return str(path)
+
+    @staticmethod
+    def _collect_changing_tensors(m1, m2):
+        """Return `(ok, [(key_name, tensor_proto_1, tensor_proto_2), ...])` across
+        both `graph.initializer` and `Constant` tensor nodes, requiring every
+        other graph node to be byte-for-byte identical between `m1` and `m2`."""
+        import numpy as np
+        from onnx import AttributeProto, numpy_helper
+
+        if (len(m1.graph.initializer) != len(m2.graph.initializer)
+                or len(m1.graph.node) != len(m2.graph.node)):
+            return False, []
+        changing = []
+        for i1, i2 in zip(m1.graph.initializer, m2.graph.initializer):
+            if i1.name != i2.name:
+                return False, []
+            a1 = numpy_helper.to_array(i1)
+            a2 = numpy_helper.to_array(i2)
+            if not np.array_equal(a1, a2):
+                changing.append((f"init:{i1.name}", i1, i2))
+        for n1, n2 in zip(m1.graph.node, m2.graph.node):
+            if n1.SerializeToString() == n2.SerializeToString():
+                continue
+            if (n1.op_type == "Constant" and n2.op_type == "Constant"
+                    and list(n1.output) == list(n2.output)
+                    and len(n1.attribute) == 1 and len(n2.attribute) == 1
+                    and n1.attribute[0].name == "value" and n2.attribute[0].name == "value"
+                    and n1.attribute[0].type == AttributeProto.TENSOR
+                    and n2.attribute[0].type == AttributeProto.TENSOR):
+                out_name = n1.output[0] if n1.output else n1.name
+                changing.append((f"const:{out_name}", n1.attribute[0].t, n2.attribute[0].t))
+            else:
+                return False, []
+        return True, changing
+
+    def _init_template(self, module: nn.Module, fp32_path: Path, input_dim: int, fp16_path: Path | None) -> tuple[str, str | None]:
+        import copy
+        import tempfile
+        import numpy as np
+        import onnx
+        from onnx import TensorProto, numpy_helper
+
+        self._initialized = True
+        if self._export_fn is not export_onnx and self._export_fn is not export_belief_onnx:
+            # Custom or test-monkeypatched exporter: delegate directly.
+            self._export_fn(module, fp32_path, input_dim)
+            fp16_out = (
+                convert_onnx_fp16(fp32_path, fp16_path)
+                if (self._make_fp16 and fp16_path is not None)
+                else None
+            )
+            return str(fp32_path), fp16_out
+        # Build two uniquely-fingerprinted CPU probes (positive values in [0.5, 1.0)
+        # so BatchNorm running_var stays positive and TorchScript never deduplicates
+        # equal-valued parameters like freshly-initialized LayerNorms or zero-init Q heads).
+        def _make_probe(seed: int) -> tuple[nn.Module, dict[str, np.ndarray]]:
+            p = copy.deepcopy(module).to("cpu").eval()
+            gen = torch.Generator().manual_seed(seed)
+            sd_np: dict[str, np.ndarray] = {}
+            with torch.no_grad():
+                for k, v in p.state_dict().items():
+                    if v.is_floating_point():
+                        r = (torch.rand(v.shape, generator=gen, dtype=torch.float32) * 0.5 + 0.5).to(v.dtype)
+                        v.copy_(r)
+                        sd_np[k] = v.detach().cpu().numpy().astype(np.float32, copy=True)
+            return p, sd_np
+
+        probe1, p1_sd_np = _make_probe(0x5A17D10)
+        probe2, p2_sd_np = _make_probe(0x9E3779B)
+
+        with tempfile.TemporaryDirectory() as td:
+            p1_32 = Path(td) / "p1.onnx"
+            p2_32 = Path(td) / "p2.onnx"
+            self._export_fn(probe1, p1_32, input_dim)
+            self._export_fn(probe2, p2_32, input_dim)
+            m1_32 = onnx.load(str(p1_32))
+            m2_32 = onnx.load(str(p2_32))
+            m1_16 = m2_16 = None
+            if self._make_fp16 and fp16_path is not None:
+                p1_16 = Path(td) / "p1_fp16.onnx"
+                p2_16 = Path(td) / "p2_fp16.onnx"
+                convert_onnx_fp16(p1_32, p1_16)
+                convert_onnx_fp16(p2_32, p2_16)
+                m1_16 = onnx.load(str(p1_16))
+                m2_16 = onnx.load(str(p2_16))
+
+        ok, changing32 = self._collect_changing_tensors(m1_32, m2_32)
+        fp32_map: list[tuple[Any, str, Any]] = []
+        fp32_by_key: dict[str, tuple[str, Any]] = {}
+        if ok:
+            for tkey, t1, t2 in changing32:
+                if t1.data_type != TensorProto.FLOAT or t2.data_type != TensorProto.FLOAT:
+                    ok = False
+                    break
+                a1 = numpy_helper.to_array(t1)
+                a2 = numpy_helper.to_array(t2)
+                match = _match_initializer_to_state(a1, p1_sd_np)
+                if match is None:
+                    ok = False
+                    break
+                sd_key, tfm = match
+                if not np.array_equal(tfm(p2_sd_np[sd_key]), a2):
+                    ok = False
+                    break
+                fp32_map.append((t1, sd_key, tfm))
+                fp32_by_key[tkey] = (sd_key, tfm)
+
+        fp16_map: list[tuple[Any, str, Any, bool]] = []
+        if ok and m1_16 is not None:
+            if m2_16 is None:
+                ok = False
+            else:
+                ok, changing16 = self._collect_changing_tensors(m1_16, m2_16)
+                if ok:
+                    for tkey, t1, t2 in changing16:
+                        if tkey not in fp32_by_key or t1.data_type != t2.data_type:
+                            ok = False
+                            break
+                        sd_key, tfm = fp32_by_key[tkey]
+                        a2 = numpy_helper.to_array(t2)
+                        if t1.data_type == TensorProto.FLOAT16:
+                            if not np.array_equal(_fp32_to_fp16_array(tfm(p2_sd_np[sd_key])), a2):
+                                ok = False
+                                break
+                            fp16_map.append((t1, sd_key, tfm, True))
+                        elif t1.data_type == TensorProto.FLOAT:
+                            if not np.array_equal(tfm(p2_sd_np[sd_key]).astype(np.float32, copy=False), a2):
+                                ok = False
+                                break
+                            fp16_map.append((t1, sd_key, tfm, False))
+                        else:
+                            ok = False
+                            break
+
+        if ok:
+            self._fp32_model = m1_32
+            self._fp16_model = m1_16
+            self._fp32_map = fp32_map
+            self._fp16_map = fp16_map
+            self._needed_keys = {k for _, k, _ in fp32_map} | {k for _, k, _, _ in fp16_map}
+            self._verified = True
+            return self.export(module, fp32_path, input_dim, fp16_path, write_fp32=True)
+
+        # Unrecognized constant-folded architecture: use standard full export.
+        self._export_fn(module, fp32_path, input_dim)
+        fp16_out = (
+            convert_onnx_fp16(fp32_path, fp16_path)
+            if (self._make_fp16 and fp16_path is not None)
+            else None
+        )
+        return str(fp32_path), fp16_out
+
+    def export(
+        self,
+        module: nn.Module,
+        fp32_path: Path,
+        input_dim: int,
+        fp16_path: Path | None = None,
+        *,
+        write_fp32: bool = True,
+    ) -> tuple[str | None, str | None]:
+        """Export updated weights to `fp32_path` (if `write_fp32`) and `fp16_path`
+        (if `make_fp16` and `fp16_path` is provided)."""
+        if not self._initialized:
+            return self._init_template(module, fp32_path, input_dim, fp16_path)
+
+        if not self._verified:
+            self._export_fn(module, fp32_path, input_dim)
+            fp16_out = (
+                convert_onnx_fp16(fp32_path, fp16_path)
+                if (self._make_fp16 and fp16_path is not None)
+                else None
+            )
+            return str(fp32_path), fp16_out
+
+        import numpy as np
+
+        module.eval()
+        sd = module.state_dict()
+        sd_np = {
+            k: sd[k].detach().cpu().numpy().astype(np.float32, copy=False)
+            for k in self._needed_keys
+        }
+        transformed: dict[tuple[str, int], np.ndarray] = {}
+
+        fp32_out: str | None = None
+        if write_fp32:
+            assert self._fp32_model is not None
+            for tproto, sd_key, tfm in self._fp32_map:
+                arr = np.ascontiguousarray(tfm(sd_np[sd_key]), dtype=np.float32)
+                transformed[(sd_key, id(tfm))] = arr
+                tproto.ClearField("float_data")
+                tproto.raw_data = arr.tobytes()
+            fp32_out = self._write_atomic(fp32_path, self._fp32_model.SerializeToString())
+
+        fp16_out: str | None = None
+        if self._make_fp16 and fp16_path is not None:
+            assert self._fp16_model is not None
+            for tproto, sd_key, tfm, is_fp16 in self._fp16_map:
+                arr = transformed.get((sd_key, id(tfm)))
+                if arr is None:
+                    arr = np.ascontiguousarray(tfm(sd_np[sd_key]), dtype=np.float32)
+                tproto.ClearField("float_data")
+                tproto.ClearField("int32_data")
+                if is_fp16:
+                    tproto.raw_data = _fp32_to_fp16_array(arr).tobytes()
+                else:
+                    tproto.raw_data = arr.tobytes()
+            fp16_out = self._write_atomic(fp16_path, self._fp16_model.SerializeToString())
+
+        return fp32_out, fp16_out

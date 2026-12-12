@@ -246,10 +246,16 @@ inline py::dict sample_to_py(const runtime::SelfplaySample& s, bool compact = fa
   d["player"] = s.player;
   d["action_id"] = s.action_id;
   d["z"] = s.z;
-  d["z_values"] = s.z_values;
-  d["policy_action_ids"] = s.policy_action_ids;
-  d["policy_action_visits"] = s.policy_action_visits;
   if (compact) {
+    if (s.policy_sampled) {
+      d["z_values"] = to_ndarray(s.z_values);
+      d["policy_action_ids"] = to_ndarray(s.policy_action_ids);
+      d["policy_action_visits"] = to_ndarray(s.policy_action_visits);
+    } else {
+      d["z_values"] = s.z_values;
+      d["policy_action_ids"] = s.policy_action_ids;
+      d["policy_action_visits"] = s.policy_action_visits;
+    }
     if (s.full_search) {
       d["features"] = to_ndarray(s.features);
       py::array_t<std::uint8_t> mask(static_cast<py::ssize_t>(s.legal_mask.size()));
@@ -258,6 +264,9 @@ inline py::dict sample_to_py(const runtime::SelfplaySample& s, bool compact = fa
       d["legal_mask"] = mask;
     }
   } else {
+    d["z_values"] = s.z_values;
+    d["policy_action_ids"] = s.policy_action_ids;
+    d["policy_action_visits"] = s.policy_action_visits;
     d["features"] = s.features;
     d["legal_mask"] = s.legal_mask;
   }
@@ -403,6 +412,38 @@ struct PerSeatBundles {
   std::vector<IBeliefTracker*> trackers;
   std::vector<IGameState*> states;
 };
+
+struct PerSeatClones {
+  std::vector<std::unique_ptr<IGameState>> owned_states;
+  std::vector<std::unique_ptr<IBeliefTracker>> owned_trackers;
+  std::vector<IBeliefTracker*> trackers;
+  std::vector<IGameState*> states;
+};
+
+// Lightweight alternative to `create_per_seat_bundles`: clones state + belief
+// tracker from an already-created episode bundle instead of calling
+// `create_game` (which rebuilds encoders, heuristics, rules, etc.) N extra times.
+inline PerSeatClones clone_per_seat_from_bundle(
+    const GameBundle& src, int num_players) {
+  PerSeatClones r;
+  r.owned_states.reserve(static_cast<size_t>(num_players));
+  r.owned_trackers.reserve(static_cast<size_t>(num_players));
+  r.trackers.reserve(static_cast<size_t>(num_players));
+  r.states.reserve(static_cast<size_t>(num_players));
+  for (int p = 0; p < num_players; ++p) {
+    auto st = src.state->clone_state();
+    r.states.push_back(st.get());
+    r.owned_states.push_back(std::move(st));
+    if (src.belief_tracker) {
+      auto tr = src.belief_tracker->clone();
+      r.trackers.push_back(tr.get());
+      r.owned_trackers.push_back(std::move(tr));
+    } else {
+      r.trackers.push_back(nullptr);
+    }
+  }
+  return r;
+}
 
 inline PerSeatBundles create_per_seat_bundles(
     const std::string& game_id, std::uint64_t seed, int num_players) {

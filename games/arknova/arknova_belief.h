@@ -86,8 +86,8 @@ class ArknovaBeliefTracker final : public IBeliefTracker {
 // net's input adds the prefix of belief_sequence.h; its output is the next card of the hand.
 class ArknovaBeliefFeatureExtractor final : public IBeliefFeatureExtractor {
  public:
-  static constexpr int kScalars = 18;
-  static constexpr int kFeatureDim = 5 * kBeliefClasses + kScalars;
+  static constexpr int kScalars = 128;
+  static constexpr int kFeatureDim = 5 * kBeliefClasses + kScalars;  // 1648 (8-aligned for FP16)
   int feature_dim() const override { return kFeatureDim; }
   int output_logit_count() const override { return kBeliefClasses; }
   BeliefSequenceLayout sequence_layout() const override { return {kBeliefClasses, kPlayers - 1}; }

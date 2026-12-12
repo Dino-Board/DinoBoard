@@ -129,9 +129,28 @@ float fast_species_value(const PlayerSummary& me, const PlayerSummary& opp, cons
   }
 }
 
+inline bool is_play_again_species(int sp) {
+  switch (sp) {
+    case kSpEurasianJay:
+    case kSpCapraIbex:
+    case kSpEuropeanBison:
+    case kSpBarnOwl:
+    case kSpDouglasFir:
+    case kSpOak:
+    case kSpWolf:
+    case kSpCommonNightingale:
+    case kSpEuropeanPolecat:
+    case kSpEuropeanWaterVole:
+    case kSpBrownBear:
+      return true;
+    default:
+      return false;
+  }
+}
+
 void write_card_features(float* f, const ForestShuffleData& d, int persp,
                          const PlayerSummary& me, const PlayerSummary& opp,
-                         int cid, bool in_hand) {
+                         int cid, bool in_hand, bool pending_clearing_wipe) {
   const int k = kPhysicalCards[at(cid)].kind;
   if (k < 0) return;
   const auto& ks = kCardKindSpecs[at(k)];
@@ -229,9 +248,10 @@ void write_card_features(float* f, const ForestShuffleData& d, int persp,
   f[46] = ov1;
   const float opp_max = std::max(ov0, ov1);
   if (in_hand) {
-    f[47] = (d.phase == kPhasePay && d.clearing_count + d.pending_pay_left < kClearingLimit)
-                ? opp_max
-                : 0.0f;
+    const bool clearing_will_survive =
+        !pending_clearing_wipe && (d.clearing_count + d.pending_pay_left < kClearingLimit);
+    const float hand_cap_discount = (d.hand_count[at(opp_p)] >= 9) ? 0.35f : 1.0f;
+    f[47] = (d.phase == kPhasePay && clearing_will_survive) ? (opp_max * hand_cap_discount) : 0.0f;
   } else {
     f[47] = opp_max;
   }
@@ -296,6 +316,60 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
   const auto* tr = dynamic_cast<const ForestShuffleBeliefTracker*>(tracker);
   const auto belief = (tr ? tr : &tmp_tr)->summarize(d, me_p);
 
+  // Precompute pending queue flags & leak-free unrealized hand VP for BOTH self and opponent.
+  bool has_pending_play_again = false;
+  bool has_pending_clearing_wipe = false;
+  for (int i = 0; i < d.pending_q_len; ++i) {
+    if (d.pending_q_type[at(i)] == kPendPlayAgain) has_pending_play_again = true;
+    if (d.pending_q_type[at(i)] == kPendBear || d.pending_q_type[at(i)] == kPendDiscardClearing) {
+      has_pending_clearing_wipe = true;
+    }
+  }
+
+  auto best_kind_val = [&](const PlayerSummary& self_s, const PlayerSummary& other_s, int p, int k) {
+    const auto& ks = kCardKindSpecs[at(k)];
+    float v = fast_species_value(self_s, other_s, d, p, ks.species[0], ks.tree_sym[0]);
+    if (ks.type != kCardTree) {
+      v = std::max(v, fast_species_value(self_s, other_s, d, p, ks.species[1], ks.tree_sym[1]));
+    }
+    return std::max(0.0f, v);
+  };
+
+  float my_hand_unrealized_vp = 0.0f;
+  float opp_known_unrealized_vp = 0.0f;
+  float opp_known_extra_turn_threat = 0.0f;
+  float opp_known_bear_threat = 0.0f;
+  std::array<int, kNumCardKinds> opp_known_kind_cnt{};
+  for (int c = 0; c < kNumCards; ++c) {
+    const int k = kPhysicalCards[at(c)].kind;
+    if (k < 0) continue;
+    if (d.hand_cards[at(me_p)][at(c)] == 1) {
+      my_hand_unrealized_vp += best_kind_val(me, op, me_p, k);
+    }
+    if (d.hand_known_public[at(opp)][at(c)] == 1) {
+      opp_known_kind_cnt[at(k)]++;
+      opp_known_unrealized_vp += best_kind_val(op, me, opp, k);
+      const auto& ks = kCardKindSpecs[at(k)];
+      const int ns = (ks.type == kCardTree) ? 1 : 2;
+      for (int s = 0; s < ns; ++s) {
+        if (is_play_again_species(ks.species[s])) opp_known_extra_turn_threat = 1.0f;
+        if (ks.species[s] == kSpBrownBear) opp_known_bear_threat = 1.0f;
+      }
+    }
+  }
+  float opp_unknown_expected_vp = 0.0f;
+  for (int k = 0; k < kNumCardKinds; ++k) {
+    const float unk_exp = std::max(0.0f, belief.opp_kind_expected[at(k)] -
+                                             static_cast<float>(opp_known_kind_cnt[at(k)]));
+    if (unk_exp > 1e-6f) {
+      opp_unknown_expected_vp += unk_exp * best_kind_val(op, me, opp, k);
+    }
+  }
+  const float my_total_projected_vp =
+      static_cast<float>(d.scores[at(me_p)]) + 0.5f * my_hand_unrealized_vp;
+  const float opp_total_projected_vp = static_cast<float>(d.scores[at(opp)]) +
+                                       opp_known_unrealized_vp + 0.5f * opp_unknown_expected_vp;
+
   out->reserve(96 * static_cast<std::size_t>(kTokenDim));
 
   auto push_tok = [&](int tok_type, int entity_id, int anchor_id_1based) -> float* {
@@ -343,6 +417,14 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
     f[40] = (d.pending_free_arg == kFreeArgSapling) ? 1.0f : 0.0f;
     f[41] = (d.pending_free_arg == kFreeArgSqueaker) ? 1.0f : 0.0f;
     f[42] = (d.current_player == me_p) ? 1.0f : -1.0f;
+    if (d.pending_free_arg >= 0 && d.pending_free_arg < kNumTags) {
+      f[43] = static_cast<float>(d.pending_free_arg + 1) / static_cast<float>(kNumTags);
+      t[kRelLinkCol + 0] = rel_tag(d.pending_free_arg);
+    }
+    f[44] = has_pending_play_again ? 1.0f : 0.0f;
+    f[45] = has_pending_clearing_wipe ? 1.0f : 0.0f;
+    f[46] = std::clamp((my_total_projected_vp - opp_total_projected_vp) / 100.0f, -2.0f, 2.0f);
+    f[47] = std::clamp((opp_known_unrealized_vp + 0.5f * opp_unknown_expected_vp) / 60.0f, 0.0f, 2.0f);
   }
 
   // --- Player Summary tokens (Me, Opp) ---
@@ -410,6 +492,13 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
     for (int i = 0; i < kNumTreeSyms; ++i) f[4 + i] = exp_opp_sym[at(i)] / 4.0f;
     for (int i = 0; i < kNumTags; ++i) f[14 + i] = exp_opp_tag[at(i)] / 4.0f;
     for (int i = 0; i < kNumTags; ++i) f[28 + i] = exp_deck_tag[at(i)] / 30.0f;
+    // Unrealized hand VP threats & mushroom draw-engine tempo [42..47]
+    f[42] = std::clamp(opp_known_unrealized_vp / 40.0f, 0.0f, 2.0f);
+    f[43] = std::clamp(opp_unknown_expected_vp / 60.0f, 0.0f, 2.0f);
+    f[44] = std::clamp(my_hand_unrealized_vp / 60.0f, 0.0f, 2.0f);
+    f[45] = opp_known_extra_turn_threat;
+    f[46] = opp_known_bear_threat;
+    f[47] = std::clamp(static_cast<float>(op.active_mushrooms - me.active_mushrooms) / 4.0f, -1.0f, 1.0f);
   }
 
   // --- Hand Card tokens (1 per distinct kind, anchor = 1 + kAnchorHandBase + k) ---
@@ -426,7 +515,7 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
       const int cid = first_cid[at(k)];
       if (cid < 0) continue;
       float* t = push_tok(kTokHandCard, 1 + k, 1 + kAnchorHandBase + k);
-      write_card_features(t + kHeaderDim, d, me_p, me, op, cid, true);
+      write_card_features(t + kHeaderDim, d, me_p, me, op, cid, true, has_pending_clearing_wipe);
       const auto& ks = kCardKindSpecs[at(k)];
       const int tg0 = primary_tag_index(kSpeciesSpecs[at(ks.species[0])].tags);
       const int tg1 = (ks.type != kCardTree) ? primary_tag_index(kSpeciesSpecs[at(ks.species[1])].tags)
@@ -452,7 +541,7 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
       const int cid = first_cid[at(k)];
       if (cid < 0) continue;
       float* t = push_tok(kTokClearingCard, 1 + k, 1 + kAnchorClearingBase + k);
-      write_card_features(t + kHeaderDim, d, me_p, me, op, cid, false);
+      write_card_features(t + kHeaderDim, d, me_p, me, op, cid, false, has_pending_clearing_wipe);
       const auto& ks = kCardKindSpecs[at(k)];
       const int tg0 = primary_tag_index(kSpeciesSpecs[at(ks.species[0])].tags);
       const int tg1 = (ks.type != kCardTree) ? primary_tag_index(kSpeciesSpecs[at(ks.species[1])].tags)
@@ -521,18 +610,28 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
       f[28] = is_shrub_species(tsp) ? 1.0f : 0.0f;
       f[29] = (tc + bc + lc + rc == 0) ? 1.0f : 0.0f;
       f[37] = (idx == 0) ? 1.0f : -1.0f;
+      f[38] = (is_real_tree_species(tsp) && tc > 0 && bc > 0 && lc > 0 && rc > 0) ? 1.0f : 0.0f;
+      f[39] = (tsp == kSpTreeSapling) ? 1.0f : 0.0f;
+      f[41] = static_cast<float>((tc == 0) + (bc == 0) + (lc == 0) + (rc == 0)) / 4.0f;
 
       if (idx == 0 && d.phase == kPhasePickTree && d.pending_card_kind >= 0 && d.pending_side >= 0) {
         const auto& ks = kCardKindSpecs[at(d.pending_card_kind)];
         const int psp = ks.species[d.pending_side];
+        const int psym = ks.tree_sym[d.pending_side];
         const SlotPos pslot = card_side_slot(ks.type, d.pending_side);
-        f[30] = can_place_on_tree(d, p, tr_i, psp, pslot) ? 1.0f : 0.0f;
+        const bool can_place = can_place_on_tree(d, p, tr_i, psp, pslot);
+        f[30] = can_place ? 1.0f : 0.0f;
         f[31] = (psp == kSpChaffinch && tsp == kSpBeech) ? 1.0f : 0.0f;
         f[32] = (psp == kSpRedSquirrel && tsp == kSpOak) ? 1.0f : 0.0f;
         f[33] = (psp == kSpCommonNightingale && is_shrub_species(tsp)) ? 1.0f : 0.0f;
         f[34] = (psp == kSpEuropeanFatDormouse && is_real_tree_species(tsp) && has_bat) ? 1.0f : 0.0f;
         f[35] = (psp == kSpEuropeanPolecat && tc + bc + lc + rc == 0) ? 1.0f : 0.0f;
         f[36] = (tsp == kSpSilverFir) ? 1.0f : 0.0f;
+        if (can_place) {
+          f[40] = std::clamp(
+              static_cast<float>(estimate_marginal_vp(d, p, psp, psym, pslot, tr_i)) / 20.0f,
+              -1.0f, 2.0f);
+        }
       }
       t[kRelKeyCol] = rel_tree_sym(tsym);
       t[kRelLinkCol + 0] = rel_tag(is_shrub_species(tsp) ? 13 : 0);

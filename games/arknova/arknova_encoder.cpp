@@ -240,10 +240,14 @@ class Writer {
       const TurnCtx& t = s_.turns[d];
       for (int i = 0; i < t.n_after; ++i) {
         switch (t.after[i].kind) {
-          case FrameKind::clever: ++after[0]; break;
+          case FrameKind::clever:
+          case FrameKind::act_cards_clever: ++after[0]; break;
           case FrameKind::ab_boost: ++after[1]; break;
           case FrameKind::extra_action: ++after[2]; break;
           case FrameKind::ab_mark: ++after[3]; break;
+          case FrameKind::act_animals_bonus:
+          case FrameKind::act_sponsors_bonus:
+          case FrameKind::act_build_extra: break;
           default: throw std::logic_error("arknova encoder: unexpected deferred frame");
         }
       }
@@ -273,6 +277,21 @@ class Writer {
       }
     }
     f[gf::trade_used] = s_.harbor_used ? 1.0f : 0.0f;
+    f[gf::marine_worlds] = s_.marine_worlds ? 1.0f : 0.0f;
+    if (s_.marine_worlds) {
+      f[gf::generic_uni_available] = s_.generic_uni_available ? 1.0f : 0.0f;
+      for (int i = 0; i < kNumNewUniversities; ++i) {
+        f[gf::new_unis_available + i] = s_.new_unis_available >> i & 1 ? 1.0f : 0.0f;
+      }
+      f[gf::rep_bonus_tile] = s_.rep_bonus_tile >= 0 ? 1.0f : 0.0f;
+      for (int c = 0; c < kNumContinents; ++c) f[gf::partner_zoo_supply + c] = s_.partner_zoo_supply[c] / 3.0f;
+      for (int u = 0; u < kBaseUniversities; ++u) f[gf::base_uni_supply + u] = s_.base_uni_supply[u] / 3.0f;
+      f[gf::mw_turn_flags + 0] = s_.sponsors2_money_gained ? 1.0f : 0.0f;
+      f[gf::mw_turn_flags + 1] = s_.sponsors3_discount / 2.0f;
+      f[gf::mw_turn_flags + 2] = s_.ignore3_active ? 1.0f : 0.0f;
+      f[gf::mw_turn_flags + 3] = s_.wild_icon_active ? 1.0f : 0.0f;
+      f[gf::mw_turn_flags + 4] = s_.build4_terrain_used ? 1.0f : 0.0f;
+    }
   }
 
   void decision_token() {
@@ -386,6 +405,48 @@ class Writer {
       case FrameKind::free_build:
         type_list(df::offered, fd::free_build_n, fd::free_build_kinds);
         break;
+      case FrameKind::setup_draft:
+        if (d(0) >= 0 && d(0) < 3) f[df::draft_phase + d(0)] = 1.0f;
+        break;
+      case FrameKind::ab_trade:
+        f[df::side2] = d(0) ? 1.0f : 0.0f;
+        break;
+      case FrameKind::ab_glide:
+        f[df::remaining] = d(0) / 5.0f;
+        f[df::done_count] = d(1) / 5.0f;
+        break;
+      case FrameKind::ab_glide_bonus:
+        f[df::remaining] = d(fd::left) / 5.0f;
+        break;
+      case FrameKind::ab_reef:
+        f[df::list_len] = d(fd::cards_n) / 10.0f;
+        break;
+      case FrameKind::ab_recon_remove:
+        f[df::done_count] = d(0) / 3.0f;
+        f[df::remaining] = std::max(0, 3 - d(0)) / 3.0f;
+        break;
+      case FrameKind::ab_recon_place:
+        f[df::remaining] = d(0) / 3.0f;
+        f[df::normal_done] = d(1) ? 1.0f : 0.0f;
+        f[df::engineer_used] = d(2) ? 1.0f : 0.0f;
+        break;
+      case FrameKind::act_sponsors_bonus:
+        if (d(0) >= 0 && d(0) < 5) f[df::mw_variant + d(0)] = 1.0f;
+        f[df::side2] = d(1) ? 1.0f : 0.0f;
+        if (d(2) >= 0 && d(2) < 3) f[df::mw_stage + d(2)] = 1.0f;
+        break;
+      case FrameKind::act_build_extra:
+        f[df::offered + building_type(static_cast<BuildingKind>(d(0)), 1)] = 1.0f;
+        f[df::mw_extra_cost] = d(1) / 10.0f;
+        break;
+      case FrameKind::act_animals_bonus:
+        f[df::side2] = is_upgraded(s_, p, kAnimals) ? 1.0f : 0.0f;
+        f[df::mw_variant + std::clamp(action_variant(s_, p, kAnimals), 0, 4)] = 1.0f;
+        break;
+      case FrameKind::act_cards_clever:
+        f[df::side2] = is_upgraded(s_, p, kCards) ? 1.0f : 0.0f;
+        f[df::mw_variant + std::clamp(action_variant(s_, p, kCards), 0, 4)] = 1.0f;
+        break;
       default:
         break;  // no data, or data shown elsewhere (sponsor_building: card flag, move_animals: building flag)
     }
@@ -479,6 +540,18 @@ class Writer {
     for (int a = 0; a < kDrawingBoardAreas; ++a) f[pf::quarters + a] = pl.quarters >> a & 1 ? 1.0f : 0.0f;
     f[pf::hand_boost] = md.rule == MapRule::kTournament && !pl.tokens[0] && pl.hand_boost == kBoostFree ? 1.0f : 0.0f;
     f[pf::hand_boost_pending] = pl.hand_boost == kBoostPending ? 1.0f : 0.0f;
+    if (s_.marine_worlds) {
+      for (int g = 0; g < kNumGrayTiles; ++g) f[pf::gray_tiles + g] = pl.gray_tiles >> g & 1 ? 1.0f : 0.0f;
+      f[pf::hand_plus1] = pl.hand_plus1 ? 1.0f : 0.0f;
+      f[pf::no_placement_bonuses] = pl.no_placement_bonuses ? 1.0f : 0.0f;
+      f[pf::donations_made] = pl.donations_made / 5.0f;
+      f[pf::camouflage_left] = pl.camouflage_left / 3.0f;
+      f[pf::landscape_xtoken_used] = pl.landscape_xtoken_used ? 1.0f : 0.0f;
+      for (int i = 0; i < 3; ++i) {
+        if (pl.draft_pool[i] >= 0 && pl.draft_pool[i] < 20) f[pf::draft_pool + pl.draft_pool[i]] = 1.0f;
+        if (pl.draft_kept[i] >= 0 && pl.draft_kept[i] < 20) f[pf::draft_kept + pl.draft_kept[i]] = 1.0f;
+      }
+    }
   }
 
   void reward_tokens() {
@@ -520,6 +593,7 @@ class Writer {
       f[af::multiplier] = multipliers / static_cast<float>(kMaxActionTokens);
       f[af::venom_cost] = poisoned && !venom ? 1.0f : 0.0f;
       f[af::in_use] = p == used_owner && a == used_action ? 1.0f : 0.0f;
+      f[af::variant + std::clamp<int>(pl.action_variant[a], 0, 4)] = 1.0f;
     }
   }
 
@@ -552,8 +626,10 @@ class Writer {
       }
       if (in_zoo && is_rescued(s_.players[w.loc == cf::my_zoo ? me_ : opp_], static_cast<CardIdx>(c))) f[cf::rescued] = 1.0f;
     }
-    // The sponsor whose unique building is being placed.
-    if (in_zoo && top_ && top_->kind == FrameKind::sponsor_building && top_->d[sponsor_building_card] == c) {
+    // The sponsor whose unique building is being placed, or the Symbiosis animal awaiting its partner.
+    if (in_zoo && top_ &&
+        ((top_->kind == FrameKind::sponsor_building && top_->d[sponsor_building_card] == c) ||
+         (top_->kind == FrameKind::ab_symbiosis && top_->d[0] == c))) {
       f[cf::pending] = 1.0f;
     }
     if (project) {
@@ -950,6 +1026,8 @@ class Writer {
       f[cf::yield + 1] = appeal / 10.0f;
     }
     if (sponsor) sponsor_features(f, c, w, held);
+    f[cf::wave] = d.wave ? 1.0f : 0.0f;
+    if (d.reef != ReefKind::kReefNone) f[cf::reef + static_cast<int>(d.reef) - 1] = 1.0f;
   }
 
   // Where play_features writes: the holder's columns, or the opponent's for a display card.

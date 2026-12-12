@@ -63,9 +63,45 @@ def _check_loveletter(snap: dict, original: dict, trial_state: dict) -> int:
     return known_opponent_hands
 
 
+def _check_tickettoride(snap: dict, original: dict, trial_state: dict) -> int:
+    """Known to observer:
+      - own hand_counts, own tickets, own offered_tickets
+      - opponent's min_known_hand[opp][c] lower bound from public face-up draws
+      - public board (route_owner, face_up_counts, discard_counts, trains_left, ticket_count)
+    Returns number of opponent known-card constraints verified."""
+    opp = 1 - OBSERVER
+    orig_me = original["players"][OBSERVER]
+    samp_me = trial_state["players"][OBSERVER]
+    orig_opp = original["players"][opp]
+    samp_opp = trial_state["players"][opp]
+
+    assert samp_me["hand_counts"] == orig_me["hand_counts"]
+    assert samp_me["tickets"] == orig_me["tickets"]
+    assert samp_me["offered_tickets"] == orig_me["offered_tickets"]
+    assert trial_state["route_owner"] == original["route_owner"]
+    assert trial_state["face_up_counts"] == original["face_up_counts"]
+    assert trial_state["discard_counts"] == original["discard_counts"]
+    assert samp_opp["hand_count"] == orig_opp["hand_count"]
+    assert sum(samp_opp["hand_counts"]) == orig_opp["hand_count"]
+    assert len(samp_opp["tickets"]) == orig_opp["ticket_count"]
+
+    known_constraints = 0
+    min_known = snap.get("min_known_hand")
+    if min_known is not None:
+        for c, lb in enumerate(min_known[opp]):
+            assert samp_opp["hand_counts"][c] >= lb, (
+                f"tickettoride sample violates min_known_hand[opp][{c}]={lb}: "
+                f"sampled {samp_opp['hand_counts'][c]}"
+            )
+            if lb > 0:
+                known_constraints += lb
+    return known_constraints
+
+
 _CHECKERS = {
     "loveletter": _check_loveletter,
     "loveletter_3p": _check_loveletter,
+    "tickettoride": _check_tickettoride,
 }
 
 ISMCTS_SAMPLE_GAMES = list(_CHECKERS.keys())

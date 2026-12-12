@@ -827,15 +827,54 @@ void start_draft(State& s, std::mt19937_64& rng) {
   }
 }
 
-void push_reef_triggers(State& s, int p, CardIdx /*played_card*/) {
+bool can_place_free_pavilion(const Player& pl) {
+  PlacementQuery q;
+  q.kind = BuildingKind::kPavilion;
+  q.size = 1;
+  q.build2 = pl.is_upgraded(kBuild);
+  q.any_terrain = sr::ignores_terrain(pl);
+  return !pl.zoo.legal_placements(q).empty();
+}
+
+bool reef_effect_feasible(const State& s, int p, ReefKind rk) {
+  const Player& pl = s.players[p];
+  switch (rk) {
+    case ReefKind::kReefNone:
+    case ReefKind::kReefHelpful: return false;
+    case ReefKind::kReefTrade:
+      return pl.xtokens >= 1 || (pl.money >= 5 && pl.xtokens < kMaxXtokens);
+    case ReefKind::kReefPosturing1:
+      return can_place_free_kiosk(pl) || can_place_free_pavilion(pl);
+    case ReefKind::kReefSharkAttack1:
+      return std::any_of(std::begin(s.display), std::end(s.display),
+                         [](CardIdx c) { return c != kNoCard && is_animal(c); });
+    case ReefKind::kReefMark:
+      return std::any_of(std::begin(s.display), std::end(s.display),
+                         [](CardIdx c) { return c != kNoCard; });
+    default: return true;
+  }
+}
+
+void push_reef_triggers(State& s, int p, CardIdx /*played_card*/, Chance& ch) {
   const Player& pl = s.players[p];
   std::vector<CardIdx> reefs;
   for (int i = 0; i < pl.n_zoo_cards; ++i) {
     CardIdx c = pl.zoo_cards[i];
     ReefKind rk = card(c).reef;
-    if (rk != ReefKind::kReefNone && rk != ReefKind::kReefHelpful) reefs.push_back(c);
+    if (rk == ReefKind::kReefNone || rk == ReefKind::kReefHelpful) continue;
+    if (!g_upstream_rules && !reef_effect_feasible(s, p, rk)) continue;
+    // BGA auto-resolves unconditional +3 money (A534) immediately without prompting in resolveChoice.
+    if (!g_upstream_rules && rk == ReefKind::kReefMoney3) {
+      resolve_reef_effect(s, p, rk, ch);
+      continue;
+    }
+    reefs.push_back(c);
   }
   if (reefs.empty()) return;
+  if (!g_upstream_rules && reefs.size() == 1) {
+    resolve_reef_effect(s, p, card(reefs[0]).reef, ch);
+    return;
+  }
   int fi = push(s, FrameKind::ab_reef, p);
   Frame& f = frame(s, fi);
   f.d[fd::cards_n] = static_cast<std::int16_t>(reefs.size());
@@ -919,7 +958,22 @@ void push_symbiosis(State& s, int p, CardIdx self_card) {
   frame(s, fi).d[kSymbiosisSelf] = self_card;
 }
 
-void push_expedition(State& s, int p, Chance&) {
+void push_expedition(State& s, int p, Chance& ch) {
+  if (!g_upstream_rules) {
+    const Player& pl = s.players[p];
+    bool has_human = false;
+    for (int i = 0; i < pl.n_zoo_cards; ++i) {
+      CardIdx c = pl.zoo_cards[i];
+      if (is_sponsor(c) && card(c).human) {
+        has_human = true;
+        break;
+      }
+    }
+    if (!has_human) {
+      if (!s.deck.empty() || !s.discard.empty()) push_scuba_dive(s, p, 3, ch);
+      return;
+    }
+  }
   push(s, FrameKind::ab_expedition, p);
 }
 
@@ -1005,7 +1059,7 @@ void resolve_plan_slot_bonus(State& s, int p, CardIdx project, int slot_index, C
       case 135: push_free_kiosk_or_pavilion(s, p, 1); break;
       case 136: resolve_keyword(s, p, Keyword::kSUN_BATHING, 2, ch); break;
       case 137: resolve_keyword(s, p, Keyword::kDIGGING, 2, ch); break;
-      case 138: push_reef_triggers(s, p, kNoCard); break;
+      case 138: push_reef_triggers(s, p, kNoCard, ch); break;
       case 139: gain(s, p, EffectKind::kEffClever, 1); break;
       default: break;
     }
@@ -1019,10 +1073,18 @@ void resolve_plan_slot_bonus(State& s, int p, CardIdx project, int slot_index, C
   }
 }
 
+bool can_use_gray_tile(const State& s, int p, int bit);
+
 void award_bonus_tile(State& s, int p, BonusTile tile, Chance&) {
   Player& pl = s.players[p];
   switch (tile) {
-    case kTileSponsorGray: pl.gray_tiles |= (1u << kGraySponsor); break;
+    case kTileSponsorGray:
+      pl.gray_tiles |= (1u << kGraySponsor);
+      if (!g_upstream_rules && can_use_gray_tile(s, p, kGraySponsor)) {
+        int fi = push(s, FrameKind::paid_sponsor, p);
+        frame(s, fi).d[0] = 1;  // optional immediate use of gray sponsor tile (skip keeps tile)
+      }
+      break;
     case kTileIgnore3: pl.gray_tiles |= (1u << kGrayIgnore3); break;
     case kTileExtraShift: pl.gray_tiles |= (1u << kGrayExtraShift); break;
     case kTileWildIcon: pl.gray_tiles |= (1u << kGrayWildIcon); break;

@@ -13,7 +13,7 @@
       "feature_dim": 0,
       "action_space": 682,
       "num_players": 2,
-      "belief_feature_dim": 840,
+      "belief_feature_dim": 928,
       "belief_logit_count": 233
     }
   }

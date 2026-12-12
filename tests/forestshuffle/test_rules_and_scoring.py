@@ -436,3 +436,84 @@ def test_rule_v1_beats_random():
     print(f"\n[HEURISTIC] rule_v1 vs random: {wins}W {draws}D {100-wins-draws}L | "
           f"avg score {sum(rule_scores)/100:.1f} vs {sum(rand_scores)/100:.1f}")
     assert wins >= 90, f"Expected rule_v1 >= 90% winrate vs random, got {wins}%"
+
+
+def test_encoder_unrealized_vp_and_belief_928_features(tmp_path):
+    """Verify upgraded Forest Shuffle 56-dim PV encoder (unrealized hand VP, pending queue flags,
+    exact pick-tree marginal VP) and 928-dim BGA hand-reading belief network + ONNX roundtrip."""
+    import json
+    from pathlib import Path
+    import numpy as np
+    from training.model import (
+        create_belief_model_from_config,
+        create_model_from_config,
+        export_belief_onnx,
+        export_onnx,
+    )
+
+    root = Path(__file__).resolve().parents[2]
+    meta = eng.game_metadata("forestshuffle")
+    assert meta["token_layout"]["token_dim"] == 56
+    assert meta["belief_feature_dim"] == 928
+    assert meta["belief_logit_count"] == 233
+
+    seen_opp_unrealized = False
+    seen_proj_diff = False
+    seen_extra_turn_or_wipe = False
+    seen_tree_marginal = False
+    active_belief = np.zeros(928, dtype=bool)
+
+    for seed in range(601, 613):
+        sess = eng.GameSession("forestshuffle", seed=seed)
+        ply = 0
+        while not sess.is_terminal and ply < 400:
+            cur = sess.current_player
+            toks = np.asarray(sess._encode(cur)["features"], dtype=np.float32).reshape(-1, 56)
+            assert np.all(np.isfinite(toks))
+            g = toks[toks[:, 3] == 0][0, 4:52]
+            if g[47] > 0.0:
+                seen_opp_unrealized = True
+            if abs(g[46]) > 0.0:
+                seen_proj_diff = True
+            if g[44] > 0.0 or g[45] > 0.0:
+                seen_extra_turn_or_wipe = True
+            trees = toks[toks[:, 3] == 5][:, 4:52]
+            if trees.shape[0] > 0 and np.any(trees[:, 40] != 0.0):
+                seen_tree_marginal = True
+            bf = np.asarray(sess.belief_features(cur), dtype=np.float32)
+            assert bf.shape == (928,) and np.all(np.isfinite(bf))
+            active_belief |= (bf != 0.0)
+            sess.apply_action(sess.get_heuristic_action("rule_v1", 0.1)["action"])
+            ply += 1
+
+    assert seen_opp_unrealized, "opponent unrealized hand VP threat never active"
+    assert seen_proj_diff, "projected total VP diff never active"
+    assert seen_extra_turn_or_wipe, "pending play_again/clearing_wipe queue flag never active"
+    assert seen_tree_marginal, "pick-tree exact marginal VP never active"
+    tail_active = int(active_belief[840:].sum())
+    assert tail_active >= 84, f"too few active BGA belief tail dims: {tail_active}/88"
+    print(f"\n[FS Belief audit] active dims={int(active_belief.sum())}/928, BGA tail={tail_active}/88")
+
+    # Verify PV + Belief ONNX export and real selfplay episode with upgraded dims
+    cfg = json.loads((root / "games/forestshuffle/config/train.json").read_text())
+    bcfg = json.loads((root / "games/forestshuffle/config/belief.json").read_text())
+    pv = create_model_from_config(
+        cfg["network"], input_dim=0, policy_dim=meta["action_space"],
+        num_players=meta["num_players"], token_layout=meta["token_layout"],
+    ).eval()
+    bm = create_belief_model_from_config(
+        bcfg, input_dim=meta["belief_feature_dim"], output_dim=meta["belief_logit_count"],
+        sequence_layout=meta["belief_sequence_layout"],
+    ).eval()
+    pv_onnx = tmp_path / "fs_pv.onnx"
+    bm_onnx = tmp_path / "fs_belief.onnx"
+    export_onnx(pv, pv_onnx, 0)
+    export_belief_onnx(bm, bm_onnx, meta["belief_feature_dim"])
+    ep = eng.run_selfplay_episode(
+        "forestshuffle", seed=42, model_path=str(pv_onnx),
+        simulations=4, world_cap=2, c_puct=1.4, temperature=1.0,
+        max_game_plies=60, belief_model_path=str(bm_onnx),
+    )
+    assert len(ep["samples"]) >= 20
+    assert len(ep.get("belief_samples", [])) >= 10
+

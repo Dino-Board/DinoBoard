@@ -381,7 +381,11 @@ void ArknovaState::unpack_public(const std::vector<int>& in) {
     for (bool& t : pl.tokens) t = r.next() != 0;
     pl.hand_size = r.as<std::int16_t>();
     int n_known = r.count(kCardSlots, "known hand cards");
-    for (int i = 0; i < n_known; ++i) pl.hand_known.at(static_cast<std::size_t>(r.next())) = 1;
+    for (int i = 0; i < n_known; ++i) {
+      const std::size_t c = static_cast<std::size_t>(r.next());
+      pl.hand_known.at(c) = 1;
+      pl.hand.at(c) = 1;
+    }
     int n_maybe = r.count(kCardSlots, "maybe tucked cards");
     for (int i = 0; i < n_maybe; ++i) pl.maybe_tucked.at(static_cast<std::size_t>(r.next())) = 1;
     pl.n_zoo_cards = static_cast<std::int8_t>(r.count(kMaxZooCards, "zoo cards"));
@@ -554,11 +558,72 @@ void ArknovaState::hash_field_slot(Hasher& h, viz::FieldId fid, const std::vecto
   if (fid == kFieldPublic) {
     std::vector<int>& buf = pack_buffer();
     pack_public(buf);
-    h.add(buf.size());
-    for (int v : buf) h.add(static_cast<std::uint32_t>(v));
+    h.add_pod_array(buf.data(), buf.size());
     return;
   }
   h.add(hidden_value(*this, fid, idx) + 2);
+}
+
+void ArknovaState::hash_field_bulk(Hasher& h, viz::FieldId fid,
+                                   const viz::VizTensor& v,
+                                   int perspective) const {
+  const std::size_t p_off = static_cast<std::size_t>(perspective);
+  if (fid == kFieldPublic) {
+    h.add(static_cast<std::uint64_t>(fid));
+    if (v.data[p_off]) {
+      std::vector<int>& buf = pack_buffer();
+      pack_public(buf);
+      h.add_pod_array(buf.data(), buf.size());
+    } else {
+      h.combine(kHiddenHashSentinel);
+    }
+    return;
+  }
+  const std::int16_t* src = nullptr;
+  std::size_t count = 0;
+  switch (fid) {
+    case kFieldHand:
+      src = &hand[0][0];
+      count = static_cast<std::size_t>(kPlayers) * static_cast<std::size_t>(kCardSlots);
+      break;
+    case kFieldFinalCards:
+      src = &final_cards[0][0];
+      count = static_cast<std::size_t>(kPlayers) * static_cast<std::size_t>(kMaxFinalCards);
+      break;
+    case kFieldTucked:
+      src = &tucked[0][0];
+      count = static_cast<std::size_t>(kPlayers) * static_cast<std::size_t>(kMaxTucked);
+      break;
+    case kFieldPrivateCards:
+      src = &private_cards[0][0][0];
+      count = static_cast<std::size_t>(kPlayers) * static_cast<std::size_t>(kPrivateFrames) *
+              static_cast<std::size_t>(kPrivateCards);
+      break;
+    case kFieldFinalKnown:
+      src = &final_known[0][0];
+      count = static_cast<std::size_t>(kPlayers) * static_cast<std::size_t>(kFinalKnown);
+      break;
+    case kFieldStored:
+      src = &stored[0][0];
+      count = static_cast<std::size_t>(kPlayers) * static_cast<std::size_t>(kMapPackSlots);
+      break;
+    default:
+      IGameState::hash_field_bulk(h, fid, v, perspective);
+      return;
+  }
+  h.add(static_cast<std::uint64_t>(fid));
+  if (v.is_all_visible_for(perspective)) {
+    h.add_pod_array(src, count);
+    return;
+  }
+  thread_local std::vector<std::int16_t> scratch;
+  scratch.resize(count);
+  const std::size_t np = static_cast<std::size_t>(v.viewer_count());
+  const std::uint8_t* vdata = v.data.data() + p_off;
+  for (std::size_t k = 0; k < count; ++k) {
+    scratch[k] = vdata[k * np] ? src[k] : kHiddenCard;
+  }
+  h.add_pod_array(scratch.data(), count);
 }
 
 std::any ArknovaState::read_field_slot(viz::FieldId fid, const std::vector<int>& idx) const {

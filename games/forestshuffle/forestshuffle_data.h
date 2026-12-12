@@ -87,6 +87,34 @@ enum TagMask : std::uint16_t {
 };
 constexpr int kNumTags = 14;
 
+// Named bit indices into PlayerSummary::tag_counts (guarded against off-by-1 shifts).
+enum TagBitIndex : int {
+  kTagIdxTree      = 0,
+  kTagIdxBird      = 1,
+  kTagIdxButterfly = 2,
+  kTagIdxInsect    = 3,
+  kTagIdxPlant     = 4,
+  kTagIdxMushroom  = 5,
+  kTagIdxAmphibian = 6,
+  kTagIdxPaw       = 7,
+  kTagIdxBat       = 8,
+  kTagIdxCloven    = 9,
+  kTagIdxDeer      = 10,
+  kTagIdxMountain  = 11,
+  kTagIdxWoodland  = 12,
+  kTagIdxShrub     = 13,
+};
+static_assert((1u << kTagIdxTree) == kTagTree);
+static_assert((1u << kTagIdxMushroom) == kTagMushroom);
+static_assert((1u << kTagIdxAmphibian) == kTagAmphibian);
+static_assert((1u << kTagIdxPaw) == kTagPaw);
+static_assert((1u << kTagIdxBat) == kTagBat);
+static_assert((1u << kTagIdxCloven) == kTagCloven);
+static_assert((1u << kTagIdxDeer) == kTagDeer);
+static_assert((1u << kTagIdxMountain) == kTagMountain);
+static_assert((1u << kTagIdxWoodland) == kTagWoodland);
+static_assert((1u << kTagIdxShrub) == kTagShrub);
+
 // Special free-play filter args (>= kNumTags) for species-name or sapling free plays.
 constexpr int kFreeArgSqueaker = 100;
 constexpr int kFreeArgSapling = 101;
@@ -258,6 +286,51 @@ inline SlotPos card_side_slot(CardType type, int side) {
   if (type == kCardHorizontal) return side == 0 ? kSlotLeft : kSlotRight;
   if (type == kCardVertical) return side == 0 ? kSlotTop : kSlotBottom;
   return kSlotTree;
+}
+
+inline bool kind_has_tree_sym(int kind, int sym) {
+  if (kind < 0 || kind >= kNumCardKinds || sym < 0 || sym >= kNumTreeSyms) return false;
+  const auto& ks = kCardKindSpecs[static_cast<std::size_t>(kind)];
+  return ks.tree_sym[0] == sym || ks.tree_sym[1] == sym;
+}
+
+inline bool species_has_tree_bonus(int sp) {
+  switch (sp) {
+    case kSpDouglasFir:
+    case kSpOak:
+    case kSpWolf:
+    case kSpCommonNightingale:
+    case kSpEuropeanPolecat:
+    case kSpEuropeanWaterVole:
+    case kSpBrownBear:
+    case kSpSilverFir:
+    case kSpEuropeanBadger:
+    case kSpFireSalamander:
+    case kSpLarixDecidua:
+    case kSpBlackthorn:
+    case kSpCommonHazel:
+    case kSpSambucus:
+    case kSpRedDeer:
+    case kSpStagBeetle:
+    case kSpWildBoarFemale:
+    case kSpIchthyosauraAlpestris:
+    case kSpEurasianMagpie:
+    case kSpMosquito:
+    case kSpFallowDeer:
+    case kSpTawnyOwl:
+    case kSpHedgehog:
+    case kSpRoeDeer:
+    case kSpPinusCembra:
+    case kSpLeontopodiumNivale:
+      return true;
+    default:
+      return false;
+  }
+}
+
+inline bool is_mushroom_species(int sp) {
+  return sp == kSpChanterelle || sp == kSpFlyAgaric || sp == kSpParasolMushroom ||
+         sp == kSpPennyBun || sp == kSpCraterellusCornucopiodes;
 }
 
 }  // namespace board_ai::forestshuffle

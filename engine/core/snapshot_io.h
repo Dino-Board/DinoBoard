@@ -102,23 +102,59 @@ inline void serialize_public_snapshot(
         "viz::serialize_public_snapshot: perspective must be >= 0");
   }
 
-  // Value half: walk visible slots, append (idx, value) pairs. Wire
-  // keys are field names; internally we use fid to dispatch.
-  for_each_visible_slot(
-      state, schema, perspective,
-      [&](FieldId fid, const std::vector<int>& idx,
-          const VizTensor& /*v*/) {
-        const std::string& name =
-            schema.fields[static_cast<std::size_t>(fid)].name;
-        if (skip.count(name)) return;
-        auto it = snap.find(name);
-        if (it == snap.end()) {
-          it = snap.emplace(name, std::any(std::vector<std::any>{})).first;
+  // Value half: walk schema fields once, collecting visible (idx, value) pairs
+  // into one pre-reserved vector per field (avoids per-slot AnyMap lookups).
+  for (const auto& f : schema.fields) {
+    if (skip.count(f.name)) continue;
+    if (f.base_viz.empty()) continue;
+    const auto& v = viz_get_by_id(state, f.id);
+    if (v.empty()) continue;
+    const int n_viewers = v.viewer_count();
+    if (perspective >= n_viewers) {
+      throw std::out_of_range(
+          "viz::serialize_public_snapshot: perspective out of range on '" +
+          f.name + "'");
+    }
+    if (v.is_all_hidden_for(perspective)) continue;
+
+    const int data_rank = v.rank() - 1;
+    const std::size_t row_stride = static_cast<std::size_t>(n_viewers);
+    const std::size_t n_slots = v.data.size() / row_stride;
+    const std::size_t p_off = static_cast<std::size_t>(perspective);
+
+    std::vector<std::any> vec;
+    if (v.is_all_visible_for(perspective)) {
+      vec.reserve(n_slots * 2);
+    }
+    if (data_rank == 0) {
+      if (v.data[p_off]) {
+        std::vector<int> empty_idx;
+        vec.push_back(std::any(empty_idx));
+        vec.push_back(state.read_field_slot(f.id, empty_idx));
+      }
+    } else {
+      std::vector<int> idx(static_cast<std::size_t>(data_rank), 0);
+      std::size_t base = 0;
+      while (true) {
+        if (v.data[base + p_off]) {
+          vec.push_back(std::any(idx));
+          vec.push_back(state.read_field_slot(f.id, idx));
         }
-        auto& vec = std::any_cast<std::vector<std::any>&>(it->second);
-        vec.push_back(std::any(idx));
-        vec.push_back(state.read_field_slot(fid, idx));
-      });
+        base += row_stride;
+        int dim = data_rank - 1;
+        while (dim >= 0) {
+          ++idx[static_cast<std::size_t>(dim)];
+          if (idx[static_cast<std::size_t>(dim)] < v.shape[static_cast<std::size_t>(dim)]) break;
+          idx[static_cast<std::size_t>(dim)] = 0;
+          --dim;
+        }
+        if (dim < 0) break;
+      }
+    }
+    if (!vec.empty()) {
+      snap[f.name] = std::any(std::move(vec));
+    }
+  }
 
   // Viz-slice half: for every schema field, copy the perspective's
   // full data-slot viz row into a flat vector<int>.
@@ -126,7 +162,7 @@ inline void serialize_public_snapshot(
   for (const auto& f : schema.fields) {
     if (skip.count(f.name)) continue;
     if (f.base_viz.empty()) continue;
-    const auto& v = viz_get(const_cast<IGameState&>(state), f.name);
+    const auto& v = viz_get_by_id(state, f.id);
     if (v.shape != f.base_viz.shape) {
       throw std::runtime_error(
           "viz::serialize_public_snapshot: state.viz_ shape mismatch for '" +
@@ -243,13 +279,11 @@ inline void apply_public_snapshot(
   // Value half: walk every (name, value-vec) entry and write back via
   // state.write_field_slot. Each entry is a vector<any> alternating
   // idx (vector<int>/vector<any>) and value.
-  std::unordered_set<std::string> field_names;
-  for (const auto& f : schema.fields) field_names.insert(f.name);
-
   for (const auto& [name, payload] : snap) {
     if (name == kVizSliceKey || name == kVizAllViewersKey) continue;
     if (skip.count(name)) continue;
-    if (!field_names.count(name)) {
+    const FieldId fid = schema_lookup(schema, name);
+    if (fid == kInvalidFieldId) {
       throw std::invalid_argument(
           "viz::apply_public_snapshot: snap key '" + name +
           "' is not a schema field");
@@ -265,18 +299,17 @@ inline void apply_public_snapshot(
           "viz::apply_public_snapshot: field '" + name +
           "' has odd entry count (idx/value pairs expected)");
     }
-    const FieldId fid = schema_lookup(schema, name);
-    if (fid == kInvalidFieldId) {
-      throw std::invalid_argument(
-          "viz::apply_public_snapshot: schema_lookup failed for '" + name +
-          "' (validated against field_names but not found in schema?)");
-    }
     for (std::size_t k = 0; k + 1 < vec.size(); k += 2) {
-      const std::vector<int> idx = detail::any_to_int_vec(
-          vec[k],
-          std::string("viz::apply_public_snapshot: field '") + name +
-              "' idx");
-      state.write_field_slot(fid, idx, vec[k + 1]);
+      if (vec[k].type() == typeid(std::vector<int>)) {
+        state.write_field_slot(
+            fid, std::any_cast<const std::vector<int>&>(vec[k]), vec[k + 1]);
+      } else {
+        const std::vector<int> idx = detail::any_to_int_vec(
+            vec[k],
+            std::string("viz::apply_public_snapshot: field '") + name +
+                "' idx");
+        state.write_field_slot(fid, idx, vec[k + 1]);
+      }
     }
   }
 }
@@ -326,6 +359,19 @@ inline std::vector<PublicEvent> no_events_extractor(
     const IGameState& /*before*/, ActionId /*action*/,
     const IGameState& /*after*/, int /*perspective*/) {
   return {};
+}
+
+// Returns true when `fn` is empty or directly wraps `no_events_extractor`,
+// allowing callers (MCTS descent, selfplay/arena runners) to skip cloning
+// `state_before` when no event diff is needed.
+inline bool is_no_events_extractor(
+    const std::function<std::vector<PublicEvent>(
+        const IGameState&, ActionId, const IGameState&, int)>& fn) noexcept {
+  if (!fn) return true;
+  using FnPtr = std::vector<PublicEvent>(*)(
+      const IGameState&, ActionId, const IGameState&, int);
+  const auto* target = fn.target<FnPtr>();
+  return target != nullptr && *target == &no_events_extractor;
 }
 
 }  // namespace viz

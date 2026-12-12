@@ -47,10 +47,27 @@ class ForestShuffleBeliefTracker final : public IBeliefTracker {
 
   ForestShuffleBeliefSummary summarize(const ForestShuffleData& d, int perspective) const;
 
+  const std::array<int, kNumPlayers>& clearing_takes() const { return clearing_takes_; }
+  const std::array<int, kNumPlayers>& deck_draws() const { return deck_draws_; }
+  const std::array<int, kNumPlayers>& facedown_plays() const { return facedown_plays_; }
+  const std::array<int, kNumPlayers>& paid_cards() const { return paid_cards_; }
+  const std::array<std::array<int, kNumTags>, kNumPlayers>& paid_tags() const { return paid_tags_; }
+  const std::array<std::array<int, kNumTreeSyms>, kNumPlayers>& paid_syms() const { return paid_syms_; }
+  const std::array<std::array<int, kNumTags>, kNumPlayers>& taken_tags() const { return taken_tags_; }
+  const std::array<std::array<int, kNumTreeSyms>, kNumPlayers>& taken_syms() const { return taken_syms_; }
+
  private:
   std::array<int, kNumPlayers> clearing_takes_{};
   std::array<int, kNumPlayers> deck_draws_{};
   std::array<int, kNumPlayers> facedown_plays_{};
+  std::array<int, kNumPlayers> paid_cards_{};
+  // Public perspective-invariant BGA hand-reading tells:
+  // - paid_tags_/paid_syms_: negative theme signal (what opponent threw away into the clearing)
+  // - taken_tags_/taken_syms_: positive theme signal (what opponent drafted from the clearing)
+  std::array<std::array<int, kNumTags>, kNumPlayers> paid_tags_{};
+  std::array<std::array<int, kNumTreeSyms>, kNumPlayers> paid_syms_{};
+  std::array<std::array<int, kNumTags>, kNumPlayers> taken_tags_{};
+  std::array<std::array<int, kNumTreeSyms>, kNumPlayers> taken_syms_{};
 
   std::shared_ptr<const std::vector<std::vector<std::vector<int>>>> samples_;
   int samples_observer_ = -1;
@@ -61,7 +78,7 @@ class ForestShuffleBeliefTracker final : public IBeliefTracker {
 // Winter cards (66, 67, 68) are always marked seen (pool[c] = 0).
 class ForestShuffleBeliefFeatureExtractor final : public IBeliefFeatureExtractor {
  public:
-  static constexpr int kFeatureDim = 5 * kNumCardKinds + 40;  // 840
+  static constexpr int kFeatureDim = 5 * kNumCardKinds + 128;  // 928 (FP16 8-aligned, 0 pad)
   int feature_dim() const override { return kFeatureDim; }
   int output_logit_count() const override { return kNumCards; }
   BeliefSequenceLayout sequence_layout() const override { return {kNumCards, 1}; }

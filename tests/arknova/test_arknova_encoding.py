@@ -30,7 +30,15 @@ RARE = {("decision", "turn_borrowed"), ("decision", "extra_from_opponent"), ("de
         ("decision", "replenish_between"), ("decision", "only_one"), ("decision", "turn_xtoken"),
         ("decision", "engineer_used"), ("decision", "chosen_map_token"), ("decision", "optional"),
         ("decision", "extra_actions"), ("decision", "donated"), ("global", "final_turns"),
-        ("project", "public_list"), ("project", "opp_maybe_tucked"), ("enclosure", "target"), ("project", "my_stored")}
+        ("project", "public_list"), ("project", "opp_maybe_tucked"), ("enclosure", "target"), ("project", "my_stored"),
+        # Marine Worlds expansion-only features (verified active in test_arknova_mw.py)
+        ("global", "marine_worlds"), ("global", "generic_uni_available"), ("global", "new_unis_available"),
+        ("global", "rep_bonus_tile"), ("global", "partner_zoo_supply"), ("global", "base_uni_supply"),
+        ("global", "mw_turn_flags"), ("decision", "draft_phase"), ("decision", "mw_stage"),
+        ("decision", "mw_variant"), ("decision", "mw_extra_cost"), ("player", "gray_tiles"),
+        ("player", "hand_plus1"), ("player", "no_placement_bonuses"), ("player", "donations_made"),
+        ("player", "camouflage_left"), ("player", "landscape_xtoken_used"), ("player", "draft_pool"),
+        ("player", "draft_kept"), ("card", "wave"), ("card", "reef")}
 
 
 def test_every_token_decodes_to_the_state():
@@ -62,7 +70,7 @@ def test_dominance_offers_only_the_primates_project():
     table, idx = cards(), card_index()
     dominance = next(c["id_str"] for c in table if "DOMINANCE" in c["abilities"])
     ck = checks.Checker()
-    episode = checks.Episode(34, "greedy")
+    episode = checks.Episode(45, "greedy")
     found = 0
     for n, sample, me, state, core, legal in episode.steps():
         toks = decode(sample["features"])
@@ -181,7 +189,7 @@ def test_layout_is_what_the_network_is_built_from():
     assert tl["num_token_types"] == len(lay.type_names) == 9
     assert tl["num_pointer_heads"] == lay.raw["num_heads"] == 6
     widest = max(o + w for feats in lay.features.values() for o, w in feats.values())
-    assert lay.token_dim == lay.header + widest
+    assert lay.token_dim == ((lay.header + widest + 7) // 8) * 8 and lay.token_dim % 8 == 0
     for name, feats in lay.features.items():  # contiguous, in order, no overlap
         at = 0
         for feature, (offset, width) in feats.items():

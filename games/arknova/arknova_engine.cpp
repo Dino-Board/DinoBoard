@@ -463,9 +463,20 @@ void repeat_apply(State& s, int fi, const Option& o, Chance&) {
 
 void push_after_frames(State& s) {
   TurnCtx t = s.turn();
+  auto push_one = [&](const Frame& fr) {
+    int fi = push(s, fr.kind, fr.player);
+    std::copy(std::begin(fr.d), std::end(fr.d), frame(s, fi).d);
+  };
+  if (g_upstream_rules) {
+    for (int i = t.n_after - 1; i >= 0; --i) push_one(t.after[i]);
+    return;
+  }
+  // Resolve Boost / Clever / animal-bonus before extra_action (LIFO stack: push extra_action first).
   for (int i = t.n_after - 1; i >= 0; --i) {
-    int fi = push(s, t.after[i].kind, t.after[i].player);
-    std::copy(std::begin(t.after[i].d), std::end(t.after[i].d), frame(s, fi).d);
+    if (t.after[i].kind == FrameKind::extra_action) push_one(t.after[i]);
+  }
+  for (int i = t.n_after - 1; i >= 0; --i) {
+    if (t.after[i].kind != FrameKind::extra_action) push_one(t.after[i]);
   }
 }
 
@@ -844,6 +855,14 @@ bool should_auto_pop(const State& s, int fi) {
       return !okapi_stable_open(s, f.player);
     case FrameKind::person_sponsor:
       return !person_sponsor_open(s, f.player);
+    case FrameKind::act_animals_bonus: {
+      const Player& pl = s.players[f.player];
+      if (f.d[0] == 2) {
+        const auto hand = pl.hand_cards();
+        return std::any_of(hand.begin(), hand.end(), is_animal);
+      }
+      return pl.money < 2;
+    }
     default:
       return false;
   }

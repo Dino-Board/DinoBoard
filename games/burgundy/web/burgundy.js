@@ -265,6 +265,113 @@ const KNOWLEDGE_DESC_EN = {
   26: 'Endgame: +3 VP per bonus tile',
 };
 
+const KNOWLEDGE_SHORT_ZH = {
+  1: '重建筑', 2: '矿+工', 3: '卖+2银', 4: '卖+1工',
+  5: '船双仓', 6: '银工买', 7: '畜+1/块', 8: '工±2',
+  9: '建±1', 10: '畜船±1', 11: '堡矿知±1', 12: '拿±1',
+  13: '换+1银', 14: '换4工', 15: '货种×2', 16: '仓×4',
+  17: '哨×4', 18: '木×4', 19: '教×4', 20: '市×4',
+  21: '旅×4', 22: '银×4', 23: '政×4', 24: '畜种×4',
+  25: '售块×1', 26: '色奖×3',
+};
+
+const KNOWLEDGE_SHORT_EN = {
+  1: 'DupBld', 2: 'Mine+W', 3: 'Sell2Ag', 4: 'Sell+W',
+  5: '2Depots', 6: 'BuyAny', 7: 'Anim+1', 8: 'W±2',
+  9: 'Bld±1', 10: 'Ani/Shp', 11: 'Cas/Min', 12: 'Take±1',
+  13: 'W+1Ag', 14: '4Work', 15: 'GdTyp×2', 16: 'Whs×4',
+  17: 'Twr×4', 18: 'Crp×4', 19: 'Chr×4', 20: 'Mkt×4',
+  21: 'Brd×4', 22: 'Bnk×4', 23: 'TH×4', 24: 'AniTp×4',
+  25: 'Sld×1', 26: 'Bon×3',
+};
+
+const AREA_POINTS = [0, 1, 3, 6, 10, 15, 21, 28, 36];
+const COLOR_TOTAL_HEXES = [12, 6, 6, 4, 3, 6];
+
+// Exact 6-neighbor axial adjacency + connected region map (matches burgundy_data.h BoardTopology)
+const HEX_INDEX_BY_QR = new Map();
+for (let h = 0; h < 37; h++) HEX_INDEX_BY_QR.set(`${HEX_Q[h]},${HEX_R[h]}`, h);
+const HEX_ADJ = Array.from({ length: 37 }, (_, h) => {
+  const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1], [1, -1], [-1, 1]];
+  const out = [];
+  for (const [dq, dr] of dirs) {
+    const nb = HEX_INDEX_BY_QR.get(`${HEX_Q[h] + dq},${HEX_R[h] + dr}`);
+    if (nb !== undefined) out.push(nb);
+  }
+  return out;
+});
+
+const BOARD_REGION_CACHE = new Map();
+function getBoardRegions(boardId) {
+  const bid = Math.max(0, Math.min(9, boardId));
+  if (BOARD_REGION_CACHE.has(bid)) return BOARD_REGION_CACHE.get(bid);
+  const cols = BOARD_COLORS[bid];
+  const hexRegion = new Array(37).fill(-1);
+  const regions = [];
+  for (let h = 0; h < 37; h++) {
+    if (hexRegion[h] >= 0) continue;
+    const rid = regions.length;
+    const c = cols[h];
+    const members = [];
+    const q = [h];
+    hexRegion[h] = rid;
+    while (q.length) {
+      const cur = q.shift();
+      members.push(cur);
+      for (const nb of HEX_ADJ[cur]) {
+        if (hexRegion[nb] < 0 && cols[nb] === c) {
+          hexRegion[nb] = rid;
+          q.push(nb);
+        }
+      }
+    }
+    regions.push({ id: rid, color: c, hexes: members });
+  }
+  const info = { hexRegion, regions };
+  BOARD_REGION_CACHE.set(bid, info);
+  return info;
+}
+
+// ── 0ms Floating Rich Hover Card (BGA-style) ─────────────────────────────
+let bgHoverEl = null;
+function ensureBgHover() {
+  if (!bgHoverEl) {
+    bgHoverEl = document.createElement('div');
+    bgHoverEl.id = 'bg-hover-card';
+    bgHoverEl.className = 'bg-hover-card';
+    document.body.appendChild(bgHoverEl);
+  }
+  return bgHoverEl;
+}
+function hideBgHover() {
+  if (bgHoverEl) bgHoverEl.style.display = 'none';
+}
+function positionBgHover(e) {
+  if (!bgHoverEl || bgHoverEl.style.display === 'none') return;
+  const pad = 14;
+  const w = bgHoverEl.offsetWidth || 250;
+  const h = bgHoverEl.offsetHeight || 90;
+  let x = e.clientX + pad;
+  let y = e.clientY + pad;
+  if (x + w > window.innerWidth - 8) x = Math.max(8, e.clientX - w - pad);
+  if (y + h > window.innerHeight - 8) y = Math.max(8, e.clientY - h - pad);
+  bgHoverEl.style.left = `${x}px`;
+  bgHoverEl.style.top = `${y}px`;
+}
+function attachBgHover(el, htmlFn) {
+  if (!el) return;
+  el.addEventListener('mouseenter', (e) => {
+    const html = htmlFn();
+    if (!html) return;
+    const card = ensureBgHover();
+    card.innerHTML = html;
+    card.style.display = 'block';
+    positionBgHover(e);
+  });
+  el.addEventListener('mousemove', positionBgHover);
+  el.addEventListener('mouseleave', hideBgHover);
+}
+
 function isEn() {
   return (localStorage.getItem('dinoboard.lang') || '').startsWith('en');
 }
@@ -281,7 +388,7 @@ function tileColor(tid) {
 }
 
 function tileMeta(tid) {
-  if (tid < 0) return { color: -1, icon: '', short: '', full: '' };
+  if (tid < 0) return { color: -1, icon: '', short: '', sub: '', full: '' };
   const en = isEn();
   if (tid < 8) {
     const b = BLD_INFO[tid];
@@ -289,6 +396,7 @@ function tileMeta(tid) {
       color: 0,
       icon: b.icon,
       short: en ? b.en : b.zh,
+      sub: '',
       full: (en ? b.en + ': ' + b.descEn : b.zh + '：' + b.descZh),
     };
   }
@@ -300,22 +408,27 @@ function tileMeta(tid) {
       color: 1,
       icon: ai.icon,
       short: '×' + cnt,
-      full: (en ? `${ai.en} ×${cnt}` : `${ai.zh} ×${cnt}`),
+      sub: '',
+      full: (en
+        ? `${ai.en} ×${cnt} — Scores +${cnt} VP + all matching ${ai.en} in the same pasture`
+        : `${ai.zh} ×${cnt} — 放置得 +${cnt}分 + 同牧场内所有同类${ai.zh}数量`),
     };
   }
   if (tid < 46) {
     const k = tid - 20 + 1;
     const desc = en ? KNOWLEDGE_DESC_EN[k] : KNOWLEDGE_DESC_ZH[k];
+    const tag = en ? KNOWLEDGE_SHORT_EN[k] : KNOWLEDGE_SHORT_ZH[k];
     return {
       color: 2,
-      icon: '📜',
-      short: '#' + k,
+      icon: '#' + k,
+      short: tag,
+      sub: '#' + k,
       full: (en ? `Knowledge #${k}: ${desc}` : `知识 #${k}：${desc}`),
     };
   }
-  if (tid === 46) return { color: 3, icon: '🏰', short: en ? 'Castle' : '城堡', full: en ? 'Castle: gain 1 free action (any die)' : '城堡：立即获得1次任意点数自由行动' };
-  if (tid === 47) return { color: 4, icon: '⛏️', short: en ? 'Mine' : '矿井', full: en ? 'Mine: +1 silverling at end of each phase' : '矿井：每阶段结束获得 +1 银币' };
-  return { color: 5, icon: '⛵', short: en ? 'Ship' : '船只', full: en ? 'Ship: take goods from 1 depot & advance turn order' : '船只：从1个仓库拿取货物并推进顺位轨' };
+  if (tid === 46) return { color: 3, icon: '🏰', short: en ? 'Castle' : '城堡', sub: '', full: en ? 'Castle: gain 1 free action (any die value 1–6)' : '城堡：立即获得1次任意点数(1~6)的自由行动' };
+  if (tid === 47) return { color: 4, icon: '⛏️', short: en ? 'Mine' : '矿井', sub: '', full: en ? 'Mine: +1 silverling at end of each phase (+1 worker with #2)' : '矿井：每阶段结束获得 +1 银币（有#2时额外 +1 工人）' };
+  return { color: 5, icon: '⛵', short: en ? 'Ship' : '船只', sub: '', full: en ? 'Ship: take all goods from 1 depot & advance turn order' : '船只：从1个仓库拿取全部货物并推进顺位轨' };
 }
 
 function hasK(mask, k) {
@@ -387,6 +500,16 @@ function syncSelectedDie(st, legalSet) {
   if (uiState.buyMode === 'workers' && !hasAnyWorkers) uiState.buyMode = 'normal';
 }
 
+function tileHoverHtml(tid, extraLines = []) {
+  const meta = tileMeta(tid);
+  if (tid < 0) return '';
+  const en = isEn();
+  const cName = en ? COL_NAME_EN[meta.color] : COL_NAME_ZH[meta.color];
+  const extras = extraLines.filter(Boolean).map((l) => `<div class="bg-hc-extra">${l}</div>`).join('');
+  return `<div class="bg-hc-hdr col-${meta.color}"><span>${meta.icon} ${meta.short}</span><span class="bg-hc-tag">${cName}</span></div>` +
+    `<div class="bg-hc-body">${meta.full}${extras}</div>`;
+}
+
 function makeTileNode(tid, extraOpts = {}) {
   const wrap = document.createElement('div');
   wrap.className = 'bg-tile-wrap';
@@ -406,14 +529,14 @@ function makeTileNode(tid, extraOpts = {}) {
   } else {
     tile.className = 'bg-tile col-' + meta.color;
     const ic = document.createElement('div');
-    ic.className = 'bg-tile-icon';
+    ic.className = 'bg-tile-icon' + (meta.color === 2 ? ' is-k-num' : '');
     ic.textContent = meta.icon;
     const lb = document.createElement('div');
     lb.className = 'bg-tile-lbl';
     lb.textContent = meta.short;
     tile.appendChild(ic);
     tile.appendChild(lb);
-    wrap.title = meta.full + (extraOpts.extraTitle ? '\n' + extraOpts.extraTitle : '');
+    attachBgHover(wrap, () => tileHoverHtml(tid, extraOpts.extraLines || (extraOpts.extraTitle ? [extraOpts.extraTitle] : [])));
   }
   wrap.appendChild(tile);
 
@@ -427,6 +550,7 @@ function makeTileNode(tid, extraOpts = {}) {
   if (extraOpts.onClick) {
     wrap.addEventListener('click', (e) => {
       e.stopPropagation();
+      hideBgHover();
       extraOpts.onClick();
     });
   }
@@ -457,7 +581,16 @@ function hexPoints(cx, cy, radius) {
 function buildDuchySvg(st, seat, boardId, legalSet, canInteract, activeDieVal, pendingKind, pendingSlot, ctx) {
   const p = st.players[seat];
   const bColors = BOARD_COLORS[Math.max(0, Math.min(9, boardId))];
+  const regInfo = getBoardRegions(boardId);
+  const ph = Math.max(0, Math.min(4, st.phase || 0));
+  const cbc = st.color_bonus_claimed || [0, 0, 0, 0, 0, 0];
   const en = isEn();
+
+  // Per-color filled count on this duchy
+  const colFilled = [0, 0, 0, 0, 0, 0];
+  for (let h = 0; h < 37; h++) {
+    if (p.duchy[h] >= 0) colFilled[bColors[h]]++;
+  }
 
   // Compute bounds
   let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
@@ -491,6 +624,8 @@ function buildDuchySvg(st, seat, boardId, legalSet, canInteract, activeDieVal, p
     placingDieMode = st.pending_param1; // 0=d0, 1=d1, 2=free
   }
 
+  const hexGroups = new Array(37);
+
   for (let h = 0; h < 37; h++) {
     const { x, y } = centers[h];
     const reqCol = bColors[h];
@@ -498,10 +633,17 @@ function buildDuchySvg(st, seat, boardId, legalSet, canInteract, activeDieVal, p
     const hexDie = HEX_DIE[h];
     const aid = ACT_PLACE_HEX + h;
     const isLegal = isHexPhase && legalSet.has(aid);
+    const rid = regInfo.hexRegion[h];
+    const reg = regInfo.regions[rid];
+    const regFilled = reg.hexes.filter((xIdx) => p.duchy[xIdx] >= 0).length;
+    const regSize = reg.hexes.length;
+    const regVp = AREA_POINTS[Math.min(8, regSize)] || 0;
+    const phVp = PHASE_BONUS[ph] || 0;
 
     const g = document.createElementNS(SVG_NS, 'g');
     g.classList.add('bg-hex-g');
     g.setAttribute('data-hex', String(h));
+    g.setAttribute('data-region', String(rid));
     if (isLegal) g.classList.add('clickable');
 
     const poly = document.createElementNS(SVG_NS, 'polygon');
@@ -512,7 +654,7 @@ function buildDuchySvg(st, seat, boardId, legalSet, canInteract, activeDieVal, p
     poly.setAttribute('stroke-width', placedTid >= 0 ? '1.8' : '1.1');
     g.appendChild(poly);
 
-    // Subtle inner rim on placed tiles
+    let wCost = 0;
     if (placedTid >= 0) {
       const inner = document.createElementNS(SVG_NS, 'polygon');
       inner.setAttribute('points', hexPoints(x, y, HEX_R_PX - 4.2));
@@ -524,34 +666,34 @@ function buildDuchySvg(st, seat, boardId, legalSet, canInteract, activeDieVal, p
       const meta = tileMeta(placedTid);
       const ic = document.createElementNS(SVG_NS, 'text');
       ic.setAttribute('x', x.toFixed(1));
-      ic.setAttribute('y', (y - 2).toFixed(1));
+      ic.setAttribute('y', (y - 3).toFixed(1));
       ic.setAttribute('text-anchor', 'middle');
       ic.setAttribute('dominant-baseline', 'central');
-      ic.setAttribute('font-size', '16');
+      ic.setAttribute('font-size', meta.color === 2 ? '11' : '15');
+      if (meta.color === 2) {
+        ic.setAttribute('font-weight', '900');
+        ic.setAttribute('fill', '#5c3d00');
+      }
       ic.textContent = meta.icon;
       g.appendChild(ic);
 
       const lb = document.createElementNS(SVG_NS, 'text');
       lb.setAttribute('x', x.toFixed(1));
-      lb.setAttribute('y', (y + 13).toFixed(1));
+      lb.setAttribute('y', (y + 12).toFixed(1));
       lb.setAttribute('text-anchor', 'middle');
       lb.setAttribute('dominant-baseline', 'central');
-      lb.setAttribute('font-size', '9.5');
+      lb.setAttribute('font-size', '8.8');
       lb.setAttribute('font-weight', '800');
       lb.setAttribute('fill', reqCol === 3 ? '#f0fdf4' : '#111827');
       lb.textContent = meta.short;
       g.appendChild(lb);
-
-      const titleEl = document.createElementNS(SVG_NS, 'title');
-      titleEl.textContent = `#${h} (${en ? COL_NAME_EN[reqCol] : COL_NAME_ZH[reqCol]}, 🎲${hexDie})\n${meta.full}`;
-      g.appendChild(titleEl);
     } else {
       // Empty hex: show die pip number
       const circle = document.createElementNS(SVG_NS, 'circle');
       circle.setAttribute('cx', x.toFixed(1));
       circle.setAttribute('cy', y.toFixed(1));
       circle.setAttribute('r', '10.5');
-      circle.setAttribute('fill', 'rgba(255,255,255,0.72)');
+      circle.setAttribute('fill', 'rgba(255,255,255,0.74)');
       circle.setAttribute('stroke', 'rgba(15,23,42,0.28)');
       circle.setAttribute('stroke-width', '1');
       g.appendChild(circle);
@@ -568,7 +710,6 @@ function buildDuchySvg(st, seat, boardId, legalSet, canInteract, activeDieVal, p
       g.appendChild(num);
 
       // Worker cost badge when placing a tile with a specific die
-      let wCost = 0;
       if (isLegal && pendingKind === 1 && placingDieMode < 2) {
         const dieVal = p.dice[placingDieMode] || activeDieVal;
         if (dieVal > 0) {
@@ -598,16 +739,62 @@ function buildDuchySvg(st, seat, boardId, legalSet, canInteract, activeDieVal, p
         wt.textContent = `-${wCost}👷`;
         g.appendChild(wt);
       }
-
-      const titleEl = document.createElementNS(SVG_NS, 'title');
-      titleEl.textContent = `#${h} · ${en ? COL_NAME_EN[reqCol] : COL_NAME_ZH[reqCol]} · 🎲${hexDie}` +
-        (wCost > 0 ? (en ? ` (needs ${wCost} worker)` : `（需 ${wCost} 工人）`) : '');
-      g.appendChild(titleEl);
     }
+
+    // BGA Region Hover Highlight + 0ms Rich Tooltip
+    const buildHexHover = () => {
+      const cName = en ? COL_NAME_EN[reqCol] : COL_NAME_ZH[reqCol];
+      const remBonus = cbc[reqCol] === 0 ? '5/2' : (cbc[reqCol] === 1 ? '2' : '0');
+      const lines = [];
+      lines.push(en
+        ? `Region: ${regFilled}/${regSize} filled · Complete = +${regVp} + ${phVp} (Phase ${PHASE_NAMES[ph]}) = +${regVp + phVp} VP`
+        : `同色区域：已填 ${regFilled}/${regSize} 格 · 填满得 +${regVp}区域分 + ${phVp}阶段奖 = +${regVp + phVp}分`);
+      lines.push(en
+        ? `Duchy ${cName}: ${colFilled[reqCol]}/${COLOR_TOTAL_HEXES[reqCol]} · Color bonus left: ${remBonus} VP`
+        : `庄园${cName}进度：${colFilled[reqCol]}/${COLOR_TOTAL_HEXES[reqCol]} · 颜色奖剩余 ${remBonus}分`);
+
+      // If pasture, show existing animals in this region
+      if (reqCol === 1) {
+        const animTotals = [0, 0, 0, 0];
+        for (const rh of reg.hexes) {
+          const rtid = p.duchy[rh];
+          if (rtid >= 8 && rtid < 20) {
+            const a = Math.floor((rtid - 8) / 3);
+            animTotals[a] += 2 + ((rtid - 8) % 3);
+          }
+        }
+        const animStr = animTotals
+          .map((cnt, a) => cnt > 0 ? `${ANIMAL_INFO[a].icon}${en ? ANIMAL_INFO[a].en : ANIMAL_INFO[a].zh}×${cnt}` : '')
+          .filter(Boolean).join(' ');
+        if (animStr) {
+          lines.push((en ? 'Pasture animals: ' : '牧场现有牲畜：') + animStr);
+        }
+      }
+      if (isLegal && wCost > 0) {
+        lines.push(en ? `Placement cost: -${wCost} worker(s)` : `放置需消耗：-${wCost} 工人`);
+      }
+      if (placedTid >= 0) {
+        return tileHoverHtml(placedTid, lines);
+      }
+      return `<div class="bg-hc-hdr col-${reqCol}"><span>🎲${hexDie} · ${cName} (#${h})</span><span class="bg-hc-tag">${en ? 'Empty' : '空位'}</span></div>` +
+        `<div class="bg-hc-body">${lines.map((l) => `<div class="bg-hc-extra">${l}</div>`).join('')}</div>`;
+    };
+
+    attachBgHover(g, buildHexHover);
+    g.addEventListener('mouseenter', () => {
+      for (const rh of reg.hexes) hexGroups[rh]?.classList.add('region-hover');
+    });
+    g.addEventListener('mouseleave', () => {
+      for (const rh of reg.hexes) hexGroups[rh]?.classList.remove('region-hover');
+    });
 
     if (isLegal) {
-      g.addEventListener('click', () => ctx.submitAction(aid));
+      g.addEventListener('click', () => {
+        hideBgHover();
+        ctx.submitAction(aid);
+      });
     }
+    hexGroups[h] = g;
     svg.appendChild(g);
   }
 
@@ -693,6 +880,18 @@ function renderBoard(container, gs, ctx) {
   topbar.appendChild(bonGrp);
   root.appendChild(topbar);
 
+  // ── 1b. BGA Area & Phase Scoring Reference Strip ─────────────────────
+  const refBar = document.createElement('div');
+  refBar.className = 'bg-ref-strip';
+  refBar.innerHTML = en
+    ? `<span><strong>Area VP:</strong> 1→1 · 2→3 · 3→6 · 4→10 · 5→15 · 6→21 · 7→28 · 8→36</span>` +
+      `<span><strong>Phase:</strong> A:+10 B:+8 C:+6 D:+4 E:+2</span>` +
+      `<span><strong>Sell:</strong> +2VP/tile +1🪙</span>`
+    : `<span><strong>区域得分：</strong>1格→1 · 2格→3 · 3格→6 · 4格→10 · 5格→15 · 6格→21 · 7格→28 · 8格→36</span>` +
+      `<span><strong>阶段奖：</strong>A:+10 B:+8 C:+6 D:+4 E:+2</span>` +
+      `<span><strong>卖货：</strong>每块+2分 +1🪙</span>`;
+  root.appendChild(refBar);
+
   // ── 2. Market: 6 numbered depots + Black Market ──────────────────────
   const market = document.createElement('div');
   market.className = 'bg-market';
@@ -752,10 +951,28 @@ function renderBoard(container, gs, ctx) {
         }
       }
 
+      const extraLines = [];
+      if (canInteract && pendingKind === 0 && tid >= 0 && !isFree) {
+        const freeTake = hasK(activePlayer.knowledge_mask, 12);
+        const parts = [];
+        if (d0 > 0) {
+          const w0 = workersNeeded(d0, dep + 1, activePlayer.knowledge_mask, freeTake);
+          parts.push(`🎲${d0} → ${w0 === 0 ? (en ? 'Free' : '0工') : `-${w0}👷`}`);
+        }
+        if (d1 > 0 && d1 !== d0) {
+          const w1 = workersNeeded(d1, dep + 1, activePlayer.knowledge_mask, freeTake);
+          parts.push(`🎲${d1} → ${w1 === 0 ? (en ? 'Free' : '0工') : `-${w1}👷`}`);
+        }
+        if (parts.length) {
+          extraLines.push((en ? `Depot #${dep + 1} cost: ` : `${dep + 1}号仓拿取成本：`) + parts.join(' | '));
+        }
+      }
+
       slotsEl.appendChild(makeTileNode(tid, {
         clickable: aid >= 0,
         costText,
         costClass,
+        extraLines,
         dataAttr: { 'data-depot-slot': idx },
         onClick: aid >= 0 ? () => ctx.submitAction(aid) : null,
       }));
@@ -1012,26 +1229,57 @@ function renderBoard(container, gs, ctx) {
     hdr.appendChild(vpPill);
     card.appendChild(hdr);
 
-    // Stats & Dice strip
+    // Stats & Dice strip (own active dice are directly clickable!)
     const stats = document.createElement('div');
     stats.className = 'bg-stats-strip';
     const pd0 = p.dice[0] || 0;
     const pd1 = p.dice[1] || 0;
+    const canSwitchD0 = isAct && canInteract && pendingKind === 0 && !isFree && pd0 > 0;
+    const canSwitchD1 = isAct && canInteract && pendingKind === 0 && !isFree && pd1 > 0 && pd1 !== pd0;
     stats.innerHTML =
       `<span class="bg-stat" data-silver="${seat}">🪙 ${p.silver}</span>` +
       `<span class="bg-stat" data-workers="${seat}">👷 ${p.workers}</span>` +
       `<span class="bg-stat">⛵ ${p.bridge_pos}</span>` +
-      `<span class="bg-stat">⛏️ ${p.mines_count}</span>` +
-      `<span class="bg-die-pip p${seat}${pd0 === 0 ? ' spent' : ''}${isAct && uiState.selectedDie === 0 && !isFree && pd0 > 0 ? ' active-die' : ''}">${pd0 || '·'}</span>` +
-      `<span class="bg-die-pip p${seat}${pd1 === 0 ? ' spent' : ''}${isAct && uiState.selectedDie === 1 && !isFree && pd1 > 0 ? ' active-die' : ''}">${pd1 || '·'}</span>`;
+      `<span class="bg-stat">⛏️ ${p.mines_count}</span>`;
+    const dieEl0 = document.createElement('span');
+    dieEl0.className = `bg-die-pip p${seat}${pd0 === 0 ? ' spent' : ''}${isAct && uiState.selectedDie === 0 && !isFree && pd0 > 0 ? ' active-die' : ''}${canSwitchD0 ? ' clickable-die' : ''}`;
+    dieEl0.textContent = String(pd0 || '·');
+    if (canSwitchD0) {
+      dieEl0.addEventListener('click', () => { uiState.selectedDie = 0; ctx.rerender(); });
+    }
+    stats.appendChild(dieEl0);
+    const dieEl1 = document.createElement('span');
+    dieEl1.className = `bg-die-pip p${seat}${pd1 === 0 ? ' spent' : ''}${isAct && uiState.selectedDie === 1 && !isFree && pd1 > 0 ? ' active-die' : ''}${canSwitchD1 ? ' clickable-die' : ''}`;
+    dieEl1.textContent = String(pd1 || '·');
+    if (canSwitchD1) {
+      dieEl1.addEventListener('click', () => { uiState.selectedDie = 1; ctx.rerender(); });
+    }
+    stats.appendChild(dieEl1);
     card.appendChild(stats);
+
+    // Per-player 6-color completion progress micro-bar
+    const bColsP = BOARD_COLORS[Math.max(0, Math.min(9, boardId))];
+    const colDone = [0, 0, 0, 0, 0, 0];
+    for (let h = 0; h < 37; h++) if (p.duchy[h] >= 0) colDone[bColsP[h]]++;
+    const progRow = document.createElement('div');
+    progRow.className = 'bg-color-prog-row';
+    for (let c = 0; c < 6; c++) {
+      const done = colDone[c] >= COLOR_TOTAL_HEXES[c];
+      const pill = document.createElement('span');
+      pill.className = `bg-cprog-pill col-${c}` + (done ? ' is-full' : '');
+      const lbl = (en ? COL_NAME_EN[c].slice(0, 3) : COL_NAME_ZH[c].slice(0, 1));
+      pill.textContent = `${lbl} ${colDone[c]}/${COLOR_TOTAL_HEXES[c]}${done ? '✓' : ''}`;
+      progRow.appendChild(pill);
+    }
+    card.appendChild(progRow);
 
     // 37-Hex SVG Duchy Board
     const duchyWrap = document.createElement('div');
     duchyWrap.className = 'bg-duchy-wrap';
-    duchyWrap.appendChild(buildDuchySvg(
+    const duchySvg = buildDuchySvg(
       st, seat, boardId, legalSet, canInteract, activeDieVal, pendingKind, st.pending_param0, ctx
-    ));
+    );
+    duchyWrap.appendChild(duchySvg);
     card.appendChild(duchyWrap);
 
     // Personal Storage (3 slots) & Goods
@@ -1060,12 +1308,27 @@ function renderBoard(container, gs, ctx) {
           selected = true;
         }
       }
-      storRow.appendChild(makeTileNode(tid, {
+      const sNode = makeTileNode(tid, {
         clickable: aid >= 0,
         selected,
         dataAttr: { 'data-storage': `${seat}-${s}` },
         onClick: aid >= 0 ? () => ctx.submitAction(aid) : null,
-      }));
+      });
+      // Hover storage tile -> preview valid adjacent empty matching hexes on this duchy!
+      if (tid >= 0) {
+        const tCol = tileColor(tid);
+        sNode.addEventListener('mouseenter', () => {
+          for (let h = 0; h < 37; h++) {
+            if (p.duchy[h] >= 0 || bColsP[h] !== tCol) continue;
+            if (!HEX_ADJ[h].some((nb) => p.duchy[nb] >= 0)) continue;
+            duchySvg.querySelector(`[data-hex="${h}"]`)?.classList.add('storage-preview');
+          }
+        });
+        sNode.addEventListener('mouseleave', () => {
+          duchySvg.querySelectorAll('.storage-preview').forEach((el) => el.classList.remove('storage-preview'));
+        });
+      }
+      storRow.appendChild(sNode);
     }
     storBox.appendChild(storRow);
     pGrid.appendChild(storBox);
@@ -1074,8 +1337,13 @@ function renderBoard(container, gs, ctx) {
     const goodsBox = document.createElement('div');
     goodsBox.className = 'bg-subbox bg-goods';
     let soldTotal = 0;
-    for (let c = 0; c < 6; c++) soldTotal += (p.sold_goods[c] || 0);
-    goodsBox.innerHTML = `<div class="bg-subbox-title">${t('bg.goods')} · <span class="bg-sold-goods">${t('bg.sold')} ${soldTotal}</span></div>`;
+    let soldTypes = 0;
+    for (let c = 0; c < 6; c++) {
+      const sc = p.sold_goods[c] || 0;
+      soldTotal += sc;
+      if (sc > 0) soldTypes++;
+    }
+    goodsBox.innerHTML = `<div class="bg-subbox-title">${t('bg.goods')} · <span class="bg-sold-goods">${t('bg.sold')} ${soldTotal}${en ? ` (${soldTypes} types)` : `（${soldTypes}种）`}</span></div>`;
     const gRow = document.createElement('div');
     gRow.className = 'bg-goods-row';
     let anyG = false;
@@ -1102,10 +1370,15 @@ function renderBoard(container, gs, ctx) {
       gEl.className = 'bg-good good-' + c + (aid >= 0 ? ' clickable' : '');
       gEl.setAttribute('data-goods', `${seat}-${c}`);
       gEl.textContent = `🎲${c + 1} ×${cnt}` + (wCost > 0 ? ` (-${wCost}👷)` : '');
-      gEl.title = en
-        ? `Goods #${c + 1} (×${cnt}) — sells for +${cnt * 2} VP & +${hasK(p.knowledge_mask, 3) ? 2 : 1} silver`
-        : `${c + 1}号货物 ×${cnt} — 出售得 +${cnt * 2}分 & +${hasK(p.knowledge_mask, 3) ? 2 : 1}银币`;
-      if (aid >= 0) gEl.addEventListener('click', () => ctx.submitAction(aid));
+      const gainSilver = hasK(p.knowledge_mask, 3) ? 2 : 1;
+      const gainWork = hasK(p.knowledge_mask, 4) ? 1 : 0;
+      attachBgHover(gEl, () =>
+        `<div class="bg-hc-hdr good-${c}"><span>📦 ${en ? `Goods #${c + 1}` : `${c + 1}号货物`} ×${cnt}</span><span class="bg-hc-tag">🎲${c + 1}</span></div>` +
+        `<div class="bg-hc-body">${en
+          ? `Sell all ${cnt} for <strong>+${cnt * 2} VP</strong> & <strong>+${gainSilver}🪙</strong>${gainWork ? ' & <strong>+1👷</strong> (#4)' : ''}`
+          : `出售全部 ${cnt} 块：得 <strong>+${cnt * 2} 分</strong> & <strong>+${gainSilver} 银币</strong>${gainWork ? ' & <strong>+1 工人</strong> (#4)' : ''}`}</div>`
+      );
+      if (aid >= 0) gEl.addEventListener('click', () => { hideBgHover(); ctx.submitAction(aid); });
       gRow.appendChild(gEl);
     }
     if (!anyG) {
@@ -1118,7 +1391,7 @@ function renderBoard(container, gs, ctx) {
     pGrid.appendChild(goodsBox);
     card.appendChild(pGrid);
 
-    // Active knowledge chips
+    // Active knowledge chips (show #k + short effect + 0ms rich hover card!)
     const kList = [];
     for (let k = 1; k <= 26; k++) {
       if (hasK(p.knowledge_mask, k)) kList.push(k);
@@ -1133,8 +1406,8 @@ function renderBoard(container, gs, ctx) {
       for (const k of kList) {
         const chip = document.createElement('span');
         chip.className = 'bg-k-chip';
-        chip.textContent = '#' + k;
-        chip.title = (en ? `Knowledge #${k}: ${KNOWLEDGE_DESC_EN[k]}` : `知识 #${k}：${KNOWLEDGE_DESC_ZH[k]}`);
+        chip.textContent = `#${k} ${en ? KNOWLEDGE_SHORT_EN[k] : KNOWLEDGE_SHORT_ZH[k]}`;
+        attachBgHover(chip, () => tileHoverHtml(20 + k - 1));
         kRow.appendChild(chip);
       }
       card.appendChild(kRow);

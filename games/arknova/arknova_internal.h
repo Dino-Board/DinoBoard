@@ -123,7 +123,7 @@ int action_variant(const State& s, int p, int action);
 // Marine Worlds module (arknova_marine_worlds.cpp)
 namespace mw {
 void start_draft(State& s, std::mt19937_64& rng);
-void push_reef_triggers(State& s, int p, CardIdx played_card);
+void push_reef_triggers(State& s, int p, CardIdx played_card, Chance& ch);
 void resolve_reef_effect(State& s, int p, ReefKind rk, Chance& ch);
 void push_trade(State& s, int p, bool sponsors1_side2 = false);
 void push_glide(State& s, int p, int max_discard);
@@ -158,6 +158,8 @@ HousingEntry* find_housing(Player& pl, CardIdx c);
 void vacate_standard_enclosure(Player& pl, int h);
 // abilities.resolve: the abilities of an animal that was just played, in printed order.
 void resolve_abilities(State& s, int p, CardIdx c, Chance& ch);
+// Interactive attack abilities (Venom/Constriction/Pilfering/Hypnosis) evaluated before animal appeal/CP.
+void resolve_interactive_abilities(State& s, int p, CardIdx c, Chance& ch);
 // One ability keyword with its number (-1: none) for p, as an animal's would resolve.
 void resolve_keyword(State& s, int p, Keyword k, int value, Chance& ch);
 // Removes a card from the zoo_cards list (keeping the order of the others).

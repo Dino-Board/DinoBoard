@@ -38,7 +38,7 @@
 
 | 机制 | 解决什么 | 哪些游戏用 |
 |------|---------|-----------|
-| 信念网络 | uniform 采样退化（隐藏手牌/诈唬信号被一抹平） | Coup, Liar's Dice, 6 nimmt!, Maskmen, Ark Nova, Brass, Forest Shuffle |
+| 信念网络 | uniform 采样退化（隐藏手牌/诈唬信号被一抹平） | Coup, Liar's Dice, 6 nimmt!, Maskmen, Ark Nova, Brass, Forest Shuffle, 7 Wonders Duel |
 | 冻结对手 | 对手全知化（sim 内 opp 太强） | Coup, 6 nimmt!, Liar's Dice |
 | 对手池 | mirror selfplay 策略坍缩 | Coup |
 | 世界容量 | 隐藏空间大导致 bandit 深度=0 | 6 nimmt!, Liar's Dice |
@@ -67,6 +67,7 @@
 | Brass: Birmingham | 随机 + 隐藏手牌 | 17 阶段分解式动作机 + 图稀疏关系 Token Transformer + 自回归信念网络（530→40）+ 5 项分项得分头 |
 | The Castles of Burgundy | 随机（骰子 + 摸袋） | 10 张公国版图通用六角图编码（V2 80 维全连接 + RelationBias）+ 6 项分项得分头 + 袋摸随机不存牌序 |
 | Forest Shuffle | 随机 + 隐藏手牌 | 双扩 233 张牌 + 9 阶段分解式动作机（682 动作）+ 56 维 Token Transformer + 自回归信念网络（840→233） |
+| 7 Wonders Duel | 随机 + 隐藏信息 | 万神殿+议会双扩 183 素材 + 542 原子分解式动作 + 64 维 2D 金字塔 Token Transformer/RelationBias + 自回归阴谋信念网络（128→16）+ 10 项分项得分头 |
 
 ---
 
@@ -78,7 +79,7 @@
 
 支持三种训练算法（`training.algorithm`）：`alphazero`（MCTS 自弈 PUCT/Gumbel + 回放池，默认）、`ppo`（无搜索策略采样 + 纯终局优势裁剪策略梯度，支持多卡/AMP/异步自弈）与 `klent`（无搜索改进策略采样 + 解析逆向 KL/熵正则 + 显式 Q 头，ICML 2026）；`klent`/`ppo` 均支持 **CPO（Coupled Policy Optimization）** 耦合多策略扩展，优化器可选 `adamw` 或 `muon`。完整配置与调参指南见 [docs/TRAINING_ALGORITHMS.md](docs/TRAINING_ALGORITHMS.md)，可复现实验包归档于 [docs/experiments/](docs/experiments/README.md)。
 
-Value head N 维 perspective-relative（`values[0]`=当前玩家）。网络可选 MLP、实体 token 的 set transformer（含 `MaskBuilder` / `BiasBuilder` / `ReadoutHead` 正交组件）或通过 `register_network()` 注册自定义结构；搜索算法通过 `ISearchAlgorithm` 注册表（`puct` / `gumbel` / `turn_gumbel` / `turn_beam` / `exact_bag` / `rollout`）统一服务训练与推理，详见 [docs/EXTENDING_NETWORK_AND_SEARCH.md](docs/EXTENDING_NETWORK_AND_SEARCH.md)。KataGo 式可选项（playout cap、FPU、分差/分项得分辅助头、EMA）、防策略锁死的 selfplay 探索选项（随机开局、根先验温度、按合法动作数缩放的 Dirichlet 噪声、训练日志里的策略多样性指标）和吞吐调优见 `/training` 技能。
+Value head N 维 perspective-relative（`values[0]`=当前玩家）。网络可选 MLP、实体 token 的 set transformer（含 `MaskBuilder` / `BiasBuilder` / `ReadoutHead` 正交组件）或通过 `register_network()` 注册自定义结构；搜索算法通过 `ISearchAlgorithm` 注册表（`puct` / `gumbel` / `turn_gumbel` / `turn_puct` / `turn_beam` / `exact_bag` / `rollout`）统一服务训练与推理，详见 [docs/EXTENDING_NETWORK_AND_SEARCH.md](docs/EXTENDING_NETWORK_AND_SEARCH.md)。KataGo 式可选项（playout cap、FPU、分差/分项得分辅助头、EMA）、防策略锁死的 selfplay 探索选项（随机开局、根先验温度、按合法动作数缩放的 Dirichlet 噪声、训练日志里的策略多样性指标）和吞吐调优见 `/training` 技能。
 
 推理与算子优化：ONNX 导出统一使用 **opset 17**（原生 `LayerNormalization`）、`attention="fused"` 融合多头注意力（偏置 `.expand()` 外提至层循环外）与 `RelationBias` 单次切片转换；C++ `BatchedPolicyValueEvaluator` 开启 `ORT_ENABLE_ALL`、固定显存 `IoBinding`、每会话独立非阻塞 CUDA 流 + 锁页内存、2 的幂分桶 **CUDA Graphs**（进程级读写锁保护并发捕获，单卡默认开启提速 1.9–4.4×，多卡自动关闭）、`DINO_PREFER_FP16=1` 透明 FP16 sidecar 查找及 TensorRT FP16，详见 [docs/INFERENCE_OPTIMIZATION.md](docs/INFERENCE_OPTIMIZATION.md)。Selfplay 用叶子批处理 + 多线程批量推理，可跨多张 GPU（`--devices`）；启发式引导可按步数衰减或按胜率提前退出。
 
