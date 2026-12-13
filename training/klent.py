@@ -223,6 +223,8 @@ class KlentTrainer:
         use_amp: bool | None = None,
         amp_mode: str = "auto",
         microbatch_cap: int = DEFAULT_VAR_TOKEN_MICROBATCH_CAP,
+        augmenter: Any = None,
+        augment_rng: np.random.Generator | None = None,
     ):
         self.cfg = cfg
         self.num_players = num_players
@@ -237,6 +239,8 @@ class KlentTrainer:
         self.microbatch_cap = int(microbatch_cap)
         if self.microbatch_cap < 1:
             raise ValueError(f"KLENT microbatch_cap must be >= 1, got {self.microbatch_cap}")
+        self.augmenter = augmenter
+        self.augment_rng = augment_rng if augment_rng is not None else np.random.default_rng(0)
         self.use_amp = resolve_amp_mode(
             self.device, amp_mode=amp_mode, use_amp=use_amp, label="KLENT"
         )
@@ -427,6 +431,40 @@ class KlentTrainer:
             entry = [compiled, False]
             self._compiled_cpo[key] = entry
             return entry
+
+    def _apply_symmetry(
+        self,
+        raw_feats_keep: list | None,
+        feats_fixed_keep: torch.Tensor | None,
+        mask_keep: torch.Tensor,
+        actions_keep: torch.Tensor,
+    ) -> tuple[list | None, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        if self.augmenter is None:
+            return raw_feats_keep, feats_fixed_keep, mask_keep, actions_keep
+        n = int(actions_keep.shape[0])
+        sym = self.augmenter.sample(self.augment_rng, n)
+        mask_np = mask_keep.numpy()
+        actions_np = actions_keep.numpy()
+        if raw_feats_keep is not None:
+            new_raw, new_mask_np, new_actions_np = self.augmenter.transform_on_policy(
+                raw_feats_keep, mask_np, actions_np, sym
+            )
+            return (
+                new_raw,
+                None,
+                torch.from_numpy(new_mask_np),
+                torch.from_numpy(new_actions_np.astype(np.int64, copy=False)),
+            )
+        assert feats_fixed_keep is not None
+        new_feats_np, new_mask_np, new_actions_np = self.augmenter.transform_on_policy(
+            feats_fixed_keep.numpy(), mask_np, actions_np, sym
+        )
+        return (
+            None,
+            torch.from_numpy(new_feats_np),
+            torch.from_numpy(new_mask_np),
+            torch.from_numpy(new_actions_np.astype(np.int64, copy=False)),
+        )
 
     def _collect_episodes(self, episodes: list[dict[str, Any]]) -> tuple[list[dict], list[tuple[int, int, dict]]]:
         """Flatten kept samples while tracking episode slices for lambda-returns."""
@@ -806,6 +844,9 @@ class KlentTrainer:
             feats_fixed_keep = self.features_to_tensor([flat_samples[i]["features"] for i in keep_indices])
         mask_keep = stack_bool_masks([flat_samples[i]["legal_mask"] for i in keep_indices])
         actions_keep = torch.as_tensor(keep_actions, dtype=torch.long)
+        raw_feats_keep, feats_fixed_keep, mask_keep, actions_keep = self._apply_symmetry(
+            raw_feats_keep, feats_fixed_keep, mask_keep, actions_keep
+        )
         g_keep = torch.as_tensor(keep_g, dtype=torch.float32)
         if self.num_players == 2:
             vt_keep = torch.stack((g_keep, -g_keep), dim=1)
@@ -1793,6 +1834,9 @@ class KlentTrainer:
             feats_fixed_keep = self.features_to_tensor([flat_samples[i]["features"] for i in keep_indices])
         mask_keep = stack_bool_masks([flat_samples[i]["legal_mask"] for i in keep_indices])
         actions_keep = torch.as_tensor(keep_actions, dtype=torch.long)
+        raw_feats_keep, feats_fixed_keep, mask_keep, actions_keep = self._apply_symmetry(
+            raw_feats_keep, feats_fixed_keep, mask_keep, actions_keep
+        )
         g_keep = torch.as_tensor(keep_g, dtype=torch.float32)
         if self.num_players == 2:
             vt_keep = torch.stack((g_keep, -g_keep), dim=1)

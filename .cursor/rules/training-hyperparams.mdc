@@ -58,7 +58,7 @@ Set in mcts.json baseline ONLY. All profiles inherit it. Never override per-prof
 | `64–150` (`128` aligned to `kBeliefSamples`) | Belief-net games (to amortize determinization cost) and medium-sim self-play on stochastic games. |
 
 - **Never set a tiny fixed `world_cap` (such as `1` or `16`) on stochastic/dice/bag-draw games** at high simulation counts — it caps world diversity and amplifies Q-value variance by 10×–40× (see `docs/experiments/gumbel_worldcap_q_fluctuation/README.md`).
-- **Self-play search (`alphazero`)**: Choose between **Gumbel / `turn_gumbel`** and **PUCT + `world_cap`** empirically via `scripts/search_arena.py` at the target training budget (for Gumbel training at low sims `64–256`, keep `gumbel_c_scale ≈ 1.0` to avoid entropy collapse; for high-sim inference see `docs/TRAINING_ALGORITHMS.md` and `new-game-playbook`).
+- **Training eval vs high-sim deployment search**: Use zero-tuning **`puct` (`c_puct: 1.4`, `fpu_reduction: 0.2`, `world_cap ≈ √S_bench` on stochastic games)** for periodic training eval (200 games / 12h ≈ 1% wall time). For high-sim deployment (`3.0s/move`), default to plain **`gumbel`** (`gumbel_batch_slices: true`, `gumbel_c_visit: 50.0`, `gumbel_rescale_values: false`, universal anchor `gumbel_c_scale ≈ 1.0`, avoiding `turn_dag_share: true`), tuned at `1.0s` (`c → m → w`) and verified at `3.0s` against `puct (c_puct=1.4)` (see `new-game-playbook` Step 7). For AlphaZero low-sim self-play (`64–256`), keep `gumbel_c_scale ≈ 1.0` to avoid entropy collapse.
 
 ---
 

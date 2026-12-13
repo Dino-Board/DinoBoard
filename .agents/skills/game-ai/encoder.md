@@ -90,12 +90,14 @@ Rotation formula: `abs_seat = (perspective_player + offset) % num_players`
 
 The ONNX evaluator rotates the N-dim value output back to absolute player ordering for MCTS backup.
 
-## Normalization
+## Normalization & Unrealized Latent Points
 
 Continuous values should be normalized to roughly [0, 1] or [-1, 1]:
 - Scores: `score / max_score`
 - Counts: `count / max_count`
 - Round/turn: `round / max_rounds`
+
+**Explicitly encode unrealized / latent points for every player**: Do not feed only current scoreboard VP. Whenever the rules allow deterministic calculation of pending or endgame points already earned on board (e.g., placeable-but-unplaced animal cubes in Harmonies, incomplete roads/cities/fields in Carcassonne, endgame bonus tiles or unsold goods/resources in Burgundy, endgame card combos in Forest Shuffle), expose them explicitly on player/entity tokens alongside current scoreboard VP so the Value/Score heads do not become myopic.
 
 ## Legal mask
 
@@ -152,8 +154,9 @@ instead.
 Optional. An encoder whose game has board symmetries (rotations, mirrors)
 tells training how a sample changes under each one; with
 `training.symmetry_augmentation: true` every sampled example gets a random
-symmetry at batch time (`training/symmetry.py`), so the replay buffer does
-not grow. Two ways, and an encoder offers at most one of them:
+symmetry at batch time (`training/symmetry.py`, supported by both AlphaZero
+and `klent`/`cpo`), so the replay buffer does not grow. Two ways, and an
+encoder offers at most one of them:
 
 - **Static tables** — `symmetries()` returns one `EncoderSymmetry` per
   symmetry (feature permutation; for token encoders anchor permutation,

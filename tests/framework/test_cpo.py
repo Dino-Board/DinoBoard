@@ -416,3 +416,162 @@ def test_klent_cpo_leader_policy_loss_ignores_single_action_is_ratio():
     # ...yet Leader's full-action policy distillation loss is strictly identical!
     assert m_a["policy_loss"] == pytest.approx(m_b["policy_loss"], rel=1e-6, abs=1e-6)
 
+
+def test_symmetry_augmenter_transform_on_policy_flat_and_variable():
+    from training.symmetry import SymmetryAugmenter
+
+    # Flat features: swap feature pairs and reverse action ids
+    syms_flat = [
+        {"feature_map": [0, 1, 2, 3], "action_map": [0, 1, 2, 3, 4, 5]},
+        {"feature_map": [3, 2, 1, 0], "action_map": [5, 4, 3, 2, 1, 0]},
+    ]
+    aug_flat = SymmetryAugmenter(syms_flat, feature_dim=4, action_space=6, token_layout=None)
+    feats = np.array([[10.0, 20.0, 30.0, 40.0], [1.0, 2.0, 3.0, 4.0]], dtype=np.float32)
+    mask = np.array([
+        [True, False, True, False, False, False],
+        [False, True, False, False, True, False],
+    ], dtype=bool)
+    actions = np.array([2, 1], dtype=np.int64)
+    sym = np.array([0, 1], dtype=np.int64)
+    new_f, new_m, new_a = aug_flat.transform_on_policy(feats, mask, actions, sym)
+    np.testing.assert_array_equal(new_f[0], feats[0])
+    np.testing.assert_array_equal(new_f[1], [4.0, 3.0, 2.0, 1.0])
+    assert new_a[0] == 2 and new_a[1] == 4
+    assert bool(new_m[0, new_a[0]]) and bool(new_m[1, new_a[1]])
+
+    # Variable-length token rows (float16 preserved, anchor + coords + action mapped)
+    td = 8
+    layout = {"variable_tokens": True, "token_dim": td, "num_token_types": 2, "num_anchor_ids": 3}
+    syms_var = [
+        {
+            "action_map": [0, 1, 2, 3],
+            "anchor_map": [0, 1, 2, 3],
+            "position_affine": [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            "column_map": [],
+        },
+        {
+            "action_map": [3, 2, 1, 0],
+            "anchor_map": [0, 3, 2, 1],
+            "position_affine": [0.0, -1.0, 1.0, 0.0, 0.0, 0.0],
+            "column_map": [],
+        },
+    ]
+    aug_var = SymmetryAugmenter(syms_var, feature_dim=0, action_space=4, token_layout=layout)
+    row0 = np.array([1, 0, 1, 0, 1, 2, 3, 0.5, 1, 0, 2, 1, 0, 0, 0, 0.25], dtype=np.float16)
+    row1 = np.array([1, 0, 3, 0, 1, 1, 2, 0.75], dtype=np.float16)
+    v_mask = np.array([[True, False, False, False], [False, True, False, False]], dtype=bool)
+    v_act = np.array([0, 1], dtype=np.int64)
+    v_sym = np.array([1, 1], dtype=np.int64)
+    new_rows, new_vm, new_va = aug_var.transform_on_policy([row0, row1], v_mask, v_act, v_sym)
+    assert new_rows[0].dtype == np.float16 and new_rows[1].dtype == np.float16
+    assert new_rows[0].shape == row0.shape and new_rows[1].shape == row1.shape
+    # Row 0 token 0: anchor 1 -> 3, (2, 3) -> (-3, 2); token 1: has_pos=0 untouched, anchor 2 -> 2
+    assert float(new_rows[0][2]) == 3.0 and float(new_rows[0][5]) == -3.0 and float(new_rows[0][6]) == 2.0
+    assert float(new_rows[0][td + 2]) == 2.0
+    # Row 1 token 0: anchor 3 -> 1, (1, 2) -> (-2, 1)
+    assert float(new_rows[1][2]) == 1.0 and float(new_rows[1][5]) == -2.0 and float(new_rows[1][6]) == 1.0
+    np.testing.assert_array_equal(new_va, [3, 2])
+    assert bool(new_vm[0, new_va[0]]) and bool(new_vm[1, new_va[1]])
+
+
+def test_klent_and_cpo_with_symmetry_augmentation():
+    from training.symmetry import SymmetryAugmenter
+
+    torch.manual_seed(11)
+    feature_dim, action_space, num_players = 12, 6, 2
+    syms = [
+        {"feature_map": list(range(feature_dim)), "action_map": list(range(action_space))},
+        {"feature_map": list(reversed(range(feature_dim))), "action_map": list(reversed(range(action_space)))},
+    ]
+    aug = SymmetryAugmenter(syms, feature_dim=feature_dim, action_space=action_space, token_layout=None)
+
+    # 1. Plain KLENT with symmetry augmentation
+    net = PVNet(feature_dim, action_space, [24], num_players=num_players)
+    q_head = KlentQHead(net, action_space, zero_init=True)
+    opt = torch.optim.Adam(list(net.parameters()) + list(q_head.parameters()), lr=1e-3)
+    cfg_plain = parse_klent_config({
+        "algorithm": "klent",
+        "klent": {
+            "alpha": 0.05, "beta": 0.5, "epochs": 2, "minibatch_size": 16,
+            "q_loss_weight": 1.0, "value_loss_weight": 0.5, "zero_init_q": True,
+        },
+    })
+    assert cfg_plain is not None
+    eps_plain = _make_fake_episodes(num_followers=0, feature_dim=feature_dim, action_space=action_space, seed=21)
+    trainer_plain = KlentTrainer(
+        cfg_plain, num_players=num_players, action_space=action_space,
+        device=torch.device("cpu"),
+        features_to_tensor=lambda xs: torch.as_tensor(np.asarray(xs), dtype=torch.float32),
+        score_head=None, score_loss_weight=0.0, score_targets=None,
+        augmenter=aug, augment_rng=np.random.default_rng(99),
+    )
+    m_plain = trainer_plain.update(net, q_head, opt, eps_plain, step=1, grad_clip_norm=1.0)
+    assert np.isfinite(m_plain["policy_loss"]) and np.isfinite(m_plain["value_loss"]) and np.isfinite(m_plain["q_loss"])
+
+    # 2. CPO-KLENT with symmetry augmentation
+    cpo_heads = CpoFollowerHeads(
+        net, num_followers=2, action_space=action_space, num_players=num_players,
+        with_q_heads=True, zero_init_q=True, init_noise_std=0.05,
+    )
+    opt_cpo = torch.optim.Adam(
+        list(net.parameters()) + list(q_head.parameters()) + list(cpo_heads.parameters()), lr=1e-3
+    )
+    cfg_cpo = parse_klent_config({
+        "algorithm": "klent",
+        "klent": {
+            "alpha": 0.05, "beta": 0.5, "epochs": 2, "minibatch_size": 16,
+            "q_loss_weight": 1.0, "value_loss_weight": 0.5, "zero_init_q": True,
+            "cpo": _base_cpo_dict(num_followers=2),
+        },
+    })
+    assert cfg_cpo is not None
+    eps_cpo = _make_fake_episodes(num_followers=2, feature_dim=feature_dim, action_space=action_space, seed=22)
+    trainer_cpo = KlentTrainer(
+        cfg_cpo, num_players=num_players, action_space=action_space,
+        device=torch.device("cpu"),
+        features_to_tensor=lambda xs: torch.as_tensor(np.asarray(xs), dtype=torch.float32),
+        score_head=None, score_loss_weight=0.0, score_targets=None,
+        augmenter=aug, augment_rng=np.random.default_rng(100),
+    )
+    m_cpo = trainer_cpo.update(net, q_head, opt_cpo, eps_cpo, step=1, grad_clip_norm=1.0, cpo_heads=cpo_heads)
+    assert np.isfinite(m_cpo["policy_loss"]) and np.isfinite(m_cpo["cpo_f_loss"]) and m_cpo["cpo_ess"] > 0.0
+
+
+def test_sample_symmetry_augmenter_on_policy_carcassonne():
+    import dinoboard_engine as engine
+    from training.symmetry import SampleSymmetryAugmenter, parse_symmetry_augmentation
+
+    game = "carcassonne_tok"
+    meta = engine.game_metadata(game)
+    aug = parse_symmetry_augmentation(
+        {"symmetry_augmentation": True}, game,
+        feature_dim=0, action_space=meta["action_space"], token_layout=meta["token_layout"],
+    )
+    assert isinstance(aug, SampleSymmetryAugmenter)
+
+    sess = engine.GameSession(game, seed=42)
+    rows, masks, acts = [], [], []
+    for _ in range(6):
+        if sess.is_terminal:
+            break
+        p = sess.current_player
+        enc = sess._encode(p)
+        feats, lmask = enc["features"], enc["legal_mask"]
+        legal = np.flatnonzero(lmask)
+        a = int(legal[0])
+        rows.append(np.asarray(feats, dtype=np.float32))
+        masks.append(np.asarray(lmask, dtype=bool))
+        acts.append(a)
+        sess.apply_action(a)
+    assert len(rows) >= 4
+    mask_arr = np.stack(masks, axis=0)
+    act_arr = np.asarray(acts, dtype=np.int64)
+    sym = np.array([(i % aug.count) for i in range(len(rows))], dtype=np.int64)
+    sym[-1] = 1  # guarantee at least one non-identity transform
+    new_rows, new_mask, new_acts = aug.transform_on_policy(rows, mask_arr, act_arr, sym)
+    assert len(new_rows) == len(rows)
+    for i in range(len(rows)):
+        assert new_rows[i].shape == rows[i].shape
+        assert bool(new_mask[i, new_acts[i]]), f"mapped action {new_acts[i]} illegal for row {i} (sym={sym[i]})"
+
+

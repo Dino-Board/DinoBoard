@@ -1,23 +1,57 @@
 ---
-description: "End-to-end new-game engineering & V2 playbook — official rulebook + open-source differential testing, forum-strategy Token Transformer / sparse attention / RelationBias encoding, belief network design, light guidance teacher, training track selection (AlphaZero + symmetry/KataGo anti-overfit vs KLENT/PPO + Muon/CPO), CUDA FP16 throughput sweep, and V1-based search algorithm tuning (Gumbel / turn_gumbel / turn_beam / PUCT) for V2"
+name: new-game-playbook
+description: DinoBoard 新游戏开发与 V2 迭代端到端手册 — 官方规则书与开源实现差分测试、基于社区高阶策略的 Token Transformer / 稀疏注意力 / RelationBias 编码设计、信念网络、轻量启发式或 V1 教师引导、主推 CPO-KLENT（+ Muon / 开局与中盘探索 / 异步多卡）及备选 AlphaZero MCTS 训练配置、CUDA FP16 吞吐调优，以及基于 V1 的大预算裸 Gumbel（c / m / w）搜索调优（对照 AlphaGo puct=1.4）。凡涉及添加新游戏、设计编码器/信念网络、CPO-KLENT/AlphaZero/KataGo 配置、样本增强/对称增强、启发式引导、防过拟合调参、吞吐调优、搜索调参或训练 V2 模型时使用。
 ---
 
-# New Game & V2 Iteration Playbook
+# DinoBoard 新游戏与 V2 迭代工程手册
 
-Follow this 7-step SOP whenever adding a new board game to DinoBoard, designing a Token Transformer encoder or belief network, adding symmetry augmentation, configuring AlphaZero/KLENT/PPO/KataGo/guidance/throughput, or upgrading to V2:
+为每款 DinoBoard 新游戏或 V2 架构升级遵循以下 7 步流程。同步参照主仓 `/home/administrator/DinoBoard/.claude/skills/` 下的子技能（`onboarding`、`game-rules`、`game-ai`、`game-test`、`training`、`value-overfit`、`eval-model`）。
 
-1. **Rulebook & Differential Testing**: Download the official rulebook PDF (plus BGA/edition errata) and differential-test `>= 1,000` games against an open-source reference engine.
-2. **Strategy-Driven Token Transformer Encoder**: Research BGG/forum strategy guides and peer DinoBoard games (`harmonies`, `carcassonne`, `brass`, `burgundy`, `arknova`, `6nimmit`, `forestshuffle`); choose dense vs sparse attention (`graph_sparse_mask`), verify `RelationBias` edges, canonicalize order-invariant state (e.g., sort dice), keep cell features isotropic, and preserve board-agnosticism & FP16 8-dim alignment.
-3. **Strategy-Driven Belief Network**: For action-conditioned hidden info, read human deduction guides and follow `coup`/`liarsdice`/`maskmen` or `6nimmit`/`arknova`/`brass` patterns (`/game-ai` → `belief-net.md`).
-4. **Light Guidance Only**: Bootstrap briefly with frozen V1 > open-source AI > compact strategy heuristic — keep guidance short and modest (`< 3%` of total steps) before pure self-play. For `klent`/`ppo`, run a brief AlphaZero + guidance warmstart and launch via `--init-from`.
-5. **Training Track, Symmetry Augmentation & Anti-Overfitting** (pure terminal `z` only — **never** TD(λ)/GAE; prefer `muon` for `token_transformer`):
-   - **AlphaZero track**: Implement board point-group symmetries (`IFeatureEncoder::symmetries()` + `symmetry_augmentation: true`, e.g. 12× D6 on hex grids even when printed boards are asymmetric, as long as encoding is board-agnostic & isotropic) and follow the full KataGo + anti-overfit checklist (`/training` → `overconfidence.md`, `katago-techniques.md`, `/value-overfit`).
-   - **KLENT / PPO track** (`docs/TRAINING_ALGORITHMS.md`): `klent` (`combo + Muon`: `alpha=0.03, beta=0.3, epochs=2, lr=3e-4, episodes_per_step=2048, leaf_batch_size=1`, optional `ema` & `cpo`) is the preferred search-free option. Do **not** enable `selfplay_search`, `playout_cap`, `score_breakdown_head`, `symmetry_augmentation`, or `tail_solve_enabled` on `klent`/`ppo`.
-6. **Throughput Sweep**: Follow `/training` → `performance.md` (FP16 CUDA Graphs, power-of-2 `evaluator.batch_size`, `workers`/`leaf_batch_size`/`num_inference_threads` sweep).
-7. **V2 Search Tuning via V1**: Before training V2 (or deploying any AlphaZero/KLENT/PPO model), run `scripts/search_arena.py` using the frozen V1 model at equal wall-clock budget:
-   - Benchmark **Gumbel / `turn_gumbel` / `turn_beam`** vs **PUCT + `world_cap`** at the game's actual training (AlphaZero) and eval/deployment simulation budgets, and use whichever wins empirically.
-   - **Gumbel `c_scale` rule**: Keep `gumbel_c_scale ≈ 1.0` during low-sim AlphaZero self-play (avoid entropy collapse) and for **KLENT** model inference (`ent ≈ 1.3`); high-sim inference on AlphaZero/PPO models can use smaller `0.1–0.3`. Always keep `gumbel_rescale_values: false`.
-   - **Multi-action deterministic turns (`harmonies`, `burgundy`)**: Narrow `gumbel_num_considered` (`16 → 4`); for `turn_gumbel` use `turn_batch_slices: true` + `turn_dag_share: true` + **`turn_max_tau: 0.0`** (Softmax-Max backup causes Maximizer's Bias `-52.5 Elo`); for `turn_beam` always set **`turn_beam_root_prior_bonus ≈ 0.05`** (`0.0` drops `-91.8 Elo`) and **`turn_beam_opp_plies: 0`**.
-   - **`world_cap` scaling (`K ∝ √sims`)**: With slice-aligned CRN, scale `world_cap` roughly as `K ∝ √sims` and validate `0` vs `~1–2 × √sims` at the target budget.
+## 必做 7 步检查清单
 
-Read [reference.md](reference.md) for the complete checklist, symmetry augmentation contract, KataGo & KLENT/CPO config tables, encoding pitfalls, and verification commands.
+```text
+- [ ] Step 1：官方规则书 PDF + 开源引擎差分测试（≥ 1,000 局，0 差异）
+- [ ] Step 2：社区高阶策略调研 + 主仓同类游戏对标 → Token Transformer 编码器（稠密 vs 稀疏注意力、RelationBias、棋盘无关泛化、状态规范化）
+- [ ] Step 3：社区高阶策略调研 + 主仓同类游戏对标 → 信念追踪器与神经网络信念模型（仅当隐藏信息与玩家决策强相关时）
+- [ ] Step 4：轻量教师引导（冻结 V1 / 开源强 AI / 策略规则启发式）— 极小预算，尽早切回纯自弈
+- [ ] Step 5：训练与防过拟合（分两节）— **5.1 无搜索训练路线（主推 `CPO-KLENT`）**：On-Policy 纯终局 z + `alpha/beta` 熵与信任域 + `cpo` 多 Follower + `opening_exploration`/`midgame_start` + `opponent_pool` + `score_head`/`ema`；**5.2 搜索训练路线（备选 `AlphaZero`）**：MCTS + 回放池 `reuse < 1.0` + 对称增强 + 全套 KataGo 防过拟合
+- [ ] Step 6：硬件吞吐调优（FP16 CUDA Graphs 2 的幂 `batch_size`，标定 `workers` / `leaf_batch_size` / 线程数）
+- [ ] Step 7：评测与大预算上线搜索调优（`scripts/search_arena.py`）— **训练期定期评测**一律用零调参 **`PUCT (c_puct=1.4)`**（每 12h 测 200 局，占总训练时间 ~1%）；**发版冲上限**按 RTX 4070 Ti SUPER FP16 `3.0s/步` 深树 A-B-B-A 标定 → **`1.0s` 预算档**裸 `gumbel` 单变量扫 `c → m → w` → `3.0s` 终审验收（换互斥种子 vs `puct=1.4`）
+```
+
+## 每步核心准则
+
+1. **规则与差分校验**：下载官方规则书 PDF（如对接 BGA 则核对 BGA 勘误与平局细则）。寻找开源实现跑 `>= 1,000` 局同随机种子差分测试，严格比对状态转移、合法动作集、计分与平局判定。
+2. **Token Transformer 编码器**：先读 BGG/论坛高阶攻略并参考主仓现代 `token_transformer` 游戏（`harmonies`、`carcassonne`、`brass`、`burgundy`、`arknova`、`6nimmit`、`forestshuffle`）。当 token 数 `<= ~120` 时优先**全稠密注意力**；仅当 token 极多或强图局部结构时才开 `graph_sparse_mask = true`。务必单测验证 `RelationBias`（`links @ key^T`）存在非零边；**显式编码双方「未兑现的潜在分数」**（如自然和弦里盘面已达标但尚未放置的动物分、终局结算卡/黄板/未封口区域/农田与剩余资源折算分），避免模型只盯面上即时分产生短视误判；在状态层规范化顺序无关状态（如骰子排序）；将 `token_dim` 对齐到 8 的倍数以吃满 FP16 Tensor Core。
+3. **信念网络**：仅当对手暗牌/隐藏目标与公开行动强相关时训练信念网，参考 `coup`/`liarsdice`/`maskmen`（分类/联合分布）或 `6nimmit`/`arknova`/`brass`（自回归）；纯公开随机抽袋无需神经信念网。
+4. **仅做轻量引导**：教师优先级为冻结 V1 > 强开源 AI > 紧凑策略 C++ 启发式。比例克制、尽早退出（如 `initial_ratio ~0.5–0.7`，短 `hold_steps`，总步数 `< 3%` 内衰减至 0），避免继承教师盲区。走 `klent`/`ppo` 时优先短跑 AlphaZero 引导热启动后，再以 `--init-from <warmstart>/checkpoint.pt` 接纯自弈（`initial_ratio: 0.0`）。
+5. **训练与防过拟合**（全路线强制纯终局回报 `z` — **绝不**使用 TD(λ)/GAE 自举；`token_transformer` 优先 `"optimizer": {"type": "muon"}`）：
+   - **5.1 无搜索训练路线（主推：`CPO-KLENT`，见 `docs/TRAINING_ALGORITHMS.md`）**：
+     - **核心防过拟合视角**：无搜索 On-Policy 每步现产 2048 局、`epochs=1–2` 用完即弃，天然免疫回放池重复刷样本导致的 Value 记忆化；真正的风险是**策略早熟坍缩、开局锁死与循环遗忘**，对应 5 层防线：
+       1. **`alpha` 熵正则 + `beta` 信任域**（如 `alpha=0.03`，长训大模型用 `beta=1.5, epochs=1` 控单步 KL 温和稳定）；
+       2. **CPO 多 Follower 耦合探索**（`num_followers=3, kl_to_leader=0.5, diversity_coef=0.05, is_clip=2.0`），推理仅导出 Leader（零开销）；
+       3. **`opening_exploration` + `midgame_start`**（前缀步自动过滤不进梯度，专治无搜索模式坍缩）；
+       4. **`opponent_pool`**（`self_ratio=0.8, size=20`）防循环遗忘；
+       5. **`score_head`（`0.5`）+ `ema`（`0.99`）** 补足表征密度并平滑自弈权重。
+     - **对称样本增强（已原生支持）**：棋盘类游戏开启 `symmetry_augmentation: true` 后，`KlentTrainer` 会对 `(state, legal_mask, action_id)` 同步施加随机群变换（支持静态表 `SymmetryAugmenter` 与样本相关 `SampleSymmetryAugmenter`，终局 `z` 不变）；`playout_cap` / `selfplay_search` / `replay_buffer` / `tail_solve_enabled` 等则属于搜索路线专有项，不用于无搜索训练。
+   - **5.2 搜索训练路线（备选：`AlphaZero`，用于短热启动或强依赖树搜索/对称增强的游戏）**：
+     - **核心防过拟合视角**：靠回放池多步采样，首要防**小窗口重复刷旧样本导致 Value 记忆化**——硬守 `sample_reuse < 1.0`、`replay_buffer >= 100` 步（`float16` compact）、`symmetry_augmentation: true`（棋盘无关编码器白拿 8–12× D4/D6 样本），配齐 KataGo 套件（`playout_cap`、`score_head`、`score_breakdown_head`、`ema`、指数 `temperature_schedule`、`opening_exploration`、`midgame_start`、`opponent_pool`；PUCT 开 `dirichlet_shaped: true` + `root_policy_temperature` + `fpu_reduction ~0.2`）。
+     - *衔接提示*：短跑 AlphaZero 引导热启动后，可直接 `--init-from <warmstart>/checkpoint.pt` 切入主推的 `CPO-KLENT`（`initial_ratio: 0.0`）；`ppo` 仅作次要对照（降 `lr: 1e-4` 且不支持 `ema`）。
+6. **硬件吞吐调优**：对照 `training/performance.md`，开启 `DINO_PREFER_FP16=1`，`evaluator.batch_size` 严格取 **2 的整次幂**（对齐 CUDA Graph 分桶），扫描 `workers` / `leaf_batch_size` / `num_inference_threads` 将 GPU 利用率拉至 `~95–100%`。
+7. **评测尺子与上线大预算搜索调优（解耦两段式）**：
+   - **训练期定期评测（Benchmark）— 一律用 `PUCT`**（零调参、极难犯错、跨代/跨算法对比公平）：
+     - 固定 **`PUCT (c_puct=1.4, fpu_reduction=0.2)`**，确定性游戏 `world_cap=0`，随机/隐藏信息游戏 `world_cap ≈ √S_bench`（取最近 2 的幂，严禁 `1`）；
+     - 预算固定为 **每 12h 测 200 局，占总训练时间 ~1%（~400s）**：在训练机评测并发下用 `simulations=1000` 试跑 20 局 × 10，对齐 `{1000, 2000, 4000}` 最近档作 `S_bench`（超时则放宽周期或减至 160 局），直接写入 `mcts_eval_overrides`。
+   - **发版上线 `3.0s/步` 裸 `gumbel` 调优（统一基准：RTX 4070 Ti SUPER FP16）**：冻结目标 ONNX（FP32 + FP16），默认锁死 **裸 `gumbel`**（`gumbel_batch_slices=true`、`gumbel_c_visit=50.0`、`gumbel_rescale_values=false`、`gumbel_noise=false`；大预算禁开 `turn_dag_share=true`，约亏 `-25 Elo`），仅调 3 个算法符号：**`c`**（`gumbel_c_scale`，全游戏通用标尺 `1.0`）、**`m`**（`gumbel_num_considered`，为控网格成本默认按 2 的整次幂档位扫，`net_mcts.cpp` 亦支持非 2 的幂如 `12`）、**`w`**（`world_cap`，纯确定性游戏填 `0`）：
+     - **Step 1 — 深树吞吐标定（A-B-B-A）**：单桌 4070 Ti SUPER FP16，**必须在目标 `3.0s` 深度（`≥ 30,000 sims` 或实估 `S_3s`）+ 完整 `max_game_plies`（覆盖开/中/残全盘）**下，分别对 **裸 `gumbel`** 与基准 **`puct (c_puct=1.4)`** 做 A-B-B-A 对称测速，扫 `leaf_batch_size ∈ {32, 64, 128, 256}`，在 `exp/sim ≥ 0.985` 下各自取 `eff_leaf/s` 峰值作 `lb*` 并同时盯 `P90 ms`，换算 `S_3s = sims/s × 3.0` 与 **`S_1s = S_3s / 3`**（`gumbel` 必须 `time_limit_ms=0`）。
+     - **Step 2 — `1.0s` 预算档单变量扫 `c → m → w`（预算 `S_1s`）**：仅与 `3.0s` 相差 3× 跨度（快 3 倍且无大跨度漂移）。同种子交换先后手星型配对赛（`--anchor`，150–200 局，单卡 `--threads 4~6`，多卡各绑 `CUDA_VISIBLE_DEVICES=i` 独立进程）；**仅劣势止损**（80 局 `<40%` 淘汰，**绝不因早期高胜率提前宣判胜出**防 peeking）：
+       1. **`c`**：固定 `(m=16, w=0 或近 √S_1s 的 2 的幂)`，按 2 倍刻度扫 `c ∈ {0.5, 1.0, 2.0}`（极高方差补 `0.25`，宽平台取偏稳值）→ `c*`。
+       2. **`m`**：扫 `m ∈ {8, 16}`（极小分支补 `4`，极大分支补 `32`）→ `m_1s*`。
+       3. **`w`**（仅随机/隐藏信息游戏）：围绕 `√S_1s` 扫相邻 3 档 `{w0/2, w0, 2*w0}` → `w_1s*`。
+     - **Step 3 — `3.0s` 生产映射与终审验收（预算 `S_3s` vs AlphaGo `puct=1.4`，换全新互斥 `--seed`）**：直接映射 `c = c*`、`m_3s = max(16, m_1s*)`、`w_3s ≈ w_1s* × √3`（取最近 2 的幂，不完美信息游戏顺带复核相邻一档）。在 `3.0s` 等墙钟下用**全新互斥种子段**与基准 **`puct (c_puct=1.4, w=w_3s*, lb_puct*)`** 打 **200 局终审**（多桌部署对 `simulations` 留 10–15% 余量），通过后落盘 `mcts.json` 并同步线上服务（`bga-dinoboard` / `DinoBoard-service`），**同步核查线上 bridge 的 `MAX_LEAF_BATCH` 上限、`leaf_batch_size` / `gumbel_batch_slices` / `search={...}` 嵌套透传与 Gumbel `time_limit_ms=0` 约束，并通过 `/health` + 真引擎 `/infer` 冒烟确认参数生效而非报错或静默回退**。
+   - *AlphaZero 自弈训练备注*：低 sim 自弈训练仍保持 `gumbel_c_scale ≈ 1.0`，防止 `policy_kl` 过小引发熵坍缩。
+   - *无前端游戏权重单一信源*：发布至 `games/<game>/model/{<game>_2p.onnx, fp16/<game>_2p.onnx, ...}`（确保 `mtime(fp16) >= mtime(fp32)`、无 `.bak` 残留、CUDA FP16 冒烟通过），搜索参数统一维护在 `games/<game>/config/mcts.json`。
+
+## 详细参考与理论附录
+
+完整工程细则、KataGo 清单、对称增强数学、常见避坑以及 **附录：为什么大预算下裸 `gumbel` 优于 `turn_gumbel` 与 `puct`**，详见 [reference.md](reference.md)。
