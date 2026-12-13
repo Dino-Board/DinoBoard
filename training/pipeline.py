@@ -945,7 +945,6 @@ def run_training_loop(
         conflicts = [name for name, on in (
             ("playout_cap", playout_cap is not None),
             ("score_breakdown_head", breakdown_head is not None),
-            ("symmetry_augmentation", augmenter is not None),
             ("tail_solve_enabled (mcts.selfplay)", selfplay_profile.tail_solve_enabled),
         ) if on]
         if conflicts:
@@ -983,7 +982,9 @@ def run_training_loop(
                     "klent_microbatch_size",
                     512 if variable_token_dim > 0 else max(klent_cfg.minibatch_size, 512),
                 ),
-            )))
+            )),
+            augmenter=augmenter,
+            augment_rng=augment_rng)
     klent_search = {"policy_sampling": True, "policy_sampling_temperature": 1.0} if klent_cfg is not None else {}
     az_use_amp = resolve_amp_mode(
         device,

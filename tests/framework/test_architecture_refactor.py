@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import json
 from pathlib import Path
 
 import numpy as np
@@ -210,3 +211,123 @@ def test_arena_utils_stats_and_bradley_terry(tmp_path):
     au.atomic_write_json(out, {"ok": True})
     assert out.exists()
     assert not out.with_suffix(".json.tmp").exists()
+
+
+def _load_search_arena():
+    path = Path(__file__).resolve().parents[2] / "scripts" / "search_arena.py"
+    spec = importlib.util.spec_from_file_location("search_arena", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_arena_resolve_max_plies_and_abba_calibration(monkeypatch):
+    au = _load_arena_utils()
+    assert au.resolve_max_plies("burgundy", 0) > 160
+    assert au.resolve_max_plies("burgundy", None) > 160
+    assert au.resolve_max_plies("burgundy", 123) == 123
+
+    call_log = []
+
+    def fake_run_arena_tasks(game, tasks, **kwargs):
+        seat = tasks[0]["seat_configs"][0]
+        call_log.append((seat["tag"], tasks[0]["seed"], kwargs["max_plies"]))
+        if seat["tag"] == "A":
+            return [{"ply_stats": [{"simulations_done": 1000, "network_evaluations": 990, "search_ms": 50.0}]}]
+        return [{"ply_stats": [{"simulations_done": 1000, "network_evaluations": 950, "search_ms": 100.0}]}]
+
+    monkeypatch.setattr(au, "run_arena_tasks", fake_run_arena_tasks)
+    stats = au.calibrate_agents_abba(
+        "burgundy",
+        {"A": {"tag": "A"}, "B": {"tag": "B"}},
+        games=4,
+        seed=100,
+        abba=True,
+    )
+    assert [(tag, s) for tag, s, _ in call_log] == [
+        ("A", 100), ("B", 100),
+        ("B", 101), ("A", 101),
+        ("A", 102), ("B", 102),
+        ("B", 103), ("A", 103),
+    ]
+    assert all(mp > 160 for _, _, mp in call_log)
+    assert stats["A"]["sims_per_sec"] == pytest.approx(20000.0)
+    assert stats["A"]["exp_per_sim"] == pytest.approx(0.99)
+    assert stats["A"]["eff_leaf_per_sec"] == pytest.approx(19800.0)
+    assert stats["A"]["sims_3s"] == pytest.approx(60000.0)
+    assert stats["B"]["sims_per_sec"] == pytest.approx(10000.0)
+    assert stats["B"]["exp_per_sim"] == pytest.approx(0.95)
+
+
+def test_search_arena_anchor_and_futility_stop(tmp_path, monkeypatch):
+    sa = _load_search_arena()
+    agents_file = tmp_path / "agents.json"
+    agents_file.write_text(
+        json.dumps({
+            "base": {"id": "base"},
+            "weak": {"id": "weak"},
+            "strong": {"id": "strong"},
+        }),
+        encoding="utf-8",
+    )
+    out_file = tmp_path / "match.json"
+    seen_pairs = []
+
+    def fake_run_tasks(tasks, args, threads, max_plies):
+        assert max_plies > 160
+        out = []
+        for t in tasks:
+            s0, s1 = t["seat_configs"][0]["id"], t["seat_configs"][1]["id"]
+            seen_pairs.append((s0, s1))
+            # weak always loses to base; strong always beats base.
+            if "weak" in (s0, s1):
+                z = [1.0, -1.0] if s0 == "base" else [-1.0, 1.0]
+            else:
+                z = [-1.0, 1.0] if s0 == "base" else [1.0, -1.0]
+            out.append({"terminal_z_values": z})
+        return out
+
+    monkeypatch.setattr(sa, "run_tasks", fake_run_tasks)
+    sa.main([
+        "match",
+        "--game", "burgundy",
+        "--agents", str(agents_file),
+        "--anchor", "base",
+        "--names", "weak", "strong",
+        "--games-per-pair", "200",
+        "--chunk-games", "100",
+        "--futility-games", "80",
+        "--futility-wr", "0.40",
+        "--threads", "4",
+        "--bootstrap", "10",
+        "--out", str(out_file),
+    ])
+
+    data = json.loads(out_file.read_text(encoding="utf-8"))
+    # Star mode: only base vs weak and base vs strong (never weak vs strong).
+    assert set(data["pair_scores"].keys()) == {"base__vs__weak", "base__vs__strong"}
+    assert not any(set(p) == {"weak", "strong"} for p in seen_pairs)
+    # Weak candidate stops early right at 80 games (even though chunk-games=100).
+    assert len(data["pair_scores"]["base__vs__weak"]) == 80
+    assert "base__vs__weak" in data["early_stopped"]
+    # Strong candidate is NOT stopped early in anchor mode: finishes all 200 games.
+    assert len(data["pair_scores"]["base__vs__strong"]) == 200
+    assert "base__vs__strong" not in data["early_stopped"]
+    assert data["names"][0] == "base"
+    assert data["elo"][0] == pytest.approx(0.0)
+
+    # Resuming with the same out file should run 0 additional tasks.
+    seen_pairs.clear()
+    sa.main([
+        "match",
+        "--game", "burgundy",
+        "--agents", str(agents_file),
+        "--anchor", "base",
+        "--names", "weak", "strong",
+        "--games-per-pair", "200",
+        "--futility-games", "80",
+        "--futility-wr", "0.40",
+        "--bootstrap", "10",
+        "--out", str(out_file),
+    ])
+    assert seen_pairs == []

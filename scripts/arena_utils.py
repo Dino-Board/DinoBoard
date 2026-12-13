@@ -13,11 +13,32 @@ from __future__ import annotations
 import json
 import os
 import statistics
+import sys
 import time
 from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
+
+
+def resolve_max_plies(
+    game: str,
+    max_plies: int | None = None,
+    *,
+    fallback: int = 512,
+) -> int:
+    """Resolve per-game max plies: explicit positive value > game.json > fallback."""
+    if max_plies is not None and int(max_plies) > 0:
+        return int(max_plies)
+    repo_root = str(Path(__file__).resolve().parents[1])
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+    try:
+        from training.mcts_profile import max_game_plies
+
+        return int(max_game_plies(game))
+    except Exception:
+        return int(fallback)
 
 
 def load_agents(path: str | Path, names: Sequence[str]) -> dict[str, dict[str, Any]]:
@@ -69,13 +90,58 @@ def run_arena_tasks(
     )["results"]
 
 
+def _summarize_calibration(
+    ms: Sequence[float],
+    sims: Sequence[float],
+    evals: Sequence[float],
+    elapsed_s: float,
+) -> dict[str, float]:
+    """Summarize per-move timing, throughput, and unique leaf expansion stats."""
+    if not ms:
+        return {
+            "moves": 0,
+            "elapsed_s": float(elapsed_s),
+            "search_ms_median": 0.0,
+            "search_ms_p10": 0.0,
+            "search_ms_p90": 0.0,
+            "sims_median": 0.0,
+            "evals_median": 0.0,
+            "evals_per_sec": 0.0,
+            "sims_per_sec": 0.0,
+            "exp_per_sim": 0.0,
+            "eff_leaf_per_sec": 0.0,
+            "sims_3s": 0.0,
+        }
+    ms_med = float(statistics.median(ms))
+    sims_med = float(statistics.median(sims))
+    ev_med = float(statistics.median(evals))
+    sims_per_sec = sims_med / max(1e-9, ms_med) * 1000.0
+    evals_per_sec = ev_med / max(1e-9, ms_med) * 1000.0
+    total_sims = float(sum(sims))
+    exp_per_sim = float(sum(evals)) / max(1e-9, total_sims) if total_sims > 0.0 else 0.0
+    return {
+        "moves": len(ms),
+        "elapsed_s": float(elapsed_s),
+        "search_ms_median": ms_med,
+        "search_ms_p10": float(np.percentile(ms, 10)),
+        "search_ms_p90": float(np.percentile(ms, 90)),
+        "sims_median": sims_med,
+        "evals_median": ev_med,
+        "evals_per_sec": evals_per_sec,
+        "sims_per_sec": sims_per_sec,
+        "exp_per_sim": exp_per_sim,
+        "eff_leaf_per_sec": sims_per_sec * exp_per_sim,
+        "sims_3s": sims_per_sec * 3.0,
+    }
+
+
 def calibrate_agent(
     game: str,
     seat: dict[str, Any],
     *,
-    games: int = 3,
+    games: int = 4,
     seed: int = 777000,
-    max_plies: int = 160,
+    max_plies: int | None = None,
     batch_size: int = 2048,
     batch_timeout_us: int = 50,
     max_queue_size: int = 1 << 17,
@@ -84,6 +150,7 @@ def calibrate_agent(
     devices: Sequence[int] = (),
 ) -> dict[str, float]:
     """Play `games` single-threaded mirror games and report per-move timing/budget stats."""
+    resolved_plies = resolve_max_plies(game, max_plies)
     ms: list[float] = []
     sims: list[float] = []
     evals: list[float] = []
@@ -93,7 +160,7 @@ def calibrate_agent(
             game,
             [{"seed": seed + g, "seat_configs": [seat, seat]}],
             threads=1,
-            max_plies=max_plies,
+            max_plies=resolved_plies,
             batch_size=batch_size,
             batch_timeout_us=batch_timeout_us,
             max_queue_size=max_queue_size,
@@ -107,24 +174,72 @@ def calibrate_agent(
             ms.append(float(ps["search_ms"]))
             sims.append(float(ps["simulations_done"]))
             evals.append(float(ps["network_evaluations"]))
-    elapsed = time.time() - t0
-    if not ms:
-        return {
-            "moves": 0, "elapsed_s": elapsed,
-            "search_ms_median": 0.0, "search_ms_p10": 0.0, "search_ms_p90": 0.0,
-            "sims_median": 0.0, "evals_median": 0.0, "evals_per_sec": 0.0,
-        }
-    ms_med = float(statistics.median(ms))
-    ev_med = float(statistics.median(evals))
+    return _summarize_calibration(ms, sims, evals, time.time() - t0)
+
+
+def calibrate_agents_abba(
+    game: str,
+    agents: dict[str, dict[str, Any]],
+    *,
+    games: int = 4,
+    seed: int = 777000,
+    max_plies: int | None = None,
+    batch_size: int = 2048,
+    batch_timeout_us: int = 50,
+    max_queue_size: int = 1 << 17,
+    inference_threads: int = 2,
+    providers: Sequence[str] = ("cuda", "cpu"),
+    devices: Sequence[int] = (),
+    abba: bool = True,
+) -> dict[str, dict[str, float]]:
+    """Calibrate multiple agents using symmetric A-B-B-A round interleaving.
+
+    Even rounds run agents in forward order and odd rounds run them in reverse
+    order (with identical seeds per round) to cancel GPU thermal drift, cold
+    start, and background jitter.
+    """
+    resolved_plies = resolve_max_plies(game, max_plies)
+    names = list(agents)
+    ms_by: dict[str, list[float]] = {n: [] for n in names}
+    sims_by: dict[str, list[float]] = {n: [] for n in names}
+    evals_by: dict[str, list[float]] = {n: [] for n in names}
+    elapsed_by: dict[str, float] = {n: 0.0 for n in names}
+
+    if abba and len(names) >= 2:
+        schedule: list[tuple[str, int]] = []
+        for g in range(games):
+            order = names if (g % 2 == 0) else list(reversed(names))
+            for nm in order:
+                schedule.append((nm, seed + g))
+    else:
+        schedule = [(nm, seed + g) for nm in names for g in range(games)]
+
+    for nm, g_seed in schedule:
+        seat = agents[nm]
+        t0 = time.time()
+        (r,) = run_arena_tasks(
+            game,
+            [{"seed": g_seed, "seat_configs": [seat, seat]}],
+            threads=1,
+            max_plies=resolved_plies,
+            batch_size=batch_size,
+            batch_timeout_us=batch_timeout_us,
+            max_queue_size=max_queue_size,
+            inference_threads=inference_threads,
+            providers=providers,
+            devices=devices,
+        )
+        elapsed_by[nm] += time.time() - t0
+        for ps in r["ply_stats"]:
+            if ps["simulations_done"] == 0:
+                continue
+            ms_by[nm].append(float(ps["search_ms"]))
+            sims_by[nm].append(float(ps["simulations_done"]))
+            evals_by[nm].append(float(ps["network_evaluations"]))
+
     return {
-        "moves": len(ms),
-        "elapsed_s": elapsed,
-        "search_ms_median": ms_med,
-        "search_ms_p10": float(np.percentile(ms, 10)),
-        "search_ms_p90": float(np.percentile(ms, 90)),
-        "sims_median": float(statistics.median(sims)),
-        "evals_median": ev_med,
-        "evals_per_sec": ev_med / max(1e-9, ms_med) * 1000.0,
+        nm: _summarize_calibration(ms_by[nm], sims_by[nm], evals_by[nm], elapsed_by[nm])
+        for nm in names
     }
 
 

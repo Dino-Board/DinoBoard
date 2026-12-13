@@ -10,7 +10,7 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 
 > **严禁自举价值目标（TD(λ) 禁令）**：在 AlphaZero 自弈训练中，价值头**必须始终监督纯终局真实胜负 `z`**。`value_target_td_lambda` 已在框架中被彻底删除并显式拦截——在 60–150+ ply 的长局桌游中，任何 `TD(λ) < 1` 都会导致开局终局权重衰减至 `<0.1%`，引发严重的**自举价值塌缩**（训练 `v_loss` 假跌、独立终局 `v_MSE` 与相关性恶化）。详见 `docs/EXTENDING_NETWORK_AND_SEARCH.md`。
 
-> **AlphaZero 自弈搜索选型与 `world_cap` / `gumbel_c_scale` 规则**：AlphaZero 自弈可通过 `scripts/search_arena.py` 在目标模拟预算下实测对比 **PUCT**（配 `dirichlet_shaped: true`、`root_policy_temperature`、`playout_cap`）与 **Gumbel / `turn_gumbel`**（片内对齐 CRN 修复后 `world_cap` 按 **`K ∝ √sims`** 缩放，严禁对随机游戏设 `world_cap=1`）。若在低模拟数自弈中使用 Gumbel，**`gumbel_c_scale` 务必保持 `~1.0` 防止熵坍缩**（高模拟数推理再压小至 `0.1–0.3`）。详见 [`docs/experiments/crn_gumbel_4games_tuning/README.md`](experiments/crn_gumbel_4games_tuning/README.md) 与 [`docs/experiments/gumbel_worldcap_q_fluctuation/README.md`](experiments/gumbel_worldcap_q_fluctuation/README.md)。
+> **搜索选型与 `world_cap` / `gumbel_c_scale` 规则**：训练期定期评测默认用零调参 **`PUCT (c_puct=1.4, fpu_reduction=0.2)`**（随机游戏 `world_cap ≈ √S_bench`，每 12h 测 200 局占 ~1% 耗时）。AlphaZero 自弈可通过 `scripts/search_arena.py` 在目标模拟预算下实测对比 **PUCT** 与 **Gumbel / `turn_gumbel`**（片内对齐 CRN 修复后 `world_cap` 按 **`K ∝ √sims`** 缩放，严禁对随机游戏设 `world_cap=1`；低模拟数 Gumbel 自弈时 **`gumbel_c_scale` 务必保持 `~1.0` 防止熵坍缩**）。发版大预算部署（`3.0s/步`）默认锁死**裸 `gumbel`**（`gumbel_batch_slices=true`、`gumbel_rescale_values=false`、`turn_dag_share=false`，以 `gumbel_c_scale ≈ 1.0` 为通用标尺在 `1.0s` 档单变量调优并在 `3.0s` 终审对照 `puct=1.4`；`0.1–0.3` 仅适用于 `~100` sim 网页推理）。详见 `new-game-playbook` Step 7 与 [`docs/experiments/crn_gumbel_4games_tuning/README.md`](experiments/crn_gumbel_4games_tuning/README.md)。
 
 ---
 

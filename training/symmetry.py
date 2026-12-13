@@ -38,6 +38,8 @@ class SymmetryAugmenter:
         if len(symmetries) < 2:
             raise ValueError("symmetry augmentation needs an encoder with at least one non-identity symmetry")
         self.count = len(symmetries)
+        self.action_map = np.stack(
+            [np.asarray(s["action_map"], dtype=np.int64) for s in symmetries])
         self.action_gather = np.stack(
             [_gather_from_map(s["action_map"], action_space, "action_map") for s in symmetries])
         if not np.array_equal(self.action_gather[0], np.arange(action_space)):
@@ -92,10 +94,45 @@ class SymmetryAugmenter:
                 out[rows] = p[rows][:, self.action_gather[g]]
         return out
 
+    def action_ids(self, a: np.ndarray, sym: np.ndarray) -> np.ndarray:
+        """Transform scalar action indices `[B]` via `new_a[i] = action_map[sym[i], a[i]]`."""
+        return self.action_map[sym, np.asarray(a, dtype=np.int64)]
+
     def transform(self, x: np.ndarray, action_rows: list[np.ndarray],
                   sym: np.ndarray) -> tuple[np.ndarray, list[np.ndarray]]:
         """Features and every action-indexed array ([B, action_space]) of a batch."""
         return self.features(x, sym), [self.actions(p, sym) for p in action_rows]
+
+    def transform_on_policy(
+        self,
+        feats: np.ndarray | list[np.ndarray],
+        mask: np.ndarray,
+        actions: np.ndarray,
+        sym: np.ndarray,
+    ) -> tuple[np.ndarray | list[np.ndarray], np.ndarray, np.ndarray]:
+        """Transform `(feats, legal_mask, action_ids)` for on-policy trainers (KLENT/CPO).
+
+        Supports both fixed-width `[B, W]` arrays and variable-length token row lists
+        (grouped by row length so zero padding is avoided and original dtypes are kept).
+        """
+        new_mask = self.actions(mask, sym)
+        new_actions = self.action_ids(actions, sym)
+        if not isinstance(feats, list):
+            return self.features(feats, sym), new_mask, new_actions
+        out_rows = list(feats)
+        groups: dict[tuple[int, np.dtype], list[int]] = {}
+        for i, g in enumerate(sym):
+            if int(g) == 0:
+                continue
+            r = np.asarray(feats[i])
+            groups.setdefault((int(r.shape[0]), r.dtype), []).append(i)
+        for (_, dtype), idxs in groups.items():
+            idx_arr = np.asarray(idxs, dtype=np.int64)
+            block = np.stack([np.asarray(feats[i], dtype=dtype) for i in idxs], axis=0)
+            transformed = self.features(block, sym[idx_arr])
+            for k, orig_i in enumerate(idxs):
+                out_rows[orig_i] = transformed[k]
+        return out_rows, new_mask, new_actions
 
     def _tokens(self, x: np.ndarray, g: int) -> np.ndarray:
         tok = x.reshape(len(x), -1, self.token_dim)
@@ -135,6 +172,55 @@ class SampleSymmetryAugmenter:
             self.game_id, np.asarray(sym, dtype=np.int64), np.ascontiguousarray(x, dtype=np.float32),
             [np.ascontiguousarray(p, dtype=np.float32) for p in action_rows])
         return feats, list(rows)
+
+    def transform_on_policy(
+        self,
+        feats: np.ndarray | list[np.ndarray],
+        mask: np.ndarray,
+        actions: np.ndarray,
+        sym: np.ndarray,
+    ) -> tuple[np.ndarray | list[np.ndarray], np.ndarray, np.ndarray]:
+        """Transform `(feats, legal_mask, action_ids)` via sample-dependent C++ symmetries."""
+        actions_i64 = np.asarray(actions, dtype=np.int64)
+        new_mask = mask.copy()
+        new_actions = actions_i64.copy()
+        action_space = int(mask.shape[1])
+
+        def _apply_subset(idx_arr: np.ndarray, block: np.ndarray, orig_dtype: np.dtype) -> np.ndarray:
+            bsz = int(idx_arr.shape[0])
+            mask_f32 = mask[idx_arr].astype(np.float32)
+            one_hot = np.zeros((bsz, action_space), dtype=np.float32)
+            one_hot[np.arange(bsz), actions_i64[idx_arr]] = 1.0
+            t_feats, (t_mask, t_oh) = self.transform(block, [mask_f32, one_hot], sym[idx_arr])
+            mapped = np.argmax(t_oh, axis=1).astype(np.int64)
+            if not bool(np.all(t_oh[np.arange(bsz), mapped] > 0.5)):
+                raise ValueError("sample symmetry failed to preserve one-hot action image")
+            new_mask[idx_arr] = t_mask > 0.5
+            new_actions[idx_arr] = mapped
+            return t_feats.astype(orig_dtype, copy=False)
+
+        if not isinstance(feats, list):
+            nz = np.flatnonzero(sym != 0)
+            if nz.size == 0:
+                return feats, new_mask, new_actions
+            out_feats = feats.copy()
+            out_feats[nz] = _apply_subset(nz, feats[nz], feats.dtype)
+            return out_feats, new_mask, new_actions
+
+        out_rows = list(feats)
+        groups: dict[tuple[int, np.dtype], list[int]] = {}
+        for i, g in enumerate(sym):
+            if int(g) == 0:
+                continue
+            r = np.asarray(feats[i])
+            groups.setdefault((int(r.shape[0]), r.dtype), []).append(i)
+        for (_, dtype), idxs in groups.items():
+            idx_arr = np.asarray(idxs, dtype=np.int64)
+            block = np.stack([np.asarray(feats[i], dtype=np.float32) for i in idxs], axis=0)
+            transformed = _apply_subset(idx_arr, block, dtype)
+            for k, orig_i in enumerate(idxs):
+                out_rows[orig_i] = transformed[k]
+        return out_rows, new_mask, new_actions
 
 
 def parse_symmetry_augmentation(train_cfg: dict, game_id: str, *, feature_dim: int, action_space: int,

@@ -1613,12 +1613,15 @@ class FastOnnxExporter:
         self._make_fp16 = bool(make_fp16)
         self._initialized = False
         self._verified = False
-        self._fp32_model = None
-        self._fp16_model = None
-        # list of (TensorProto, state_dict_key, transform_fn)
-        self._fp32_map: list[tuple[Any, str, Any]] = []
-        # list of (TensorProto, state_dict_key, transform_fn, is_fp16_tensor)
-        self._fp16_map: list[tuple[Any, str, Any, bool]] = []
+        # Store stripped skeleton bytes + tensor locators instead of mutating a
+        # long-lived ModelProto in place (protobuf's upb backend allocates raw_data
+        # on an append-only Arena per ModelProto and never frees overwritten bytes).
+        self._fp32_skeleton: bytes | None = None
+        self._fp16_skeleton: bytes | None = None
+        # list of (kind, index, state_dict_key, transform_fn)
+        self._fp32_map: list[tuple[str, int, str, Any]] = []
+        # list of (kind, index, state_dict_key, transform_fn, is_fp16_tensor)
+        self._fp16_map: list[tuple[str, int, str, Any, bool]] = []
         self._needed_keys: set[str] = set()
 
     @staticmethod
@@ -1645,14 +1648,14 @@ class FastOnnxExporter:
                 or len(m1.graph.node) != len(m2.graph.node)):
             return False, []
         changing = []
-        for i1, i2 in zip(m1.graph.initializer, m2.graph.initializer):
+        for idx, (i1, i2) in enumerate(zip(m1.graph.initializer, m2.graph.initializer)):
             if i1.name != i2.name:
                 return False, []
             a1 = numpy_helper.to_array(i1)
             a2 = numpy_helper.to_array(i2)
             if not np.array_equal(a1, a2):
-                changing.append((f"init:{i1.name}", i1, i2))
-        for n1, n2 in zip(m1.graph.node, m2.graph.node):
+                changing.append((f"init:{i1.name}", "init", idx, i1, i2))
+        for idx, (n1, n2) in enumerate(zip(m1.graph.node, m2.graph.node)):
             if n1.SerializeToString() == n2.SerializeToString():
                 continue
             if (n1.op_type == "Constant" and n2.op_type == "Constant"
@@ -1662,7 +1665,7 @@ class FastOnnxExporter:
                     and n1.attribute[0].type == AttributeProto.TENSOR
                     and n2.attribute[0].type == AttributeProto.TENSOR):
                 out_name = n1.output[0] if n1.output else n1.name
-                changing.append((f"const:{out_name}", n1.attribute[0].t, n2.attribute[0].t))
+                changing.append((f"const:{out_name}", "const", idx, n1.attribute[0].t, n2.attribute[0].t))
             else:
                 return False, []
         return True, changing
@@ -1719,10 +1722,10 @@ class FastOnnxExporter:
                 m2_16 = onnx.load(str(p2_16))
 
         ok, changing32 = self._collect_changing_tensors(m1_32, m2_32)
-        fp32_map: list[tuple[Any, str, Any]] = []
+        fp32_map: list[tuple[str, int, str, Any]] = []
         fp32_by_key: dict[str, tuple[str, Any]] = {}
         if ok:
-            for tkey, t1, t2 in changing32:
+            for tkey, kind, idx, t1, t2 in changing32:
                 if t1.data_type != TensorProto.FLOAT or t2.data_type != TensorProto.FLOAT:
                     ok = False
                     break
@@ -1736,17 +1739,17 @@ class FastOnnxExporter:
                 if not np.array_equal(tfm(p2_sd_np[sd_key]), a2):
                     ok = False
                     break
-                fp32_map.append((t1, sd_key, tfm))
+                fp32_map.append((kind, idx, sd_key, tfm))
                 fp32_by_key[tkey] = (sd_key, tfm)
 
-        fp16_map: list[tuple[Any, str, Any, bool]] = []
+        fp16_map: list[tuple[str, int, str, Any, bool]] = []
         if ok and m1_16 is not None:
             if m2_16 is None:
                 ok = False
             else:
                 ok, changing16 = self._collect_changing_tensors(m1_16, m2_16)
                 if ok:
-                    for tkey, t1, t2 in changing16:
+                    for tkey, kind, idx, t1, t2 in changing16:
                         if tkey not in fp32_by_key or t1.data_type != t2.data_type:
                             ok = False
                             break
@@ -1756,22 +1759,34 @@ class FastOnnxExporter:
                             if not np.array_equal(_fp32_to_fp16_array(tfm(p2_sd_np[sd_key])), a2):
                                 ok = False
                                 break
-                            fp16_map.append((t1, sd_key, tfm, True))
+                            fp16_map.append((kind, idx, sd_key, tfm, True))
                         elif t1.data_type == TensorProto.FLOAT:
                             if not np.array_equal(tfm(p2_sd_np[sd_key]).astype(np.float32, copy=False), a2):
                                 ok = False
                                 break
-                            fp16_map.append((t1, sd_key, tfm, False))
+                            fp16_map.append((kind, idx, sd_key, tfm, False))
                         else:
                             ok = False
                             break
 
         if ok:
-            self._fp32_model = m1_32
-            self._fp16_model = m1_16
+            for kind, idx, _, _ in fp32_map:
+                tproto = m1_32.graph.initializer[idx] if kind == "init" else m1_32.graph.node[idx].attribute[0].t
+                tproto.ClearField("float_data")
+                tproto.ClearField("raw_data")
+            self._fp32_skeleton = m1_32.SerializeToString()
+            if m1_16 is not None:
+                for kind, idx, _, _, _ in fp16_map:
+                    tproto = m1_16.graph.initializer[idx] if kind == "init" else m1_16.graph.node[idx].attribute[0].t
+                    tproto.ClearField("float_data")
+                    tproto.ClearField("int32_data")
+                    tproto.ClearField("raw_data")
+                self._fp16_skeleton = m1_16.SerializeToString()
+            else:
+                self._fp16_skeleton = None
             self._fp32_map = fp32_map
             self._fp16_map = fp16_map
-            self._needed_keys = {k for _, k, _ in fp32_map} | {k for _, k, _, _ in fp16_map}
+            self._needed_keys = {k for _, _, k, _ in fp32_map} | {k for _, _, k, _, _ in fp16_map}
             self._verified = True
             return self.export(module, fp32_path, input_dim, fp16_path, write_fp32=True)
 
@@ -1817,29 +1832,34 @@ class FastOnnxExporter:
         }
         transformed: dict[tuple[str, int], np.ndarray] = {}
 
+        import onnx
+
         fp32_out: str | None = None
         if write_fp32:
-            assert self._fp32_model is not None
-            for tproto, sd_key, tfm in self._fp32_map:
+            assert self._fp32_skeleton is not None
+            m32 = onnx.ModelProto()
+            m32.ParseFromString(self._fp32_skeleton)
+            for kind, idx, sd_key, tfm in self._fp32_map:
+                tproto = m32.graph.initializer[idx] if kind == "init" else m32.graph.node[idx].attribute[0].t
                 arr = np.ascontiguousarray(tfm(sd_np[sd_key]), dtype=np.float32)
                 transformed[(sd_key, id(tfm))] = arr
-                tproto.ClearField("float_data")
                 tproto.raw_data = arr.tobytes()
-            fp32_out = self._write_atomic(fp32_path, self._fp32_model.SerializeToString())
+            fp32_out = self._write_atomic(fp32_path, m32.SerializeToString())
 
         fp16_out: str | None = None
         if self._make_fp16 and fp16_path is not None:
-            assert self._fp16_model is not None
-            for tproto, sd_key, tfm, is_fp16 in self._fp16_map:
+            assert self._fp16_skeleton is not None
+            m16 = onnx.ModelProto()
+            m16.ParseFromString(self._fp16_skeleton)
+            for kind, idx, sd_key, tfm, is_fp16 in self._fp16_map:
+                tproto = m16.graph.initializer[idx] if kind == "init" else m16.graph.node[idx].attribute[0].t
                 arr = transformed.get((sd_key, id(tfm)))
                 if arr is None:
                     arr = np.ascontiguousarray(tfm(sd_np[sd_key]), dtype=np.float32)
-                tproto.ClearField("float_data")
-                tproto.ClearField("int32_data")
                 if is_fp16:
                     tproto.raw_data = _fp32_to_fp16_array(arr).tobytes()
                 else:
                     tproto.raw_data = arr.tobytes()
-            fp16_out = self._write_atomic(fp16_path, self._fp16_model.SerializeToString())
+            fp16_out = self._write_atomic(fp16_path, m16.SerializeToString())
 
         return fp32_out, fp16_out
