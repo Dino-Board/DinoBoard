@@ -29,11 +29,24 @@ int compute_longest_path(const TicketToRideData& d, int p);
 
 // Dijkstra shortest remaining trains for player p to connect (city_a, city_b) using own edges (cost 0)
 // and open routes (cost = length). Returns >= 999 if disconnected.
-// If out_route_on_path is non-null, sets bits/flags for open routes along one shortest path.
-// If forbidden_route >= 0, treats that open route as unavailable (for chokepoint/bridge detection).
+// If out_route_on_path is non-null, sets bits/flags for open routes along ALL tied shortest paths.
+// If forbidden_route >= 0, treats that open route (and its 2p twin_route) as unavailable.
 int shortest_remaining_trains(const TicketToRideData& d, int p, int city_a, int city_b,
                               std::array<std::int8_t, kNumRoutes>* out_route_on_path = nullptr,
                               int forbidden_route = -1);
+
+// Allocation-free single-source shortest remaining train distances from start_city to all 36 cities.
+// If forbidden_route >= 0, forbids both forbidden_route and its 2p twin_route (2p corridor cut).
+std::array<int, kNumCities> shortest_dists_from(const TicketToRideData& d, int p, int start_city,
+                                                int forbidden_route = -1);
+
+// Allocation-free single-source minimum half-turn (card-unit) distances from start_city:
+//   - owned route: 0
+//   - open route with trains_left[p] >= length: 2 + min_card_deficit(d, p, r)
+//     (2 card-units = 1 turn to claim, plus 1 card-unit per missing card).
+// Returns >= 999 for unreachable cities under remaining train supply.
+std::array<int, kNumCities> min_turn_deficit_dists_from(const TicketToRideData& d, int p,
+                                                        int start_city);
 
 // Connected component IDs [0..kNumCities-1] under player p's claimed routes.
 std::array<int, kNumCities> player_components(const TicketToRideData& d, int p);

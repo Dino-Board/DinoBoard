@@ -1339,7 +1339,11 @@ static ActionId run_tree_search(
       n.visit_count += 1;
       n.value_sum += v;
 
-      if (use_turn_max) {
+      const bool node_use_turn_max =
+          use_turn_max &&
+          !(cfg_.opponent_selection == OpponentSelection::kFrozenPrior &&
+            n.to_play != root_player);
+      if (node_use_turn_max) {
         const float mean_v = n.value_sum / static_cast<float>(n.visit_count);
         bool any_visited_edge = false;
         double max_q = -std::numeric_limits<double>::infinity();
@@ -1763,6 +1767,16 @@ static ActionId run_tree_search(
     // RNG state the legacy code did (legacy: re-seed + re-run randomize per
     // sim; new: re-use the post-randomize state captured once per world).
     std::mt19937_64 sim_rng(world_rng);
+    // Dedicated opponent-prior sampling stream for kFrozenPrior, seeded by
+    // `slot` (gumbel_slice_idx[sim] in Gumbel, root_edge_dispatched in CRN
+    // turn_puct, or sim in PUCT): shares Common Random Numbers across sibling
+    // root candidates within the same slice while drawing fresh independent
+    // samples across slices even when `wk = slot % K` wraps around world_cap.
+    std::mt19937_64 prior_rng;
+    if (cfg_.opponent_selection == OpponentSelection::kFrozenPrior) {
+      prior_rng.seed(board_ai::rng::derive_subseed(
+          parent_seed, "mcts.prior", static_cast<std::uint64_t>(slot)));
+    }
 
     // Clone tracker so descent-time observe_public_event (below, after
     // each do_action_fast) doesn't pollute the world-shared template.
@@ -1871,7 +1885,17 @@ static ActionId run_tree_search(
       // parents (Childs et al. 2008).
       int best_edge = -1;
 
-      if (gumbel) {
+      // Frozen-prior on opponent nodes (Smooth-UCT-style): applies uniformly
+      // to both PUCT and Gumbel. Root (cur_idx == 0) and root_player's own
+      // interior continuation/future nodes always use the active search
+      // algorithm. See OpponentSelection comment in net_mcts.h.
+      const bool use_frozen_prior =
+          cur_idx != 0 &&
+          cfg_.opponent_selection == OpponentSelection::kFrozenPrior &&
+          nodes[cur_idx].to_play != root_player;
+      if (use_frozen_prior) {
+        best_edge = sample_index_by_prior(nodes[cur_idx].edges, prior_rng);
+      } else if (gumbel) {
         best_edge = cur_idx == 0
             ? gumbel_root_edge(sim)
             : gumbel_interior_edge(nodes, nodes[cur_idx], gumbel_cfg,
@@ -1883,16 +1907,7 @@ static ActionId run_tree_search(
             : select_non_gumbel_root_edge(sim, incoming_edge_visits);
         preselected_root_edge = -1;
       } else {
-        // Frozen-prior on opponent nodes (Smooth-UCT-style). Root always
-        // PUCT regardless. See OpponentSelection comment in net_mcts.h.
-        const bool use_frozen_prior =
-            cfg_.opponent_selection == OpponentSelection::kFrozenPrior &&
-            nodes[cur_idx].to_play != root_player;
-        if (use_frozen_prior) {
-          best_edge = sample_index_by_prior(nodes[cur_idx].edges, sim_rng);
-        } else {
-          best_edge = select_puct_edge(cur_idx, incoming_edge_visits, in_root_turn);
-        }
+        best_edge = select_puct_edge(cur_idx, incoming_edge_visits, in_root_turn);
       }
       if (best_edge < 0) {
         throw std::runtime_error("MCTS: failed to select an edge from expanded node");
@@ -2221,7 +2236,10 @@ static ActionId run_tree_search(
         stats->best_child_action_visits.push_back(ce.visit_count);
       }
       int best_ce = 0;
-      if (gumbel) {
+      const bool child_uses_frozen_prior =
+          cfg_.opponent_selection == OpponentSelection::kFrozenPrior &&
+          child_node.to_play != root_player;
+      if (gumbel && !child_uses_frozen_prior) {
         std::vector<float> child_sigma;
         gumbel_sigma_q(nodes, child_node, gumbel_cfg, cfg_.value_clip, false,
                        &child_sigma, &gumbel_completed_buf);
@@ -2291,10 +2309,10 @@ class GumbelSearchAlgorithm final : public ISearchAlgorithm {
           "NetMctsConfig: algorithm=gumbel needs a fixed simulation budget "
           "(Sequential Halving schedules it up front); time_limit_ms must be 0");
     }
-    if (cfg.opponent_selection != OpponentSelection::kPuct) {
+    if (cfg.opponent_selection != OpponentSelection::kPuct &&
+        cfg.opponent_selection != OpponentSelection::kFrozenPrior) {
       throw std::invalid_argument(
-          "NetMctsConfig: algorithm=gumbel selects interior edges itself; "
-          "opponent_selection must be puct");
+          "NetMctsConfig: invalid opponent_selection for algorithm=gumbel");
     }
     const GumbelParams g = parse_gumbel_params(spec);
     if (g.num_considered < 1 || !(std::isfinite(g.c_visit) && g.c_visit >= 0.0f) ||
@@ -2331,9 +2349,10 @@ class TurnGumbelSearchAlgorithm final : public ISearchAlgorithm {
       throw std::invalid_argument(
           "NetMctsConfig: algorithm=turn_gumbel needs a fixed simulation budget; time_limit_ms must be 0");
     }
-    if (cfg.opponent_selection != OpponentSelection::kPuct) {
+    if (cfg.opponent_selection != OpponentSelection::kPuct &&
+        cfg.opponent_selection != OpponentSelection::kFrozenPrior) {
       throw std::invalid_argument(
-          "NetMctsConfig: algorithm=turn_gumbel requires opponent_selection=puct");
+          "NetMctsConfig: invalid opponent_selection for algorithm=turn_gumbel");
     }
     const GumbelParams g = parse_gumbel_params(spec, true);
     if (g.num_considered < 1 || !(std::isfinite(g.c_visit) && g.c_visit >= 0.0f) ||

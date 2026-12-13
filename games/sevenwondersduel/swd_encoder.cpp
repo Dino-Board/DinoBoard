@@ -206,6 +206,33 @@ inline int relative_owner(int owner, int perspective) {
   return 0;
 }
 
+constexpr int kAge1Slots[25] = {1105, 1107, 1109, 1204, 1206, 1208, 1210, 1303, 1305,
+                                1307, 1309, 1311, 1402, 1404, 1406, 1408, 1410, 1412,
+                                1501, 1503, 1505, 1507, 1509, 1511, 1513};
+constexpr int kAge2Slots[25] = {2101, 2103, 2105, 2107, 2109, 2111, 2113, 2202, 2204,
+                                2206, 2208, 2210, 2212, 2303, 2305, 2307, 2309, 2311,
+                                2404, 2406, 2408, 2410, 2505, 2507, 2509};
+constexpr int kAge3Slots[23] = {3106, 3108, 3205, 3207, 3209, 3304, 3306, 3308, 3310,
+                                3403, 3405, 3407, 3409, 3411, 3504, 3506, 3508, 3510,
+                                3605, 3607, 3609, 3706, 3708};
+
+inline int draft_pos_for_slot(int age, int slot) {
+  if (age == 1 && slot >= 0 && slot < 25) return kAge1Slots[slot];
+  if (age == 2 && slot >= 0 && slot < 25) return kAge2Slots[slot];
+  if (age == 3 && slot >= 0 && slot < 23) return kAge3Slots[slot];
+  return -1;
+}
+
+inline int slot_for_draft_pos(int age, int pos) {
+  const int* arr = (age == 1) ? kAge1Slots : ((age == 2) ? kAge2Slots : ((age == 3) ? kAge3Slots : nullptr));
+  const int n = (age == 3) ? 23 : 25;
+  if (!arr) return -1;
+  for (int i = 0; i < n; ++i) {
+    if (arr[i] == pos) return i;
+  }
+  return -1;
+}
+
 }  // namespace
 
 SevenWondersDuelTokenEncoder::SevenWondersDuelTokenEncoder() {
@@ -301,6 +328,7 @@ void SevenWondersDuelTokenEncoder::encode_features(
   // Precompute mythology / offering tokens sitting on board positions & collected per player
   std::array<int, 4000> pos_myth_type{};
   std::array<bool, 4000> pos_has_offering{};
+  std::array<int, 4000> pos_offering_disc{};
   std::array<std::array<bool, 6>, 2> player_has_myth{};
   std::array<int, 2> player_myth_count{};
   std::array<int, 2> player_offering_discount{};
@@ -308,11 +336,19 @@ void SevenWondersDuelTokenEncoder::encode_features(
     const auto ref = ToMaterialRef(m);
     const auto& pl = d.materials[m];
     if (!ref) continue;
-    if (pl.zone == Zone::kBoard && pl.position >= 0 && pl.position < 4000) {
+    if (pl.zone == Zone::kBoard) {
       if (ref->kind == MaterialKind::kMythology) {
-        pos_myth_type[static_cast<std::size_t>(pl.position)] = kMythologyTokens[ref->id - 1].type;
+        const int dp = draft_pos_for_slot(1, pl.position);
+        if (dp >= 0 && dp < 4000) {
+          pos_myth_type[static_cast<std::size_t>(dp)] = kMythologyTokens[ref->id - 1].type;
+        }
       } else if (ref->kind == MaterialKind::kOffering) {
-        pos_has_offering[static_cast<std::size_t>(pl.position)] = true;
+        const int dp = draft_pos_for_slot(2, pl.position);
+        if (dp >= 0 && dp < 4000) {
+          pos_has_offering[static_cast<std::size_t>(dp)] = true;
+          pos_offering_disc[static_cast<std::size_t>(dp)] =
+              is_visible_to(pl, me) ? kOfferingTokens[ref->id - 1].discount : 0;
+        }
       }
     } else if (pl.zone == Zone::kPlayerArea && (pl.owner == 0 || pl.owner == 1)) {
       if (ref->kind == MaterialKind::kMythology) {
@@ -370,6 +406,53 @@ void SevenWondersDuelTokenEncoder::encode_features(
       }
     }
   }
+
+  std::array<int, sevenwondersduel::kMaterialCount> sole_unlocks_cnt{};
+  std::array<int, sevenwondersduel::kMaterialCount> sole_unlocks_facedown{};
+  std::array<bool, sevenwondersduel::kMaterialCount> sole_unlocks_token{};
+  for (MaterialIndex a : board_cards) {
+    if (covered_by_cnt[a] != 1) continue;
+    auto [ra, ca] = card_rc[a];
+    const int pa = d.materials[a].position;
+    const bool a_has_tok =
+        (pa >= 0 && pa < 4000) &&
+        (pos_myth_type[static_cast<std::size_t>(pa)] != 0 || pos_has_offering[static_cast<std::size_t>(pa)]);
+    for (MaterialIndex b : board_cards) {
+      if (a == b) continue;
+      auto [rb, cb] = card_rc[b];
+      if (rb == ra + 1 && std::abs(cb - ca) == 1) {
+        ++sole_unlocks_cnt[b];
+        if (!is_visible_to(d.materials[a], me)) ++sole_unlocks_facedown[b];
+        if (a_has_tok) sole_unlocks_token[b] = true;
+      }
+    }
+  }
+
+  int unseen_age_shields = 0;
+  std::array<int, 8> unseen_age_sci{};
+  int facedown_base_on_board = 0;
+  int facedown_senators_on_board = 0;
+  const MaterialIndex b_off =
+      static_cast<MaterialIndex>(kMaterialOffsets[static_cast<std::size_t>(MaterialKind::kBuilding)]);
+  for (int i = 0; i < atom::kBuildingCount; ++i) {
+    const auto& pl = d.materials[b_off + i];
+    const auto& bd = kBuildings[static_cast<std::size_t>(i)];
+    if (!is_visible_to(pl, me) && bd.age == display_age) {
+      unseen_age_shields += bd.item.military;
+      const int sym = bd.item.scientific_symbol;
+      if (sym >= 1 && sym <= 7) ++unseen_age_sci[static_cast<std::size_t>(sym)];
+    }
+  }
+  for (MaterialIndex m : board_cards) {
+    if (!is_visible_to(d.materials[m], me)) {
+      const auto& bd = kBuildings[static_cast<std::size_t>(m - b_off)];
+      if (bd.age <= 3) ++facedown_base_on_board;
+      else if (bd.age == 5) ++facedown_senators_on_board;
+    }
+  }
+  (void)pos_offering_disc;
+  (void)sole_unlocks_cnt; (void)sole_unlocks_facedown; (void)sole_unlocks_token;
+  (void)unseen_age_shields; (void)unseen_age_sci; (void)facedown_base_on_board; (void)facedown_senators_on_board;
 
   // Belief marginals (or exact uniform prior over unseen pool so Phase 1 -> Phase 2 has zero OOD!)
   const auto* bt = dynamic_cast<const SevenWondersDuelBeliefTracker*>(tracker);
@@ -501,10 +584,10 @@ void SevenWondersDuelTokenEncoder::encode_features(
     t[kF + 40] = (opp_chambers >= 5) ? 1.0f : 0.0f;
     t[kF + 41] = clamp01((static_cast<float>(me_vp - opp_vp) + 40.0f) / 80.0f);
     t[kF + 42] = clamp01((static_cast<float>(me_proj_vp - opp_proj_vp) + 50.0f) / 100.0f);
-    t[kF + 43] = static_cast<float>(me_vp) / 80.0f;
-    t[kF + 44] = static_cast<float>(opp_vp) / 80.0f;
+    t[kF + 43] = static_cast<float>(facedown_base_on_board) / 15.0f;
+    t[kF + 44] = static_cast<float>(facedown_senators_on_board) / 5.0f;
     t[kF + 45] = static_cast<float>(consp_deck_size) / 16.0f;
-    t[kF + 46] = static_cast<float>(discarded_buildings_cnt) / 20.0f;
+    t[kF + 46] = static_cast<float>(discarded_buildings_cnt) / 50.0f;
 
     // Factored prefix intent
     t[kF + 47] = static_cast<float>(st.prefix.size()) / static_cast<float>(kMaxPrefix);
@@ -525,14 +608,15 @@ void SevenWondersDuelTokenEncoder::encode_features(
     // Compact tracker behavioral summary
     if (bt) {
       const auto opp_u = static_cast<std::size_t>(opp);
-      const auto me_u = static_cast<std::size_t>(me);
       t[kF + 58] = static_cast<float>(bt->conspire_counts()[opp_u]) / 5.0f;
       t[kF + 59] = static_cast<float>(bt->prepare_counts()[opp_u]) / 5.0f;
-      const int lp = bt->last_prepare_step()[opp_u];
-      t[kF + 60] = (lp >= 0) ? clamp01(static_cast<float>(bt->public_event_count() - lp) / 40.0f) : 0.0f;
-      const int lt = bt->last_top_deck_step()[me_u];
-      const int lc = bt->last_conspire_step()[opp_u];
-      t[kF + 61] = (lt >= 0 && lc > lt) ? 1.0f : 0.0f;
+      t[kF + 60] = clamp01(static_cast<float>(bt->passed_trigger_turns()[opp_u]) / 12.0f);
+    }
+    t[kF + 61] = (persp_conflict < 0) ? 1.0f : (persp_conflict > 0 ? -1.0f : 0.0f);
+    t[kF + 62] = static_cast<float>(unseen_age_shields) / 12.0f;
+    constexpr std::array<int, 6> kBldSciSyms{{1, 3, 4, 5, 6, 7}};
+    for (int i = 0; i < 6; ++i) {
+      t[kF + 63 + i] = static_cast<float>(unseen_age_sci[static_cast<std::size_t>(kBldSciSyms[static_cast<std::size_t>(i)])]) / 2.0f;
     }
   }
 
@@ -587,24 +671,25 @@ void SevenWondersDuelTokenEncoder::encode_features(
   // =========================================================================
   // 3. kTokPlayer (2 tokens: self, opponent — anchored for seat-equivariant SelectStartPlayer!)
   // =========================================================================
+  int own_built_wonders_me = 0;
   for (int rel_p = 0; rel_p < 2; ++rel_p) {
     const int p = (rel_p == 0) ? me : opp;
     const auto& res = (rel_p == 0) ? me_res : opp_res;
     float* t = push_token(*out, 0, kAnchorPlayerBase + p, kTokPlayer);
     t[kF + 0] = (rel_p == 0) ? 1.0f : 0.0f;  // is_self
-    t[kF + 1] = (d.current.actor == p) ? 1.0f : 0.0f;
     t[kF + 2] = (p == d.tracks.game_start_player) ? 1.0f : 0.0f;
-    t[kF + 3] = static_cast<float>(d.players[p].coins) / 25.0f;
+    t[kF + 3] = static_cast<float>(d.players[p].coins) / 50.0f;
     t[kF + 4] = static_cast<float>(d.players[p].astarte_coins) / 7.0f;
-    t[kF + 5] = static_cast<float>(spendable_coins(d, p)) / 25.0f;
+    t[kF + 5] = std::log1p(static_cast<float>(std::max(0, spendable_coins(d, p)))) / 4.0f;
     for (int r = 0; r < 5; ++r) {
       t[kF + 6 + r] = static_cast<float>(res[static_cast<std::size_t>(r)]) / 5.0f;
     }
     for (int bt_i = 1; bt_i <= 8; ++bt_i) {
       t[kF + 11 + (bt_i - 1)] = static_cast<float>(rules::BuiltBuildingCount(d, p, static_cast<BuildingType>(bt_i))) / 8.0f;
     }
+    const bool has_theology = is_owned_by(d, mat_idx(MaterialKind::kProgress, 9), p);
     std::array<bool, 5> fixed_trade{};
-    int brown_choice = 0, grey_choice = 0, own_wonders_built = 0, own_wonders_unbuilt = 0;
+    int brown_choice = 0, grey_choice = 0, own_wonders_built = 0, own_wonders_unbuilt = 0, ready_extra_wonders = 0;
     int own_unprep_consp = 0, own_prep_consp = 0, own_offerings = 0, own_progress = 0;
     std::array<int, 8> sci_sym_counts{};
     for (MaterialIndex m = 0; m < sevenwondersduel::kMaterialCount; ++m) {
@@ -627,8 +712,18 @@ void SevenWondersDuelTokenEncoder::encode_features(
           ++sci_sym_counts[static_cast<std::size_t>(bd.item.scientific_symbol)];
         }
       } else if (ref->kind == MaterialKind::kWonder && pl.zone == Zone::kPlayerArea) {
-        if ((pl.flags & static_cast<MaterialFlags>(MaterialFlag::kConstructed)) != 0) ++own_wonders_built;
-        else ++own_wonders_unbuilt;
+        const auto& wd = kWonders[ref->id - 1];
+        if ((pl.flags & static_cast<MaterialFlags>(MaterialFlag::kConstructed)) != 0) {
+          ++own_wonders_built;
+          if (wd.item.resource_choice_mask & 0x0E) ++brown_choice;
+          if (wd.item.resource_choice_mask & 0x30) ++grey_choice;
+        } else {
+          ++own_wonders_unbuilt;
+          if (built_wonders_total < 7 && (wd.extra_turn || has_theology) &&
+              rules::MinimumPayment(d, p, m).coin_cost <= spendable_coins(d, p)) {
+            ++ready_extra_wonders;
+          }
+        }
       } else if (ref->kind == MaterialKind::kProgress && pl.zone == Zone::kPlayerArea) {
         ++own_progress;
         const int sym = kProgressTokens[ref->id - 1].scientific_symbol;
@@ -642,21 +737,36 @@ void SevenWondersDuelTokenEncoder::encode_features(
         ++own_offerings;
       }
     }
+    if (is_owned_by(d, mat_idx(MaterialKind::kDivinity, 2), p)) ++sci_sym_counts[2];
+    if (is_owned_by(d, mat_idx(MaterialKind::kDivinity, 3), p)) {
+      const MaterialIndex b_off_ns = static_cast<MaterialIndex>(kMaterialOffsets[static_cast<std::size_t>(MaterialKind::kBuilding)]);
+      for (int bi = 0; bi < atom::kBuildingCount; ++bi) {
+        const auto& bpl = d.materials[b_off_ns + bi];
+        if (bpl.zone == Zone::kPlayerArea && bpl.owner == (1 - p) &&
+            (bpl.flags & static_cast<MaterialFlags>(MaterialFlag::kSnakeMarked)) != 0) {
+          const int sym = kBuildings[static_cast<std::size_t>(bi)].item.scientific_symbol;
+          if (sym >= 1 && sym <= 7) ++sci_sym_counts[static_cast<std::size_t>(sym)];
+        }
+      }
+    }
     int sci_pairs = 0;
     for (int s = 1; s <= 7; ++s) {
       if (sci_sym_counts[static_cast<std::size_t>(s)] >= 2) ++sci_pairs;
     }
 
-    for (int r = 0; r < 5; ++r) t[kF + 19 + r] = fixed_trade[static_cast<std::size_t>(r)] ? 1.0f : 0.0f;
+    if (p == me) own_built_wonders_me = own_wonders_built;
+    t[kF + 1] = static_cast<float>(ready_extra_wonders) / 4.0f;
+    for (int r = 0; r < 4; ++r) t[kF + 19 + r] = fixed_trade[static_cast<std::size_t>(r)] ? 1.0f : 0.0f;
+    t[kF + 23] = static_cast<float>(player_myth_count[static_cast<std::size_t>(p)]) / 5.0f;
     t[kF + 24] = static_cast<float>(brown_choice) / 3.0f;
     t[kF + 25] = static_cast<float>(grey_choice) / 3.0f;
-    t[kF + 26] = static_cast<float>(own_wonders_built) / 4.0f;
-    t[kF + 27] = static_cast<float>(own_wonders_unbuilt) / 4.0f;
+    t[kF + 26] = static_cast<float>(own_wonders_built) / 6.0f;
+    t[kF + 27] = static_cast<float>(own_wonders_unbuilt) / 6.0f;
     t[kF + 28] = static_cast<float>(own_progress) / 6.0f;
     t[kF + 29] = static_cast<float>(own_unprep_consp) / 3.0f;
     t[kF + 30] = static_cast<float>(own_prep_consp) / 3.0f;
     t[kF + 31] = static_cast<float>(own_offerings) / 3.0f;
-    t[kF + 32] = static_cast<float>(player_offering_discount[static_cast<std::size_t>(p)]) / 7.0f;
+    t[kF + 32] = static_cast<float>(player_offering_discount[static_cast<std::size_t>(p)]) / 9.0f;
     t[kF + 33] = static_cast<float>(d.senate_reserve[p]) / 12.0f;
     t[kF + 34] = static_cast<float>(rel_p == 0 ? me_chambers : opp_chambers) / 6.0f;
     t[kF + 35] = static_cast<float>(rel_p == 0 ? me_sci : opp_sci) / 6.0f;
@@ -672,16 +782,24 @@ void SevenWondersDuelTokenEncoder::encode_features(
     for (int k = 0; k < 10; ++k) {
       t[kF + 48 + k] = static_cast<float>(live_cats[static_cast<std::size_t>(k)]) / 30.0f;
     }
-    const int p_vp = (rel_p == 0) ? me_vp : opp_vp;
-    t[kF + 58] = static_cast<float>(p_vp) / 80.0f;
-    t[kF + 59] = static_cast<float>(rules::BlueVictoryPoints(d, p)) / 30.0f;
+    t[kF + 58] = static_cast<float>(sci_pairs) / 3.0f;
+    t[kF + 59] = static_cast<float>(2 + rules::BuiltBuildingCount(d, p, BuildingType::kYellow) +
+                                    (rules::ControlsDecree(d, p, 13) ? 2 : 0)) / 10.0f;
     // Unrealized endgame VP potentials (unbuilt wonders & Grand Temple conversions)
     t[kF + 60] = static_cast<float>(unrealized_wonder_vp[static_cast<std::size_t>(p)]) / 25.0f;
     t[kF + 61] = static_cast<float>(unrealized_grand_temple_vp[static_cast<std::size_t>(p)]) / 21.0f;
-    t[kF + 62] = static_cast<float>(rel_p == 0 ? me_proj_vp : opp_proj_vp) / 100.0f;
+    const int eff_blue = rules::BuiltBuildingCount(d, p, BuildingType::kBlue) +
+                         (rules::ControlsDecree(d, p, 12) ? 2 : 0);
+    t[kF + 62] = (eff_blue >= 4 ? 3.0f : (eff_blue >= 2 ? 2.0f : 1.0f)) / 3.0f;
     t[kF + 63] = is_constructed_wonder(d, mat_idx(MaterialKind::kWonder, 15), p) ? 1.0f : 0.0f;  // Sanctuary (-2 Pantheon)
-    t[kF + 64] = static_cast<float>(sci_pairs) / 3.0f;
-    t[kF + 65] = static_cast<float>(player_myth_count[static_cast<std::size_t>(p)]) / 5.0f;
+    const auto& opp_prod = (rel_p == 0) ? opp_res : me_res;
+    const bool raw_disc = rules::ControlsDecree(d, p, 10);
+    const bool mfg_disc = rules::ControlsDecree(d, p, 11);
+    for (int r = 0; r < 5; ++r) {
+      int up = fixed_trade[static_cast<std::size_t>(r)] ? 1 : (2 + opp_prod[static_cast<std::size_t>(r)]);
+      if ((r < 3 && raw_disc) || (r >= 3 && mfg_disc)) up = std::max(1, up - 1);
+      t[kF + 64 + r] = static_cast<float>(up) / 6.0f;
+    }
   }
 
   // Track emitted materials so no non-zero anchor_id is ever duplicated
@@ -691,40 +809,40 @@ void SevenWondersDuelTokenEncoder::encode_features(
   // 4. kTokChamber (6 tokens, anchors kAnchorChamberBase + 0..5)
   // =========================================================================
   constexpr std::array<float, 6> kChamberVpNorm{{1.0f / 3.0f, 2.0f / 3.0f, 1.0f, 1.0f, 2.0f / 3.0f, 1.0f / 3.0f}};
+  const MaterialIndex dec_off =
+      static_cast<MaterialIndex>(kMaterialOffsets[static_cast<std::size_t>(MaterialKind::kDecree)]);
   for (int c = 0; c < 6; ++c) {
-    int decree_id = 0;
-    bool decree_faceup = false;
-    MaterialIndex decree_mat = kNoMaterialIndex;
-    for (MaterialIndex m = kMaterialOffsets[static_cast<std::size_t>(MaterialKind::kDecree)];
-         m < kMaterialOffsets[static_cast<std::size_t>(MaterialKind::kDecree)] + 16; ++m) {
+    int ent_id = 0, tot_dec = 0, faceup_dec = 0, facedown_dec = 0;
+    std::uint32_t vis_fu_mask = 0;
+    for (MaterialIndex m = dec_off; m < dec_off + 16; ++m) {
       const auto& pl = d.materials[m];
-      if (pl.zone == Zone::kSenate && pl.position == c + 1) {
-        decree_mat = m;
+      if (pl.zone == Zone::kBoard && (pl.position / 10) == (c + 1)) {
+        ++tot_dec;
+        const bool fu = (pl.flags & static_cast<MaterialFlags>(MaterialFlag::kFaceUp)) != 0;
+        if (fu) ++faceup_dec; else ++facedown_dec;
         if (is_visible_to(pl, me)) {
-          decree_id = static_cast<int>(m - kMaterialOffsets[static_cast<std::size_t>(MaterialKind::kDecree)]) + 1;
-          decree_faceup = (pl.flags & static_cast<MaterialFlags>(MaterialFlag::kFaceUp)) != 0;
+          if (ent_id == 0) ent_id = static_cast<int>(m) + 1;
+          if (fu) vis_fu_mask |= (1u << static_cast<unsigned>(m - dec_off));
         }
-        break;
       }
     }
-    const int ent_id = (decree_id > 0) ? (static_cast<int>(decree_mat) + 1) : 0;
     float* t = push_token(*out, ent_id, kAnchorChamberBase + c, kTokChamber);
     const int my_inf = d.senate_influence[me][c];
     const int op_inf = d.senate_influence[opp][c];
     t[kF + 0] = static_cast<float>(c) / 5.0f;
     t[kF + 1] = (c < 2) ? 1.0f : 0.0f;
     t[kF + 2] = (c >= 2 && c < 4) ? 1.0f : 0.0f;
-    t[kF + 3] = (c >= 4) ? 1.0f : 0.0f;
+    t[kF + 3] = (facedown_dec > 0) ? 1.0f : 0.0f;
     t[kF + 4] = static_cast<float>(my_inf) / 6.0f;
     t[kF + 5] = static_cast<float>(op_inf) / 6.0f;
-    t[kF + 6] = static_cast<float>(my_inf - op_inf) / 6.0f;
+    t[kF + 6] = (my_inf > op_inf) ? 0.0f : clamp01(static_cast<float>(op_inf - my_inf + 1) / 4.0f);
     t[kF + 7] = (my_inf > op_inf) ? 1.0f : 0.0f;
     t[kF + 8] = (op_inf > my_inf) ? 1.0f : 0.0f;
-    t[kF + 9] = (my_inf == op_inf) ? 1.0f : 0.0f;
-    t[kF + 10] = (decree_id > 0) ? 1.0f : 0.0f;
-    t[kF + 11] = decree_faceup ? 1.0f : 0.0f;
-    if (decree_id >= 1 && decree_id <= 16) {
-      t[kF + 12 + (decree_id - 1)] = 1.0f;
+    t[kF + 9] = (my_inf > op_inf) ? clamp01(static_cast<float>(my_inf - op_inf) / 4.0f) : 0.0f;
+    t[kF + 10] = static_cast<float>(tot_dec) / 2.0f;
+    t[kF + 11] = static_cast<float>(faceup_dec) / 2.0f;
+    for (int id = 1; id <= 16; ++id) {
+      if ((vis_fu_mask & (1u << static_cast<unsigned>(id - 1))) != 0) t[kF + 12 + (id - 1)] = 1.0f;
     }
     const auto nk = d.current.kind;
     const bool section_active =
@@ -764,9 +882,10 @@ void SevenWondersDuelTokenEncoder::encode_features(
     float* t = push_token(*out, 0, kAnchorPantheonBase + s, kTokPantheonSlot);
     const int my_base = pantheon_base_cost(d, space, me);
     const int op_base = pantheon_base_cost(d, space, opp);
-    const int my_eff = std::max(0, my_base - (is_constructed_wonder(d, mat_idx(MaterialKind::kWonder, 15), me) ? 2 : 0) -
+    const int mult = (occupied && known_to_me && div_type == 6) ? 2 : 1;
+    const int my_eff = std::max(0, my_base * mult - (is_constructed_wonder(d, mat_idx(MaterialKind::kWonder, 15), me) ? 2 : 0) -
                                        player_offering_discount[static_cast<std::size_t>(me)]);
-    const int op_eff = std::max(0, op_base - (is_constructed_wonder(d, mat_idx(MaterialKind::kWonder, 15), opp) ? 2 : 0) -
+    const int op_eff = std::max(0, op_base * mult - (is_constructed_wonder(d, mat_idx(MaterialKind::kWonder, 15), opp) ? 2 : 0) -
                                        player_offering_discount[static_cast<std::size_t>(opp)]);
     t[kF + 0] = static_cast<float>(s) / 5.0f;
     t[kF + 1] = static_cast<float>(my_base) / 8.0f;
@@ -776,12 +895,14 @@ void SevenWondersDuelTokenEncoder::encode_features(
     t[kF + 5] = known_to_me ? 1.0f : 0.0f;
     if (div_type >= 1 && div_type <= 5) {
       t[kF + 6 + (div_type - 1)] = 1.0f;
+    } else if (div_type == 6) {
+      t[kF + 16] = 1.0f;
     }
     if (!st.prefix.empty() && st.prefix[0] == atom::kPantheonSlotBase + s) t[kF + 11] = 1.0f;
     t[kF + 12] = static_cast<float>(my_eff) / 8.0f;
     t[kF + 13] = static_cast<float>(op_eff) / 8.0f;
     // BGA Pantheon tell: who placed this hidden divinity?
-    if (bt) {
+    if (bt && occupied && !faceup) {
       const int plcr = bt->pantheon_placer()[static_cast<std::size_t>(s)];
       t[kF + 14] = (plcr == me + 1) ? 1.0f : 0.0f;
       t[kF + 15] = (plcr == opp + 1) ? 1.0f : 0.0f;
@@ -800,17 +921,29 @@ void SevenWondersDuelTokenEncoder::encode_features(
     t[kF + 3] = (pl.zone == Zone::kDiscard) ? 1.0f : 0.0f;
     t[kF + 4] = (pl.zone == Zone::kSelection) ? 1.0f : 0.0f;
     t[kF + 5] = static_cast<float>(relative_owner(pl.owner, me));
-    if (bd.age >= 1 && bd.age <= 6) t[kF + 6 + (bd.age - 1)] = 1.0f;
+    if (bd.age >= 1 && bd.age <= 6 && bd.age != 4) t[kF + 6 + (bd.age - 1)] = 1.0f;
 
     if (on_board) {
+      const auto [r_pos, c_pos] = card_rc[m];
+      t[kF + 9] = (r_pos == 1) ? 1.0f : 0.0f;
       t[kF + 12] = is_exposed[m] ? 1.0f : 0.0f;
       t[kF + 13] = static_cast<float>(covered_by_cnt[m]) / 2.0f;
       t[kF + 14] = static_cast<float>(covers_cnt[m]) / 2.0f;
       if (pl.position >= 0 && pl.position < 4000) {
-        const int mt = pos_myth_type[static_cast<std::size_t>(pl.position)];
+        const std::size_t pos_u = static_cast<std::size_t>(pl.position);
+        const int mt = pos_myth_type[pos_u];
         if (mt >= 1 && mt <= 5) t[kF + 15 + (mt - 1)] = 1.0f;
-        t[kF + 20] = pos_has_offering[static_cast<std::size_t>(pl.position)] ? 1.0f : 0.0f;
+        t[kF + 20] = pos_has_offering[pos_u]
+                         ? (pos_offering_disc[pos_u] > 0 ? static_cast<float>(pos_offering_disc[pos_u]) / 4.0f : 0.25f)
+                         : 0.0f;
       }
+      const int slot_idx = slot_for_draft_pos(display_age, pl.position);
+      t[kF + 63] = static_cast<float>(r_pos) / 7.0f;
+      t[kF + 64] = static_cast<float>(c_pos - 7) / 6.0f;
+      t[kF + 65] = static_cast<float>(slot_idx + 1) / 25.0f;
+      t[kF + 66] = static_cast<float>(sole_unlocks_cnt[m]) / 2.0f;
+      t[kF + 67] = static_cast<float>(sole_unlocks_facedown[m]) / 2.0f;
+      t[kF + 68] = sole_unlocks_token[m] ? 1.0f : 0.0f;
     }
 
     if (!visible) return;  // Never leak hidden building identity!
@@ -821,11 +954,29 @@ void SevenWondersDuelTokenEncoder::encode_features(
     t[kF + 30] = (bd.subtype == BuildingSubtype::kConspirator) ? 1.0f : 0.0f;
     t[kF + 31] = static_cast<float>(bd.item.victory_points) / 10.0f;
     t[kF + 32] = static_cast<float>(bd.item.military) / 3.0f;
-    t[kF + 33] = static_cast<float>(bd.item.coins) / 10.0f;
-    // 7-dim science symbol one-hot (replaces lossy scalar!)
+    const int dyn_coins =
+        bd.item.coins + bd.coins_per_wonder * own_built_wonders_me +
+        (bd.coins_per_building_type != BuildingType::kNone
+             ? bd.coins_per_building_amount * rules::BuiltBuildingCount(d, me, bd.coins_per_building_type)
+             : 0);
+    t[kF + 33] = static_cast<float>(dyn_coins) / 15.0f;
+    // 7-dim science symbol one-hot (replaces lossy scalar!; sym 2 unused on buildings -> t[kF+35] = downstream chain)
     if (bd.item.scientific_symbol >= 1 && bd.item.scientific_symbol <= 7) {
       t[kF + 34 + (bd.item.scientific_symbol - 1)] = 1.0f;
     }
+    const MaterialIndex b_base =
+        static_cast<MaterialIndex>(kMaterialOffsets[static_cast<std::size_t>(MaterialKind::kBuilding)]);
+    bool has_live_downstream_chain = false;
+    for (int bi = 0; bi < 91; ++bi) {
+      if (kBuildings[bi].linked_building == ref->id) {
+        const Zone tz = d.materials[b_base + static_cast<MaterialIndex>(bi)].zone;
+        if (tz != Zone::kDiscard && tz != Zone::kPlayerArea) {
+          has_live_downstream_chain = true;
+          break;
+        }
+      }
+    }
+    t[kF + 35] = has_live_downstream_chain ? 1.0f : 0.0f;
     t[kF + 41] = (bd.linked_building > 0) ? 1.0f : 0.0f;
     // Dedicated SnakeMarked channel (no longer overwritten by prefix!)
     t[kF + 42] = ((pl.flags & static_cast<MaterialFlags>(MaterialFlag::kSnakeMarked)) != 0) ? 1.0f : 0.0f;
@@ -844,12 +995,12 @@ void SevenWondersDuelTokenEncoder::encode_features(
     if (on_board || pl.zone == Zone::kSelection) {
       const auto mp = rules::MinimumPayment(d, me, m);
       const auto op = rules::MinimumPayment(d, opp, m);
-      const int my_total = mp.coin_cost + mp.trade_cost;
-      const int op_total = op.coin_cost + op.trade_cost;
-      t[kF + 55] = static_cast<float>(my_total) / 15.0f;
+      const int my_total = mp.coin_cost;
+      const int op_total = op.coin_cost;
+      t[kF + 55] = static_cast<float>(my_total) / 20.0f;
       t[kF + 56] = (my_total <= spendable_coins(d, me)) ? 1.0f : 0.0f;
       t[kF + 57] = mp.chain_free ? 1.0f : 0.0f;
-      t[kF + 58] = static_cast<float>(op_total) / 15.0f;
+      t[kF + 58] = static_cast<float>(op_total) / 20.0f;
       t[kF + 59] = (op_total <= spendable_coins(d, opp)) ? 1.0f : 0.0f;
       t[kF + 60] = op.chain_free ? 1.0f : 0.0f;
     }
@@ -880,6 +1031,13 @@ void SevenWondersDuelTokenEncoder::encode_features(
     if (bd.type == BuildingType::kBrown || bd.type == BuildingType::kGrey) {
       int pr = primary_produced_resource_rel(bd);
       if (pr > 0) rkey = pr;
+    } else if (bd.type == BuildingType::kYellow) {
+      for (int r = 1; r <= 5; ++r) {
+        if (bd.fixed_price_resources.values[static_cast<std::size_t>(r)] > 0) {
+          rkey = kRelResourceBase + (r - 1);
+          break;
+        }
+      }
     }
     set_rel(t, rkey, l0, l1, l2);
   };
@@ -931,10 +1089,17 @@ void SevenWondersDuelTokenEncoder::encode_features(
     }
     if (!constructed && (pl.owner == me || pl.owner == opp)) {
       const auto mp = rules::MinimumPayment(d, pl.owner, m);
-      const int tot = mp.coin_cost + mp.trade_cost;
-      t[kF + 17] = static_cast<float>(tot) / 15.0f;
+      const int tot = mp.coin_cost;
+      t[kF + 17] = static_cast<float>(tot) / 20.0f;
       t[kF + 18] = (tot <= spendable_coins(d, pl.owner)) ? 1.0f : 0.0f;
+      t[kF + 19] = static_cast<float>(mp.trade_cost) / 15.0f;
     }
+    const bool owner_has_theology =
+        (pl.owner == me || pl.owner == opp) && is_owned_by(d, mat_idx(MaterialKind::kProgress, 9), pl.owner);
+    t[kF + 20] = (!constructed && built_wonders_total < 7 && (wd.extra_turn || owner_has_theology)) ? 1.0f : 0.0f;
+    t[kF + 21] = (wd.item.resource_choice_mask & 0x0E) ? 1.0f : 0.0f;
+    t[kF + 22] = (wd.item.resource_choice_mask & 0x30) ? 1.0f : 0.0f;
+    t[kF + 23] = (!constructed && built_wonders_total >= 7) ? 1.0f : 0.0f;
     int l0 = 0, l1 = 0;
     top_two_cost_resource_rels(wd.item.cost, l0, l1);
     set_rel(t, 0, l0, l1, 0);
@@ -961,6 +1126,7 @@ void SevenWondersDuelTokenEncoder::encode_features(
     if (item.scientific_symbol >= 1 && item.scientific_symbol <= 7) {
       t[kF + 7 + (item.scientific_symbol - 1)] = 1.0f;
     }
+    t[kF + 14] = (pl.zone == Zone::kSelection && pl.position > 2800 && pl.position <= 2802) ? 1.0f : 0.0f;
   }
 
   // =========================================================================
@@ -990,11 +1156,15 @@ void SevenWondersDuelTokenEncoder::encode_features(
       t[kF + 12] = (my_cost <= spendable_coins(d, me) + player_offering_discount[static_cast<std::size_t>(me)]) ? 1.0f : 0.0f;
       t[kF + 13] = static_cast<float>(op_cost) / 8.0f;
       t[kF + 14] = (op_cost <= spendable_coins(d, opp) + player_offering_discount[static_cast<std::size_t>(opp)]) ? 1.0f : 0.0f;
+      t[kF + 23] = static_cast<float>(std::max(0, my_cost - player_offering_discount[static_cast<std::size_t>(me)])) / 16.0f;
+      t[kF + 24] = static_cast<float>(std::max(0, op_cost - player_offering_discount[static_cast<std::size_t>(opp)])) / 16.0f;
     }
     t[kF + 15] = static_cast<float>(dd.item.victory_points) / 10.0f;
     t[kF + 16] = static_cast<float>(dd.item.military) / 3.0f;
     t[kF + 17] = static_cast<float>(dd.item.coins) / 10.0f;
     t[kF + 20] = in_deck ? 1.0f : 0.0f;  // Known top-of-deck Divinity (Gate planning!)
+    t[kF + 21] = (dd.item.scientific_symbol == 2) ? 1.0f : 0.0f;
+    t[kF + 22] = (dd.type == 6) ? 1.0f : 0.0f;
     const int rel_key = (dd.type >= 1 && dd.type <= 5) ? (kRelDivTypeBase + (dd.type - 1)) : 0;
     set_rel(t, rel_key, rel_key);
   }
@@ -1015,6 +1185,36 @@ void SevenWondersDuelTokenEncoder::encode_features(
   // =========================================================================
   // 10. kTokConspiracy (visible own/triggered/selection + KNOWN IN-DECK + anonymous opp hidden with belief prior!)
   // =========================================================================
+  bool p_unbuilt_wonder[2] = {false, false};
+  bool p_built_wonder[2] = {false, false};
+  for (MaterialIndex wm = w_off; wm < w_off + 16; ++wm) {
+    const auto& wpl = d.materials[wm];
+    if (wpl.zone == Zone::kPlayerArea && (wpl.owner == 0 || wpl.owner == 1)) {
+      if ((wpl.flags & static_cast<MaterialFlags>(MaterialFlag::kConstructed)) != 0) p_built_wonder[wpl.owner] = true;
+      else p_unbuilt_wonder[wpl.owner] = true;
+    }
+  }
+  bool p_has_blue[2] = {false, false}, p_has_yellow[2] = {false, false};
+  bool p_has_green[2] = {false, false}, p_has_brown_grey[2] = {false, false};
+  for (int bi = 0; bi < 91; ++bi) {
+    const auto& bpl = d.materials[b_off + static_cast<MaterialIndex>(bi)];
+    if (bpl.zone == Zone::kPlayerArea && (bpl.owner == 0 || bpl.owner == 1) &&
+        ((bpl.flags & static_cast<MaterialFlags>(MaterialFlag::kConstructed)) != 0)) {
+      const BuildingType bt = kBuildings[bi].type;
+      if (bt == BuildingType::kBlue) p_has_blue[bpl.owner] = true;
+      else if (bt == BuildingType::kYellow) p_has_yellow[bpl.owner] = true;
+      else if (bt == BuildingType::kGreen) p_has_green[bpl.owner] = true;
+      else if (bt == BuildingType::kBrown || bt == BuildingType::kGrey) p_has_brown_grey[bpl.owner] = true;
+    }
+  }
+  bool has_row1_non_senator = false;
+  for (MaterialIndex bm : board_cards) {
+    const auto [r, c] = card_rc[bm];
+    if (r == 1 && is_visible_to(d.materials[bm], me) && kBuildings[bm - b_off].type != BuildingType::kSenator) {
+      has_row1_non_senator = true;
+      break;
+    }
+  }
   for (MaterialIndex m = co_off; m < co_off + 16; ++m) {
     const auto& pl = d.materials[m];
     if (pl.zone == Zone::kBox || pl.zone == Zone::kDiscard) continue;
@@ -1037,7 +1237,32 @@ void SevenWondersDuelTokenEncoder::encode_features(
       for (int cid = 0; cid < 16; ++cid) {
         t[kF + 6 + cid] = belief_marginals[static_cast<std::size_t>(cid)];
       }
-      t[kF + 22] = has_learned_belief ? 1.0f : 0.0f;
+    }
+    if (vis) {
+      const int cid = static_cast<int>(m - co_off) + 1;
+      const int act_p = (pl.owner == opp) ? opp : me;
+      const int tgt_p = 1 - act_p;
+      bool valid_tgt = true;
+      if (cid == 1) valid_tgt = (built_wonders_total < 7) && p_unbuilt_wonder[tgt_p];
+      else if (cid == 2) valid_tgt = (d.players[tgt_p].coins > 0);
+      else if (cid == 3) valid_tgt = p_has_blue[tgt_p];
+      else if (cid == 4) valid_tgt = p_has_yellow[tgt_p];
+      else if (cid == 7) valid_tgt = has_row1_non_senator;
+      else if (cid == 11) valid_tgt = !avail_vec.empty();
+      else if (cid == 13) valid_tgt = p_has_brown_grey[tgt_p];
+      else if (cid == 14) valid_tgt = (p_has_blue[0] && p_has_blue[1]) || (p_has_green[0] && p_has_green[1]);
+      else if (cid == 16) valid_tgt = p_built_wonder[tgt_p];
+      t[kF + 25] = valid_tgt ? 1.0f : 0.0f;
+      if (cid == 2) {
+        t[kF + 26] = static_cast<float>((static_cast<int>(d.players[tgt_p].coins) + 1) / 2) / 15.0f;
+      } else if (cid == 12) {
+        const int gain = 12 - static_cast<int>(d.senate_reserve[act_p]);
+        const int loss = std::min<int>(d.players[tgt_p].coins,
+                                       12 - static_cast<int>(d.senate_reserve[tgt_p]));
+        t[kF + 26] = static_cast<float>(gain + loss) / 15.0f;
+      }
+      t[kF + 27] = (cid == 6) ? 1.0f : 0.0f;
+      t[kF + 28] = ((cid >= 1 && cid <= 4) || cid == 9 || cid == 11 || cid == 14 || cid == 15) ? 1.0f : 0.0f;
     }
     if (in_deck && vis) {
       t[kF + 23] = 1.0f;  // Known in Conspiracy deck (BGA #2 top/bottom memory!)
@@ -1048,17 +1273,25 @@ void SevenWondersDuelTokenEncoder::encode_features(
   // =========================================================================
   // 11. kTokBuiltCard (built buildings, discard pile, selection buildings — visible only)
   // =========================================================================
-  const MaterialIndex b_off = static_cast<MaterialIndex>(kMaterialOffsets[static_cast<std::size_t>(MaterialKind::kBuilding)]);
   for (MaterialIndex m = b_off; m < b_off + 91; ++m) {
     if (emitted[m]) continue;
     const auto& pl = d.materials[m];
     if (pl.zone != Zone::kPlayerArea && pl.zone != Zone::kDiscard &&
         pl.zone != Zone::kSelection && pl.zone != Zone::kDraftPool &&
+        pl.zone != Zone::kWonderFoundation && pl.zone != Zone::kConspiracyFoundation &&
         !(pl.zone == Zone::kBox && d.current.kind == NodeKind::kConstructBuildingFromBox)) continue;
     if (!is_visible_to(pl, me)) continue;
-    float* t = push_token(*out, static_cast<int>(m) + 1, kAnchorMaterialBase + static_cast<int>(m), kTokBuiltCard);
-    emitted[m] = true;
+    const bool in_foundation =
+        (pl.zone == Zone::kWonderFoundation || pl.zone == Zone::kConspiracyFoundation);
+    const int anc_idx = in_foundation ? -1 : (kAnchorMaterialBase + static_cast<int>(m));
+    float* t = push_token(*out, static_cast<int>(m) + 1, anc_idx, kTokBuiltCard);
+    if (!in_foundation) emitted[m] = true;
     fill_building_features(t, m, pl, /*visible=*/true, /*on_board=*/false);
+    t[kF + 66] = (pl.zone == Zone::kWonderFoundation) ? 1.0f : 0.0f;
+    t[kF + 67] = (pl.zone == Zone::kConspiracyFoundation) ? 1.0f : 0.0f;
+    t[kF + 68] = (pl.zone == Zone::kWonderFoundation && pl.position >= 1 && pl.position <= 16)
+                     ? (static_cast<float>(pl.position) / 16.0f)
+                     : 0.0f;
   }
 }
 

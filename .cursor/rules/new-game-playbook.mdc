@@ -19,7 +19,7 @@ alwaysApply: false
 ```text
 - [ ] Step 1：官方规则书 PDF + 开源引擎差分测试（≥ 1,000 局，0 差异）
 - [ ] Step 2：社区高阶策略调研 + 主仓同类游戏对标 → Token Transformer 编码器（稠密 vs 稀疏注意力、RelationBias、棋盘无关泛化、状态规范化）
-- [ ] Step 3：社区高阶策略调研 + 主仓同类游戏对标 → 信念追踪器与神经网络信念模型（仅当隐藏信息与玩家决策强相关时）
+- [ ] Step 3：社区高阶策略调研 + 主仓同类游戏对标 → 信念追踪器与自回归 Transformer 信念网络（仅当隐藏信息与玩家决策强相关时）
 - [ ] Step 4：轻量教师引导（冻结 V1 / 开源强 AI / 策略规则启发式）— 极小预算，尽早切回纯自弈
 - [ ] Step 5：训练与防过拟合（分两节）— **5.1 无搜索训练路线（主推 `CPO-KLENT`）**：On-Policy 纯终局 z + `alpha/beta` 熵与信任域 + `cpo` 多 Follower + `opening_exploration`/`midgame_start` + `opponent_pool` + `score_head`/`ema`；**5.2 搜索训练路线（备选 `AlphaZero`）**：MCTS + 回放池 `reuse < 1.0` + 对称增强 + 全套 KataGo 防过拟合
 - [ ] Step 6：硬件吞吐调优（FP16 CUDA Graphs 2 的幂 `batch_size`，标定 `workers` / `leaf_batch_size` / 线程数）
@@ -30,7 +30,7 @@ alwaysApply: false
 
 1. **规则与差分校验**：下载官方规则书 PDF（如对接 BGA 则核对 BGA 勘误与平局细则）。寻找开源实现跑 `>= 1,000` 局同随机种子差分测试，严格比对状态转移、合法动作集、计分与平局判定。
 2. **Token Transformer 编码器**：先读 BGG/论坛高阶攻略并参考主仓现代 `token_transformer` 游戏（`harmonies`、`carcassonne`、`brass`、`burgundy`、`arknova`、`6nimmit`、`forestshuffle`）。当 token 数 `<= ~120` 时优先**全稠密注意力**；仅当 token 极多或强图局部结构时才开 `graph_sparse_mask = true`。务必单测验证 `RelationBias`（`links @ key^T`）存在非零边；**显式编码双方「未兑现的潜在分数」**（如自然和弦里盘面已达标但尚未放置的动物分、终局结算卡/黄板/未封口区域/农田与剩余资源折算分），避免模型只盯面上即时分产生短视误判；在状态层规范化顺序无关状态（如骰子排序）；将 `token_dim` 对齐到 8 的倍数以吃满 FP16 Tensor Core。
-3. **信念网络**：仅当对手暗牌/隐藏目标与公开行动强相关时训练信念网，参考 `coup`/`liarsdice`/`maskmen`（分类/联合分布）或 `6nimmit`/`arknova`/`brass`（自回归）；纯公开随机抽袋无需神经信念网。
+3. **信念网络（统一自回归 Transformer）**：仅当对手暗牌/隐藏目标与公开行动强相关时训练信念网，**统一采用自回归 Transformer 信念网络**（将视角掩码后的公开实体、未知牌池统计与公开行动/选秀/弃牌事件编码为结构化 Token，按 `sequence_nll` 在均匀合法发牌对数先验上逐元素自回归联合采样整套隐藏状态；禁止沿用旧式 `mlp` 分类/边际+IPF、`per_entity` 或定长倒序填充扁平向量编码）；纯公开随机抽袋/盲摸无需神经信念网。
 4. **仅做轻量引导**：教师优先级为冻结 V1 > 强开源 AI > 紧凑策略 C++ 启发式。比例克制、尽早退出（如 `initial_ratio ~0.5–0.7`，短 `hold_steps`，总步数 `< 3%` 内衰减至 0），避免继承教师盲区。走 `klent`/`ppo` 时优先短跑 AlphaZero 引导热启动后，再以 `--init-from <warmstart>/checkpoint.pt` 接纯自弈（`initial_ratio: 0.0`）。
 5. **训练与防过拟合**（全路线强制纯终局回报 `z` — **绝不**使用 TD(λ)/GAE 自举；`token_transformer` 优先 `"optimizer": {"type": "muon"}`）：
    - **5.1 无搜索训练路线（主推：`CPO-KLENT`，见 `docs/TRAINING_ALGORITHMS.md`）**：

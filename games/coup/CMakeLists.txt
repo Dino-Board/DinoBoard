@@ -1,6 +1,7 @@
 add_library(game_coup STATIC
     coup_state.cpp
     coup_rules.cpp
+    coup_belief.cpp
     coup_net_adapter.cpp
     coup_register.cpp
 )

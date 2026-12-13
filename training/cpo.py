@@ -47,6 +47,14 @@ _CPO_KEYS = {
     "init_noise_std",
 }
 
+_CPO_OPTIONAL_KEYS = {
+    "follower_alpha_scales",
+    "ess_target",
+    "kl_to_leader_lr",
+    "kl_to_leader_min",
+    "kl_to_leader_max",
+}
+
 _VALID_MATCHUP_MODES = ("vs_leader", "mirror", "mixed")
 
 
@@ -65,9 +73,16 @@ class CpoConfig:
     follower_alpha_max_scale: float
     diversity_coef: float
     init_noise_std: float
+    follower_alpha_scales: tuple[float, ...] | None = None
+    ess_target: float | None = None
+    kl_to_leader_lr: float = 0.02
+    kl_to_leader_min: float = 0.005
+    kl_to_leader_max: float = 1.0
 
     def follower_scales(self) -> list[float]:
-        """Linearly spaced per-follower exploration multipliers in [min, max]."""
+        """Per-follower exploration multipliers (explicit list or linear in [min, max])."""
+        if self.follower_alpha_scales is not None:
+            return list(self.follower_alpha_scales)
         k = self.num_followers
         if k == 1:
             return [0.5 * (self.follower_alpha_min_scale + self.follower_alpha_max_scale)]
@@ -80,12 +95,26 @@ def parse_cpo_config(block: Any, *, parent_path: str) -> CpoConfig | None:
     """Strictly parse an optional `cpo` dict inside `training.klent` or `training.ppo`."""
     if block is None:
         return None
-    if not isinstance(block, dict) or set(block) != _CPO_KEYS:
+    if (
+        not isinstance(block, dict)
+        or not _CPO_KEYS.issubset(block)
+        or not set(block).issubset(_CPO_KEYS | _CPO_OPTIONAL_KEYS)
+    ):
         raise ValueError(
-            f"{parent_path}.cpo must be an object with exactly {sorted(_CPO_KEYS)}, got {block!r}"
+            f"{parent_path}.cpo must be an object with exactly required {sorted(_CPO_KEYS)} "
+            f"(plus optional {sorted(_CPO_OPTIONAL_KEYS)}), got {block!r}"
         )
     if isinstance(block["num_followers"], bool):
         raise ValueError(f"{parent_path}.cpo.num_followers must be int >= 1")
+    raw_scales = block.get("follower_alpha_scales")
+    parsed_scales: tuple[float, ...] | None = None
+    if raw_scales is not None:
+        if not isinstance(raw_scales, (list, tuple)) or any(isinstance(x, bool) for x in raw_scales):
+            raise ValueError(f"{parent_path}.cpo.follower_alpha_scales must be a list of positive floats")
+        parsed_scales = tuple(float(x) for x in raw_scales)
+    raw_ess = block.get("ess_target")
+    if isinstance(raw_ess, bool):
+        raise ValueError(f"{parent_path}.cpo.ess_target must be float in (0, 1)")
     cfg = CpoConfig(
         num_followers=int(block["num_followers"]),
         kl_to_leader=float(block["kl_to_leader"]),
@@ -100,6 +129,11 @@ def parse_cpo_config(block: Any, *, parent_path: str) -> CpoConfig | None:
         follower_alpha_max_scale=float(block["follower_alpha_max_scale"]),
         diversity_coef=float(block["diversity_coef"]),
         init_noise_std=float(block["init_noise_std"]),
+        follower_alpha_scales=parsed_scales,
+        ess_target=float(raw_ess) if raw_ess is not None else None,
+        kl_to_leader_lr=float(block.get("kl_to_leader_lr", 0.02)),
+        kl_to_leader_min=float(block.get("kl_to_leader_min", 0.005)),
+        kl_to_leader_max=float(block.get("kl_to_leader_max", 1.0)),
     )
     if cfg.num_followers < 1:
         raise ValueError(f"{parent_path}.cpo.num_followers must be >= 1, got {cfg.num_followers}")
@@ -150,6 +184,27 @@ def parse_cpo_config(block: Any, *, parent_path: str) -> CpoConfig | None:
         raise ValueError(
             f"{parent_path}.cpo.follower_alpha_max_scale must be >= follower_alpha_min_scale, "
             f"got {cfg.follower_alpha_max_scale} < {cfg.follower_alpha_min_scale}"
+        )
+    if cfg.follower_alpha_scales is not None:
+        if len(cfg.follower_alpha_scales) != cfg.num_followers:
+            raise ValueError(
+                f"{parent_path}.cpo.follower_alpha_scales length must equal num_followers ({cfg.num_followers}), "
+                f"got {len(cfg.follower_alpha_scales)}"
+            )
+        if not all(math.isfinite(s) and s > 0.0 for s in cfg.follower_alpha_scales):
+            raise ValueError(
+                f"{parent_path}.cpo.follower_alpha_scales entries must be finite > 0, got {cfg.follower_alpha_scales}"
+            )
+    if cfg.ess_target is not None and not (math.isfinite(cfg.ess_target) and 0.0 < cfg.ess_target < 1.0):
+        raise ValueError(f"{parent_path}.cpo.ess_target must be in (0, 1), got {cfg.ess_target}")
+    if not (math.isfinite(cfg.kl_to_leader_lr) and cfg.kl_to_leader_lr > 0.0):
+        raise ValueError(f"{parent_path}.cpo.kl_to_leader_lr must be finite > 0, got {cfg.kl_to_leader_lr}")
+    if not (math.isfinite(cfg.kl_to_leader_min) and cfg.kl_to_leader_min > 0.0):
+        raise ValueError(f"{parent_path}.cpo.kl_to_leader_min must be finite > 0, got {cfg.kl_to_leader_min}")
+    if not (math.isfinite(cfg.kl_to_leader_max) and cfg.kl_to_leader_max >= cfg.kl_to_leader_min):
+        raise ValueError(
+            f"{parent_path}.cpo.kl_to_leader_max must be >= kl_to_leader_min, "
+            f"got {cfg.kl_to_leader_max} < {cfg.kl_to_leader_min}"
         )
     return cfg
 
@@ -490,10 +545,10 @@ class CpoFollowerHeads(nn.Module):
     def forward_follower_logits_detached_trunk(
         self, net: nn.Module, trunk_cache: tuple
     ) -> torch.Tensor:
-        """Re-project Follower policy logits with detached trunk features for pure
-        head-level JSD diversity repulsion (never distorts the shared Leader trunk)."""
-        scales = 1.0 + self.film_scale
-        shifts = self.film_shift
+        """Re-project Follower policy logits with detached trunk + FiLM features for pure
+        head-level JSD diversity repulsion (never distorts shared trunk or Follower Q-heads)."""
+        scales = 1.0 + self.film_scale.detach()
+        shifts = self.film_shift.detach()
         if self.is_token_transformer:
             h, g, n, anchor = trunk_cache
             return self._project_token_followers_fused(
@@ -531,6 +586,20 @@ class KlentCpoFollowerSelfplayWrapper(nn.Module):
         self.alpha_i = float(alpha_i)
         self.beta = float(beta)
         self.kl_to_leader = float(kl_to_leader)
+        dev = next(net.parameters()).device
+        self.register_buffer("coef_f_logits", torch.empty(1, dtype=torch.float32, device=dev))
+        self.register_buffer("coef_f_leader", torch.empty(1, dtype=torch.float32, device=dev))
+        self.register_buffer("coef_f_q", torch.empty(1, dtype=torch.float32, device=dev))
+        self.set_hyperparams(alpha_i, kl_to_leader)
+
+    def set_hyperparams(self, alpha: float, kl_to_leader: float) -> None:
+        self.alpha_i = float(alpha)
+        self.kl_to_leader = float(kl_to_leader)
+        denom = self.alpha_i + self.beta + self.kl_to_leader + 1e-12
+        with torch.no_grad():
+            self.coef_f_logits.fill_(self.beta / denom)
+            self.coef_f_leader.fill_(self.kl_to_leader / denom)
+            self.coef_f_q.fill_(1.0 / denom)
 
     @property
     def variable_tokens(self) -> bool:
@@ -544,9 +613,11 @@ class KlentCpoFollowerSelfplayWrapper(nn.Module):
         l_logits, l_value, f_logits, f_q = self.cpo_heads.forward_single_follower_klent(
             self.net, x, self.follower_idx
         )
-        denom = self.alpha_i + self.beta + self.kl_to_leader + 1e-12
-        improved = (self.beta * f_logits + self.kl_to_leader * l_logits + f_q) / denom
+        improved = f_logits * self.coef_f_logits + l_logits * self.coef_f_leader + f_q * self.coef_f_q
         return improved, l_value
+
+
+CpoKlentFollowerWrapper = KlentCpoFollowerSelfplayWrapper
 
 
 class PpoCpoFollowerSelfplayWrapper(nn.Module):
@@ -568,6 +639,203 @@ class PpoCpoFollowerSelfplayWrapper(nn.Module):
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         return self.cpo_heads.forward_single_follower_ppo(self.net, x, self.follower_idx)
+
+
+class FusedKlentCpoSelfplayWrapper(nn.Module):
+    """Single-trunk multi-head ONNX wrapper for Leader + K Followers in KLENT+CPO.
+
+    Evaluates the shared trunk (`net`) once and projects Leader + all K Followers,
+    returning `(all_improved_logits[B, (1 + K) * A], leader_value[B, P])`.
+
+    Pre-divided linear combination weights (`beta / denom_l`, `1 / denom_l`,
+    `beta / denom_f_i`, `gamma / denom_f_i`, `1 / denom_f_i`) are stored as
+    registered 1D float32 buffers rather than Python float constants or cross-buffer
+    expressions so `FastOnnxExporter` verifies 100% of initializers bit-exact and
+    updates `alpha` / `beta` / `kl_to_leader` (`gamma`) dynamically in `raw_data`
+    with zero TorchScript re-tracing.
+    """
+
+    def __init__(
+        self,
+        net: nn.Module,
+        q_head: nn.Module,
+        cpo_heads: CpoFollowerHeads,
+        alpha: float,
+        beta: float,
+        kl_to_leader: float,
+        follower_scales: list[float] | tuple[float, ...],
+    ):
+        super().__init__()
+        if len(follower_scales) != cpo_heads.num_followers:
+            raise ValueError(
+                f"follower_scales length {len(follower_scales)} != num_followers {cpo_heads.num_followers}"
+            )
+        self.net = net
+        self.q_head = q_head
+        self.cpo_heads = cpo_heads
+        self._beta = float(beta)
+        self._follower_scales = tuple(float(s) for s in follower_scales)
+        k = cpo_heads.num_followers
+        dev = next(net.parameters()).device
+        self.register_buffer("coef_l_logits", torch.empty(1, dtype=torch.float32, device=dev))
+        self.register_buffer("coef_l_q", torch.empty(1, dtype=torch.float32, device=dev))
+        self.register_buffer("coef_f_logits", torch.empty(k, dtype=torch.float32, device=dev))
+        self.register_buffer("coef_f_leader", torch.empty(k, dtype=torch.float32, device=dev))
+        self.register_buffer("coef_f_q", torch.empty(k, dtype=torch.float32, device=dev))
+        self.update_coefficients(alpha, beta, kl_to_leader, follower_scales)
+
+    def set_hyperparams(self, alpha: float, kl_to_leader: float) -> None:
+        self.update_coefficients(alpha, self._beta, kl_to_leader, self._follower_scales)
+
+    def update_coefficients(
+        self,
+        alpha: float,
+        beta: float,
+        kl_to_leader: float,
+        follower_scales: list[float] | tuple[float, ...],
+    ) -> None:
+        self._beta = float(beta)
+        self._follower_scales = tuple(float(s) for s in follower_scales)
+        a = float(alpha)
+        b = float(beta)
+        g = float(kl_to_leader)
+        denom_l = a + b + 1e-12
+        denoms_f = [a * float(s) + b + g + 1e-12 for s in follower_scales]
+        with torch.no_grad():
+            self.coef_l_logits.fill_(b / denom_l)
+            self.coef_l_q.fill_(1.0 / denom_l)
+            self.coef_f_logits.copy_(
+                torch.tensor([b / d for d in denoms_f], dtype=torch.float32, device=self.coef_f_logits.device)
+            )
+            self.coef_f_leader.copy_(
+                torch.tensor([g / d for d in denoms_f], dtype=torch.float32, device=self.coef_f_leader.device)
+            )
+            self.coef_f_q.copy_(
+                torch.tensor([1.0 / d for d in denoms_f], dtype=torch.float32, device=self.coef_f_q.device)
+            )
+
+    @property
+    def num_heads(self) -> int:
+        return 1 + self.cpo_heads.num_followers
+
+    @property
+    def variable_tokens(self) -> bool:
+        return bool(getattr(self.net, "variable_tokens", False))
+
+    @property
+    def token_dim(self) -> int:
+        return int(getattr(self.net, "token_dim", 0))
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self.cpo_heads.with_q_heads, "CpoFollowerHeads was built without Q heads"
+        k = self.cpo_heads.num_followers
+        # Project per follower directly against `h_i` / `emb_i` rather than folding
+        # `w * (1 + film_scale)` across two parameters, so TorchScript ONNX export
+        # preserves 1-to-1 state_dict initializers for `FastOnnxExporter`.
+        if self.cpo_heads.is_token_transformer:
+            h, g, n, anchor = self.net.forward_tokens(x)
+            l_logits = self.net.project_action_head(
+                h, g, n, anchor, self.net.pointer_head, self.net.global_policy
+            )
+            l_q = torch.tanh(self.net.project_action_head(
+                h, g, n, anchor, self.q_head.pointer_head, self.q_head.global_head
+            ))
+            l_value = self.net.value_head(g)
+            f_logits_list: list[torch.Tensor] = []
+            f_q_list: list[torch.Tensor] = []
+            for idx in range(k):
+                h_i, g_i = self.cpo_heads._modulate_tokens(h, g, idx)
+                f_logits_list.append(self.net.project_action_head(
+                    h_i, g_i, n, anchor,
+                    self.cpo_heads.policy_pointer_heads[idx],
+                    self.cpo_heads.policy_global_heads[idx],
+                ))
+                f_q_list.append(torch.tanh(self.net.project_action_head(
+                    h_i, g_i, n, anchor,
+                    self.cpo_heads.q_pointer_heads[idx],
+                    self.cpo_heads.q_global_heads[idx],
+                )))
+            f_logits = torch.stack(f_logits_list, dim=1)
+            f_q = torch.stack(f_q_list, dim=1)
+        else:
+            l_logits, l_value, emb = self.net.forward_with_embedding(x)
+            l_q = torch.tanh(self.q_head.head(emb))
+            f_logits_list = []
+            f_q_list = []
+            for idx in range(k):
+                emb_i = self.cpo_heads._modulate_emb(emb, idx)
+                f_logits_list.append(self.cpo_heads.policy_heads[idx](emb_i))
+                f_q_list.append(torch.tanh(self.cpo_heads.q_heads[idx](emb_i)))
+            f_logits = torch.stack(f_logits_list, dim=1)
+            f_q = torch.stack(f_q_list, dim=1)
+
+        imp_l = l_logits * self.coef_l_logits + l_q * self.coef_l_q
+        imp_f = (
+            f_logits * self.coef_f_logits.view(1, k, 1)
+            + l_logits.unsqueeze(1) * self.coef_f_leader.view(1, k, 1)
+            + f_q * self.coef_f_q.view(1, k, 1)
+        )
+        return torch.cat((imp_l, imp_f.flatten(1, 2)), dim=-1), l_value
+
+
+class FusedPpoCpoSelfplayWrapper(nn.Module):
+    """Single-trunk multi-head ONNX wrapper for Leader + K Followers in PPO+CPO.
+
+    Emits `(all_logits[B, (1 + K) * A], all_values[B, (1 + K) * P])`.
+    """
+
+    def __init__(self, net: nn.Module, cpo_heads: CpoFollowerHeads):
+        super().__init__()
+        self.net = net
+        self.cpo_heads = cpo_heads
+
+    @property
+    def num_heads(self) -> int:
+        return 1 + self.cpo_heads.num_followers
+
+    @property
+    def variable_tokens(self) -> bool:
+        return bool(getattr(self.net, "variable_tokens", False))
+
+    @property
+    def token_dim(self) -> int:
+        return int(getattr(self.net, "token_dim", 0))
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        assert not self.cpo_heads.with_q_heads, "CpoFollowerHeads was built with Q heads (KLENT mode)"
+        k = self.cpo_heads.num_followers
+        if self.cpo_heads.is_token_transformer:
+            h, g, n, anchor = self.net.forward_tokens(x)
+            l_logits = self.net.project_action_head(
+                h, g, n, anchor, self.net.pointer_head, self.net.global_policy
+            )
+            l_value = self.net.value_head(g)
+            f_logits_list: list[torch.Tensor] = []
+            f_val_list: list[torch.Tensor] = []
+            for idx in range(k):
+                h_i, g_i = self.cpo_heads._modulate_tokens(h, g, idx)
+                f_logits_list.append(self.net.project_action_head(
+                    h_i, g_i, n, anchor,
+                    self.cpo_heads.policy_pointer_heads[idx],
+                    self.cpo_heads.policy_global_heads[idx],
+                ))
+                f_val_list.append(torch.tanh(self.cpo_heads.value_heads[idx](g_i)))
+            f_logits = torch.stack(f_logits_list, dim=1)
+            f_vals = torch.stack(f_val_list, dim=1)
+        else:
+            l_logits, l_value, emb = self.net.forward_with_embedding(x)
+            f_logits_list = []
+            f_val_list = []
+            for idx in range(k):
+                emb_i = self.cpo_heads._modulate_emb(emb, idx)
+                f_logits_list.append(self.cpo_heads.policy_heads[idx](emb_i))
+                f_val_list.append(torch.tanh(self.cpo_heads.value_heads[idx](emb_i)))
+            f_logits = torch.stack(f_logits_list, dim=1)
+            f_vals = torch.stack(f_val_list, dim=1)
+        return (
+            torch.cat((l_logits, f_logits.flatten(1, 2)), dim=-1),
+            torch.cat((l_value, f_vals.flatten(1, 2)), dim=-1),
+        )
 
 
 def compute_ess_and_is_dev(is_ratios: torch.Tensor) -> tuple[float, float]:
@@ -594,7 +862,7 @@ def compute_discrete_jsd(f_logits: torch.Tensor, mask: torch.Tensor) -> torch.Te
     p = log_p.exp()
     zero = torch.zeros_like(p)
     h_each = -torch.where(m, p * log_p, zero).sum(dim=-1)  # [B, K]
-    p_bar = p.mean(dim=1)  # [B, A]
-    log_p_bar = torch.log(p_bar.clamp_min(1e-12))
+    log_p_bar = torch.logsumexp(log_p, dim=1) - math.log(f_logits.shape[1])
+    p_bar = log_p_bar.exp()
     h_bar = -torch.where(mask, p_bar * log_p_bar, torch.zeros_like(p_bar)).sum(dim=-1)  # [B]
     return (h_bar - h_each.mean(dim=1)).clamp_min(0.0)

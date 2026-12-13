@@ -2,6 +2,7 @@
 #include <any>
 #include <array>
 #include <cstdint>
+#include <fstream>
 #include <map>
 #include <memory>
 #include <random>
@@ -10,6 +11,8 @@
 #include <vector>
 
 #include "../../engine/core/game_registry.h"
+#include "../../heuristic/heuristic_config.h"
+#include "../../heuristic/mcts_pv_heuristic.h"
 #include "../../heuristic/random_heuristic.h"
 #include "forestshuffle_belief.h"
 #include "forestshuffle_data.h"
@@ -88,8 +91,15 @@ AnyMap serialize_forestshuffle(const IGameState& state) {
     }
     out[pfx + "trees"] = std::any(std::move(trees));
   }
-  static const std::string layout = ForestShuffleEncoder::layout_json();
-  out["encoder_layout"] = std::any(layout);
+  static const std::string layout_v2 = ForestShuffleEncoder::layout_json();
+  out["encoder_layout"] = std::any(layout_v2);
+  return out;
+}
+
+AnyMap serialize_forestshuffle_v1(const IGameState& state) {
+  AnyMap out = serialize_forestshuffle(state);
+  static const std::string layout_v1 = ForestShuffleEncoderV1::layout_json();
+  out["encoder_layout"] = std::any(layout_v1);
   return out;
 }
 
@@ -124,7 +134,8 @@ AnyMap describe_forestshuffle(ActionId action) {
   return m;
 }
 
-board_ai::GameBundle make_forestshuffle(const std::string& game_id, std::uint64_t seed) {
+board_ai::GameBundle make_forestshuffle(const std::string& game_id, std::uint64_t seed,
+                                        bool use_v1_encoder = false) {
   board_ai::GameBundle b;
   b.game_id = game_id;
   auto s = std::make_unique<ForestShuffleState>();
@@ -132,14 +143,30 @@ board_ai::GameBundle make_forestshuffle(const std::string& game_id, std::uint64_
   b.state = std::move(s);
   b.rules = std::make_unique<ForestShuffleRules>();
   b.value_model = std::make_unique<board_ai::DefaultStateValueModel>();
-  b.encoder = std::make_unique<ForestShuffleEncoder>();
+  if (use_v1_encoder) {
+    b.encoder = std::make_unique<ForestShuffleEncoderV1>();
+  } else {
+    b.encoder = std::make_unique<ForestShuffleEncoder>();
+  }
   b.belief_tracker = std::make_unique<ForestShuffleBeliefTracker>();
   b.belief_feature_extractor = std::make_unique<ForestShuffleBeliefFeatureExtractor>();
   b.belief_label_extractor = std::make_unique<ForestShuffleBeliefLabelExtractor>();
-  b.state_serializer = serialize_forestshuffle;
+  b.state_serializer = use_v1_encoder ? serialize_forestshuffle_v1 : serialize_forestshuffle;
   b.action_descriptor = describe_forestshuffle;
   b.heuristics.register_named("rule_v1", std::make_unique<ForestShuffleRuleHeuristic>("rule_v1"));
   b.heuristics.register_named("random", std::make_unique<board_ai::heuristic::RandomHeuristic>("random"));
+  {
+    const auto hc_v1 = board_ai::heuristic::load_mcts_pv_heuristic_config(
+        "forestshuffle", "v1_teacher_mcts", /*require_model_path=*/true);
+    if (std::ifstream(hc_v1.model_path).good()) {
+      static const ForestShuffleEncoderV1 v1_encoder;
+      b.heuristics.register_named(
+          "v1_teacher_mcts",
+          board_ai::heuristic::MctsPVHeuristic::make_from_onnx(
+              "v1_teacher_mcts", hc_v1.model_path, &v1_encoder, b.value_model.get(),
+              hc_v1.simulations, hc_v1.c_puct, hc_v1.world_cap, hc_v1.leaf_batch_size));
+    }
+  }
 
   b.install_event_protocol(
       extract_events_forestshuffle,
@@ -191,7 +218,11 @@ board_ai::GameBundle make_forestshuffle(const std::string& game_id, std::uint64_
 
 board_ai::GameRegistrar g_forestshuffle_registrar(
     "forestshuffle",
-    [](std::uint64_t seed) { return make_forestshuffle("forestshuffle", seed); });
+    [](std::uint64_t seed) { return make_forestshuffle("forestshuffle", seed, /*use_v1_encoder=*/false); });
+
+board_ai::GameRegistrar g_forestshuffle_v1_registrar(
+    "forestshuffle_v1",
+    [](std::uint64_t seed) { return make_forestshuffle("forestshuffle_v1", seed, /*use_v1_encoder=*/true); });
 
 }  // namespace
 

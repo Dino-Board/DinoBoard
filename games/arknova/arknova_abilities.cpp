@@ -63,10 +63,12 @@ void pick_options(State& s, int fi, std::vector<Option>& out) {
 
 void pick_apply(State& s, int fi, const Option& o, Chance&) {
   Frame& f = frame(s, fi);
+  const bool from_discard = f.d[fd::pick_from_discard] == 1;
   std::vector<CardIdx> cards = frame_list(f, fd::pick_n, fd::pick_cards);
   cards.erase(std::find(cards.begin(), cards.end(), o.a[0]));
   set_frame_list(f, fd::pick_n, fd::pick_cards, cards);
-  to_hand(s, f.player, o.a[0], false);
+  f.d[fd::pick_from_discard] = from_discard ? 1 : 0;
+  to_hand(s, f.player, o.a[0], from_discard);
   --f.d[fd::pick_count];
   if (f.d[fd::pick_count] <= 0 || cards.empty()) {
     discard_all(s, cards);
@@ -199,7 +201,7 @@ void pouch_apply(State& s, int fi, const Option& o, Chance&) {
   if (o.head == Head::done || f.d[fd::left] <= 0 || pl.hand_size <= 1) pop(s, fi);
   if (o.head == Head::tuck) {
     const bool seen = pl.hand_known[o.a[0]] || pl.maybe_tucked[o.a[0]];
-    remove_from_hand(s, p, o.a[0]);
+    remove_from_hand(s, p, o.a[0], /*face_down=*/true);
     if (pl.n_tucked >= kMaxTucked) engine_error("too many tucked cards");
     pl.tucked[pl.n_tucked++] = o.a[0];
     // Face down: the opponent cannot tell which of the cards it saw in the hand went.
@@ -207,6 +209,7 @@ void pouch_apply(State& s, int fi, const Option& o, Chance&) {
       if (pl.hand[c] && pl.hand_known[c]) pl.maybe_tucked[c] = 1;
     }
     if (seen) pl.maybe_tucked[o.a[0]] = 1;
+    reconcile_hidden_cards(pl);
     gain(s, p, EffectKind::kEffAppeal, kPouchAppeal);
   }
 }
@@ -407,7 +410,7 @@ void resolve_keyword(State& s, int p, Keyword k, int value, Chance& ch) {
         taken.push_back(s.discard.back());
         s.discard.pop_back();
       }
-      offer_pick(s, p, taken, 1);
+      offer_pick(s, p, taken, 1, /*from_discard=*/true);
       return;
     }
     case Keyword::kHUNTER: hunter(s, p, value, ch); return;
@@ -560,18 +563,19 @@ void resolve_keyword(State& s, int p, Keyword k, int value, Chance& ch) {
   engine_error(std::string("unknown ability ") + keyword_name(k));
 }
 
-void offer_pick(State& s, int p, const std::vector<CardIdx>& drawn, int keep) {
+void offer_pick(State& s, int p, const std::vector<CardIdx>& drawn, int keep, bool from_discard) {
   std::vector<CardIdx> revealed;
   for (CardIdx c : drawn) {
     if (c != kNoCard) revealed.push_back(c);
   }
   if (static_cast<int>(revealed.size()) <= keep) {
-    for (CardIdx c : revealed) to_hand(s, p, c, false);
+    for (CardIdx c : revealed) to_hand(s, p, c, from_discard);
     return;
   }
   int fi = push(s, FrameKind::ab_pick, p);
   set_frame_list(frame(s, fi), fd::pick_n, fd::pick_cards, revealed);
   frame(s, fi).d[fd::pick_count] = static_cast<std::int16_t>(keep);
+  frame(s, fi).d[fd::pick_from_discard] = from_discard ? 1 : 0;
 }
 
 void hunter(State& s, int p, int value, Chance& ch) {

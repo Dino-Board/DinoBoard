@@ -28,7 +28,8 @@ ROOT = Path(__file__).resolve().parents[2]
 CLASSES = 304
 # Belief feature blocks (ArknovaBeliefFeatureExtractor), CLASSES wide each, then the scalars.
 UNSEEN, OPP_KNOWN, OPP_MAYBE = 0, 1, 2
-SCALARS = 5 * CLASSES
+SCALARS = 3 * CLASSES
+NUM_SCALARS = 232
 
 
 def _belief_model(tmp_path, seed=7):
@@ -56,19 +57,23 @@ def _block(features, k):
 
 def test_metadata():
     meta = engine.game_metadata(GAME)
-    variant = json.loads((ROOT / "games/arknova/config/game.json").read_text())["variants"][GAME]
+    variants = json.loads((ROOT / "games/arknova/config/game.json").read_text())["variants"]
+    variant = variants[GAME]
     assert meta["has_belief_extractor"]
-    assert meta["belief_feature_dim"] == variant["belief_feature_dim"] == SCALARS + 128
+    assert meta["belief_feature_dim"] == variant["belief_feature_dim"] == SCALARS + NUM_SCALARS == 1144
+    assert all(v["belief_feature_dim"] == 1144 for v in variants.values())
     assert meta["belief_logit_count"] == variant["belief_logit_count"] == CLASSES
     assert meta["belief_sequence_layout"] == {"classes": CLASSES, "segments": 1, "prefix_dim": 2 * CLASSES + 1}
     belief = json.loads((ROOT / "games/arknova/config/belief.json").read_text())
     assert belief["type"] == "autoregressive" and belief["training"] == {"loss": "sequence_nll"}
+    assert belief["batch_norm"] is False
+    assert belief["architecture"] == [384, 384, 384, 384] and belief["head"] == [256, 256]
 
 
 def test_labels_are_possible_hands_of_the_pool(tmp_path):
     """Selfplay with a belief model, every ply, both observers. The pool is the unseen regular cards
-    of the features less the hand cards the mover named in its prefix; the label lies in it and has
-    as many cards as the opponent hides beyond those and its maybe-tucked cards."""
+    of the features (prefix-named cards already moved out of UNSEEN into OPP_KNOWN); the label lies in
+    it and has as many cards as the opponent hides beyond those and its maybe-tucked cards."""
     ep = engine.run_selfplay_episode(game_id=GAME, seed=21, model_path=get_test_model(GAME), simulations=6,
                                      max_game_plies=200, belief_model_path=_belief_model(tmp_path))
     assert ep["belief_samples"]
@@ -79,13 +84,12 @@ def test_labels_are_possible_hands_of_the_pool(tmp_path):
         hand = np.flatnonzero(np.asarray(bs["hand_counts"])[0])
         unseen = _block(x, UNSEEN)
         assert pool.shape == (CLASSES,) and set(np.unique(pool)) <= {0, 1}
-        assert np.all(unseen[pool == 1] == 1), "the pool holds a card the observer can place"
+        assert np.array_equal(unseen.astype(np.int32), pool.astype(np.int32)), "UNSEEN must match pool even mid-prefix"
         assert np.all(pool[hand] == 1), "a label card is outside the pool"
         assert not np.any(_block(x, OPP_KNOWN)[hand]) and not np.any(_block(x, OPP_MAYBE)[hand])
         not_visible = round(float(x[SCALARS + 1]) * 20)  # opponent hand cards the observer has not seen
-        named = int(unseen.sum() - pool.sum())
         maybe = int(_block(x, OPP_MAYBE).sum())
-        assert not_visible - named - maybe <= len(hand) <= not_visible - named
+        assert not_visible - maybe <= len(hand) <= not_visible
         exact += maybe == 0
         rows = engine.belief_sequence_training_rows(CLASSES, 1, pool[None].astype(np.int32),
                                                     np.asarray(bs["hand_counts"], dtype=np.int32)[None])
@@ -157,3 +161,94 @@ def test_training_loop_trains_the_belief_net(tmp_path, caplog):
         game_id=GAME, seed=3, model_path=str(tmp_path / "models" / "model_latest.onnx"), simulations=4,
         max_game_plies=60, belief_model_path=str(latest))
     assert ep["samples"] and ep["belief_samples"]
+
+
+def test_base_projects_populate_open_project_features_on_turn_1():
+    """On turn 1, before any project card enters s.projects, s.base_projects[0..2] must already
+    populate the 20-dim open-project block in belief features."""
+    for seed in (1, 2, 3, 4):
+        gs = engine.GameSession(GAME, seed=seed)
+        core = json.loads(gs.get_state_dict()["core_json"])
+        assert core["projects"] == [] and len(core["base_projects"]) == 3
+        x = np.asarray(gs.belief_features(0), dtype=np.float32)
+        open_proj = x[SCALARS + 21 : SCALARS + 41]
+        assert float(open_proj.sum()) >= 1.5, f"seed={seed}: base_projects did not populate open project features"
+
+
+def test_tracker_active_discards_and_perspective_invariance():
+    """observe_public_event records active opponent hand discards, ignores secret Pouch tucks
+    (projected to kHiddenHandCard), and stays byte-equal across perspectives."""
+    model_path = get_test_model(GAME)
+    traces = [
+        engine.run_selfplay_episode(game_id=GAME, seed=17, model_path=model_path,
+                                    simulations=4, max_game_plies=30, trace_perspective=p)
+        for p in range(2)
+    ]
+    obs = [engine.GameSession(GAME, seed=500 + p, model_path="", use_filter=False) for p in range(2)]
+    for p in range(2):
+        obs[p].apply_initial_observation(p, traces[p]["initial_observation"])
+    assert obs[0].get_belief_snapshot() == obs[1].get_belief_snapshot()
+
+    for ply_idx in range(len(traces[0]["observation_trace"])):
+        for p in range(2):
+            step_p = traces[p]["observation_trace"][ply_idx]
+            obs[p].apply_observation(step_p["action"], events=step_p["events"],
+                                     public_snapshot=step_p.get("public_snapshot", {}))
+        assert obs[0].get_belief_snapshot() == obs[1].get_belief_snapshot() == traces[0]["observation_trace"][ply_idx]["belief_snapshot_after"]
+
+    # Both players actively discarded 4 cards during setup_keep -> active_discards[1] >= 4.
+    x0 = np.asarray(obs[0].belief_features(0), dtype=np.float32)
+    assert x0[SCALARS + 200] >= 4.0 / 15.0 - 1e-6
+    assert float(x0[SCALARS + 201 : SCALARS + 204].sum()) >= 4.0 / 10.0 - 1e-6
+
+    # Secret Pouch tuck (ab_pouch -> kHiddenHandCard) must NOT increment active_discards, whereas discard_hand MUST.
+    host = engine.ExternalHost(GAME, 9, "map0")
+    st = json.loads(host.state_json())
+    hand1 = list(st["players"][1]["hand"])
+    assert len(hand1) >= 2
+    st["current"] = 1
+    base_frame = {"kind": "turn", "player": 0, "data": {}}
+    st["stack"] = [base_frame, {"kind": "ab_pouch", "player": 1, "data": {"left": 1}}]
+    gs_pouch = engine.GameSession(GAME, seed=9, model_path="", use_filter=False)
+    gs_pouch.load_external_state(json.dumps(st))
+    tuck_atoms = [atoms for key, atoms in gs_pouch.external_options() if json.loads(key)[0] == "tuck"][0]
+    gs_pouch.apply_action(tuck_atoms[0])
+    assert float(np.asarray(gs_pouch.belief_features(0), dtype=np.float32)[SCALARS + 200]) == 0.0
+
+    st["stack"] = [base_frame, {"kind": "discard_hand", "player": 1, "data": {"count": 1, "limit": None}}]
+    gs_disc = engine.GameSession(GAME, seed=9, model_path="", use_filter=False)
+    gs_disc.load_external_state(json.dumps(st))
+    disc_atoms = [atoms for key, atoms in gs_disc.external_options() if json.loads(key)[0] == "discard"][0]
+    gs_disc.apply_action(disc_atoms[0])
+    assert float(np.asarray(gs_disc.belief_features(0), dtype=np.float32)[SCALARS + 200]) == pytest.approx(1.0 / 15.0)
+
+
+def test_10cp_sample_world_prefers_high_yield_final_scoring_cards():
+    """After the 10-CP discard, sample_world samples opponent's kept Final Scoring card via best-of-2
+    endgame_yield on opponent's zoo while preserving exact final-deck card conservation."""
+    host = engine.ExternalHost(GAME, 12, "map0")
+    st = json.loads(host.state_json())
+    all_final = list(st["players"][0]["final_cards"]) + list(st["players"][1]["final_cards"]) + list(st["final_deck"])
+    assert len(all_final) == 11 and "003" in all_final and "006" in all_final
+    # Observer (seat 0) holds 006 (Naturalists Zoo); seat 1 holds 1 unseen final card, 9 remain in final_deck.
+    unseen_final = [c for c in all_final if c != "006"]
+    st["players"][0]["final_cards"] = ["006"]
+    st["players"][1]["final_cards"] = [unseen_final[0]]
+    st["final_deck"] = unseen_final[1:]
+    # Give seat 1 6+ science icons (2 science universities = 3 science icons, plus science sponsors from deck)
+    # so 003 Research Zoo scores full 4 CP while the other unseen final cards score 0 CP.
+    st["players"][1]["universities"] = ["science2", "science_rep"]
+    sci_sponsors = [c for c in ("201", "202", "203", "204", "206", "208", "225") if c in st["deck"]][:4]
+    for c in sci_sponsors:
+        st["deck"].remove(c)
+        st["players"][1]["zoo_cards"].append(c)
+    st["stack"] = [{"kind": "turn", "player": 0, "data": {}}]
+    st["current"] = 0
+
+    st["final_card_discarded"] = False
+    uniform_draws = json.loads(engine.external_rules_query(GAME, json.dumps(st), '{"q":"sample_opp_final"}'))
+    st["final_card_discarded"] = True
+    informed_draws = json.loads(engine.external_rules_query(GAME, json.dumps(st), '{"q":"sample_opp_final"}'))
+    uniform_rate = uniform_draws.count("003") / len(uniform_draws)
+    informed_rate = informed_draws.count("003") / len(informed_draws)
+    assert informed_rate > uniform_rate + 0.06 and informed_rate >= 0.16, (uniform_rate, informed_rate)

@@ -32,7 +32,12 @@
         "splendor_rules.cpp",
         "splendor_net_adapter.cpp",
         "splendor_register.cpp",
-        "heuristic/splendor_rule_heuristic.cpp"
+        "heuristic/splendor_rule_heuristic.cpp",
+        "splendor_v2_state.cpp",
+        "splendor_v2_rules.cpp",
+        "splendor_v2_net_adapter.cpp",
+        "splendor_v2_register.cpp",
+        "heuristic/splendor_v2_rule_heuristic.cpp"
       ]
     },
     {
@@ -93,6 +98,7 @@
       "sources": [
         "coup_state.cpp",
         "coup_rules.cpp",
+        "coup_belief.cpp",
         "coup_net_adapter.cpp",
         "coup_register.cpp"
       ]
@@ -330,6 +336,25 @@
         "ttr_encoder.cpp",
         "ttr_register.cpp",
         "heuristic/ttr_rule_heuristic.cpp"
+      ]
+    },
+    {
+      "id": "seasalt",
+      "enabled": true,
+      "framework_whitelist": true,
+      "capabilities": [
+        "hidden_info",
+        "snapshot",
+        "tracker"
+      ],
+      "sources": [
+        "seasalt_data.cpp",
+        "seasalt_state.cpp",
+        "seasalt_rules.cpp",
+        "seasalt_belief.cpp",
+        "seasalt_net_adapter.cpp",
+        "seasalt_register.cpp",
+        "heuristic/seasalt_rule_heuristic.cpp"
       ]
     }
   ]

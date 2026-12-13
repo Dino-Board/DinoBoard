@@ -16,32 +16,51 @@
 namespace board_ai::tickettoride {
 
 constexpr int kBeliefSamples = 128;
-constexpr int kBeliefHistLen = 24;
-constexpr int kBeliefFeatureDim = 512;  // 90 + 90 + 108 + 180 + 26 + 18 = 512 (FP16 8-aligned, 0 pad)
+constexpr int kBeliefHistLen = 28;
+constexpr int kBeliefOppChainLen = 12;
+// 90 + 90 + 90 + 108 + 240 + 27 + 27 + 96 = 768 (FP16 64-aligned, 0 pad)
+constexpr int kBeliefFeatureDim = 768;
 
 struct TtrEventRecord {
   std::int8_t actor = -1;
-  std::int8_t kind = 0;   // 1=faceup_draw, 2=blind_draw, 3=route_claimed, 4=tickets_drawn
+  // 1=faceup_draw, 2=blind_draw, 3=route_claimed, 4=tickets_drawn, 5=tickets_kept
+  std::int8_t kind = 0;
   std::int8_t color = -1;
   std::int8_t route = -1;
   std::int8_t aux = 0;
+  std::int16_t mask = 0;  // passed face-up colors bitmask (draws) or trains_left (tickets_kept)
 };
 
 struct TtrBeliefMemory {
-  // Lower bound on each player's held cards of each color, derived purely from public face-up draws
-  // minus public cards spent on route claims. Always <= truth hand_counts[p][c].
+  // Exact lower bound on each player's held cards of each color, derived purely from public
+  // face-up draws minus public cards spent on route claims. Always <= truth hand_counts[p][c].
   std::array<std::array<std::int8_t, kNumCardTypes>, kNumPlayers> min_known_hand{};
   std::array<std::array<std::int8_t, kNumCardTypes>, kNumPlayers> faceup_taken{};
+  // Count of times player p passed up an available face-up color c (reset when p takes/plays c).
+  std::array<std::array<std::int8_t, kNumCardTypes>, kNumPlayers> faceup_passed{};
   std::array<std::array<std::int8_t, kNumCardTypes>, kNumPlayers> color_played{};
   std::array<std::int8_t, kNumPlayers> blind_draws{};
   std::array<std::int8_t, kNumPlayers> ticket_draws{};
-  // Community ticket-reading public tells (100% perspective-invariant):
-  // - first_route[p]: very first route claimed (often touches an initial destination city)
-  // - last_ticket_draw_trains[p]: trains remaining when p last drew mid-game tickets (-1 if never)
+  // Consecutive card draws since p last claimed a route (hoarding / 6-train rush tell).
+  std::array<std::int8_t, kNumPlayers> hoard_draws{};
+
+  // Public ticket-selection & route-timing tells (100% perspective-invariant):
+  std::array<std::int8_t, kNumPlayers> init_tickets_kept{0, 0};     // 2 or 3 after init phase
+  std::array<std::int8_t, kNumPlayers> mid_tickets_kept{0, 0};      // cumulative midgame kept
+  std::array<std::int8_t, kNumPlayers> mid_tickets_rejected{0, 0};  // cumulative midgame rejected
+  std::array<std::int8_t, kNumPlayers> last_tickets_kept{0, 0};     // 1..3 on most recent keep
   std::array<std::int8_t, kNumPlayers> first_route{-1, -1};
   std::array<std::int8_t, kNumPlayers> last_ticket_draw_trains{-1, -1};
+  // Routes claimed by p AFTER p has drawn mid-game tickets at least once (pivot corridor tell!).
+  std::array<std::array<std::int8_t, kNumRoutes>, kNumPlayers> post_ticket_route{};
+
   std::vector<TtrEventRecord> history;
 };
+
+// True for tickets known by `observer` NOT to be held by or offered to opponent:
+//   - held by observer, OR currently offered to observer, OR rejected by observer and still
+//     deterministically buried inside the FIFO ticket_deck (`buried_above[observer][t] >= 0`).
+std::array<bool, kNumTickets> compute_unavailable_for_opp(const TicketToRideData& d, int observer);
 
 // Perspective-invariant public event extractor (safe for both real moves and MCTS sim descent).
 std::vector<PublicEvent> extract_events_ttr(const IGameState& before, ActionId action,

@@ -259,6 +259,10 @@ def _run_selfplay_batch_concurrent(
     n_pool_workers: int,
     pool_size: int,
     pool_enabled: bool,
+    compact_fp16: bool = False,
+    fused_num_heads: int = 1,
+    episode_cpo_agent_ids: list[int] | None = None,
+    episode_cpo_opp_modes: list[int] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Phase 1 batched/threaded selfplay runner.
 
@@ -293,8 +297,12 @@ def _run_selfplay_batch_concurrent(
     eff_pool_tuples = pool_paths if (pool_enabled and pool_paths) else []
     eff_pool_pv = [pv for pv, _belief in eff_pool_tuples]
     eff_pool_belief = [belief for _pv, belief in eff_pool_tuples]
-    eff_pool_threads = n_pool_workers if eff_pool_pv else 0
-    eff_self_threads = n_self_workers if eff_pool_pv else (n_self_workers + n_pool_workers)
+    if fused_num_heads > 1:
+        eff_pool_threads = 0
+        eff_self_threads = n_self_workers + n_pool_workers
+    else:
+        eff_pool_threads = n_pool_workers if eff_pool_pv else 0
+        eff_self_threads = n_self_workers if eff_pool_pv else (n_self_workers + n_pool_workers)
 
     out = dinoboard_engine.run_concurrent_selfplay_step(
         game_id=game_id,
@@ -344,6 +352,10 @@ def _run_selfplay_batch_concurrent(
         full_search_prob=float(train_cfg.get("full_search_prob", 1.0)),
         fpu_reduction=train_cfg["fpu_reduction"],
         compact_samples=bool(train_cfg.get("compact_samples", False)),
+        compact_fp16=bool(compact_fp16 or train_cfg.get("compact_fp16", False)),
+        fused_num_heads=int(fused_num_heads),
+        episode_cpo_agent_ids=list(episode_cpo_agent_ids) if episode_cpo_agent_ids is not None else [],
+        episode_cpo_opp_modes=list(episode_cpo_opp_modes) if episode_cpo_opp_modes is not None else [],
         uct2_arrival_visits=train_cfg["uct2_arrival_visits"],
         exploration=selfplay_exploration_args(train_cfg),
         search=train_cfg.get("search", {}),
@@ -384,6 +396,10 @@ def run_selfplay_batch(
     num_players: int | None = None,
     pool_enabled: bool = True,
     self_ratio: float = 0.5,
+    compact_fp16: bool = False,
+    fused_num_heads: int = 1,
+    episode_cpo_agent_ids: list[int] | None = None,
+    episode_cpo_opp_modes: list[int] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     """Run a step's worth of selfplay, split between mirror and pool modes.
 
@@ -475,6 +491,10 @@ def run_selfplay_batch(
             n_pool_workers=n_pool_workers,
             pool_size=pool_size,
             pool_enabled=pool_enabled,
+            compact_fp16=compact_fp16,
+            fused_num_heads=fused_num_heads,
+            episode_cpo_agent_ids=episode_cpo_agent_ids,
+            episode_cpo_opp_modes=episode_cpo_opp_modes,
         )
     if train_cfg.get("search"):
         raise ValueError(

@@ -11,10 +11,8 @@ alwaysApply: false
 
 See the rule matching your current task:
 - **IFeatureEncoder** (encode_features, masked_state, perspective): see game-ai-encoder
-- **History chain encoding** (bounded per-round play history): see game-ai-history-chain-encoding — Maskmen
 - **IBeliefTracker** (init, observe, randomize_unseen): see game-ai-tracker
-- **Belief sampling precision** (choosing randomize_unseen tier): see game-ai-belief-sampling
 - **GameBundle + GameRegistrar** (wire components, install_event_protocol): see game-ai-registration
-- **Learned belief network** (bluff games — Coup/LiarsDice): see game-ai-belief-net
+- **Learned belief network** (unified Autoregressive Transformer belief net, tokenized public observations/history, `sequence_nll` joint deal sampling): see game-ai-belief-net
 - **Optional training features** (heuristic, tail solver, filter, adjudicator, stats, opponent pool): see game-ai-training
 - **External AI integration** (observation-mode GameSession: initial observation, observe, decide): see game-ai-api

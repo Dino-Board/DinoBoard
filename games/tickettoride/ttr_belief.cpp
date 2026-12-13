@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <any>
+#include <cmath>
 #include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #include "../../engine/core/belief_sequence.h"
 #include "ttr_rules.h"
@@ -25,26 +27,47 @@ int get_int(const AnyMap& m, const char* key) {
   return std::any_cast<int>(it->second);
 }
 
+int popcount9(int mask) {
+  int cnt = 0;
+  for (int c = 0; c < kNumCardTypes; ++c) {
+    if (mask & (1 << c)) ++cnt;
+  }
+  return cnt;
+}
+
+int available_passed_faceup_mask(const TicketToRideData& db, int chosen_color) {
+  const int max_c = (db.phase == kPhaseDrawSecond) ? kNumColors : kNumCardTypes;
+  int mask = 0;
+  for (int c = 0; c < max_c; ++c) {
+    if (c == chosen_color) continue;
+    if (db.face_up_counts[at(c)] > 0) {
+      mask |= (1 << c);
+    }
+  }
+  return mask;
+}
+
 int opp_offered_count_public(const TicketToRideData& d, int opp) {
   if (d.phase == kPhaseInitTickets) return kInitialTicketsDealt;
   if (d.phase == kPhaseKeepTickets && d.current_player == opp) return d.pending_ticket_count;
   return 0;
 }
 
-std::array<bool, kNumTickets> compute_seen_tickets(const TicketToRideData& d, int observer) {
-  std::array<bool, kNumTickets> seen{};
-  if (observer < 0 || observer >= kNumPlayers) return seen;
+}  // namespace
+
+std::array<bool, kNumTickets> compute_unavailable_for_opp(const TicketToRideData& d, int observer) {
+  std::array<bool, kNumTickets> unavail{};
+  if (observer < 0 || observer >= kNumPlayers) return unavail;
   for (int t = 0; t < kNumTickets; ++t) {
-    if (d.player_tickets[at(observer)][at(t)] == 1) seen[at(t)] = true;
+    if (d.player_tickets[at(observer)][at(t)] == 1) unavail[at(t)] = true;
+    if (d.buried_above[at(observer)][at(t)] >= 0) unavail[at(t)] = true;
   }
   for (int i = 0; i < 3; ++i) {
     const int tid = d.offered_tickets[at(observer)][at(i)];
-    if (tid >= 0 && tid < kNumTickets) seen[at(tid)] = true;
+    if (tid >= 0 && tid < kNumTickets) unavail[at(tid)] = true;
   }
-  return seen;
+  return unavail;
 }
-
-}  // namespace
 
 std::vector<PublicEvent> extract_events_ttr(const IGameState& before, ActionId action,
                                             const IGameState& after, int /*perspective*/) {
@@ -56,6 +79,34 @@ std::vector<PublicEvent> extract_events_ttr(const IGameState& before, ActionId a
 
   std::vector<PublicEvent> events;
 
+  // 0a. Simultaneous initial ticket selection sealed (both players' kept counts become public).
+  if (db.phase == kPhaseInitTickets && da.phase == kPhaseMainTurn) {
+    for (int p = 0; p < kNumPlayers; ++p) {
+      AnyMap pl;
+      pl["actor"] = std::any(p);
+      pl["init"] = std::any(1);
+      pl["dealt"] = std::any(kInitialTicketsDealt);
+      pl["kept"] = std::any(static_cast<int>(da.ticket_count[at(p)]));
+      pl["trains_left"] = std::any(static_cast<int>(da.trains_left[at(p)]));
+      events.push_back({"tickets_kept", std::move(pl)});
+    }
+    return events;
+  }
+
+  // 0b. Mid-game ticket keep committed (kept count vs rejected count is public).
+  if (db.phase == kPhaseKeepTickets) {
+    const int kept = static_cast<int>(da.ticket_count[at(actor)]) -
+                     static_cast<int>(db.ticket_count[at(actor)]);
+    AnyMap pl;
+    pl["actor"] = std::any(actor);
+    pl["init"] = std::any(0);
+    pl["dealt"] = std::any(static_cast<int>(db.pending_ticket_count));
+    pl["kept"] = std::any(kept);
+    pl["trains_left"] = std::any(static_cast<int>(db.trains_left[at(actor)]));
+    events.push_back({"tickets_kept", std::move(pl)});
+    return events;
+  }
+
   // 1. Face-up train card draw (in MainTurn or DrawSecond).
   if ((db.phase == kPhaseMainTurn || db.phase == kPhaseDrawSecond) &&
       action >= kActDrawFaceUpBase && action < kActDrawFaceUpBase + kNumCardTypes) {
@@ -63,6 +114,7 @@ std::vector<PublicEvent> extract_events_ttr(const IGameState& before, ActionId a
     AnyMap p;
     p["actor"] = std::any(actor);
     p["color"] = std::any(c);
+    p["passed_mask"] = std::any(available_passed_faceup_mask(db, c));
     events.push_back({"faceup_draw", std::move(p)});
     return events;
   }
@@ -71,6 +123,7 @@ std::vector<PublicEvent> extract_events_ttr(const IGameState& before, ActionId a
   if ((db.phase == kPhaseMainTurn || db.phase == kPhaseDrawSecond) && action == kActDrawBlind) {
     AnyMap p;
     p["actor"] = std::any(actor);
+    p["passed_mask"] = std::any(available_passed_faceup_mask(db, -1));
     events.push_back({"blind_draw", std::move(p)});
     return events;
   }
@@ -166,6 +219,15 @@ void TicketToRideBeliefTracker::init(IGameState& state, int perspective, const A
       }
     }
   }
+  const auto it_b = payload.find("own_buried");
+  if (it_b != payload.end() && it_b->second.type() == typeid(std::vector<int>)) {
+    const auto& ba = std::any_cast<const std::vector<int>&>(it_b->second);
+    if (static_cast<int>(ba.size()) == kNumTickets) {
+      for (int t = 0; t < kNumTickets; ++t) {
+        s->data.buried_above[at(perspective)][at(t)] = static_cast<std::int8_t>(ba[at(t)]);
+      }
+    }
+  }
 }
 
 AnyMap TicketToRideBeliefTracker::pack_init_payload(const IGameState& gt_state,
@@ -181,8 +243,13 @@ AnyMap TicketToRideBeliefTracker::pack_init_payload(const IGameState& gt_state,
   for (int i = 0; i < 3; ++i) {
     own_offered[at(i)] = static_cast<int>(s.data.offered_tickets[at(perspective)][at(i)]);
   }
+  std::vector<int> own_buried(kNumTickets, -1);
+  for (int t = 0; t < kNumTickets; ++t) {
+    own_buried[at(t)] = static_cast<int>(s.data.buried_above[at(perspective)][at(t)]);
+  }
   out["own_hand"] = std::any(std::move(own_hand));
   out["own_offered"] = std::any(std::move(own_offered));
+  out["own_buried"] = std::any(std::move(own_buried));
   return out;
 }
 
@@ -203,19 +270,37 @@ void TicketToRideBeliefTracker::observe_public_event(int /*actor*/, ActionId /*a
     if (kind == "faceup_draw") {
       const int p = get_int(payload, "actor");
       const int c = get_int(payload, "color");
+      const auto it_pm = payload.find("passed_mask");
+      const int pm = (it_pm != payload.end()) ? std::any_cast<int>(it_pm->second) : 0;
       if (p < 0 || p >= kNumPlayers || c < 0 || c >= kNumCardTypes) {
         throw std::logic_error("tickettoride tracker: invalid faceup_draw payload");
       }
       mem_.min_known_hand[at(p)][at(c)] += 1;
       if (mem_.faceup_taken[at(p)][at(c)] < 100) mem_.faceup_taken[at(p)][at(c)] += 1;
-      push_hist({static_cast<std::int8_t>(p), 1, static_cast<std::int8_t>(c), -1, 1});
+      mem_.faceup_passed[at(p)][at(c)] = 0;
+      for (int k = 0; k < kNumCardTypes; ++k) {
+        if ((pm & (1 << k)) && mem_.faceup_passed[at(p)][at(k)] < 30) {
+          mem_.faceup_passed[at(p)][at(k)] += 1;
+        }
+      }
+      if (mem_.hoard_draws[at(p)] < 100) mem_.hoard_draws[at(p)] += 1;
+      push_hist({static_cast<std::int8_t>(p), 1, static_cast<std::int8_t>(c), -1, 1,
+                 static_cast<std::int16_t>(pm)});
     } else if (kind == "blind_draw") {
       const int p = get_int(payload, "actor");
+      const auto it_pm = payload.find("passed_mask");
+      const int pm = (it_pm != payload.end()) ? std::any_cast<int>(it_pm->second) : 0;
       if (p < 0 || p >= kNumPlayers) {
         throw std::logic_error("tickettoride tracker: invalid blind_draw payload");
       }
       if (mem_.blind_draws[at(p)] < 120) mem_.blind_draws[at(p)] += 1;
-      push_hist({static_cast<std::int8_t>(p), 2, -1, -1, 1});
+      for (int k = 0; k < kNumCardTypes; ++k) {
+        if ((pm & (1 << k)) && mem_.faceup_passed[at(p)][at(k)] < 30) {
+          mem_.faceup_passed[at(p)][at(k)] += 1;
+        }
+      }
+      if (mem_.hoard_draws[at(p)] < 100) mem_.hoard_draws[at(p)] += 1;
+      push_hist({static_cast<std::int8_t>(p), 2, -1, -1, 1, static_cast<std::int16_t>(pm)});
     } else if (kind == "route_claimed") {
       const int p = get_int(payload, "actor");
       const int r = get_int(payload, "route");
@@ -230,18 +315,24 @@ void TicketToRideBeliefTracker::observe_public_event(int /*actor*/, ActionId /*a
             std::max(0, static_cast<int>(mem_.min_known_hand[at(p)][at(pay_c)]) - cc));
         mem_.color_played[at(p)][at(pay_c)] = static_cast<std::int8_t>(
             std::min(100, static_cast<int>(mem_.color_played[at(p)][at(pay_c)]) + cc));
+        mem_.faceup_passed[at(p)][at(pay_c)] = 0;
       }
       if (w > 0) {
         mem_.min_known_hand[at(p)][kColorWild] = static_cast<std::int8_t>(
             std::max(0, static_cast<int>(mem_.min_known_hand[at(p)][kColorWild]) - w));
         mem_.color_played[at(p)][kColorWild] = static_cast<std::int8_t>(
             std::min(100, static_cast<int>(mem_.color_played[at(p)][kColorWild]) + w));
+        mem_.faceup_passed[at(p)][kColorWild] = 0;
       }
       if (mem_.first_route[at(p)] < 0) {
         mem_.first_route[at(p)] = static_cast<std::int8_t>(r);
       }
+      if (mem_.ticket_draws[at(p)] > 0) {
+        mem_.post_ticket_route[at(p)][at(r)] = 1;
+      }
+      mem_.hoard_draws[at(p)] = 0;
       push_hist({static_cast<std::int8_t>(p), 3, static_cast<std::int8_t>(pay_c),
-                 static_cast<std::int8_t>(r), static_cast<std::int8_t>(cc + w)});
+                 static_cast<std::int8_t>(r), static_cast<std::int8_t>(cc + w), 0});
     } else if (kind == "tickets_drawn") {
       const int p = get_int(payload, "actor");
       const int cnt = get_int(payload, "count");
@@ -254,7 +345,29 @@ void TicketToRideBeliefTracker::observe_public_event(int /*actor*/, ActionId /*a
         mem_.last_ticket_draw_trains[at(p)] =
             static_cast<std::int8_t>(std::any_cast<int>(it_tl->second));
       }
-      push_hist({static_cast<std::int8_t>(p), 4, -1, -1, static_cast<std::int8_t>(cnt)});
+      push_hist({static_cast<std::int8_t>(p), 4, -1, -1, static_cast<std::int8_t>(cnt), 0});
+    } else if (kind == "tickets_kept") {
+      const int p = get_int(payload, "actor");
+      const int is_init = get_int(payload, "init");
+      const int dealt = get_int(payload, "dealt");
+      const int kept = get_int(payload, "kept");
+      const auto it_tl = payload.find("trains_left");
+      const int tl = (it_tl != payload.end()) ? std::any_cast<int>(it_tl->second) : kInitialTrains;
+      if (p < 0 || p >= kNumPlayers) {
+        throw std::logic_error("tickettoride tracker: invalid tickets_kept payload");
+      }
+      const int rej = std::max(0, dealt - kept);
+      if (is_init) {
+        mem_.init_tickets_kept[at(p)] = static_cast<std::int8_t>(kept);
+      } else {
+        mem_.mid_tickets_kept[at(p)] =
+            static_cast<std::int8_t>(std::min(30, static_cast<int>(mem_.mid_tickets_kept[at(p)]) + kept));
+        mem_.mid_tickets_rejected[at(p)] = static_cast<std::int8_t>(
+            std::min(30, static_cast<int>(mem_.mid_tickets_rejected[at(p)]) + rej));
+      }
+      mem_.last_tickets_kept[at(p)] = static_cast<std::int8_t>(kept);
+      push_hist({static_cast<std::int8_t>(p), 5, static_cast<std::int8_t>(kept), -1,
+                 static_cast<std::int8_t>(dealt), static_cast<std::int16_t>(tl)});
     }
   }
 }
@@ -279,16 +392,16 @@ void TicketToRideBeliefTracker::prepare_for_root(const IGameState& root_state, i
   const int opp_held = d.ticket_count[at(opp)];
   if (opp_held <= 0) return;
 
-  const auto seen = compute_seen_tickets(d, root_player);
+  const auto unavail = compute_unavailable_for_opp(d, root_player);
   belief_sequence::Problem problem;
   problem.pool.assign(kNumTickets, 0);
-  int unseen_cnt = 0;
+  int eligible_cnt = 0;
   for (int t = 0; t < kNumTickets; ++t) {
-    problem.pool[at(t)] = seen[at(t)] ? 0 : 1;
-    unseen_cnt += problem.pool[at(t)];
+    problem.pool[at(t)] = unavail[at(t)] ? 0 : 1;
+    eligible_cnt += problem.pool[at(t)];
   }
-  if (unseen_cnt < opp_held) {
-    throw std::logic_error("tickettoride tracker: unseen ticket pool smaller than opp ticket_count");
+  if (eligible_cnt < opp_held) {
+    throw std::logic_error("tickettoride tracker: eligible ticket pool smaller than opp ticket_count");
   }
   problem.sizes = {opp_held};
 
@@ -313,10 +426,93 @@ void TicketToRideBeliefTracker::randomize_unseen(IGameState& state, int observer
   if (d.terminal) return;
 
   const int opp = 1 - observer;
+  const StateHash64 obs_hash_before = s->state_hash_for_perspective(observer);
 
-  // ---- 1. Resample unseen train car cards (opponent hand + train_deck) ----
-  // Strictly derived from public face-up, public discard, observer's own hand, and tracker's
-  // public lower bound min_known_hand[opp] — never reads viz=0 slots!
+  // ---- 1. Resample unseen destination tickets FIRST (so train cards can condition on them!) ----
+  const auto unavail = compute_unavailable_for_opp(d, observer);
+  std::vector<int> ticket_pool;
+  ticket_pool.reserve(kNumTickets);
+  int my_buried_cnt = 0;
+  for (int t = 0; t < kNumTickets; ++t) {
+    if (d.buried_above[at(observer)][at(t)] >= 0) ++my_buried_cnt;
+    if (!unavail[at(t)]) ticket_pool.push_back(t);
+  }
+
+  const int opp_held = d.ticket_count[at(opp)];
+  const int opp_off = opp_offered_count_public(d, opp);
+  const int expected_eligible =
+      opp_held + opp_off + (static_cast<int>(d.ticket_deck_size) - my_buried_cnt);
+  if (static_cast<int>(ticket_pool.size()) != expected_eligible) {
+    throw std::logic_error("tickettoride randomize_unseen: eligible ticket pool " +
+                           std::to_string(ticket_pool.size()) + " != expected " +
+                           std::to_string(expected_eligible));
+  }
+
+  d.player_tickets[at(opp)].fill(0);
+  d.offered_tickets[at(opp)].fill(-1);
+  d.ticket_deck.fill(-1);
+  d.buried_above[at(opp)].fill(-1);
+
+  const bool use_learned = samples_observer_ == observer && samples_ && !samples_->empty() &&
+                           obs_hash_before == samples_state_;
+
+  std::array<bool, kNumTickets> assigned_opp{};
+  std::vector<int> rest_tickets;
+  rest_tickets.reserve(ticket_pool.size());
+
+  if (use_learned && opp_held > 0) {
+    const auto& chosen =
+        (*samples_)[std::uniform_int_distribution<std::size_t>(0, samples_->size() - 1)(rng)];
+    const auto& opp_t = chosen[0];
+    if (static_cast<int>(opp_t.size()) != opp_held) {
+      throw std::logic_error("tickettoride randomize_unseen: belief sample ticket count mismatch");
+    }
+    for (int tid : opp_t) {
+      if (tid < 0 || tid >= kNumTickets || unavail[at(tid)] || assigned_opp[at(tid)]) {
+        throw std::logic_error("tickettoride randomize_unseen: invalid sampled ticket id");
+      }
+      d.player_tickets[at(opp)][at(tid)] = 1;
+      assigned_opp[at(tid)] = true;
+    }
+    for (int tid : ticket_pool) {
+      if (!assigned_opp[at(tid)]) rest_tickets.push_back(tid);
+    }
+    std::shuffle(rest_tickets.begin(), rest_tickets.end(), rng);
+  } else {
+    std::shuffle(ticket_pool.begin(), ticket_pool.end(), rng);
+    for (int i = 0; i < opp_held; ++i) {
+      d.player_tickets[at(opp)][at(ticket_pool[at(i)])] = 1;
+    }
+    for (int i = opp_held; i < static_cast<int>(ticket_pool.size()); ++i) {
+      rest_tickets.push_back(ticket_pool[at(i)]);
+    }
+  }
+
+  int cursor = 0;
+  for (int i = 0; i < opp_off; ++i) {
+    d.offered_tickets[at(opp)][at(i)] = static_cast<std::int8_t>(rest_tickets[at(cursor++)]);
+  }
+  if (opp_off > 1) {
+    std::sort(d.offered_tickets[at(opp)].begin(), d.offered_tickets[at(opp)].begin() + opp_off);
+  }
+
+  // Place observer's known FIFO-buried tickets at their exact depth in d.ticket_deck!
+  for (int t = 0; t < kNumTickets; ++t) {
+    const int above = d.buried_above[at(observer)][at(t)];
+    if (above < 0) continue;
+    const int pos = (static_cast<int>(d.ticket_deck_size) - 1) - above;
+    if (pos < 0 || pos >= d.ticket_deck_size || d.ticket_deck[at(pos)] != -1) {
+      throw std::logic_error("tickettoride randomize_unseen: invalid buried_above slot");
+    }
+    d.ticket_deck[at(pos)] = static_cast<std::int8_t>(t);
+  }
+  for (int i = 0; i < d.ticket_deck_size; ++i) {
+    if (d.ticket_deck[at(i)] == -1) {
+      d.ticket_deck[at(i)] = static_cast<std::int8_t>(rest_tickets[at(cursor++)]);
+    }
+  }
+
+  // ---- 2. Resample unseen train car cards (belief-coupled with sampled opp tickets & hoarding) ----
   std::array<int, kNumCardTypes> unseen_train{};
   int unseen_train_total = 0;
   int known_opp_sum = 0;
@@ -347,93 +543,88 @@ void TicketToRideBeliefTracker::randomize_unseen(IGameState& state, int observer
     throw std::logic_error("tickettoride randomize_unseen: min_known_hand exceeds opp hand_count");
   }
 
-  // Assign guaranteed known face-up draws to opponent first.
   for (int c = 0; c < kNumCardTypes; ++c) {
     d.hand_counts[at(opp)][at(c)] = mem_.min_known_hand[at(opp)][at(c)];
   }
+  const int rem_opp_cards = opp_hand_sz - known_opp_sum;
+  const int pool_sz = unseen_train_total - known_opp_sum;
   std::vector<std::int8_t> train_pool;
-  train_pool.reserve(static_cast<std::size_t>(unseen_train_total - known_opp_sum));
+  train_pool.reserve(static_cast<std::size_t>(pool_sz));
   for (int c = 0; c < kNumCardTypes; ++c) {
     for (int k = 0; k < unseen_train[at(c)]; ++k) {
       train_pool.push_back(static_cast<std::int8_t>(c));
     }
   }
-  std::shuffle(train_pool.begin(), train_pool.end(), rng);
 
-  const int rem_opp_cards = opp_hand_sz - known_opp_sum;
-  for (int i = 0; i < rem_opp_cards; ++i) {
-    d.hand_counts[at(opp)][at(train_pool[at(i)])] += 1;
-  }
-  d.train_deck.fill(-1);
-  for (int i = 0; i < d.train_deck_size; ++i) {
-    d.train_deck[at(i)] = train_pool[at(rem_opp_cards + i)];
-  }
-
-  // ---- 2. Resample unseen destination tickets (opp held + opp offered + ticket_deck) ----
-  const auto seen_tickets = compute_seen_tickets(d, observer);
-  std::vector<int> ticket_pool;
-  ticket_pool.reserve(kNumTickets);
-  for (int t = 0; t < kNumTickets; ++t) {
-    if (!seen_tickets[at(t)]) ticket_pool.push_back(t);
-  }
-
-  const int opp_held = d.ticket_count[at(opp)];
-  const int opp_off = opp_offered_count_public(d, opp);
-  const int expected_ticket_unseen = opp_held + opp_off + static_cast<int>(d.ticket_deck_size);
-  if (static_cast<int>(ticket_pool.size()) != expected_ticket_unseen) {
-    throw std::logic_error("tickettoride randomize_unseen: unseen ticket pool " +
-                           std::to_string(ticket_pool.size()) + " != expected " +
-                           std::to_string(expected_ticket_unseen));
-  }
-
-  d.player_tickets[at(opp)].fill(0);
-  d.offered_tickets[at(opp)].fill(-1);
-  d.ticket_deck.fill(-1);
-
-  const bool use_learned = samples_observer_ == observer && samples_ && !samples_->empty() &&
-                           s->state_hash_for_perspective(observer) == samples_state_;
-
-  std::array<bool, kNumTickets> assigned_opp{};
-  std::vector<int> rest_tickets;
-  rest_tickets.reserve(ticket_pool.size());
-
-  if (use_learned && opp_held > 0) {
-    const auto& chosen =
-        (*samples_)[std::uniform_int_distribution<std::size_t>(0, samples_->size() - 1)(rng)];
-    const auto& opp_t = chosen[0];
-    if (static_cast<int>(opp_t.size()) != opp_held) {
-      throw std::logic_error("tickettoride randomize_unseen: belief sample ticket count mismatch");
-    }
-    for (int tid : opp_t) {
-      if (tid < 0 || tid >= kNumTickets || seen_tickets[at(tid)] || assigned_opp[at(tid)]) {
-        throw std::logic_error("tickettoride randomize_unseen: invalid sampled ticket id");
+  if (rem_opp_cards > 0 && d.train_deck_size > 0) {
+    // Compute bounded posterior card-retention weights conditioned on sampled opp tickets,
+    // hoarding streak, and passed-up face-up colors (eliminates "rainbow hand" blindness).
+    std::array<double, kNumColors> col_demand{};
+    for (int t = 0; t < kNumTickets; ++t) {
+      if (d.player_tickets[at(opp)][at(t)] != 1) continue;
+      const auto& td = kTickets[at(t)];
+      const auto dist_a = shortest_dists_from(d, opp, td.city_a);
+      const int opt = dist_a[at(td.city_b)];
+      if (opt <= 0 || opt >= 999) continue;
+      const auto dist_b = shortest_dists_from(d, opp, td.city_b);
+      for (int r = 0; r < kNumRoutes; ++r) {
+        if (!is_route_open(d, r)) continue;
+        const auto& rd = kRoutes[at(r)];
+        if (rd.color >= kNumColors) continue;
+        const int best_with = std::min(dist_a[at(rd.city_a)] + rd.length + dist_b[at(rd.city_b)],
+                                       dist_a[at(rd.city_b)] + rd.length + dist_b[at(rd.city_a)]);
+        if (best_with <= opt) {
+          const double w_twin = (rd.twin_route >= 0 && is_route_open(d, rd.twin_route)) ? 0.5 : 1.0;
+          col_demand[at(rd.color)] += w_twin * static_cast<double>(rd.length);
+        }
       }
-      d.player_tickets[at(opp)][at(tid)] = 1;
-      assigned_opp[at(tid)] = true;
     }
-    for (int tid : ticket_pool) {
-      if (!assigned_opp[at(tid)]) rest_tickets.push_back(tid);
+    const int hoard = std::min(10, static_cast<int>(mem_.hoard_draws[at(opp)]));
+    const double hoard_scale = 1.0 + 0.06 * static_cast<double>(hoard);
+    std::array<double, kNumCardTypes> w_type{};
+    for (int c = 0; c < kNumColors; ++c) {
+      const double pass_pen =
+          1.0 / (1.0 + 0.20 * static_cast<double>(std::min(6, static_cast<int>(mem_.faceup_passed[at(opp)][at(c)]))));
+      const double dem_boost = 1.0 + std::min(1.20, 0.08 * hoard_scale * col_demand[at(c)]);
+      w_type[at(c)] = std::max(0.35, std::min(2.50, pass_pen * dem_boost));
     }
-    std::shuffle(rest_tickets.begin(), rest_tickets.end(), rng);
-  } else {
-    std::shuffle(ticket_pool.begin(), ticket_pool.end(), rng);
-    for (int i = 0; i < opp_held; ++i) {
-      d.player_tickets[at(opp)][at(ticket_pool[at(i)])] = 1;
-    }
-    for (int i = opp_held; i < static_cast<int>(ticket_pool.size()); ++i) {
-      rest_tickets.push_back(ticket_pool[at(i)]);
-    }
-  }
+    const double wild_pass_pen =
+        1.0 / (1.0 + 0.15 * static_cast<double>(std::min(6, static_cast<int>(mem_.faceup_passed[at(opp)][kColorWild]))));
+    const int wild_hoard = std::min(10, std::max(hoard, opp_hand_sz - 5));
+    w_type[kColorWild] =
+        std::max(0.45, std::min(2.20, wild_pass_pen * (1.0 + 0.05 * static_cast<double>(std::max(0, wild_hoard)))));
 
-  int cursor = 0;
-  for (int i = 0; i < opp_off; ++i) {
-    d.offered_tickets[at(opp)][at(i)] = static_cast<std::int8_t>(rest_tickets[at(cursor++)]);
-  }
-  if (opp_off > 1) {
-    std::sort(d.offered_tickets[at(opp)].begin(), d.offered_tickets[at(opp)].begin() + opp_off);
-  }
-  for (int i = 0; i < d.ticket_deck_size; ++i) {
-    d.ticket_deck[at(i)] = static_cast<std::int8_t>(rest_tickets[at(cursor++)]);
+    std::uniform_real_distribution<double> udist(1e-12, 1.0);
+    std::vector<std::pair<double, std::int8_t>> keyed;
+    keyed.reserve(train_pool.size());
+    for (std::int8_t c : train_pool) {
+      const double key = -std::log(udist(rng)) / w_type[at(c)];
+      keyed.push_back({key, c});
+    }
+    std::nth_element(keyed.begin(), keyed.begin() + rem_opp_cards, keyed.end(),
+                     [](const auto& a, const auto& b) { return a.first < b.first; });
+    for (int i = 0; i < rem_opp_cards; ++i) {
+      d.hand_counts[at(opp)][at(keyed[at(i)].second)] += 1;
+    }
+    std::vector<std::int8_t> deck_rem;
+    deck_rem.reserve(static_cast<std::size_t>(d.train_deck_size));
+    for (int i = rem_opp_cards; i < static_cast<int>(keyed.size()); ++i) {
+      deck_rem.push_back(keyed[at(i)].second);
+    }
+    std::shuffle(deck_rem.begin(), deck_rem.end(), rng);
+    d.train_deck.fill(-1);
+    for (int i = 0; i < d.train_deck_size; ++i) {
+      d.train_deck[at(i)] = deck_rem[at(i)];
+    }
+  } else {
+    std::shuffle(train_pool.begin(), train_pool.end(), rng);
+    for (int i = 0; i < rem_opp_cards; ++i) {
+      d.hand_counts[at(opp)][at(train_pool[at(i)])] += 1;
+    }
+    d.train_deck.fill(-1);
+    for (int i = 0; i < d.train_deck_size; ++i) {
+      d.train_deck[at(i)] = train_pool[at(rem_opp_cards + i)];
+    }
   }
 }
 
@@ -441,19 +632,31 @@ AnyMap TicketToRideBeliefTracker::serialize() const {
   AnyMap m;
   std::vector<std::vector<int>> known(kNumPlayers, std::vector<int>(kNumCardTypes, 0));
   std::vector<std::vector<int>> taken(kNumPlayers, std::vector<int>(kNumCardTypes, 0));
+  std::vector<std::vector<int>> passed(kNumPlayers, std::vector<int>(kNumCardTypes, 0));
   std::vector<std::vector<int>> played(kNumPlayers, std::vector<int>(kNumCardTypes, 0));
   for (int p = 0; p < kNumPlayers; ++p) {
     for (int c = 0; c < kNumCardTypes; ++c) {
       known[at(p)][at(c)] = static_cast<int>(mem_.min_known_hand[at(p)][at(c)]);
       taken[at(p)][at(c)] = static_cast<int>(mem_.faceup_taken[at(p)][at(c)]);
+      passed[at(p)][at(c)] = static_cast<int>(mem_.faceup_passed[at(p)][at(c)]);
       played[at(p)][at(c)] = static_cast<int>(mem_.color_played[at(p)][at(c)]);
     }
   }
   m["min_known_hand"] = std::any(std::move(known));
   m["faceup_taken"] = std::any(std::move(taken));
+  m["faceup_passed"] = std::any(std::move(passed));
   m["color_played"] = std::any(std::move(played));
   m["blind_draws"] = std::any(std::vector<int>{mem_.blind_draws[0], mem_.blind_draws[1]});
   m["ticket_draws"] = std::any(std::vector<int>{mem_.ticket_draws[0], mem_.ticket_draws[1]});
+  m["hoard_draws"] = std::any(std::vector<int>{mem_.hoard_draws[0], mem_.hoard_draws[1]});
+  m["init_tickets_kept"] =
+      std::any(std::vector<int>{mem_.init_tickets_kept[0], mem_.init_tickets_kept[1]});
+  m["mid_tickets_kept"] =
+      std::any(std::vector<int>{mem_.mid_tickets_kept[0], mem_.mid_tickets_kept[1]});
+  m["mid_tickets_rejected"] =
+      std::any(std::vector<int>{mem_.mid_tickets_rejected[0], mem_.mid_tickets_rejected[1]});
+  m["last_tickets_kept"] =
+      std::any(std::vector<int>{mem_.last_tickets_kept[0], mem_.last_tickets_kept[1]});
   m["first_route"] = std::any(std::vector<int>{mem_.first_route[0], mem_.first_route[1]});
   m["last_ticket_draw_trains"] =
       std::any(std::vector<int>{mem_.last_ticket_draw_trains[0], mem_.last_ticket_draw_trains[1]});
@@ -482,10 +685,13 @@ void TicketToRideBeliefFeatureExtractor::extract(const IGameState& masked_state,
   for (int r = 0; r < kNumRoutes; ++r) {
     (*out)[at(idx++)] = (d.route_owner[at(r)] == me) ? 1.0f : 0.0f;
   }
+  // 3. Opponent routes claimed AFTER mid-game ticket draw (pivot corridor signal) (90)
+  for (int r = 0; r < kNumRoutes; ++r) {
+    const bool post = tr && (tr->memory().post_ticket_route[at(opp)][at(r)] != 0);
+    (*out)[at(idx++)] = post ? 1.0f : 0.0f;
+  }
 
-  // 3. Opponent city touches, degrees & loose ends (36 * 3 = 108)
-  // Community BGA cue (The Ludarium): "Look at the ends — a railroad's loose ends (deg == 1)
-  // point directly toward where it still needs to go."
+  // 4. Opponent city touches, degrees & loose ends (36 * 3 = 108)
   std::array<int, kNumCities> opp_deg{};
   for (int r = 0; r < kNumRoutes; ++r) {
     if (d.route_owner[at(r)] == opp) {
@@ -502,7 +708,6 @@ void TicketToRideBeliefFeatureExtractor::extract(const IGameState& masked_state,
     (*out)[at(idx++)] = loose ? 1.0f : 0.0f;
   }
 
-  // Count distinct non-trivial connected components in opponent's railroad (disjoint-section cue).
   const auto opp_comps = player_components(d, opp);
   std::array<bool, kNumCities> seen_comp{};
   int opp_num_components = 0;
@@ -513,10 +718,30 @@ void TicketToRideBeliefFeatureExtractor::extract(const IGameState& masked_state,
     }
   }
 
-  // Extract opponent recent behavioral signals from mem_.history (face-up colors & blind ratio).
-  std::array<int, kNumCardTypes> opp_recent_fu{};
-  int opp_recent_fu_tot = 0;
-  int opp_recent_blind_tot = 0;
+  // Exact card-counting hypergeometric expected opponent hand counts (no double-counting!).
+  std::array<int, kNumCardTypes> unknown_c{};
+  int total_unknown = 0;
+  int known_opp_sum = 0;
+  for (int c = 0; c < kNumCardTypes; ++c) {
+    const int my_c = std::max(0, static_cast<int>(d.hand_counts[at(me)][at(c)]));
+    const int unseen =
+        std::max(0, kTotalCardsPerType[at(c)] - my_c - d.face_up_counts[at(c)] - d.discard_counts[at(c)]);
+    const int known = tr ? static_cast<int>(tr->memory().min_known_hand[at(opp)][at(c)]) : 0;
+    unknown_c[at(c)] = std::max(0, unseen - known);
+    total_unknown += unknown_c[at(c)];
+    known_opp_sum += known;
+  }
+  const int opp_unknown_hand = std::max(0, static_cast<int>(d.hand_count[at(opp)]) - known_opp_sum);
+  const float opp_unknown_share =
+      (total_unknown > 0) ? clampf(static_cast<float>(opp_unknown_hand) / static_cast<float>(total_unknown), 0.0f, 1.0f)
+                          : 0.0f;
+  std::array<float, kNumCardTypes> expected_opp_cards{};
+  for (int c = 0; c < kNumCardTypes; ++c) {
+    const int known = tr ? static_cast<int>(tr->memory().min_known_hand[at(opp)][at(c)]) : 0;
+    expected_opp_cards[at(c)] =
+        static_cast<float>(known) + opp_unknown_share * static_cast<float>(unknown_c[at(c)]);
+  }
+
   int opp_first_city_a = -1, opp_first_city_b = -1;
   if (tr) {
     const auto& mem = tr->memory();
@@ -524,46 +749,89 @@ void TicketToRideBeliefFeatureExtractor::extract(const IGameState& masked_state,
       opp_first_city_a = kRoutes[at(mem.first_route[at(opp)])].city_a;
       opp_first_city_b = kRoutes[at(mem.first_route[at(opp)])].city_b;
     }
-    int opp_ev_seen = 0;
-    for (int i = static_cast<int>(mem.history.size()) - 1; i >= 0 && opp_ev_seen < 12; --i) {
-      const auto& ev = mem.history[at(i)];
-      if (ev.actor != opp) continue;
-      ++opp_ev_seen;
-      if (ev.kind == 1 && ev.color >= 0 && ev.color < kNumCardTypes) {
-        opp_recent_fu[at(ev.color)] += 1;
-        ++opp_recent_fu_tot;
-      } else if (ev.kind == 2) {
-        ++opp_recent_blind_tot;
-      }
-    }
   }
 
-  // 4. Per-ticket deduction signals wrt opponent's public network (30 * 6 = 180)
-  const auto seen = compute_seen_tickets(d, me);
+  // Precompute all-pairs opponent shortest distances across the 36 cities once (allocation-free).
+  std::array<std::array<int, kNumCities>, kNumCities> opp_dists{};
+  for (int c = 0; c < kNumCities; ++c) {
+    opp_dists[at(c)] = shortest_dists_from(d, opp, c);
+  }
+
+  // 5. Per-ticket deduction signals wrt opponent's public network & card tells (30 * 8 = 240)
+  const auto unavail = compute_unavailable_for_opp(d, me);
   for (int t = 0; t < kNumTickets; ++t) {
     const auto& td = kTickets[at(t)];
-    const int rem = shortest_remaining_trains(d, opp, td.city_a, td.city_b);
+    const int rem = opp_dists[at(td.city_a)][at(td.city_b)];
     const bool done = (rem == 0);
+    const bool blocked_or_over = (rem >= 999 || rem > d.trains_left[at(opp)]);
     const int touches = (opp_deg[at(td.city_a)] > 0 ? 1 : 0) + (opp_deg[at(td.city_b)] > 0 ? 1 : 0);
+    const int loose_touches =
+        (opp_deg[at(td.city_a)] == 1 ? 1 : 0) + (opp_deg[at(td.city_b)] == 1 ? 1 : 0);
     const int base_d = std::max(1, topo.base_dist[at(td.city_a)][at(td.city_b)]);
-    float progress = (rem >= 999)
-                         ? 0.0f
-                         : clampf(1.0f - static_cast<float>(rem) / static_cast<float>(base_d),
-                                  0.0f, 1.0f);
-    if (opp_first_city_a >= 0 &&
-        (td.city_a == opp_first_city_a || td.city_a == opp_first_city_b ||
-         td.city_b == opp_first_city_a || td.city_b == opp_first_city_b)) {
-      progress = std::min(1.0f, progress + 0.15f);
+    const float progress =
+        (rem >= 999) ? 0.0f
+                     : clampf(1.0f - static_cast<float>(rem) / static_cast<float>(base_d), 0.0f, 1.0f);
+    const float first_match =
+        (opp_first_city_a >= 0 &&
+         (td.city_a == opp_first_city_a || td.city_a == opp_first_city_b ||
+          td.city_b == opp_first_city_a || td.city_b == opp_first_city_b))
+            ? 1.0f
+            : 0.0f;
+
+    // Alignment between open colored routes on ALL shortest paths of ticket t and opp's known/expected cards.
+    float color_affinity = 0.0f;
+    if (rem > 0 && rem < 999) {
+      float match_num = 0.0f;
+      float match_den = 0.0f;
+      for (int r = 0; r < kNumRoutes; ++r) {
+        if (!is_route_open(d, r)) continue;
+        const auto& rd = kRoutes[at(r)];
+        if (rd.color >= kNumColors) continue;
+        const int best_with =
+            std::min(opp_dists[at(td.city_a)][at(rd.city_a)] + rd.length + opp_dists[at(td.city_b)][at(rd.city_b)],
+                     opp_dists[at(td.city_a)][at(rd.city_b)] + rd.length + opp_dists[at(td.city_b)][at(rd.city_a)]);
+        if (best_with <= rem) {
+          match_num += std::min(static_cast<float>(rd.length), expected_opp_cards[at(rd.color)]);
+          match_den += static_cast<float>(rd.length);
+        }
+      }
+      if (match_den > 1e-6f) {
+        color_affinity = clampf(match_num / match_den, 0.0f, 1.0f);
+      }
     }
+
     (*out)[at(idx++)] = done ? 1.0f : 0.0f;
     (*out)[at(idx++)] = (rem >= 999) ? 1.0f : clampf(static_cast<float>(rem) / 25.0f, 0.0f, 1.0f);
+    (*out)[at(idx++)] = blocked_or_over ? 1.0f : 0.0f;
     (*out)[at(idx++)] = static_cast<float>(touches) * 0.5f;
+    (*out)[at(idx++)] = static_cast<float>(loose_touches) * 0.5f;
     (*out)[at(idx++)] = static_cast<float>(td.points) / 22.0f;
-    (*out)[at(idx++)] = seen[at(t)] ? 1.0f : 0.0f;
-    (*out)[at(idx++)] = progress;
+    (*out)[at(idx++)] = unavail[at(t)] ? 1.0f : 0.0f;
+    (*out)[at(idx++)] = clampf(0.70f * progress + 0.15f * first_match + 0.15f * color_affinity, 0.0f, 1.2f);
   }
 
-  // 5. Public game progress, tempo & BGA behavioral tells (26)
+  // 6. Opponent color reading: expected cards, passed-up face-up tells & loose-end route colors (9 * 3 = 27)
+  // Note: slot 8's loose-end length tracks GRAY loose-end routes cleanly (never conflated with wild!).
+  std::array<int, kNumColors + 1> opp_loose_color_len{};
+  for (int r = 0; r < kNumRoutes; ++r) {
+    if (!is_route_open(d, r)) continue;
+    const auto& rd = kRoutes[at(r)];
+    if (opp_deg[at(rd.city_a)] == 1 || opp_deg[at(rd.city_b)] == 1) {
+      const int cidx = (rd.color == kColorGray) ? kNumColors : rd.color;
+      opp_loose_color_len[at(cidx)] += rd.length;
+    }
+  }
+  for (int c = 0; c < kNumCardTypes; ++c) {
+    const float passed = tr ? static_cast<float>(tr->memory().faceup_passed[at(opp)][at(c)]) : 0.0f;
+    const float loose_norm =
+        (c < kNumColors) ? (static_cast<float>(opp_loose_color_len[at(c)]) / 12.0f)
+                         : (static_cast<float>(opp_loose_color_len[kNumColors]) / 18.0f);
+    (*out)[at(idx++)] = clampf(expected_opp_cards[at(c)] / 6.0f, 0.0f, 1.5f);
+    (*out)[at(idx++)] = clampf(passed / 6.0f, 0.0f, 1.5f);
+    (*out)[at(idx++)] = clampf(loose_norm, 0.0f, 1.5f);
+  }
+
+  // 7. Public progress, tempo & ticket-keep behavioral tells (27)
   (*out)[at(idx++)] = static_cast<float>(d.trains_left[at(opp)]) / static_cast<float>(kInitialTrains);
   (*out)[at(idx++)] = static_cast<float>(d.trains_left[at(me)]) / static_cast<float>(kInitialTrains);
   (*out)[at(idx++)] = clampf(static_cast<float>(d.route_vp[at(opp)]) / 120.0f, 0.0f, 1.5f);
@@ -580,54 +848,59 @@ void TicketToRideBeliefFeatureExtractor::extract(const IGameState& masked_state,
   (*out)[at(idx++)] = clampf(static_cast<float>(d.ply) / 160.0f, 0.0f, 1.5f);
   (*out)[at(idx++)] = static_cast<float>(compute_longest_path(d, opp)) / 45.0f;
   (*out)[at(idx++)] = static_cast<float>(compute_longest_path(d, me)) / 45.0f;
+  (*out)[at(idx++)] = clampf(static_cast<float>(opp_num_components) / 5.0f, 0.0f, 1.5f);
+  (*out)[at(idx++)] = clampf(static_cast<float>(opp_loose_end_cnt) / 8.0f, 0.0f, 1.5f);
   if (tr) {
     const auto& mem = tr->memory();
     (*out)[at(idx++)] = clampf(static_cast<float>(mem.ticket_draws[at(opp)]) / 5.0f, 0.0f, 1.5f);
     (*out)[at(idx++)] = clampf(static_cast<float>(mem.ticket_draws[at(me)]) / 5.0f, 0.0f, 1.5f);
     (*out)[at(idx++)] = clampf(static_cast<float>(mem.blind_draws[at(opp)]) / 30.0f, 0.0f, 1.5f);
-    (*out)[at(idx++)] = clampf(static_cast<float>(mem.blind_draws[at(me)]) / 30.0f, 0.0f, 1.5f);
-    int opp_known_tot = 0, my_known_tot = 0;
-    for (int c = 0; c < kNumCardTypes; ++c) {
-      opp_known_tot += mem.min_known_hand[at(opp)][at(c)];
-      my_known_tot += mem.min_known_hand[at(me)][at(c)];
-    }
-    (*out)[at(idx++)] = clampf(static_cast<float>(opp_known_tot) / 10.0f, 0.0f, 1.5f);
-    (*out)[at(idx++)] = clampf(static_cast<float>(my_known_tot) / 10.0f, 0.0f, 1.5f);
+    (*out)[at(idx++)] = clampf(static_cast<float>(mem.hoard_draws[at(opp)]) / 12.0f, 0.0f, 1.5f);
+    (*out)[at(idx++)] = (mem.init_tickets_kept[at(opp)] == 3) ? 1.0f : 0.0f;
+    (*out)[at(idx++)] = clampf(static_cast<float>(mem.mid_tickets_kept[at(opp)]) / 6.0f, 0.0f, 1.5f);
+    (*out)[at(idx++)] =
+        clampf(static_cast<float>(mem.mid_tickets_rejected[at(opp)]) / 6.0f, 0.0f, 1.5f);
+    (*out)[at(idx++)] = clampf(static_cast<float>(mem.last_tickets_kept[at(opp)]) / 3.0f, 0.0f, 1.0f);
     (*out)[at(idx++)] = (mem.last_ticket_draw_trains[at(opp)] >= 0)
                             ? static_cast<float>(mem.last_ticket_draw_trains[at(opp)]) /
                                   static_cast<float>(kInitialTrains)
                             : 0.0f;
-    const int recent_draws = opp_recent_fu_tot + opp_recent_blind_tot;
-    (*out)[at(idx++)] = (recent_draws > 0)
-                            ? static_cast<float>(opp_recent_blind_tot) /
-                                  static_cast<float>(recent_draws)
-                            : 0.0f;
   } else {
-    idx += 8;
+    idx += 9;
   }
-  (*out)[at(idx++)] = clampf(static_cast<float>(opp_num_components) / 5.0f, 0.0f, 1.5f);
-  (*out)[at(idx++)] = clampf(static_cast<float>(opp_loose_end_cnt) / 8.0f, 0.0f, 1.5f);
 
-  // 6. Opponent color reading: known + recent face-up draws & loose-end route color alignment (9 * 2 = 18)
-  std::array<int, kNumCardTypes> opp_loose_color_len{};
-  for (int r = 0; r < kNumRoutes; ++r) {
-    if (!is_route_open(d, r)) continue;
-    const auto& rd = kRoutes[at(r)];
-    if (opp_deg[at(rd.city_a)] == 1 || opp_deg[at(rd.city_b)] == 1) {
-      const int cidx = (rd.color == kColorGray) ? kColorWild : rd.color;
-      opp_loose_color_len[at(cidx)] += rd.length;
+  // 8. Reversed chronological opponent action history chain (12 steps * 8 floats = 96)
+  // Follows history-chain-encoding.md: most-recent-first, fixed-length zero-padded.
+  int emitted = 0;
+  if (tr) {
+    const auto& hist = tr->memory().history;
+    for (int i = static_cast<int>(hist.size()) - 1; i >= 0 && emitted < kBeliefOppChainLen; --i) {
+      const auto& ev = hist[at(i)];
+      if (ev.actor != opp || ev.kind == 4) continue;
+      const int base = idx + emitted * 8;
+      (*out)[at(base + 0)] = (ev.kind == 1) ? 1.0f : 0.0f;  // faceup_draw
+      (*out)[at(base + 1)] = (ev.kind == 2) ? 1.0f : 0.0f;  // blind_draw
+      (*out)[at(base + 2)] = (ev.kind == 3) ? 1.0f : 0.0f;  // route_claimed
+      (*out)[at(base + 3)] = (ev.kind == 5) ? 1.0f : 0.0f;  // tickets_kept
+      if (ev.kind == 1 || ev.kind == 2) {
+        (*out)[at(base + 4)] =
+            (ev.kind == 1 && ev.color >= 0) ? static_cast<float>(ev.color + 1) / 9.0f : 0.0f;
+        (*out)[at(base + 7)] = static_cast<float>(popcount9(ev.mask)) / 5.0f;
+      } else if (ev.kind == 3 && ev.route >= 0 && ev.route < kNumRoutes) {
+        const auto& rd = kRoutes[at(ev.route)];
+        (*out)[at(base + 4)] = (ev.color >= 0) ? static_cast<float>(ev.color + 1) / 9.0f : 0.0f;
+        (*out)[at(base + 5)] = 0.5f * (kCities[at(rd.city_a)].x + kCities[at(rd.city_b)].x);
+        (*out)[at(base + 6)] = 0.5f * (kCities[at(rd.city_a)].y + kCities[at(rd.city_b)].y);
+        (*out)[at(base + 7)] = static_cast<float>(rd.length) / 6.0f;
+      } else if (ev.kind == 5) {
+        (*out)[at(base + 4)] = clampf(static_cast<float>(ev.color) / 3.0f, 0.0f, 1.0f);  // kept
+        (*out)[at(base + 7)] = clampf(static_cast<float>(ev.mask) / 45.0f, 0.0f, 1.0f);  // trains_left
+      }
+      ++emitted;
     }
   }
-  for (int c = 0; c < kNumCardTypes; ++c) {
-    float known_recent = 0.0f;
-    if (tr) {
-      const auto& mem = tr->memory();
-      known_recent = static_cast<float>(mem.min_known_hand[at(opp)][at(c)]) +
-                     0.5f * static_cast<float>(opp_recent_fu[at(c)]);
-    }
-    (*out)[at(idx++)] = clampf(known_recent / 6.0f, 0.0f, 1.5f);
-    (*out)[at(idx++)] = clampf(static_cast<float>(opp_loose_color_len[at(c)]) / 12.0f, 0.0f, 1.5f);
-  }
+  idx += kBeliefOppChainLen * 8;
+
   if (idx != kBeliefFeatureDim) {
     throw std::logic_error("tickettoride belief extractor: feature dim mismatch");
   }
@@ -639,7 +912,7 @@ void TicketToRideBeliefLabelExtractor::extract(const IGameState& truth_state, in
                                                std::vector<int>* out_alive) const {
   const auto& d = checked_cast<TicketToRideState>(truth_state).data;
   const int opp = 1 - observer;
-  const auto seen = compute_seen_tickets(d, observer);
+  const auto unavail = compute_unavailable_for_opp(d, observer);
 
   out_hand_counts->assign(1, std::vector<int>(kNumTickets, 0));
   out_remaining->assign(kNumTickets, 0);
@@ -649,9 +922,12 @@ void TicketToRideBeliefLabelExtractor::extract(const IGameState& truth_state, in
 
   int held = 0;
   for (int t = 0; t < kNumTickets; ++t) {
-    const int in_pool = seen[at(t)] ? 0 : 1;
+    const int in_pool = unavail[at(t)] ? 0 : 1;
     (*out_remaining)[at(t)] = in_pool;
     if (d.player_tickets[at(opp)][at(t)] == 1) {
+      if (!in_pool) {
+        throw std::logic_error("tickettoride belief label: opp holds ticket marked unavailable");
+      }
       (*out_hand_counts)[0][at(t)] = 1;
       ++held;
     }

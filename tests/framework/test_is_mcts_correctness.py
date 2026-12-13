@@ -112,73 +112,41 @@ class TestLoveLetterRandomizeUnseen:
 
 @_skip_coup
 class TestCoupEncoderInfoBarrier:
-    """Verify that Coup encoder features for opponents contain no hidden info.
+    """Verify that Coup V2 token encoder features for opponents contain no hidden info.
 
-    Layout (perspective-rotated, see games/coup/coup_net_adapter.cpp,
-    belief-net plan §16). Total 46 N + 47 + N.
-
-    Per-player block (46/player, perspective-rotated):
-      [0]  alive
-      [1]  coins/12
-      [2-7]   slot 0: revealed?(1) + char-OH(5)  ← viz-controlled
-      [8-13]  slot 1: revealed?(1) + char-OH(5)  ← viz-controlled
-      [14-17] role flags (active/target/blocker/challenger)
-      [18-22] pre_claim_counts/4
-      [23-27] post_claim_counts/4
-      [28-32] pre_challenge_initiated/4
-      [33-37] post_challenge_initiated/4
-      [38-40] last_reshuffle_kind OH
-      [41-45] last_revealed_role OH
-
-    For an opponent (pi >= 1), the only viz-controlled bits are the two
-    influence slots: char-OH should be all-zero whenever the slot is
-    unrevealed (placeholder). When the slot has been publicly revealed,
-    char-OH is non-zero by design.
+    Token layout (games/coup/coup_net_adapter.cpp, kTokenDim = 80):
+      Type 2 (Player): entity_id 7=self, 8=opponent; never encodes hidden opp cards.
+      Type 3 (MyInfluenceSlot): [4]=revealed, [5]=live, [6..10]=char-OH(5).
     """
 
-    PER_PLAYER = 46
-    INFLUENCE_OFFSET = 2  # within per-player block
-    SLOT_STRIDE = 6       # revealed?(1) + char-OH(5)
+    TOKEN_DIM = 80
 
-    def _play_and_encode(self, seed, plies=3):
-        gs = dinoboard_engine.GameSession("coup", seed=seed)
-        for _ in range(plies):
-            if gs.is_terminal:
-                break
-            legal = gs.get_legal_actions()
-            gs.apply_action(legal[0])
-        return gs.get_state_dict(), dinoboard_engine.encode_state("coup", seed=seed)
+    def _tokens(self, features):
+        return [features[i : i + self.TOKEN_DIM] for i in range(0, len(features), self.TOKEN_DIM)]
 
     def test_opponent_unrevealed_influence_all_zeros(self):
-        """For opponents (pi >= 1), char-OH in any unrevealed slot must be
-        all zeros — encoder cannot read opponent hidden cards."""
+        """Modifying an opponent's unrevealed influence cards must not change
+        player 0's encoded token features."""
         for seed in range(10):
-            state, enc = self._play_and_encode(seed, plies=0)
-            f = enc["features"]
-            num_players = state["num_players"]
-            for pi in range(1, num_players):
-                base = pi * self.PER_PLAYER
-                for sl in range(2):
-                    slot_off = base + self.INFLUENCE_OFFSET + sl * self.SLOT_STRIDE
-                    revealed = f[slot_off]
-                    char_oh = f[slot_off + 1 : slot_off + 6]
-                    if revealed == 0.0:
-                        assert all(v == 0.0 for v in char_oh), (
-                            f"Seed {seed}, opp {pi}, slot {sl}: unrevealed "
-                            f"char-OH = {char_oh}, should be all zeros"
-                        )
+            gs = dinoboard_engine.GameSession("coup", seed=seed)
+            base = gs._encode(0)["features"]
+            for sl in range(2):
+                for ch in range(5):
+                    gs._force_write_field("influence", [1, sl], ch)
+                    assert gs._encode(0)["features"] == base, (
+                        f"Seed {seed}, opp slot {sl}, ch={ch}: encoder leaked hidden card"
+                    )
 
     def test_self_hand_reflects_actual_cards(self):
-        """Player 0's own influence char-OH (perspective block 0, both slots)
-        must show exactly two cards at game start — one per slot, both
-        unrevealed."""
+        """Player 0's two MyInfluenceSlot tokens (type 3) must show exactly two
+        live, unrevealed cards at game start — one per slot."""
         for seed in [42, 100, 200]:
             enc = dinoboard_engine.encode_state("coup", seed=seed)
-            f = enc["features"]
-            base = 0  # perspective block
-            slot0_oh = f[base + 3 : base + 8]   # skip alive/coins/revealed
-            slot1_oh = f[base + 9 : base + 14]
-            total = sum(slot0_oh) + sum(slot1_oh)
+            toks = self._tokens(enc["features"])
+            my_slots = [t for t in toks if int(t[3]) == 3]
+            assert len(my_slots) == 2
+            assert all(t[4] == 0.0 and t[5] == 1.0 for t in my_slots)
+            total = sum(sum(t[6:11]) for t in my_slots)
             assert total == 2.0, (
                 f"Seed {seed}: self hand OH sum={total}, expected exactly 2 "
                 "(one OH per unrevealed slot at game start)"

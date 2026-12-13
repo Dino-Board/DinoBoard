@@ -29,16 +29,19 @@ from arknova_reference import (GAME, ROOT, BGA_PROMOS, atom_index, atom_names, c
 RARE = {("decision", "turn_borrowed"), ("decision", "extra_from_opponent"), ("decision", "can_replenish"),
         ("decision", "replenish_between"), ("decision", "only_one"), ("decision", "turn_xtoken"),
         ("decision", "engineer_used"), ("decision", "chosen_map_token"), ("decision", "optional"),
-        ("decision", "extra_actions"), ("decision", "donated"), ("global", "final_turns"),
-        ("project", "public_list"), ("project", "opp_maybe_tucked"), ("enclosure", "target"), ("project", "my_stored"),
+        ("decision", "extra_actions"), ("decision", "donated"), ("decision", "mid_multi_snap"),
+        ("decision", "pilfer_money"), ("global", "final_turns"),
+        ("project", "public_list"), ("project", "opp_maybe_tucked"), ("project", "opp_tucked"),
+        ("enclosure", "target"), ("project", "my_stored"),
         # Marine Worlds expansion-only features (verified active in test_arknova_mw.py)
         ("global", "marine_worlds"), ("global", "generic_uni_available"), ("global", "new_unis_available"),
         ("global", "rep_bonus_tile"), ("global", "partner_zoo_supply"), ("global", "base_uni_supply"),
-        ("global", "mw_turn_flags"), ("decision", "draft_phase"), ("decision", "mw_stage"),
-        ("decision", "mw_variant"), ("decision", "mw_extra_cost"), ("player", "gray_tiles"),
-        ("player", "hand_plus1"), ("player", "no_placement_bonuses"), ("player", "donations_made"),
-        ("player", "camouflage_left"), ("player", "landscape_xtoken_used"), ("player", "draft_pool"),
-        ("player", "draft_kept"), ("card", "wave"), ("card", "reef")}
+        ("global", "mw_turn_flags"), ("global", "after_mw_bonus"), ("decision", "draft_phase"),
+        ("decision", "mw_stage"), ("decision", "mw_variant"), ("decision", "mw_extra_cost"),
+        ("decision", "build_extra_used"), ("player", "gray_tiles"), ("player", "hand_plus1"),
+        ("player", "no_placement_bonuses"), ("player", "donations_made"), ("player", "camouflage_left"),
+        ("player", "landscape_xtoken_used"), ("player", "reef_dwellers"), ("decision", "my_draft_pool"),
+        ("decision", "my_draft_kept"), ("card", "wave"), ("card", "reef"), ("project", "plan_bonus")}
 
 
 def test_every_token_decodes_to_the_state():
@@ -70,7 +73,7 @@ def test_dominance_offers_only_the_primates_project():
     table, idx = cards(), card_index()
     dominance = next(c["id_str"] for c in table if "DOMINANCE" in c["abilities"])
     ck = checks.Checker()
-    episode = checks.Episode(45, "greedy")
+    episode = checks.Episode(0, "greedy")
     found = 0
     for n, sample, me, state, core, legal in episode.steps():
         toks = decode(sample["features"])
@@ -103,13 +106,15 @@ def test_discard_and_unseen_pools_account_for_every_card():
     types = ("animal", "sponsor", "project")
     in_game = [c["id"] not in BGA_PROMOS and not c["marine_world"] for c in table]
     totals = np.array([sum(c["type"] == t for c, used in zip(table, in_game) if used) for t in types])
-    pool_totals = np.array([sum(c["type"] == t for c in table if c["id"] not in BGA_PROMOS) for t in types])
+    pool_totals = totals
     regular = {i for i, c in enumerate(table) if c["type"] != "endgame" and in_game[i]}
     episode = checks.Episode(6, "greedy")
     previous, grew = None, 0
     for n, sample, me, state, core, legal in episode.steps():
         own, opp, tracker = episode.own, 1 - me, episode.tracker
-        g = decode(sample["features"])[0]
+        toks = decode(sample["features"])
+        g, me_tok, opp_tok = toks[0], toks[2], toks[3]
+        assert not opp_tok["unseen_type"].any() and not opp_tok["unseen_final"].any()
         discard = [idx[c] for c in core["discard"]]
         if previous is not None and len(discard) > len(previous[0]):
             assert not np.array_equal(g["discard_type"], previous[1]) or not np.array_equal(
@@ -120,20 +125,20 @@ def test_discard_and_unseen_pools_account_for_every_card():
         visible = [idx[c] for c in [c for c in core["display"] if c is not None] + core["base_projects"] +
                    core["base_project_deck"] + core["projects"] + core["players"][0]["zoo_cards"] +
                    core["players"][1]["zoo_cards"]]
-        visible += [idx[c] for f in core["stack"] if f["kind"] == "ab_hunter" for c in f["data"]["cards"]]
+        visible += [idx[c] for f in core["stack"] if f["kind"] in ("ab_hunter", "ab_scuba") for c in f["data"]["cards"]]
         visible += list(own[me]["hand"]) + own[me]["tucked"] + own[me]["stored"] + [c for fr in own[me]["private"] for c in fr]
-        visible += sorted(tracker.shown(opp) | tracker.maybe[opp])
+        visible += sorted(tracker.shown(opp) | tracker.maybe[opp] | tracker.known_tucked[opp])
         visible = [c for c in visible if c in regular]
         unseen = sorted(regular - set(discard) - set(visible))
         counts = collections.Counter(discard + visible + unseen)
         assert set(counts) == regular and set(counts.values()) == {1}, f"decision {n}: a card in two places"
         by_type = lambda cs: np.array([sum(table[c]["type"] == t for c in cs) for t in types])  # noqa: E731
-        from_encoder = np.rint((g["discard_type"] + g["unseen_type"]) * pool_totals).astype(int)
+        from_encoder = np.rint((g["discard_type"] + me_tok["unseen_type"]) * pool_totals).astype(int)
         assert (from_encoder + by_type(visible) == totals).all(), f"decision {n}"
-        assert (np.rint(g["unseen_type"] * pool_totals) == by_type(unseen)).all()
+        assert (np.rint(me_tok["unseen_type"] * pool_totals) == by_type(unseen)).all()
         # The truth: the deck and the opponent's hidden regular cards are the unseen pool.
         hidden = ((own[opp]["hand"] - tracker.shown(opp)) | set(own[opp]["tucked"]) | set(own[opp]["stored"]) |
-                  {c for fr in own[opp]["private"] for c in fr}) - tracker.maybe[opp]
+                  {c for fr in own[opp]["private"] for c in fr}) - tracker.maybe[opp] - tracker.known_tucked[opp]
         hidden &= regular
         assert hidden <= set(unseen) and len(unseen) == len(core["deck"]) + len(hidden), f"decision {n}"
     assert grew >= 5
@@ -153,7 +158,7 @@ def test_pools_do_not_read_hidden_cards():
                 world = engine.GameSession(GAME, seed=seed)
                 for a in actions:
                     world.apply_action(a)
-                g = decode(truth._encode(p)["features"])[0]
+                me_tok = decode(truth._encode(p)["features"])[2]
                 core = json.loads(truth.get_state_dict()["core_json"])
                 own = {q: own_slots(truth, q) for q in (0, 1)}
                 shown = {card_index()[c] for c in core["players"][1 - p]["public_hand"]}
@@ -164,7 +169,7 @@ def test_pools_do_not_read_hidden_cards():
                     world._force_write_field("hand", [1 - p, c], 0)
                 for c in noise.sample(sorted(set(pool) - hand), len(hand)):
                     world._force_write_field("hand", [1 - p, c], 1)
-                for field, n in (("final_cards", 6), ("tucked", 24), ("final_known", 11), ("stored", 3)):
+                for field, n in (("final_cards", 6), ("tucked", 24), ("final_known", 17), ("stored", 3)):
                     for i in range(n):
                         world._force_write_field(field, [1 - p, i], noise.choice(pool))
                 for k in range(4):
@@ -173,7 +178,7 @@ def test_pools_do_not_read_hidden_cards():
                 assert own_slots(world, 1 - p) != own[1 - p] or not hand
                 assert np.array_equal(truth._encode(p)["features"], world._encode(p)["features"]), (
                     f"seed {seed} after {len(actions)} moves")
-                assert g["unseen_type"].any()
+                assert me_tok["unseen_type"].any()
                 compared += 1
             a = rng.choice(truth.get_legal_actions())
             truth.apply_action(a)
@@ -185,18 +190,20 @@ def test_layout_is_what_the_network_is_built_from():
     meta = engine.game_metadata(GAME)
     tl, lay = meta["token_layout"], layout()
     assert tl["variable_tokens"] and tl["token_positions"] and meta["feature_dim"] == 0
-    assert tl["token_dim"] == lay.token_dim and lay.header == 7
+    assert tl["token_dim"] == lay.token_dim == 248 and lay.header == 7
     assert tl["num_token_types"] == len(lay.type_names) == 9
     assert tl["num_pointer_heads"] == lay.raw["num_heads"] == 6
     widest = max(o + w for feats in lay.features.values() for o, w in feats.values())
-    assert lay.token_dim == ((lay.header + widest + 7) // 8) * 8 and lay.token_dim % 8 == 0
+    assert lay.rel_key == lay.header + widest == 242 and lay.rel_link == 243 and lay.rel_count == 4
+    assert lay.rel_max_id == 120
+    assert lay.token_dim == ((lay.header + widest + 5 + 7) // 8) * 8 and lay.token_dim % 8 == 0
     for name, feats in lay.features.items():  # contiguous, in order, no overlap
         at = 0
         for feature, (offset, width) in feats.items():
             assert offset == at and width > 0, f"{name}.{feature}"
             at += width
     assert tl["num_anchor_ids"] == sum(n for _, n in lay.anchors.values())
-    assert tl["num_entity_ids"] == 1 + sum(n for _, n in lay.entities.values())
+    assert tl["num_entity_ids"] == 1 + sum(n for _, n in lay.entities.values()) == 310
     assert set(tl["action_token"]) == {-1} and set(tl["action_head"]) == {-1}
     assert len(tl["anchor_action"]) == tl["num_anchor_ids"] * tl["num_pointer_heads"]
     # Each pointer atom class sits on one anchor range and one head.
@@ -211,7 +218,7 @@ def test_layout_is_what_the_network_is_built_from():
         "display": {("display", 0)}, "display_discard": {("display", 1)}, "snap": {("display", 2)},
         "display_mark": {("display", 3)},
         "project": {("project", 0)}, "list": {("public_list", 0)}, "private": {("private_list", 0)},
-        "final_discard": {("final", 1)}, "enclosure": {("enclosure", 0)}, "cell": cell}
+        "final_discard": {("final", 1)}, "stored": {("stored", 0)}, "enclosure": {("enclosure", 0)}, "cell": cell}
     assert meta["action_space"] == json.loads((ROOT / "games/arknova/config/game.json").read_text())[
         "variants"]["arknova"]["action_space"]
 
@@ -385,6 +392,42 @@ def test_search_does_not_depend_on_hidden_slots(with_belief, tmp_path):
             for g in (stale, garbage):
                 g.apply_observation(trace["action"], events=trace["events"], public_snapshot=trace["public_snapshot"])
         assert searched >= 15
+
+
+def test_relation_bias_animal_enclosure_graph():
+    """RelationBias cols 242..246 across multi-seed base and Marine Worlds rollouts: housed animals
+    and candidate animals link only to existing same-owner enclosure keys, opp enclosures sit on
+    board_group == 2, and MW encoding paths stay in bounds."""
+    housed_edges = candidate_edges = cross_player_edges = opp_enc_seen = mw_steps = 0
+    for game_id, seeds in ((GAME, (6, 21, 47)), ("arknova_mw", (1, 7))):
+        for seed in seeds:
+            ep = engine.run_heuristic_episode(game_id=game_id, seed=seed, temperature=0.0,
+                                              max_game_plies=600, heuristic_selector="greedy")
+            for sample in ep["samples"][::3]:
+                toks = decode(sample["features"])
+                if game_id == "arknova_mw":
+                    mw_steps += 1
+                    assert toks[0]["marine_worlds"] == 1.0 or toks[1]["draft_phase"].any()
+                my_keys = {t.rel_key for t in toks if t.type == "enclosure" and t["mine"] == 1.0}
+                opp_keys = {t.rel_key for t in toks if t.type == "enclosure" and t["opponent"] == 1.0}
+                assert all(1 <= k <= 58 for k in my_keys) and all(59 <= k <= 116 for k in opp_keys)
+                for t in toks:
+                    assert 0 <= t.rel_key <= 120 and all(1 <= lk <= 120 for lk in t.rel_links)
+                    if t.type == "enclosure" and t["opponent"] == 1.0:
+                        assert t.board_group in (0, 2)
+                        opp_enc_seen += t.board_group == 2
+                    if t.type == "card" and t.rel_links:
+                        if t["my_zoo"] == 1.0:
+                            housed_edges += len(t.rel_links)
+                            cross_player_edges += len(set(t.rel_links) - my_keys)
+                        elif t["opp_zoo"] == 1.0:
+                            housed_edges += len(t.rel_links)
+                            cross_player_edges += len(set(t.rel_links) - opp_keys)
+                        else:
+                            candidate_edges += len(t.rel_links)
+                            cross_player_edges += len(set(t.rel_links) - my_keys)
+    assert housed_edges > 0 and candidate_edges > 0 and cross_player_edges == 0
+    assert opp_enc_seen > 0 and mw_steps > 20
 
 
 DOC = ROOT / "docs" / "games" / "arknova_api.md"

@@ -575,3 +575,191 @@ def test_sample_symmetry_augmenter_on_policy_carcassonne():
         assert bool(new_mask[i, new_acts[i]]), f"mapped action {new_acts[i]} illegal for row {i} (sym={sym[i]})"
 
 
+
+def test_p3a_cpo_config_wrappers_and_exact_jsd():
+    import math
+    from training.cpo import FusedKlentCpoSelfplayWrapper
+
+    cfg = parse_cpo_config(
+        _base_cpo_dict(
+            num_followers=2, follower_alpha_scales=[0.4, 2.5],
+            ess_target=0.7, kl_to_leader_lr=0.25, kl_to_leader_min=0.01, kl_to_leader_max=2.0,
+        ),
+        parent_path="training.klent",
+    )
+    assert cfg is not None and cfg.follower_scales() == [0.4, 2.5] and cfg.ess_target == 0.7
+    net = PVNet(8, 4, [16], num_players=2)
+    qh = KlentQHead(net, 4, zero_init=False)
+    ch = CpoFollowerHeads(
+        net, num_followers=2, action_space=4, num_players=2,
+        with_q_heads=True, zero_init_q=False, init_noise_std=0.2,
+    )
+    fused = FusedKlentCpoSelfplayWrapper(net, qh, ch, 0.1, 1.0, 0.5, cfg.follower_scales())
+    x = torch.randn(3, 8)
+    out0, _ = fused(x)
+    fused.set_hyperparams(0.1, 1.5)
+    out1, _ = fused(x)
+    assert not torch.allclose(out0[:, 1:], out1[:, 1:])
+
+    mask = torch.tensor([[True, True, False, False], [True, True, True, False]])
+    same = torch.tensor([
+        [[1.0, -0.5, 99.0, -50.0], [1.0, -0.5, -30.0, 77.0]],
+        [[1.0, -0.5, 0.2, -50.0], [1.0, -0.5, 0.2, 77.0]],
+    ])
+    assert torch.allclose(compute_discrete_jsd(same, mask), torch.zeros(2), atol=1e-7)
+    extreme = torch.tensor([[[40.0, -40.0, 12.0, -9.0], [-40.0, 40.0, -12.0, 9.0], [0.0, 0.0, 40.0, 0.0]]])
+    jsd_ext = compute_discrete_jsd(extreme.expand(2, -1, -1), mask)
+    assert torch.all(jsd_ext >= 0.0) and torch.all(jsd_ext <= math.log(3) + 1e-6)
+
+
+def test_p3a_klent_adaptive_ess_and_vtrace_behavior_logp():
+    torch.manual_seed(11)
+    net = PVNet(10, 5, [16], num_players=2)
+    qh = KlentQHead(net, 5, zero_init=False)
+    ch = CpoFollowerHeads(
+        net, num_followers=2, action_space=5, num_players=2,
+        with_q_heads=True, zero_init_q=False, init_noise_std=0.4,
+    )
+    eps = _make_fake_episodes(num_followers=2, feature_dim=10, action_space=5, seed=42)
+
+    def _make_trainer(ess_target: float, lr: float = 50.0):
+        cfg = parse_klent_config({"algorithm": "klent", "klent": {
+            "alpha": 0.1, "beta": 1.0, "epochs": 1, "minibatch_size": 16,
+            "q_loss_weight": 1.0, "value_loss_weight": 0.5, "zero_init_q": False,
+            "cpo": _base_cpo_dict(
+                num_followers=2, kl_to_leader=0.2, ess_target=ess_target,
+                kl_to_leader_lr=lr, kl_to_leader_min=0.18, kl_to_leader_max=0.22,
+            ),
+        }})
+        return KlentTrainer(
+            cfg, num_players=2, action_space=5, device=torch.device("cpu"),
+            features_to_tensor=lambda xs: torch.as_tensor(np.asarray(xs), dtype=torch.float32),
+            score_head=None, score_loss_weight=0.0, score_targets=None,
+        )
+
+    opt = torch.optim.Adam(list(net.parameters()) + list(qh.parameters()) + list(ch.parameters()), lr=0.0)
+    tr_mid = _make_trainer(ess_target=0.999, lr=1.0)
+    m_mid = tr_mid.update(net, qh, opt, eps, step=1, grad_clip_norm=0.0, cpo_heads=ch)
+    assert 0.2 < tr_mid.current_kl_to_leader < 0.22
+
+    tr_hi = _make_trainer(ess_target=0.999, lr=50.0)
+    m_hi = tr_hi.update(net, qh, opt, eps, step=1, grad_clip_norm=0.0, cpo_heads=ch)
+    assert tr_hi.current_kl_to_leader == pytest.approx(0.22) and m_hi["cpo_gamma"] == pytest.approx(0.22)
+
+    tr_lo = _make_trainer(ess_target=0.001, lr=50.0)
+    m_lo = tr_lo.update(net, qh, opt, eps, step=1, grad_clip_norm=0.0, cpo_heads=ch)
+    assert tr_lo.current_kl_to_leader == pytest.approx(0.18) and m_lo["cpo_gamma"] == pytest.approx(0.18)
+
+    eps_alt = [{**ep, "samples": [{**s, "behavior_logp": -15.0} for s in ep["samples"]]} for ep in eps]
+    m_alt = _make_trainer(ess_target=0.5, lr=0.01).update(net, qh, opt, eps_alt, step=1, grad_clip_norm=0.0, cpo_heads=ch)
+    assert m_alt["q_loss"] != pytest.approx(m_mid["q_loss"], abs=1e-6)
+    assert m_alt["value_loss"] != pytest.approx(m_mid["value_loss"], abs=1e-6)
+
+
+def test_p3c_retrace_contraction_no_blowup_and_default_kl_lr():
+    import math
+    import torch.nn.functional as F
+
+    # Default kl_to_leader_lr is 0.02 and is_clip stays compatible in schema.
+    cpo_default = parse_cpo_config(_base_cpo_dict(is_clip=2.0), parent_path="training.klent")
+    assert cpo_default is not None
+    assert cpo_default.kl_to_leader_lr == pytest.approx(0.02)
+    assert cpo_default.is_clip == pytest.approx(2.0)
+
+    torch.manual_seed(7)
+    feature_dim = 8
+    action_space = 4
+    net = PVNet(feature_dim, action_space, [16], num_players=2)
+    qh = KlentQHead(net, action_space, zero_init=True)
+    # Bias q_head strongly negative (-0.8) so (v_next - v_pred) = 1.8 on z=+1.0:
+    # without c_k <= 1 contraction (with rho_k=2.0, is_clip=2.0), backward recursion blows up ~ 2^10!
+    with torch.no_grad():
+        for p in qh.parameters():
+            p.zero_()
+        list(qh.parameters())[-1].fill_(-0.8)
+    ch = CpoFollowerHeads(
+        net, num_followers=1, action_space=action_space, num_players=2,
+        with_q_heads=True, zero_init_q=True, init_noise_std=0.05,
+    )
+
+    cfg = parse_klent_config({
+        "algorithm": "klent",
+        "klent": {
+            "alpha": 0.1,
+            "beta": 1.0,
+            "epochs": 1,
+            "minibatch_size": 32,
+            "q_loss_weight": 1.0,
+            "value_loss_weight": 0.5,
+            "zero_init_q": True,
+            "cpo": _base_cpo_dict(num_followers=1, is_clip=2.0),
+        },
+    })
+    assert cfg is not None
+
+    # Construct a 10-step single-seat Follower trajectory where rho_k = 2.0 at every step.
+    rng = np.random.default_rng(1234)
+    denom_l = cfg.alpha + cfg.beta + 1e-12
+    samples = []
+    net.eval()
+    qh.eval()
+    ch.eval()
+    for _ in range(10):
+        feat = rng.normal(size=(feature_dim,)).astype(np.float32)
+        mask = np.ones(action_space, dtype=np.bool_)
+        act = 0
+        with torch.no_grad():
+            ft = torch.as_tensor(feat).unsqueeze(0)
+            mt = torch.as_tensor(mask).unsqueeze(0)
+            l_logits, _, _, l_q, _, _, _ = ch.forward_all_klent(net, qh, ft)
+            imp_l = ((cfg.beta * l_logits.float() + l_q.float()) / denom_l).masked_fill(~mt, -1e9)
+            log_p_l = float(F.log_softmax(imp_l, dim=-1)[0, act].item())
+        samples.append({
+            "features": feat,
+            "legal_mask": mask,
+            "action_id": act,
+            "player": 0,
+            "policy_sampled": True,
+            "opening_exploration": False,
+            "midgame_start": False,
+            "behavior_logp": log_p_l - math.log(2.0),  # exact rho_k = exp(log_p_l - behavior_logp) = 2.0
+            "behavior_value": -0.8,
+        })
+
+    episodes = [{
+        "samples": samples,
+        "terminal_z_values": [1.0, -1.0],
+        "latest_seat": 0,
+        "cpo_agent_id": 0,
+        "cpo_opp_is_leader": True,
+    }]
+
+    trainer = KlentTrainer(
+        cfg, num_players=2, action_space=action_space,
+        device=torch.device("cpu"),
+        features_to_tensor=lambda xs: torch.as_tensor(np.asarray(xs), dtype=torch.float32),
+        score_head=None, score_loss_weight=0.0, score_targets=None,
+    )
+    captured_q: list[torch.Tensor] = []
+    captured_v: list[torch.Tensor] = []
+    orig_run_mb = trainer._run_train_microbatches_cpo
+
+    def _spy_run_mb(dev, net_m, qh_m, sh_m, ch_m, batches, *args, **kwargs):
+        for batch in batches:
+            captured_q.append(batch[7].detach().clone())
+            captured_v.append(batch[8][:, 0].detach().clone())
+        return orig_run_mb(dev, net_m, qh_m, sh_m, ch_m, batches, *args, **kwargs)
+
+    trainer._run_train_microbatches_cpo = _spy_run_mb  # type: ignore[method-assign]
+    opt = torch.optim.Adam(list(net.parameters()) + list(qh.parameters()) + list(ch.parameters()), lr=0.0)
+    metrics = trainer.update(net, qh, opt, episodes, step=1, grad_clip_norm=0.0, cpo_heads=ch)
+
+    # Confirm rho_k == 2.0 at all 10 steps (mean |rho_k - 1| == 1.0).
+    assert metrics["cpo_is_dev"] == pytest.approx(1.0, abs=1e-5)
+    q_all = torch.cat(captured_q, dim=0)
+    v_all = torch.cat(captured_v, dim=0)
+    assert q_all.numel() == 10 and v_all.numel() == 10
+    assert bool(torch.all((q_all >= -1.0) & (q_all <= 1.0)))
+    assert bool(torch.all((v_all >= -1.0) & (v_all <= 1.0)))
+    assert torch.allclose(q_all, torch.ones_like(q_all), atol=1e-6)
+    assert torch.allclose(v_all, torch.ones_like(v_all), atol=1e-6)

@@ -10,8 +10,8 @@
 - **隐藏信息**：有（`capabilities: ["hidden_info", "snapshot", "tracker"]`，`framework_whitelist: true`）
   - 包括：未翻开的时代金字塔暗牌、神话/万神殿暗置神祇牌堆、待抽阴谋牌堆、双方秘密持有的阴谋牌与已暗置的未触发阴谋
 - **网络与信念**：
-  - 主网络：变长 Token Transformer + RelationBias（`SevenWondersDuelTokenEncoder`，64 维 8 字节对齐，`d_model=192, num_layers=6, num_heads=6, ffn_dim=384, attention="fused", value_pool="type_pool", relative_position_radius=6, anchor_embedding=false`），配 `score_head` + 10 项分项得分头（`score_breakdown_head`）
-  - 信念网络：自回归残差 MLP（`belief.json`: `type="autoregressive"`, `128` 维特征 → `16` 张阴谋牌 logits，`sequence_nll` 损失）
+  - 主网络：变长 Token Transformer + RelationBias（`SevenWondersDuelTokenEncoder`，80 维 8 字节对齐，`d_model=192, num_layers=6, num_heads=6, ffn_dim=384, attention="fused", value_pool="type_pool", relative_position_radius=6, anchor_embedding=false`），配 `score_head` + 10 项分项得分头（`score_breakdown_head`）
+  - 信念网络：自回归残差 MLP（`belief.json`: `type="autoregressive"`, `192` 维特征 → `16` 张阴谋牌 logits，`sequence_nll` 损失）
 
 ---
 
@@ -70,22 +70,23 @@
 
 ## Token 编码与信念网络
 
-### `SevenWondersDuelTokenEncoder`（64 维，10 类 Token，2D 金字塔位置编码）
+### `SevenWondersDuelTokenEncoder`（80 维，11 类 Token，198 个 Anchor，2D 金字塔位置编码）
 
-- **表头（7 维）**：`[valid, entity_id(0..183), anchor_id(0..195), token_type(0..9), pos_col, pos_row, pos_valid]`（金字塔牌填充真实 `(col, row)` 坐标，配合 `relative_position_radius=6`）
-- **10 类 Token**：`Global` (0)、`Player` (1)、`Chamber` (2)、`PantheonSlot` (3)、`DraftCard` (4)、`Wonder` (5)、`Progress` (6)、`Divinity` (7)、`Conspiracy` (8)、`BuiltCard` (9)
-- **特征（53 维）+ RelationBias（1 `rel_key` + 3 `rel_link`，`kRelMaxId = 107`）**：
+- **表头（7 维）**：`[valid, entity_id(0..183), anchor_id(0..198), token_type(0..10), has_pos, pos_col, pos_row]`（金字塔牌填充真实 `(col, row)` 坐标，配合 `relative_position_radius=6`）
+- **11 类 Token**：`Global` (0)、`Decision` (1)、`Player` (2)、`Chamber` (3)、`PantheonSlot` (4)、`DraftCard` (5)、`Wonder` (6)、`Progress` (7)、`Divinity` (8)、`Conspiracy` (9)、`BuiltCard` (10)
+- **特征（69 维）+ RelationBias（1 `rel_key` + 3 `rel_link`，`kRelMaxId = 107`）**：
   - 4 类语义关系边：连锁免费建链（`1..91`）、议会 6 议室控制与参议员/法令关联（`92..97`）、万神殿 5 神系与供奉/大殿协同（`98..102`）、5 种棕/灰基础资源供给与建筑需求耦合（`103..107`）
   - 军事冲突条与密涅瓦符号统一按 `game_start_player` 相对视角定向
-- **指针头（4 头，196 个 Anchor）**：
+- **指针头（4 头，198 个 Anchor）**：
   - `Global` (`0`)：`Confirm (537)`、`ConspiratorPlace (538)`、`Conspire (539)`
   - `Material` (`1..183`)：head 0 主实体（`0..182`）、head 1 弃牌（`183..273`）、head 2 造奇迹（`274..364`）、head 3 备阴谋（`365..455`）
   - `Chamber` (`184..189`)：head 0 主议室（`458..463`）、head 1 副议室（`464..469`）
   - `PantheonSlot` (`190..195`)：head 0 万神殿神龛（`470..475`）
+  - `Player` (`196..197`)：head 0 座位等变选下一时代先手（`456..457`）
 
 ### 自回归信念追踪（`SevenWondersDuelBeliefTracker`）
 
-- `SevenWondersDuelBeliefFeatureExtractor` 提取 `128` 维公开对局与行为历史特征（含各席密谋次数、准备阴谋次数、放置神话标记次数、私密行动计数与公开状态摘要），输出 `16` 张阴谋牌 logits（`sequence_layout = {16, 1}`）。
+- `SevenWondersDuelBeliefFeatureExtractor` 提取 `192` 维公开对局与行为历史特征（含法令控制权、各席密谋/准备/跳过发动阴谋回合数、牌顶复摸行为、实时 10 项分项得分与科技符号摘要），输出 `16` 张阴谋牌 logits（`sequence_layout = {16, 1}`）。
 - `prepare_for_root` 通过 `belief_sequence::sample` 生成 `kBeliefSamples = 128` 份满足已知公开/私密约束的对手阴谋 determinization；`randomize_unseen` 在保持槽位可见性、金字塔牌背与牌堆容量一致性的前提下重采样全部未见隐藏实体。
 
 ---

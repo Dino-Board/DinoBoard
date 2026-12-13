@@ -171,3 +171,85 @@ def test_training_keeps_the_scores_across_resume(tmp_path):
     after = json.loads(state.read_text())["scores"]
     assert after["model_step_00001.onnx"] <= -7.0
     assert "model_step_00003.onnx" in after
+
+
+def test_target_score_recovers_tough_opponents_clamped_at_top():
+    """With target_score=0.55, opponents holding learner < 0.55 recover toward top
+    (clamped at top), while opponents beaten > 0.55 still decay."""
+    cfg = parse_pool_config(
+        {
+            "opponent_pool_enabled": True,
+            "opponent_pool_quality_lr": 0.2,
+            "opponent_pool_target_score": 0.55,
+        },
+        max_distinct=3,
+    )
+    pool = OpponentPool(
+        cfg,
+        {
+            "scores": {
+                "model_step_00010.onnx": -1.0,
+                "model_step_00020.onnx": -0.02,
+                "model_step_00030.onnx": 0.0,
+            }
+        },
+    )
+    pool.candidates(_paths(10, 20, 30), step=31)
+    sel = Selection(
+        paths=_paths(10, 20, 30),
+        pool_size=3,
+        inclusion={
+            "model_step_00010.onnx": 1.0,
+            "model_step_00020.onnx": 1.0,
+            "model_step_00030.onnx": 1.0,
+        },
+    )
+    # 6 total games: learner loses 0/2 vs step_10 and step_20, wins 2/2 vs step_30.
+    eps = [
+        _ep(10, False),
+        _ep(10, False),
+        _ep(20, False),
+        _ep(20, False),
+        _ep(30, True),
+        _ep(30, True),
+    ]
+    pool.update(sel, eps)
+    # step_10 recovers by +0.2 * 6 * 0.55 / 3 = +0.22 -> -0.78 (< top=0.0).
+    assert pool.scores["model_step_00010.onnx"] == pytest.approx(-1.0 + 0.2 * 6 * 0.55 / 3)
+    # step_20 would reach -0.02 + 0.22 = +0.20, but is clamped at top=0.0.
+    assert pool.scores["model_step_00020.onnx"] == pytest.approx(0.0)
+    # step_30 decays by -0.2 * 6 * (1.0 - 0.55) / 3 = -0.18.
+    assert pool.scores["model_step_00030.onnx"] == pytest.approx(-0.2 * 6 * 0.45 / 3)
+
+
+def test_max_size_caps_candidates_to_most_recent_inside_window_and_legacy_json():
+    cfg = parse_pool_config(
+        {
+            "opponent_pool_enabled": True,
+            "opponent_pool_window": 0.8,
+            "opponent_pool_size": 2,
+            "opponent_pool_target_score": 0.55,
+        },
+        max_distinct=3,
+    )
+    # Simulate resuming from legacy seeta opponent_pool.json (scores-only dict).
+    legacy_state = {"scores": {"model_step_00010.onnx": -50.0, "model_step_00050.onnx": -10.0}}
+    pool = OpponentPool(cfg, legacy_state)
+    # step=100, window=0.8 -> oldest=20 -> inside window are [30, 50, 80, 90]; max_size=2 -> [80, 90].
+    cands = pool.candidates(_paths(10, 30, 50, 80, 90), step=100)
+    assert [p for p, _ in cands] == ["/m/model_step_00080.onnx", "/m/model_step_00090.onnx"]
+    sel = pool.select(_paths(10, 30, 50, 80, 90), step=100, rng=np.random.default_rng(0))
+    assert sel.pool_size == 2
+    saved = pool.state()
+    assert saved["max_size"] == 2 and saved["target_score"] == pytest.approx(0.55)
+    assert saved["scores"]["model_step_00050.onnx"] == -10.0
+    # Validation checks for new keys
+    for bad_cfg in (
+        {"opponent_pool_enabled": True, "opponent_pool_size": 0},
+        {"opponent_pool_enabled": True, "opponent_pool_target_score": -0.1},
+        {"opponent_pool_enabled": True, "opponent_pool_target_score": 1.1},
+        {"opponent_pool_size": 24},
+        {"opponent_pool_target_score": 0.55},
+    ):
+        with pytest.raises(ValueError):
+            parse_pool_config(bad_cfg, 3)

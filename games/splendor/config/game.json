@@ -30,6 +30,26 @@
       "feature_dim": 415,
       "action_space": 72,
       "num_players": 4
+    },
+    "splendor_v2": {
+      "feature_dim": 310,
+      "action_space": 153,
+      "num_players": 2
+    },
+    "splendor_tok_v2": {
+      "feature_dim": 810,
+      "action_space": 153,
+      "num_players": 2
+    },
+    "splendor_v2_3p": {
+      "feature_dim": 370,
+      "action_space": 154,
+      "num_players": 3
+    },
+    "splendor_v2_4p": {
+      "feature_dim": 430,
+      "action_space": 155,
+      "num_players": 4
     }
   }
 }

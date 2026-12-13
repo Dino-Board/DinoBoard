@@ -263,6 +263,7 @@ def _pack_deck_index(pack):
         i += 7 + 1              # map tokens, hand size
         i += 1 + pack[i]        # hand cards shown to the opponent
         i += 1 + pack[i]        # maybe tucked
+        i += 1 + pack[i]        # known tucked
         i += 1 + pack[i]        # zoo cards
         i += 1                  # number of final cards
         i += 1 + 8 * pack[i]    # buildings
@@ -274,7 +275,7 @@ def _pack_deck_index(pack):
         i += 1                  # continent markers
         i += 1 + pack[i]        # rescued animals
         i += 4                  # stored cards, concealed slots, covered areas, hand boost
-        i += 5 + 6 + 3 + 3      # MW: action_variant (5), flags (6), draft_pool (3), draft_kept (3)
+        i += 5 + 6 + 1 + 1      # MW: action_variant (5), flags (6), n_draft_pool (1), n_draft_kept (1)
     return i + 1                # after the player to move
 
 
@@ -321,7 +322,7 @@ def test_public_list_longer_than_twelve_cards():
 
     obs = truth.extract_initial_observation(p)
     pack = obs["public_snapshot"]["public"][1]
-    assert pack[0] == 0xA49, "the packed public state changed: update _pack_deck_index"
+    assert pack[0] == 0xA4B, "the packed public state changed: update _pack_deck_index"
     deck_at = _pack_deck_index(pack)
     assert pack[deck_at] == len(core["deck"])
     n_prefix = len(truth.get_state_dict()["prefix"].split())

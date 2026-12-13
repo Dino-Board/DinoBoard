@@ -173,9 +173,10 @@ void CoupState<NPlayers>::reset_with_seed(std::uint64_t seed) {
       data.influence[p][1] = draw_from_count(data.deck_count, data.deck_size, rng);
     }
   }
+  const int start_coins = (NPlayers == 2) ? 1 : kStartingCoins;
   for (int p = 0; p < NPlayers; ++p) {
     data.revealed[p] = {false, false};
-    data.coins[p] = kStartingCoins;
+    data.coins[p] = start_coins;
     data.alive[p] = true;
   }
 

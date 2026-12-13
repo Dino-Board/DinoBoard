@@ -108,8 +108,9 @@ class TestEncoder:
 
     def test_encode_state_correct_dim(self):
         cfg = load_game_config(GAME)
+        token_dim = dinoboard_engine.game_metadata(GAME)["token_layout"]["token_dim"]
         info = dinoboard_engine.encode_state(GAME, seed=42)
-        assert len(info["features"]) == cfg["feature_dim"]
+        assert len(info["features"]) > 0 and len(info["features"]) % token_dim == 0
         assert len(info["legal_mask"]) == cfg["action_space"]
 
 
@@ -130,12 +131,13 @@ class TestSelfplay:
 
     def test_sample_integrity(self):
         cfg = load_game_config(GAME)
+        token_dim = dinoboard_engine.game_metadata(GAME)["token_layout"]["token_dim"]
         ep = dinoboard_engine.run_selfplay_episode(
             game_id=GAME, seed=42, model_path=get_test_model(GAME),
             simulations=10, max_game_plies=60,
         )
         for s in ep["samples"]:
-            assert len(s["features"]) == cfg["feature_dim"]
+            assert len(s["features"]) > 0 and len(s["features"]) % token_dim == 0
             assert len(s["legal_mask"]) == cfg["action_space"]
             legal_set = {i for i, m in enumerate(s["legal_mask"]) if m > 0}
             visited = {a for a, v in zip(s["policy_action_ids"], s["policy_action_visits"]) if v > 0}

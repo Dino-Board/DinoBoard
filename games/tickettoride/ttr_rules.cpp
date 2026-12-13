@@ -20,15 +20,37 @@ int popcount3(int mask) {
   return ((mask & 1) != 0) + ((mask & 2) != 0) + ((mask & 4) != 0);
 }
 
-void push_ticket_to_bottom(TicketToRideData& d, int tid) {
+void push_ticket_to_bottom(TicketToRideData& d, int tid, int rejecting_player = -1) {
   if (d.ticket_deck_size >= kNumTickets) {
     throw std::logic_error("tickettoride: ticket_deck overflow");
   }
+  const int above = d.ticket_deck_size;
   for (int i = d.ticket_deck_size; i > 0; --i) {
     d.ticket_deck[at(i)] = d.ticket_deck[at(i - 1)];
   }
   d.ticket_deck[0] = static_cast<std::int8_t>(tid);
   d.ticket_deck_size += 1;
+  if (rejecting_player >= 0 && rejecting_player < kNumPlayers &&
+      tid >= 0 && tid < kNumTickets) {
+    d.buried_above[at(rejecting_player)][at(tid)] = static_cast<std::int8_t>(above);
+  }
+}
+
+int pop_ticket_from_top(TicketToRideData& d) {
+  if (d.ticket_deck_size <= 0) {
+    throw std::logic_error("tickettoride: pop from empty ticket_deck");
+  }
+  const int idx = --d.ticket_deck_size;
+  const int tid = d.ticket_deck[at(idx)];
+  d.ticket_deck[at(idx)] = -1;
+  for (int q = 0; q < kNumPlayers; ++q) {
+    for (int t = 0; t < kNumTickets; ++t) {
+      if (d.buried_above[at(q)][at(t)] >= 0) {
+        d.buried_above[at(q)][at(t)] -= 1;
+      }
+    }
+  }
+  return tid;
 }
 
 bool has_second_draw_option(const TicketToRideData& d) {
@@ -427,29 +449,27 @@ int compute_longest_path(const TicketToRideData& d, int p) {
   return best;
 }
 
-int shortest_remaining_trains(const TicketToRideData& d, int p, int city_a, int city_b,
-                              std::array<std::int8_t, kNumRoutes>* out_route_on_path,
-                              int forbidden_route) {
+std::array<int, kNumCities> shortest_dists_from(const TicketToRideData& d, int p, int start_city,
+                                                int forbidden_route) {
   constexpr int kInf = 999;
-  if (city_a == city_b) return 0;
-  const auto& topo = map_topology();
   std::array<int, kNumCities> dist{};
   dist.fill(kInf);
-  std::array<int, kNumCities> prev_city{};
-  prev_city.fill(-1);
-  std::array<int, kNumCities> prev_route{};
-  prev_route.fill(-1);
+  if (start_city < 0 || start_city >= kNumCities) return dist;
+  const auto& topo = map_topology();
+  std::array<bool, kNumCities> used{};
+  dist[at(start_city)] = 0;
 
-  using Node = std::pair<int, int>;
-  std::priority_queue<Node, std::vector<Node>, std::greater<Node>> pq;
-  dist[at(city_a)] = 0;
-  pq.push({0, city_a});
-
-  while (!pq.empty()) {
-    const auto [cd, u] = pq.top();
-    pq.pop();
-    if (cd > dist[at(u)]) continue;
-    if (u == city_b) break;
+  for (int step = 0; step < kNumCities; ++step) {
+    int u = -1;
+    int best = kInf;
+    for (int c = 0; c < kNumCities; ++c) {
+      if (!used[at(c)] && dist[at(c)] < best) {
+        best = dist[at(c)];
+        u = c;
+      }
+    }
+    if (u < 0) break;
+    used[at(u)] = true;
     for (int i = 0; i < topo.adj_count[at(u)]; ++i) {
       const int r = topo.adj_routes[at(u)][at(i)];
       int cost = -1;
@@ -457,27 +477,116 @@ int shortest_remaining_trains(const TicketToRideData& d, int p, int city_a, int 
         cost = 0;
       } else if (r != forbidden_route && is_route_open(d, r)) {
         const int twin = kRoutes[at(r)].twin_route;
-        if (forbidden_route >= 0 && twin == forbidden_route) {
-          // Forbidding one side of a 2p double route leaves the other side available unless
-          // the opponent claimed the forbidden route (which blocks both in 2p!).
-          continue;
-        }
+        if (forbidden_route >= 0 && twin == forbidden_route) continue;
         cost = kRoutes[at(r)].length;
       }
       if (cost < 0) continue;
       const auto& rd = kRoutes[at(r)];
       const int v = (rd.city_a == u) ? rd.city_b : rd.city_a;
-      const int nd = cd + cost;
+      const int nd = best + cost;
+      if (nd < dist[at(v)]) {
+        dist[at(v)] = nd;
+      }
+    }
+  }
+  return dist;
+}
+
+std::array<int, kNumCities> min_turn_deficit_dists_from(const TicketToRideData& d, int p,
+                                                        int start_city) {
+  constexpr int kInf = 999;
+  std::array<int, kNumCities> dist{};
+  dist.fill(kInf);
+  if (start_city < 0 || start_city >= kNumCities) return dist;
+  const auto& topo = map_topology();
+  std::array<bool, kNumCities> used{};
+  dist[at(start_city)] = 0;
+  const bool hand_visible = (d.hand_counts[at(p)][0] >= 0);
+
+  for (int step = 0; step < kNumCities; ++step) {
+    int u = -1;
+    int best = kInf;
+    for (int c = 0; c < kNumCities; ++c) {
+      if (!used[at(c)] && dist[at(c)] < best) {
+        best = dist[at(c)];
+        u = c;
+      }
+    }
+    if (u < 0) break;
+    used[at(u)] = true;
+    for (int i = 0; i < topo.adj_count[at(u)]; ++i) {
+      const int r = topo.adj_routes[at(u)][at(i)];
+      const auto& rd = kRoutes[at(r)];
+      int cost = -1;
+      if (d.route_owner[at(r)] == p) {
+        cost = 0;
+      } else if (is_route_open(d, r) && d.trains_left[at(p)] >= rd.length) {
+        const int def = hand_visible ? min_card_deficit(d, p, r) : rd.length;
+        cost = 2 + def;
+      }
+      if (cost < 0) continue;
+      const int v = (rd.city_a == u) ? rd.city_b : rd.city_a;
+      const int nd = best + cost;
+      if (nd < dist[at(v)]) {
+        dist[at(v)] = nd;
+      }
+    }
+  }
+  return dist;
+}
+
+int shortest_remaining_trains(const TicketToRideData& d, int p, int city_a, int city_b,
+                              std::array<std::int8_t, kNumRoutes>* out_route_on_path,
+                              int forbidden_route) {
+  constexpr int kInf = 999;
+  if (city_a == city_b) return 0;
+  if (!out_route_on_path) {
+    return shortest_dists_from(d, p, city_a, forbidden_route)[at(city_b)];
+  }
+  const auto& topo = map_topology();
+  std::array<int, kNumCities> dist{};
+  dist.fill(kInf);
+  std::array<int, kNumCities> prev_city{};
+  prev_city.fill(-1);
+  std::array<int, kNumCities> prev_route{};
+  prev_route.fill(-1);
+  std::array<bool, kNumCities> used{};
+  dist[at(city_a)] = 0;
+
+  for (int step = 0; step < kNumCities; ++step) {
+    int u = -1;
+    int best = kInf;
+    for (int c = 0; c < kNumCities; ++c) {
+      if (!used[at(c)] && dist[at(c)] < best) {
+        best = dist[at(c)];
+        u = c;
+      }
+    }
+    if (u < 0 || u == city_b) break;
+    used[at(u)] = true;
+    for (int i = 0; i < topo.adj_count[at(u)]; ++i) {
+      const int r = topo.adj_routes[at(u)][at(i)];
+      int cost = -1;
+      if (d.route_owner[at(r)] == p) {
+        cost = 0;
+      } else if (r != forbidden_route && is_route_open(d, r)) {
+        const int twin = kRoutes[at(r)].twin_route;
+        if (forbidden_route >= 0 && twin == forbidden_route) continue;
+        cost = kRoutes[at(r)].length;
+      }
+      if (cost < 0) continue;
+      const auto& rd = kRoutes[at(r)];
+      const int v = (rd.city_a == u) ? rd.city_b : rd.city_a;
+      const int nd = best + cost;
       if (nd < dist[at(v)]) {
         dist[at(v)] = nd;
         prev_city[at(v)] = u;
         prev_route[at(v)] = r;
-        pq.push({nd, v});
       }
     }
   }
 
-  if (out_route_on_path && dist[at(city_b)] < kInf) {
+  if (dist[at(city_b)] < kInf) {
     int cur = city_b;
     while (cur != city_a && cur >= 0) {
       const int r = prev_route[at(cur)];
@@ -613,9 +722,10 @@ void TicketToRideRules::do_action_fast_impl(IGameState& state, ActionId action,
         }
         if (m & (1 << i)) {
           d.player_tickets[at(p)][at(tid)] = 1;
+          d.buried_above[at(p)][at(tid)] = -1;
           ++kept;
         } else {
-          push_ticket_to_bottom(d, tid);
+          push_ticket_to_bottom(d, tid, p);
         }
         d.offered_tickets[at(p)][at(i)] = -1;
       }
@@ -646,9 +756,10 @@ void TicketToRideRules::do_action_fast_impl(IGameState& state, ActionId action,
       }
       if (mask & (1 << i)) {
         d.player_tickets[at(actor)][at(tid)] = 1;
+        d.buried_above[at(actor)][at(tid)] = -1;
         ++kept;
       } else {
-        push_ticket_to_bottom(d, tid);
+        push_ticket_to_bottom(d, tid, actor);
       }
       d.offered_tickets[at(actor)][at(i)] = -1;
     }
@@ -722,9 +833,7 @@ void TicketToRideRules::do_action_fast_impl(IGameState& state, ActionId action,
     if (k <= 0) throw std::invalid_argument("tickettoride: ticket deck empty");
     d.offered_tickets[at(actor)].fill(-1);
     for (int i = 0; i < k; ++i) {
-      const int idx = --d.ticket_deck_size;
-      const int tid = d.ticket_deck[at(idx)];
-      d.ticket_deck[at(idx)] = -1;
+      const int tid = pop_ticket_from_top(d);
       d.offered_tickets[at(actor)][at(i)] = static_cast<std::int8_t>(tid);
     }
     // Sort offered tickets ascending so mask bits match canonical card order.

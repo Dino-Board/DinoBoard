@@ -280,7 +280,7 @@ function renderStatusBanner(st) {
       ? t('coup.banner_action_challenged', { challenger, actor, action })
       : t('coup.banner_resolve_action', { actor, action });
   } else if (stage === 3) {
-    text = t('coup.banner_lose_inf', { actor });
+    text = t('coup.banner_lose_inf', { actor: st.current_player });
   } else if (stage === 4) {
     // Action passed challenge phase, awaiting block.
     text = hasTarget
@@ -300,11 +300,11 @@ function renderStatusBanner(st) {
       role: blockRole != null ? blockRole : '?',
     });
   } else if (stage === 7) {
-    text = t('coup.banner_lose_inf', { actor: blocker != null ? blocker : actor });
+    text = t('coup.banner_lose_inf', { actor: st.current_player });
   } else if (stage === 8 || stage === 9) {
     text = t('coup.banner_exchange', { actor });
   } else if (stage === 10) {
-    text = t('coup.banner_lose_inf_action', { actor });
+    text = t('coup.banner_lose_inf_action', { actor: st.current_player });
   } else {
     text = t('coup.banner_idle');
   }
@@ -1213,15 +1213,12 @@ function roleClaimedByRevealer(prevSt) {
   }
   // Stage 6 (kResolveChallengeCounter): revealer is the blocker, claim is the block role.
   if (stage === 6) {
+    if (prevSt.block_character != null && prevSt.block_character >= 0) {
+      return prevSt.block_character;
+    }
     const a = prevSt.declared_action;
-    // Block-declaration action id isn't stored separately; infer from context:
-    // if the base action was foreign_aid (1), block is Duke;
-    // if assassinate, block is Contessa;
-    // if steal, block is Captain or Ambassador — we can't tell here without
-    // storing the block choice, so leave claimed=null in that case.
     if (a === 1) return 0; // foreign_aid block → Duke
     if (a >= 7 && a <= 10) return 4; // assassinate block → Contessa
-    // Steal block (Ambassador OR Captain): ambiguous from state alone; skip.
   }
   return null;
 }

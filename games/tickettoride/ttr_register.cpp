@@ -87,6 +87,12 @@ AnyMap serialize_ttr(const IGameState& state) {
       if (d.offered_tickets[at(p)][at(i)] >= 0) off.push_back(static_cast<int>(d.offered_tickets[at(p)][at(i)]));
     }
     pm["offered_tickets"] = std::any(std::move(off));
+
+    std::vector<int> buried(kNumTickets, -1);
+    for (int t = 0; t < kNumTickets; ++t) {
+      buried[at(t)] = static_cast<int>(d.buried_above[at(p)][at(t)]);
+    }
+    pm["buried_above"] = std::any(std::move(buried));
     players.push_back(std::move(pm));
   }
   m["players"] = std::any(std::move(players));

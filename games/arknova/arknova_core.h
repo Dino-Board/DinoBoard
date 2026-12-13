@@ -164,6 +164,8 @@ struct Player {
   // Seen in the hand when a card was tucked face down, so now in the hand or tucked: the opponent
   // no longer knows which. Information only (rules never read it, the JSON does not carry it).
   std::array<std::uint8_t, kCardSlots> maybe_tucked{};
+  // Deduced with certainty to be among this player's tucked cards (public deduction).
+  std::array<std::uint8_t, kCardSlots> known_tucked{};
   bool shown_in_hand(CardIdx c) const { return hand[c] && hand_known[c] && !maybe_tucked[c]; }
   std::int16_t hand_size = 0;
   std::int8_t n_zoo_cards = 0;
@@ -199,8 +201,11 @@ struct Player {
   std::int8_t donations_made = 0;                // count of donations made by this player (S268)
   std::int8_t camouflage_left = 0;               // Camouflage condition ignores remaining this turn
   bool landscape_xtoken_used = false;            // S276 max 1 X-token per action/break from pavilions
+  std::int8_t n_draft_pool = 0;                  // MW setup draft: public count of cards in draft_pool
+  std::int8_t n_draft_kept = 0;                  // MW setup draft: public count of cards in draft_kept
   std::int8_t draft_pool[3] = {-1, -1, -1};      // MW setup draft: cards currently offered (0..19)
   std::int8_t draft_kept[3] = {-1, -1, -1};      // MW setup draft: cards picked so far (0..19)
+  std::int8_t draft_seen[4] = {-1, -1, -1, -1};  // MW setup draft: [0..1] passed to opp, [2] alt-replaced, [3] dropped
 
   int strength(int action) const;
   bool is_upgraded(int action) const { return upgraded >> action & 1; }

@@ -45,7 +45,7 @@ enum Simple : int {
   kSkip, kDone, kNo, kYes, kMoney, kDeck, kDonate, kReputation, kRepeat, kWorker, kReplenish, kGiveCard,
   kBreak, kNoExtra, kHiddenHandCard, kGiveMoney, kHarbor,
   // Marine Worlds simple atoms
-  kRepTile, kRepAppeal, kTradeX, kTradeM, kTradeRepX, kTradeRepM, kExpeditionScuba, kPayAppeal,
+  kTradeX, kTradeM, kTradeRepX, kTradeRepM, kExpeditionScuba, kPayAppeal,
   kHireWorker, kDetermination, kAssocDraw, kSponsorDiscM, kSponsorDiscLvl, kPlaySplit,
   kNumSimple
 };
@@ -75,8 +75,7 @@ constexpr int kBuildingType = kTarget + kTargets;
 constexpr int kPosition = kBuildingType + kBuildVerbs * kBuildingTypes;
 constexpr int kMapToken = kPosition + 3;
 constexpr int kTask = kMapToken + kNumMapTokens;  // Extra Shift: the task whose worker returns
-constexpr int kStored = kTask + kNumTasks;        // Caves: take back the card in this storage slot
-constexpr int kContinent = kStored + kMapPackSlots;    // Geographical Zoo: the marker's continent
+constexpr int kContinent = kTask + kNumTasks;     // Geographical Zoo: the marker's continent
 constexpr int kGeoBonus = kContinent + kNumContinents;  // Geographical Zoo: the bonus it gives
 // Marine Worlds global atoms
 constexpr int kDraftCard = kGeoBonus + kNumGeoBonuses;     // 20 asymmetric action cards (0..19)
@@ -84,9 +83,7 @@ constexpr int kGrayTile = kDraftCard + 20;                 // 4 gray one-time bo
 constexpr int kGlideBonus = kGrayTile + kNumGrayTiles;     // 3 Glide bonus choices (money, xtoken, kiosk)
 constexpr int kSymbiosisIdx = kGlideBonus + 3;             // 2 ability index choices (0..1)
 constexpr int kSplitAmt = kSymbiosisIdx + 2;               // 5 split cube amounts (1..5)
-constexpr int kSearchPetSlots = 16;                        // Horse Whisperer discard petting-zoo slot
-constexpr int kSearchPet = kSplitAmt + 5;
-constexpr int kNumGlobal = kSearchPet + kSearchPetSlots;
+constexpr int kNumGlobal = kSplitAmt + 5;
 // Pointer atoms. Cards have a "take" atom (play it, take it, keep it) and a "discard" atom (give
 // it up); the two are different pointer heads of the same token.
 constexpr int kHand = kNumGlobal;                        // play a hand card
@@ -101,7 +98,8 @@ constexpr int kZooGive = kZoo + kCardSlots;     // release an animal / spend a b
 constexpr int kPublic = kZooGive + kCardSlots;
 constexpr int kPrivate = kPublic + kPublicSlots;
 constexpr int kFinal = kPrivate + kPrivateCards;  // discard a final scoring card
-constexpr int kBuilding = kFinal + kMaxFinalCards;  // house the animal in this enclosure (building id)
+constexpr int kStored = kFinal + kMaxFinalCards;  // Caves: take back the card in this storage slot
+constexpr int kBuilding = kStored + kMapPackSlots;  // house the animal in this enclosure (building id)
 constexpr int kCell = kBuilding + kMaxBuildings;
 constexpr int kNumAtoms = kCell + kMapCells * kCellHeads;
 

@@ -6,28 +6,28 @@
     "min": 2,
     "max": 4
   },
-  "max_game_plies": 100,
+  "max_game_plies": 250,
   "variants": {
     "coup": {
-      "feature_dim": 143,
+      "feature_dim": 0,
       "action_space": 32,
       "num_players": 2,
-      "belief_feature_dim": 34,
-      "belief_logit_count": 20
+      "belief_feature_dim": 304,
+      "belief_logit_count": 15
     },
     "coup_3p": {
-      "feature_dim": 191,
+      "feature_dim": 0,
       "action_space": 32,
       "num_players": 3,
-      "belief_feature_dim": 62,
-      "belief_logit_count": 40
+      "belief_feature_dim": 392,
+      "belief_logit_count": 15
     },
     "coup_4p": {
-      "feature_dim": 239,
+      "feature_dim": 0,
       "action_space": 32,
       "num_players": 4,
-      "belief_feature_dim": 90,
-      "belief_logit_count": 60
+      "belief_feature_dim": 480,
+      "belief_logit_count": 15
     }
   }
 }

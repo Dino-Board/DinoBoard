@@ -112,6 +112,8 @@ class BatchedPolicyValueEvaluator final : public search::IPolicyValueEvaluator {
   bool is_ready() const { return ready_; }
   const std::string& last_error() const { return last_error_; }
   const std::string& model_path() const { return model_path_; }
+  std::size_t policy_len() const;
+  int num_heads() const;
 
   bool evaluate(
       const IGameState& masked_state,
@@ -120,6 +122,15 @@ class BatchedPolicyValueEvaluator final : public search::IPolicyValueEvaluator {
       const std::vector<ActionId>& legal_actions,
       std::vector<float>* priors,
       std::vector<float>* values) const override;
+
+  bool evaluate_for_head(
+      int head_idx,
+      const IGameState& masked_state,
+      int perspective_player,
+      const IBeliefTracker* tracker,
+      const std::vector<ActionId>& legal_actions,
+      std::vector<float>* priors,
+      std::vector<float>* values) const;
 
   bool supports_evaluate_with_features() const override { return true; }
 
@@ -132,8 +143,20 @@ class BatchedPolicyValueEvaluator final : public search::IPolicyValueEvaluator {
       std::vector<float>* priors,
       std::vector<float>* values) const override;
 
+  bool evaluate_with_features_for_head(
+      int head_idx,
+      const std::vector<float>& features,
+      int num_players,
+      int perspective_player,
+      const std::vector<ActionId>& legal_actions,
+      const std::vector<float>& legal_mask,
+      std::vector<float>* priors,
+      std::vector<float>* values) const;
+
   // Encodes every item, enqueues them under one lock, then waits on all.
   void evaluate_batch(const std::vector<BatchItem>& items) const override;
+  void evaluate_batch_for_head(
+      int head_idx, const std::vector<BatchItem>& items) const;
 
   // Non-blocking submit for CPU-GPU double-buffered pipelining. Encodes items
   // (using parallel helpers when this is the sole active caller), enqueues
@@ -141,6 +164,8 @@ class BatchedPolicyValueEvaluator final : public search::IPolicyValueEvaluator {
   // to collect priors/values.
   std::unique_ptr<AsyncBatchToken> start_evaluate_batch(
       std::vector<BatchItem> items) const override;
+  std::unique_ptr<AsyncBatchToken> start_evaluate_batch_for_head(
+      int head_idx, std::vector<BatchItem> items) const;
 
  private:
   // Completion state shared by the requests of one submit_and_wait call.

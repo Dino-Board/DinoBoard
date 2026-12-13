@@ -78,6 +78,17 @@ def _check_tickettoride(snap: dict, original: dict, trial_state: dict) -> int:
     assert samp_me["hand_counts"] == orig_me["hand_counts"]
     assert samp_me["tickets"] == orig_me["tickets"]
     assert samp_me["offered_tickets"] == orig_me["offered_tickets"]
+    assert samp_me["buried_above"] == orig_me["buried_above"]
+    for tid, above in enumerate(orig_me["buried_above"]):
+        if above >= 0:
+            assert tid not in samp_opp["tickets"], (
+                f"tickettoride sample assigned observer's FIFO-buried ticket {tid} "
+                f"(above={above}) to opponent!"
+            )
+            assert tid not in samp_opp["offered_tickets"], (
+                f"tickettoride sample offered observer's FIFO-buried ticket {tid} "
+                f"(above={above}) to opponent!"
+            )
     assert trial_state["route_owner"] == original["route_owner"]
     assert trial_state["face_up_counts"] == original["face_up_counts"]
     assert trial_state["discard_counts"] == original["discard_counts"]
@@ -98,10 +109,51 @@ def _check_tickettoride(snap: dict, original: dict, trial_state: dict) -> int:
     return known_constraints
 
 
+def _check_seasalt(snap: dict, original: dict, trial_state: dict) -> int:
+    """Known to observer (seat 0):
+      - own hand_counts, drawn_counts, shield_arch
+      - opponent's min_known_hand[opp][arch] lower bound from public discard-top takes
+      - opponent's exact hand_counts if revealed (Last Chance or Swimmer+Swimmer peek)
+      - public board (discard_top, discard_size, deck_size, scores, table_event, played duos/trios)
+    """
+    opp = 1 - OBSERVER
+    orig_me = original["players"][OBSERVER]
+    samp_me = trial_state["players"][OBSERVER]
+    orig_opp = original["players"][opp]
+    samp_opp = trial_state["players"][opp]
+
+    assert samp_me["hand_counts"] == orig_me["hand_counts"]
+    assert samp_me["drawn_counts"] == orig_me["drawn_counts"]
+    assert samp_me["shield_arch"] == orig_me["shield_arch"]
+    assert trial_state["discard_top"] == original["discard_top"]
+    assert trial_state["discard_size"] == original["discard_size"]
+    assert trial_state["deck_size"] == original["deck_size"]
+    assert trial_state["table_event"] == original["table_event"]
+    assert samp_opp["played_duo_counts"] == orig_opp["played_duo_counts"]
+    assert samp_opp["played_trio_card_counts"] == orig_opp["played_trio_card_counts"]
+    assert sum(samp_opp["hand_counts"]) == orig_opp["hand_size"]
+
+    if orig_opp["revealed"]:
+        assert samp_opp["hand_counts"] == orig_opp["hand_counts"]
+
+    known_constraints = 0
+    min_known = snap.get("min_known_hand")
+    if min_known is not None:
+        for a, lb in enumerate(min_known[opp]):
+            assert samp_opp["hand_counts"][a] >= lb, (
+                f"seasalt sample violates min_known_hand[opp][{a}]={lb}: "
+                f"sampled {samp_opp['hand_counts'][a]}"
+            )
+            if lb > 0:
+                known_constraints += lb
+    return known_constraints
+
+
 _CHECKERS = {
     "loveletter": _check_loveletter,
     "loveletter_3p": _check_loveletter,
     "tickettoride": _check_tickettoride,
+    "seasalt": _check_seasalt,
 }
 
 ISMCTS_SAMPLE_GAMES = list(_CHECKERS.keys())

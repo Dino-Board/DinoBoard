@@ -84,8 +84,8 @@ atom. `legal_actions` returns the atoms that extend the current prefix
 it; decisions with a single continuation are applied without asking. So one
 Python step is one or more framework plies.
 
-Action space: 1593 atoms. Atoms 0–149 are **global** (scored by the network's
-global head from the CLS token); atoms 150–1592 are **pointer** atoms, each
+Action space: 1943 atoms (`kRepTile`, `kRepAppeal`, and `kSearchPet` removed; `ab_search_pet` routes through `kPublic` / `list:j`, and `kStored` moved to pointer atoms on the `stored` anchor). Atoms 0–224 are **global** (scored by the network's
+global head from the CLS token); atoms 225–1942 are **pointer** atoms, each
 scored by one pointer head of the token that carries its anchor (see
 [anchors](#anchors)).
 
@@ -144,79 +144,70 @@ to encode or to choose from.
 | 14 | 1 | `hidden_hand_card` | never legal: what observers see for a Pouch tuck or a Caves store |
 | 15 | 1 | `give_money` | Pilfering victim: pay 5 money |
 | 16 | 1 | `harbor` | Map 4 harbour: discard a hand card for 3 money (then `hand_discard:c`), once a turn |
-| 17 | 1 | `rep_tile` | MW reputation track: take the reputation bonus tile |
-| 18 | 1 | `rep_appeal` | MW reputation track: take appeal instead of bonus tile |
-| 19 | 1 | `trade_x` | MW Cards 4 / trade: spend X-token for card |
-| 20 | 1 | `trade_m` | MW Cards 4 / trade: spend money for card |
-| 21 | 1 | `trade_rep_x` | MW trade with reputation: spend X-token |
-| 22 | 1 | `trade_rep_m` | MW trade with reputation: spend money |
-| 23 | 1 | `expedition_scuba` | MW Expedition / Scuba: reveal and choose from deck |
-| 24 | 1 | `pay_appeal` | MW pay appeal cost |
-| 25 | 1 | `hire_worker` | MW hire an association worker |
-| 26 | 1 | `determination` | MW Association 4 I: extra action via Determination |
-| 27 | 1 | `assoc_draw` | MW Association 4 II: draw card instead of donating |
-| 28 | 1 | `sponsor_disc_m` | MW Sponsors 3: take money discount |
-| 29 | 1 | `sponsor_disc_lvl` | MW Sponsors 3: take level discount |
-| 30 | 1 | `play_split` | MW split play across action |
-| 31 | 30 | `act:.+` | use action card with X X-tokens (`act:<card>+<X>`, 5 cards x 6) |
-| 61 | 5 | `xtoken:.+` | X-token action moving this card |
-| 66 | 5 | `upgrade:.+` | flip this action card |
-| 71 | 5 | `clever:.+` | Clever: move this card to slot 1 |
-| 76 | 5 | `multiplier:.+` | put a Multiplier token on this card |
-| 81 | 2 | `boost:.+` | Boost: move the card to slot 1 / 5 |
-| 83 | 5 | `partner_zoo:.+` | take this partner zoo |
-| 88 | 9 | `university:.+` | take this university |
-| 97 | 16 | `tile:.+` | take this bonus tile |
-| 113 | 2 | `kind:.+` | Waza Special Assignment: small / large |
-| 115 | 2 | `target:.+` | target player (unused with 2 players) |
-| 117 | 13 | `build:.+` | Build action: this building type |
-| 130 | 13 | `engineer:.+` | Engineer's extra build: this type |
-| 143 | 13 | `place:.+` | free building (effect / sponsor): this type |
-| 156 | 13 | `build_extra:.+` | MW Build 1/2 extra build: this building type |
-| 169 | 3 | `position:.+` | project level 1-3 |
-| 172 | 7 | `map_token:.+` | map token 0-6 to place on the project |
-| 179 | 4 | `task:.+` | Extra Shift: take back the worker on this association task |
-| 183 | 3 | `stored:.+` | Caves: take back the card in this storage slot (own turn, before the action) |
-| 186 | 5 | `continent:.+` | Geographical Zoo: remove this continent's marker (then `geo_bonus:b`) |
-| 191 | 5 | `geo_bonus:.+` | Geographical Zoo: the bonus the removed marker gives |
-| 196 | 20 | `draft_card:.+` | MW opening draft: pick this action card variant |
-| 216 | 4 | `gray_tile:.+` | MW gray tile bonus choice |
-| 220 | 3 | `glide_bonus:.+` | MW Glide: choose bonus |
-| 223 | 2 | `symbiosis_idx:.+` | MW Symbiosis: choose animal index |
-| 225 | 5 | `split_amt:.+` | MW split amount |
-| 230 | 16 | `search_pet:.+` | MW Search / Petting Zoo: choose icon/animal |
-| 246 | 304 | `hand:.+` | play this hand card (animal, sponsor, project to support); Rescue Station's Digging: slide this animal under the map |
-| 550 | 304 | `hand_discard:.+` | give up this hand card: setup discard, hand-limit discard, Sun Bathing sale, Pouch tuck, Digging discard, Caves store, Tournament 1 discard for +1 strength |
-| 854 | 6 | `display:.+` | take this display card into the hand, or play it from there (animal, sponsor, project); Rescue Station's Digging: slide this animal under the map |
-| 860 | 6 | `display_discard:.+` | discard this display card (Digging, Shark Attack) |
-| 866 | 6 | `snap:.+` | Cards action: snap this display card |
-| 872 | 6 | `display_mark:.+` | Mark: put my player token on this display animal |
-| 878 | 10 | `project:.+` | support this project in play |
-| 888 | 304 | `zoo:.+` | move this animal into the new special enclosure |
-| 1192 | 304 | `zoo_give:.+` | release this animal / spend a token of this breeding card |
-| 1496 | 47 | `list:.+` | take this card of the public list |
-| 1543 | 6 | `private:.+` | keep this card of my private list |
-| 1549 | 6 | `final_discard:.+` | discard this final scoring card |
-| 1555 | 58 | `enclosure:.+` | house the animal in this enclosure (building id); Cut Down: remove this empty enclosure |
-| 1613 | 348 | `cell:.+` | place the building with this lowest cell in orientation o (`cell:<c>/o<k>`, 58 cells x 6) |
+| 17 | 1 | `trade_x` | MW Cards 4 / trade: spend X-token for card |
+| 18 | 1 | `trade_m` | MW Cards 4 / trade: spend money for card |
+| 19 | 1 | `trade_rep_x` | MW trade with reputation: spend X-token |
+| 20 | 1 | `trade_rep_m` | MW trade with reputation: spend money |
+| 21 | 1 | `expedition_scuba` | MW Expedition / Scuba: reveal and choose from deck |
+| 22 | 1 | `pay_appeal` | MW pay appeal cost |
+| 23 | 1 | `hire_worker` | MW hire an association worker |
+| 24 | 1 | `determination` | MW Association 4 I: extra action via Determination |
+| 25 | 1 | `assoc_draw` | MW Association 4 II: draw card instead of donating |
+| 26 | 1 | `sponsor_disc_m` | MW Sponsors 3: take money discount |
+| 27 | 1 | `sponsor_disc_lvl` | MW Sponsors 3: take level discount |
+| 28 | 1 | `play_split` | MW split play across action |
+| 29 | 30 | `act:.+` | use action card with X X-tokens (`act:<card>+<X>`, 5 cards x 6) |
+| 59 | 5 | `xtoken:.+` | X-token action moving this card |
+| 64 | 5 | `upgrade:.+` | flip this action card |
+| 69 | 5 | `clever:.+` | Clever: move this card to slot 1 |
+| 74 | 5 | `multiplier:.+` | put a Multiplier token on this card |
+| 79 | 2 | `boost:.+` | Boost: move the card to slot 1 / 5 |
+| 81 | 5 | `partner_zoo:.+` | take this partner zoo |
+| 86 | 9 | `university:.+` | take this university |
+| 95 | 16 | `tile:.+` | take this bonus tile |
+| 111 | 2 | `kind:.+` | Waza Special Assignment: small / large |
+| 113 | 2 | `target:.+` | target player (unused with 2 players) |
+| 115 | 13 | `build:.+` | Build action: this building type |
+| 128 | 13 | `engineer:.+` | Engineer's extra build: this type |
+| 141 | 13 | `place:.+` | free building (effect / sponsor): this type |
+| 154 | 13 | `build_extra:.+` | MW Build 1/2 extra build: this building type |
+| 167 | 3 | `position:.+` | project level 1-3 |
+| 170 | 7 | `map_token:.+` | map token 0-6 to place on the project |
+| 177 | 4 | `task:.+` | Extra Shift: take back the worker on this association task |
+| 181 | 5 | `continent:.+` | Geographical Zoo: remove this continent's marker (then `geo_bonus:b`) |
+| 186 | 5 | `geo_bonus:.+` | Geographical Zoo: the bonus the removed marker gives |
+| 191 | 20 | `draft_card:.+` | MW opening draft: pick this action card variant |
+| 211 | 4 | `gray_tile:.+` | MW gray tile bonus choice |
+| 215 | 3 | `glide_bonus:.+` | MW Glide: choose bonus |
+| 218 | 2 | `symbiosis_idx:.+` | MW Symbiosis: choose animal index |
+| 220 | 5 | `split_amt:.+` | MW split amount |
+| 225 | 304 | `hand:.+` | play this hand card (animal, sponsor, project to support); Rescue Station's Digging: slide this animal under the map |
+| 529 | 304 | `hand_discard:.+` | give up this hand card: setup discard, hand-limit discard, Sun Bathing sale, Pouch tuck, Digging discard, Caves store, Tournament 1 discard for +1 strength |
+| 833 | 6 | `display:.+` | take this display card into the hand, or play it from there (animal, sponsor, project); Rescue Station's Digging: slide this animal under the map |
+| 839 | 6 | `display_discard:.+` | discard this display card (Digging, Shark Attack) |
+| 845 | 6 | `snap:.+` | Cards action: snap this display card |
+| 851 | 6 | `display_mark:.+` | Mark: put my player token on this display animal |
+| 857 | 10 | `project:.+` | support this project in play |
+| 867 | 304 | `zoo:.+` | move this animal into the new special enclosure |
+| 1171 | 304 | `zoo_give:.+` | release this animal / spend a token of this breeding card |
+| 1475 | 47 | `list:.+` | take this card/option of the public list (including MW `ab_search_pet` options) |
+| 1522 | 6 | `private:.+` | keep this card of my private list |
+| 1528 | 6 | `final_discard:.+` | discard this final scoring card |
+| 1534 | 3 | `stored:.+` | Caves: take back the card in storage slot 0-2 (pointer atom on `stored` anchor) |
+| 1537 | 58 | `enclosure:.+` | house the animal in this enclosure (building id); Cut Down: remove this empty enclosure |
+| 1595 | 348 | `cell:.+` | place the building with this lowest cell in orientation o (`cell:<c>/o<k>`, 58 cells x 6) |
 ## Hidden Information
 
 | Field | Visibility |
 |---|---|
 | `public` (packed core) | public |
-| `hand` [2 × 240] | membership by card id (1 = in the hand); owner, and the opponent for each card that entered the hand publicly (`hand_known`) |
+| `hand` [2 × 304] | membership by card id (1 = in the hand); owner, and the opponent for each card that entered the hand publicly (`hand_known`) |
 | `final_cards`, `tucked`, `private_cards`, `final_known` | owner only |
 | deck, final deck | off-schema (contents follow from every other zone) |
 
 Hand sizes are public. The draw order is never part of `state_hash`.
 
-Pouch tucks a hand card face down. Its `hand_discard` atom would name the card, so
-`ArknovaRules::public_action` reports it to trackers, traces and the opponent's
-view as `hidden_hand_card`, an atom that is never legal. The opponent also can
-no longer tell which of the cards it saw in that hand went: they become
-`Player::maybe_tucked` (public, "in the hand or tucked") and stop being shown
-in the hand until one leaves publicly. The flag is information only; the rules
-and the JSON (hence the reference diff) never read it.
+Hidden-information barriers cover three private transitions: (1) **Pouch** face-down tucks and (2) **Caves** (`ab_store`) face-down storage (`stored:0..2` on the owner-only `stored` anchor) both report `hidden_hand_card` via `ArknovaRules::public_action` and move previously seen hand cards into `Player::maybe_tucked`; whenever hidden-hand and Caves counts force every remaining `maybe_tucked` card to be tucked, it converges deterministically into `Player::known_tucked` (`opp_tucked` token location, excluded from unseen pools); and (3) **Marine Worlds `setup_draft`**, where each player's 4-card action-card draft pool and kept picks are strictly owner-only (`decision.my_draft_pool` / `my_draft_kept`, masked from the opponent until draft reveal).
 
 The tracker (`ArknovaBeliefTracker`) is stateless: the unseen pool is derived
 from public zones plus the observer's visible entries. `randomize_unseen` clears
@@ -228,31 +219,13 @@ in the public prefix go into its hand first, and each maybe-tucked card goes
 into its hidden hand or among its tucked cards (uniform over the free places);
 if it is still mid-decision, worlds are resampled until the prefix is legal.
 
-The belief net is of the autoregressive type (`belief.json` `"type":
-"autoregressive"`, `engine/core/belief_sequence.h`): it writes the opponent's
-hidden hand cards from the unseen regular cards (not named, not maybe-tucked),
-lowest card first, scoring the next card (240 logits, `sequence_nll`; position
-features 1218, including the maybe-tucked cards and the tucked count, plus the
-481-wide prefix). `prepare_for_root` draws 128 samples for one observer and one
-position: in each, the maybe-tucked cards take their places uniformly, and the
-net writes the rest of the hand (one batch per number of cards left). The
-tracker stores that position's masked state hash with them. `randomize_unseen`
-gives each world one of the samples only for that observer at exactly that
-position and draws uniformly everywhere else (a heuristic player's sampled
-world, a later position): samples from an earlier search are never reused.
-Labels are the opponent's hand cards in that pool, the pool is `remaining`.
+The belief net is of the autoregressive type (`belief.json` `"type": "autoregressive"`, `engine/core/belief_sequence.h`): `belief_feature_dim = 1144` (`3 * 304 + 232`: three 304-card planes for unseen regular pool, `opp_known` hand, and `opp_maybe_tucked`, plus 232 strategic context & `PublicMemory` active-discard / survivorship-bias scalars, plus the 609-wide autoregressive prefix) predicting `304` card logits (`sequence_nll`). `ArknovaBeliefTracker` accumulates perspective-invariant `PublicMemory` (active discards by type/size/icon/cost, blind draws, display takes, and action turns) via `observe_public_event`, draws 128 root hand samples via `prepare_for_root`, and samples opponent Final Scoring cards with 10-CP-aware best-of-2 final-card weighting once `conservation >= 10` (matching the encoder's combinatorial best-of-2 `endgame_final` expectation). Labels are the opponent's hidden hand cards in `remaining`.
 
 ## Token Encoder
 
-`ArknovaTokenEncoder` is variable-length (`TokenLayout.variable_tokens`,
-`feature_dim` 0) with positions (`TokenLayout.token_positions`): 187 floats per
-token, as many tokens as the state has (96–178 over 30 random and 10 greedy
-games on all maps, median 127).
+`ArknovaTokenEncoder` is variable-length (`TokenLayout.variable_tokens`, `feature_dim` 0) with positions (`TokenLayout.token_positions`) and `RelationBias`: `token_dim = 248` floats per token, `num_entity_ids = 310` (`card` `1..304`, `action_card` `305..309`; `cell` tokens use `entity = 0`).
 
-Token header (7 floats): `valid` (1), `entity` (see [entities](#entities); 0 =
-none), `anchor` (1 + anchor index, 0 = no pointer atoms), `type` (0–8 in the
-order of the tables below), `has_position`, `q`, `r`. Features start at float
-7; a token type narrower than 180 features (the `card` token) leaves the rest 0.
+Token layout (248 floats): header `0..6` (7 floats: `valid`, `entity`, `anchor`, `type` 0–8, `has_position`, `q`, `r`), per-type features `7..241` (up to 235 floats on `card`; narrower types leave unused feature columns 0), and `RelationBias` columns `242..246` (`key = 242`, `link = 243..246` up to 4 links, `max_id = 120`; enclosure relation IDs partition my zoo/candidates `board_group = 1` from opponent enclosures `board_group = 2` so cross-player IDs never collide; col `247` reserved 0).
 
 Token order: `global`, `decision`, `player` (me, opponent), 5 `action_card`
 tokens of mine and 5 of the opponent, then `card` / `project` tokens (a
@@ -283,9 +256,9 @@ could use at once is one to take away from it.
 
 **Positions.** My `cell` tokens carry their axial hex coordinates (q 0–8, r
 −4–6), my `enclosure` tokens those of their lowest cell. With
-`network.relative_position_radius` 4 (`config/train.json`) the model adds a
+`network.relative_position_radius` 9 (`config/train.json`) the model adds a
 learned attention bias per pair of positioned tokens, indexed by the offset
-(Δq, Δr) with each axis clipped to ±4 (81 buckets), and one shared bias for
+(Δq, Δr) with each axis clipped to ±9 (361 buckets), and one shared bias for
 every pair in which a token (or CLS) has no position. So the six neighbours of
 a cell — offsets (±1, 0), (0, ±1), (1, −1), (−1, 1) — and every pair of cells
 of one building (largest offset on an axis: 3) have a bucket of their own;
@@ -362,27 +335,26 @@ could add now: the animals housed together (two cannot share one empty
 standard enclosure), a release project's level net of the appeal it takes
 (`best_project_release`). A sponsor's `yield` outside a zoo is what its
 end-of-game effect would score were it played now. The opponent's Final Scoring cards are hidden, so its
-`endgame_final` is the expectation over the final cards I have not seen, under
+`endgame_final` is the combinatorial best-of-2 expectation over the unseen final cards (before the 10-CP
+discard; uniform over held count afterwards), under
 its zoo. Training can also predict the final split per seat
 (`final_score_breakdown_extractor`: appeal and conservation from play,
 conservation from the Final Scoring card, conservation and appeal from the other
 end-of-game cards; `training.score_breakdown_head`).
 
-**Card pools.** The network has no history, so the `global` token says what is
-gone and what can still turn up, as two summaries of the same shape: the
-discard pile (public; also what Scavenging draws from) and the *unseen* regular
-cards, those whose place I do not know: the deck plus the opponent's hidden
-hand, tucked cards and private draws, less its maybe-tucked cards (they have
-tokens). "Known" is `known_cards` of `arknova_belief.h` on my masked view, the
-function the belief tracker builds its sampling pools from, so the encoder and
-the tracker agree on what is unseen and nothing hidden is read. Each column is
-the pool's count (or sum) over the same count among all 235 − 11 = 224 regular
-cards of the game (128 animals, 64 sponsors, 32 projects), read from `CardDef`:
-1 means the whole bucket is in that pool. Per pool cards rather than per-card
-tokens: the discard pile passes 100 cards in a typical game, which would double
-the token count. `unseen_final` flags the final scoring cards I have not seen
-(in the final deck or among the opponent's final cards): 11 columns, one per
-card, since which ones the opponent may hold is what matters there.
+**Card pools.** The network has no history, so `global` summarises what is gone
+in the public discard pile (`discard_*`; also what Scavenging draws from), while
+my `player` token (`unseen_*`, 0 on the opponent's `player` token) summarises the
+*unseen* regular cards whose place I do not know: the deck plus the opponent's
+hidden hand, unknown tucked cards, Caves stored cards and private draws, less its
+`maybe_tucked` and deterministically converged `known_tucked` cards (both of
+which have tokens). "Known" is `known_cards` of `arknova_belief.h` on my masked
+view, so the encoder and the belief tracker agree on what is unseen and nothing
+hidden is read. Each column is the pool's count (or sum) over the active game's
+regular card total (base 224 or Marine Worlds 287, out of 304 total cards incl.
+promos and 17 Final Scoring cards), read from `CardDef`: 1 means the whole bucket
+is in that pool. `player.unseen_final` flags the Final Scoring cards I have not
+seen (17 columns, one per card, 0 on the opponent's token).
 
 Not encoded: which of the legal placements of a building gives which bonus
 (the cells' `bonus` / `buildable` features and positions carry that), the
@@ -415,29 +387,27 @@ in the pools (only their composition).
 | 131 | 1 | `after_boost` | queued "after finishing" Boost effects, min(n, 4) / 4 |
 | 132 | 1 | `after_extra_action` | queued "after finishing" extra actions (Action, Determination, Hypnosis), min(n, 4) / 4 |
 | 133 | 1 | `after_mark` | queued Marks (after finishing the action), min(n, 4) / 4 |
-| 134-136 | 3 | `discard_type` | discard pile (see Card pools; every pool column is count in the pool / count among all regular cards): animals / 128, sponsors / 64, projects / 32 |
-| 137-141 | 5 | `discard_animal_size` | animals of size 1..5 |
-| 142-157 | 16 | `discard_icons` | icons the cards add to a zoo (tags plus rock / water requirement icons, as `player.icons`), by icon (same order as `card.tags`), summed |
-| 158-161 | 4 | `discard_sponsor_level` | sponsors of level ≤3, 4, 5, ≥6 |
-| 162-166 | 5 | `discard_project_category` | projects by category (base, release, breed, normal) |
-| 167 | 1 | `discard_appeal` | animals' appeal, summed |
-| 168 | 1 | `discard_conservation` | animals' conservation points, summed |
-| 169-171 | 3 | `unseen_type` | unseen regular cards (deck, the opponent's hidden hand / tucked / private draws), same columns as `discard_type` |
-| 172-176 | 5 | `unseen_animal_size` | as `discard_animal_size` |
-| 177-192 | 16 | `unseen_icons` | as `discard_icons` |
-| 193-196 | 4 | `unseen_sponsor_level` | as `discard_sponsor_level` |
-| 197-201 | 5 | `unseen_project_category` | as `discard_project_category` |
-| 202 | 1 | `unseen_appeal` | as `discard_appeal` |
-| 203 | 1 | `unseen_conservation` | as `discard_conservation` |
-| 204-220 | 17 | `unseen_final` | final scoring cards 1..11 I have not seen (final deck, the opponent's final cards and Resistance draws) |
-| 221 | 1 | `trade_used` | the harbour (map rule) was used this turn |
-| 222 | 1 | `marine_worlds` | Marine Worlds expansion is enabled |
-| 223 | 1 | `generic_uni_available` | MW: generic 4th university is on the Association board |
-| 224-229 | 6 | `new_unis_available` | MW: per new animal university (`bird`..`sea_animal`), available |
-| 230 | 1 | `rep_bonus_tile` | MW: bonus tile at Reputation 15 still available |
-| 231-235 | 5 | `partner_zoo_supply` | MW: off-board partner zoo supply per continent / 3 |
-| 236-238 | 3 | `base_uni_supply` | MW: off-board base university supply / 3 |
-| 239-243 | 5 | `mw_turn_flags` | MW: `sponsors2_money_gained`, `sponsors3_discount / 2`, `ignore3_active`, `wild_icon_active`, `build4_terrain_used` |
+| 134 | 1 | `after_mw_bonus` | 1 after a Marine Worlds track bonus has been resolved in this step |
+| 135-137 | 3 | `discard_type` | discard pile (see Card pools; every pool column is count in the pool / count among all regular cards): animals / 128, sponsors / 64, projects / 32 |
+| 138-142 | 5 | `discard_animal_size` | animals of size 1..5 |
+| 143-158 | 16 | `discard_icons` | icons the cards add to a zoo (tags plus rock / water requirement icons, as `player.icons`), by icon (same order as `card.tags`), summed |
+| 159-162 | 4 | `discard_sponsor_level` | sponsors of level ≤3, 4, 5, ≥6 |
+| 163-167 | 5 | `discard_project_category` | projects by category (base, release, breed, normal) |
+| 168 | 1 | `discard_appeal` | animals' appeal, summed |
+| 169 | 1 | `discard_conservation` | animals' conservation points, summed |
+| 170 | 1 | `trade_used` | the harbour (map rule) was used this turn |
+| 171 | 1 | `marine_worlds` | Marine Worlds expansion is enabled |
+| 172 | 1 | `generic_uni_available` | MW: generic 4th university is on the Association board |
+| 173-178 | 6 | `new_unis_available` | MW: per new animal university (`bird`..`sea_animal`), available |
+| 179-194 | 16 | `rep_bonus_tile` | MW: bonus tile at Reputation 15 still available |
+| 195-199 | 5 | `partner_zoo_supply` | MW: off-board partner zoo supply per continent / 3 |
+| 200-202 | 3 | `base_uni_supply` | MW: off-board base university supply / 3 |
+| 203-207 | 5 | `mw_turn_flags` | MW: `sponsors2_money_gained`, `sponsors3_discount / 2`, `ignore3_active`, `wild_icon_active`, `build4_terrain_used` |
+| 208 | 1 | `steps_to_break` | break steps remaining until the break triggers / 16 |
+| 209 | 1 | `me_can_break_now` | 1 if my single best legal turn action can trigger the break immediately |
+| 210 | 1 | `opp_can_break_now` | 1 if the opponent's single best turn action can trigger the break immediately |
+| 211 | 1 | `est_breaks_left` | estimated breaks remaining in the game, clipped to [0, 1] |
+| 212 | 1 | `projected_vp_diff` | (my projected_vp - opponent projected_vp) / 50 |
 ### `decision` token
 
 | offset | width | feature | meaning |
@@ -456,32 +426,38 @@ in the pools (only their composition).
 | 82 | 1 | `side2` | the action is performed on side II of its card (the card in use, also when borrowed) |
 | 83 | 1 | `discard_after` | act_cards: cards to discard after drawing (0 or 1) |
 | 84 | 1 | `may_snap` | act_cards: snapping is still allowed |
-| 85 | 1 | `normal_done` | act_build: the regular builds are over (only the Engineer's extra build remains) |
-| 86 | 1 | `engineer_used` | act_build: the Engineer's extra build was used |
-| 87-89 | 3 | `animals_phase` | act_animals: play, bonus play (Waza Small Animals Program), take a small animal |
-| 90 | 1 | `all_small` | act_animals: every animal played so far was small |
-| 91-94 | 4 | `tasks_used` | act_association: tasks already done this action (reputation, partner zoo, university, project) |
-| 95 | 1 | `donated` | act_association: the donation was made |
-| 96 | 1 | `optional` | extra_action: it may be skipped |
-| 97-101 | 5 | `extra_actions` | extra_action: the action cards it may use |
-| 102 | 1 | `extra_from_opponent` | extra_action: it would use the opponent's cards (Hypnosis) |
-| 103-107 | 5 | `boost_action` | ab_boost: the action card to move |
-| 108-109 | 2 | `tile_space` | conservation_tile: the space reached, [5, 8] |
-| 110 | 1 | `can_replenish` | ab_snap: the display may be replenished now |
-| 111 | 1 | `replenish_between` | ab_snap: a replenish between the two snaps is still available |
-| 112 | 1 | `only_one` | ab_project: only one of the listed base projects may be taken (Dominance) |
-| 113-125 | 13 | `built` | act_build: building types already built this action (same order as `chosen_type`) |
-| 126-138 | 13 | `offered` | free_build: building types on offer |
-| 139 | 1 | `list_len` | cards in the frame's list / 10: Hunter reveal, Perception / Scavenging / Resistance draw, base project pile |
-| 140-143 | 4 | `chosen_verb` | prefix: build, engineer, place |
-| 144-156 | 13 | `chosen_type` | prefix: building type (enclosure 1-5, kiosk, pavilion, petting zoo, reptile house, aviary, unique) |
-| 157-159 | 3 | `chosen_position` | prefix: project level 1-3 |
-| 160-166 | 7 | `chosen_map_token` | prefix: map token 0-6 |
-| 167 | 1 | `chosen_harbor` | prefix: the harbour trade (`harbor`, then the hand card) |
-| 168-170 | 3 | `draft_phase` | MW `setup_draft`: phase 0 / 1 / 2 one-hot |
-| 171-173 | 3 | `mw_stage` | MW `act_sponsors_bonus`: stage (pre / post / break) one-hot |
-| 174-178 | 5 | `mw_variant` | MW action bonus frame: asymmetric variant 0..4 one-hot |
-| 179 | 1 | `mw_extra_cost` | MW `act_build_extra`: extra building money cost / 10 |
+| 85 | 1 | `snap_left` | snaps remaining in a multi-snap sequence / 3 |
+| 86 | 1 | `mid_multi_snap` | 1 while partway through resolving multiple snaps |
+| 87 | 1 | `normal_done` | act_build: the regular builds are over (only the Engineer's extra build remains) |
+| 88 | 1 | `engineer_used` | act_build: the Engineer's extra build was used |
+| 89 | 1 | `build_extra_used` | 1 if the Marine Worlds Build extra-placement bonus was already used this action |
+| 90-92 | 3 | `animals_phase` | act_animals: play, bonus play (Waza Small Animals Program), take a small animal |
+| 93 | 1 | `all_small` | act_animals: every animal played so far was small |
+| 94-97 | 4 | `tasks_used` | act_association: tasks already done this action (reputation, partner zoo, university, project) |
+| 98 | 1 | `donated` | act_association: the donation was made |
+| 99 | 1 | `optional` | extra_action: it may be skipped |
+| 100-104 | 5 | `extra_actions` | extra_action: the action cards it may use |
+| 105 | 1 | `extra_from_opponent` | extra_action: it would use the opponent's cards (Hypnosis) |
+| 106-110 | 5 | `boost_action` | ab_boost: the action card to move |
+| 111-112 | 2 | `tile_space` | conservation_tile: the space reached, [5, 8] |
+| 113 | 1 | `can_replenish` | ab_snap: the display may be replenished now |
+| 114 | 1 | `replenish_between` | ab_snap: a replenish between the two snaps is still available |
+| 115 | 1 | `only_one` | ab_project: only one of the listed base projects may be taken (Dominance) |
+| 116-128 | 13 | `built` | act_build: building types already built this action (same order as `chosen_type`) |
+| 129-141 | 13 | `offered` | free_build: building types on offer |
+| 142 | 1 | `list_len` | cards in the frame's list / 10: Hunter reveal, Perception / Scavenging / Resistance draw, base project pile |
+| 143 | 1 | `pilfer_money` | 1 if Pilfering can take 5 money from the target opponent |
+| 144-147 | 4 | `chosen_verb` | prefix: build, engineer, place |
+| 148-160 | 13 | `chosen_type` | prefix: building type (enclosure 1-5, kiosk, pavilion, petting zoo, reptile house, aviary, unique) |
+| 161-163 | 3 | `chosen_position` | prefix: project level 1-3 |
+| 164-170 | 7 | `chosen_map_token` | prefix: map token 0-6 |
+| 171 | 1 | `chosen_harbor` | prefix: the harbour trade (`harbor`, then the hand card) |
+| 172-174 | 3 | `draft_phase` | MW `setup_draft`: phase 0 / 1 / 2 one-hot |
+| 175-194 | 20 | `my_draft_pool` | Marine Worlds setup_draft: 20-dim multi-hot of my private 4-card action-card draft pool (owner-only) |
+| 195-214 | 20 | `my_draft_kept` | Marine Worlds setup_draft: 20-dim multi-hot of action-card variants I kept so far (owner-only) |
+| 215-217 | 3 | `mw_stage` | MW `act_sponsors_bonus`: stage (pre / post / break) one-hot |
+| 218-222 | 5 | `mw_variant` | MW action bonus frame: asymmetric variant 0..4 one-hot |
+| 223 | 1 | `mw_extra_cost` | MW `act_build_extra`: extra building money cost / 10 |
 ### `player` token
 
 | offset | width | feature | meaning |
@@ -491,64 +467,76 @@ in the pools (only their composition).
 | 2 | 1 | `to_move` | this player decides now |
 | 3 | 1 | `appeal` | appeal / 60 |
 | 4 | 1 | `money` | money / 50 |
-| 5 | 1 | `conservation` | conservation / 30 |
-| 6 | 1 | `reputation` | reputation / 15 |
-| 7 | 1 | `xtokens` | X-tokens / 5 |
-| 8 | 1 | `workers` | association workers owned / 4 |
-| 9 | 1 | `active_workers` | workers not on the association board / 4 |
-| 10-13 | 4 | `workers_out` | workers placed per task (reputation, partner zoo, university, project) / 4 |
-| 14 | 1 | `hand_size` | hand cards / 20 |
-| 15 | 1 | `hand_limit` | hand limit / 5 |
-| 16 | 1 | `zoo_cards` | cards in the zoo / 30 |
-| 17 | 1 | `tucked` | cards tucked face down (Pouch) / 10 |
-| 18 | 1 | `final_cards` | final scoring cards held / 6 |
-| 19-23 | 5 | `partner_zoos` | partner zoos, by continent |
-| 24-32 | 9 | `universities` | universities (hand, science2, science_rep) |
-| 33-39 | 7 | `map_tokens` | the 7 tokens still on the map's left edge (a token leaves when a project is supported) |
-| 40-55 | 16 | `icons` | icons of the zoo / 10: bird, herbivore, predator, primate, reptile, bear, pet, africa, americas, asia, australia, europe, science, water, rock |
-| 56 | 1 | `victory_points` | appeal minus the target appeal of the conservation space / 30 |
-| 57 | 1 | `poisoned` | a Venom token lies on one of the action cards |
-| 58 | 1 | `covered_cells` | map cells covered by buildings / 50 |
-| 59-67 | 9 | `buildings` | buildings by kind / 10: enclosure, kiosk, pavilion, petting zoo, reptile house, aviary, unique |
-| 68 | 1 | `kiosk_income` | money all kiosks earn at a break / 10 |
-| 69 | 1 | `appeal_income` | money the appeal earns at a break / 40 |
-| 70 | 1 | `display_range` | display folders within reputation range / 6 |
-| 71-83 | 13 | `placeable` | per building type (enclosure 1-5, kiosk, pavilion, petting zoo, reptile house, aviary, unique): this player's own Build card offers it and its map has a legal spot for it now, money and strength aside (unique: always 0) |
-| 84-113 | 30 | `next_partner_zoo` | what the next partner zoo gives (the map's side panel; 0 when all 4 are taken): per effect kind (money, appeal, xtoken, conservation, reputation, worker, upgrade, card, clever, enclosure, kiosk, multiplier, partner_zoo, university, sponsor_for_money, special_enclosure, rescue, store, extra_shift, strength, mark, wave, shark_attack, adapt, cut_down, animal_magnet, continent_marker, find_person, person_sponsor) its amount: money / 10, an enclosure's size / 5, anything else / 3 |
-| 114-143 | 30 | `next_university` | what the next university gives (side panel; 0 when all 3 are taken), as `next_partner_zoo` |
-| 144-173 | 30 | `next_worker` | what the next association worker gives (side panel; 0 once all 4 are hired), as `next_partner_zoo` |
-| 174 | 1 | `map_income` | break money from the map rule now / 5: covered spaces next to the park restaurant, or the kiosk count once all ice cream parlour spaces are covered |
-| 175 | 1 | `can_trade` | the harbour is open to this player: once per turn, discard a hand card for 3 money |
-| 176 | 1 | `ignore_conditions` | animal conditions this player may leave unmet thanks to the map (research institute) |
-| 177 | 1 | `sponsor_discount` | levels the map takes off this player's sponsors (Hollywood, all H spaces covered) |
-| 178 | 1 | `group_left` | spaces of the map's group rule still uncovered / 3 (ice cream parlours, Hollywood H) |
-| 179 | 1 | `endgame_final` | conservation the Final Scoring cards would score now / 4: mine, the worst of two left out while no one has discarded; the opponent's (hidden): the expectation over the final cards I have not seen, the best of two kept while no one has discarded |
-| 180 | 1 | `endgame_cards` | conservation the end-of-game effects of the zoo cards would score now / 4 |
-| 181 | 1 | `endgame_appeal` | appeal the end-of-game effects of the zoo cards would score now / 10 |
-| 182 | 1 | `projected_vp` | `victory_points` with the three above added / 30 |
-| 183 | 1 | `best_project` | conservation of the best project level one Association action could support now (the most victory points net of a release) / 5: one supportable project level (in play, in the hand as far as I know it, on the display within range with Association II), a worker free for it, the strength reachable with X-tokens |
-| 184 | 1 | `best_project_release` | appeal that level takes (the animal a release project lets go, the least of those it could release) / 10 |
-| 185 | 1 | `best_animals` | the most appeal one Animals action could bring now / 15: as many animals as the strength with X-tokens plays, from the hand as far as I know it and the display within range with Animals II, each playable and paid for, housed together: each in its own empty standard enclosure (a flock animal may join an occupied one) or within a special enclosure's free spaces |
-| 186 | 1 | `best_turn_vp` | victory points the better of those two would add / 15 (a release's appeal counted off) |
-| 187 | 1 | `conservation_to_bonus` | conservation still needed for the next Conservation track space with an effect (2, 5, 8, 10) / 5; 0 past 10 |
-| 188 | 1 | `reputation_to_bonus` | reputation still needed for the next Reputation track bonus within reach (9 at most before Cards II) / 5 |
-| 189 | 1 | `reputation_capped` | reputation stands at 9 without Cards II: more is lost |
-| 190 | 1 | `break_income` | money the next break would pay now (appeal, kiosks, map tokens, income cards, the map rule) / 40 |
-| 191-195 | 5 | `continent_markers` | Geographical Zoo: the continent markers still on the map (africa, americas, asia, australia, europe) |
-| 196 | 1 | `rescued` | Rescue Station: animals under the map / 3 |
-| 197 | 1 | `stored` | Caves: stored cards / 3 (hidden from the opponent) |
-| 198 | 1 | `concealed` | Artificial Intelligence: action card slots concealed (1, 2, 4, 5 in turn) / 4 |
-| 199-202 | 4 | `quarters` | Drawing Board: the 4 areas (clockwise from the top: 3 money, 2 appeal, 1 reputation, Hunter 4) covered now, each paying at every break |
-| 203 | 1 | `hand_boost` | Tournament 1: a hand card may be discarded now for +1 strength on the next action (once a turn, once the first left-edge token is taken) |
-| 204 | 1 | `hand_boost_pending` | Tournament 1: a card was discarded; the next action gets +1 strength |
-| 205-208 | 4 | `gray_tiles` | MW: unflipped gray bonus tiles (`sponsor`, `ignore3`, `extra_shift`, `wild_icon`) |
-| 209 | 1 | `hand_plus1` | MW: Hand+1 bonus tile ongoing effect active |
-| 210 | 1 | `no_placement_bonuses` | MW: S280 Reconstruction ongoing effect active |
-| 211 | 1 | `donations_made` | MW: donations made by this player / 5 |
-| 212 | 1 | `camouflage_left` | MW: Camouflage condition ignores remaining this turn / 3 |
-| 213 | 1 | `landscape_xtoken_used` | MW: S276 max 1 X-token used this action/break |
-| 214-233 | 20 | `draft_pool` | MW `setup_draft`: 20 asymmetric action cards currently offered |
-| 234-253 | 20 | `draft_kept` | MW `setup_draft`: 20 asymmetric action cards drafted so far |
+| 5 | 1 | `money_extra` | log1p(max(0, money - 50)) / 3 overflow above the 50-money linear cap |
+| 6 | 1 | `conservation` | conservation / 30 |
+| 7 | 1 | `reputation` | reputation / 15 |
+| 8 | 1 | `xtokens` | X-tokens / 5 |
+| 9 | 1 | `workers` | association workers owned / 4 |
+| 10 | 1 | `active_workers` | workers not on the association board / 4 |
+| 11-14 | 4 | `workers_out` | workers placed per task (reputation, partner zoo, university, project) / 4 |
+| 15 | 1 | `hand_size` | hand cards / 20 |
+| 16 | 1 | `hand_limit` | hand limit / 5 |
+| 17 | 1 | `zoo_cards` | cards in the zoo / 30 |
+| 18 | 1 | `tucked` | cards tucked face down (Pouch) / 10 |
+| 19 | 1 | `final_cards` | final scoring cards held / 6 |
+| 20-24 | 5 | `partner_zoos` | partner zoos, by continent |
+| 25-33 | 9 | `universities` | universities (hand, science2, science_rep) |
+| 34-49 | 16 | `icons` | icons of the zoo / 10: bird, herbivore, predator, primate, reptile, bear, pet, africa, americas, asia, australia, europe, science, water, rock |
+| 50 | 1 | `victory_points` | appeal minus the target appeal of the conservation space / 30 |
+| 51 | 1 | `poisoned` | a Venom token lies on one of the action cards |
+| 52 | 1 | `covered_cells` | map cells covered by buildings / 50 |
+| 53-61 | 9 | `buildings` | buildings by kind / 10: enclosure, kiosk, pavilion, petting zoo, reptile house, aviary, unique |
+| 62 | 1 | `kiosk_income` | money all kiosks earn at a break / 10 |
+| 63 | 1 | `appeal_income` | money the appeal earns at a break / 40 |
+| 64 | 1 | `display_range` | display folders within reputation range / 6 |
+| 65-77 | 13 | `placeable` | per building type (enclosure 1-5, kiosk, pavilion, petting zoo, reptile house, aviary, unique): this player's own Build card offers it and its map has a legal spot for it now, money and strength aside (unique: always 0) |
+| 78-87 | 10 | `next_partner_zoo` | what the next partner zoo gives (the map's side panel; 0 when all 4 are taken): per effect kind (money, appeal, xtoken, conservation, reputation, worker, upgrade, card, clever, enclosure, kiosk, multiplier, partner_zoo, university, sponsor_for_money, special_enclosure, rescue, store, extra_shift, strength, mark, wave, shark_attack, adapt, cut_down, animal_magnet, continent_marker, find_person, person_sponsor) its amount: money / 10, an enclosure's size / 5, anything else / 3 |
+| 88-97 | 10 | `next_university` | what the next university gives (side panel; 0 when all 3 are taken), as `next_partner_zoo` |
+| 98-107 | 10 | `next_worker` | what the next association worker gives (side panel; 0 once all 4 are hired), as `next_partner_zoo` |
+| 108 | 1 | `map_income` | break money from the map rule now / 5: covered spaces next to the park restaurant, or the kiosk count once all ice cream parlour spaces are covered |
+| 109 | 1 | `can_trade` | the harbour is open to this player: once per turn, discard a hand card for 3 money |
+| 110 | 1 | `ignore_conditions` | animal conditions this player may leave unmet thanks to the map (research institute) |
+| 111 | 1 | `sponsor_discount` | levels the map takes off this player's sponsors (Hollywood, all H spaces covered) |
+| 112 | 1 | `group_left` | spaces of the map's group rule still uncovered / 3 (ice cream parlours, Hollywood H) |
+| 113 | 1 | `endgame_final` | conservation the Final Scoring cards would score now / 4: mine, the worst of two left out while no one has discarded; the opponent's (hidden): the expectation over the final cards I have not seen, the best of two kept while no one has discarded |
+| 114 | 1 | `endgame_cards` | conservation the end-of-game effects of the zoo cards would score now / 4 |
+| 115 | 1 | `endgame_appeal` | appeal the end-of-game effects of the zoo cards would score now / 10 |
+| 116 | 1 | `projected_vp` | `victory_points` with the three above added / 30 |
+| 117 | 1 | `best_project` | conservation of the best project level one Association action could support now (the most victory points net of a release) / 5: one supportable project level (in play, in the hand as far as I know it, on the display within range with Association II), a worker free for it, the strength reachable with X-tokens |
+| 118 | 1 | `best_project_release` | appeal that level takes (the animal a release project lets go, the least of those it could release) / 10 |
+| 119 | 1 | `best_animals` | the most appeal one Animals action could bring now / 15: as many animals as the strength with X-tokens plays, from the hand as far as I know it and the display within range with Animals II, each playable and paid for, housed together: each in its own empty standard enclosure (a flock animal may join an occupied one) or within a special enclosure's free spaces |
+| 120 | 1 | `best_turn_vp` | victory points the better of those two would add / 15 (a release's appeal counted off) |
+| 121 | 1 | `conservation_to_bonus` | conservation still needed for the next Conservation track space with an effect (2, 5, 8, 10) / 5; 0 past 10 |
+| 122 | 1 | `reputation_to_bonus` | reputation still needed for the next Reputation track bonus within reach (9 at most before Cards II) / 5 |
+| 123 | 1 | `reputation_capped` | reputation stands at 9 without Cards II: more is lost |
+| 124 | 1 | `break_income` | money the next break would pay now (appeal, kiosks, map tokens, income cards, the map rule) / 40 |
+| 125-129 | 5 | `continent_markers` | Geographical Zoo: the continent markers still on the map (africa, americas, asia, australia, europe) |
+| 130 | 1 | `rescued` | Rescue Station: animals under the map / 3 |
+| 131 | 1 | `stored` | Caves: stored cards / 3 (hidden from the opponent) |
+| 132 | 1 | `concealed` | Artificial Intelligence: action card slots concealed (1, 2, 4, 5 in turn) / 4 |
+| 133-136 | 4 | `quarters` | Drawing Board: the 4 areas (clockwise from the top: 3 money, 2 appeal, 1 reputation, Hunter 4) covered now, each paying at every break |
+| 137 | 1 | `hand_boost` | Tournament 1: a hand card may be discarded now for +1 strength on the next action (once a turn, once the first left-edge token is taken) |
+| 138 | 1 | `hand_boost_pending` | Tournament 1: a card was discarded; the next action gets +1 strength |
+| 139-142 | 4 | `gray_tiles` | MW: unflipped gray bonus tiles (`sponsor`, `ignore3`, `extra_shift`, `wild_icon`) |
+| 143 | 1 | `hand_plus1` | MW: Hand+1 bonus tile ongoing effect active |
+| 144 | 1 | `no_placement_bonuses` | MW: S280 Reconstruction ongoing effect active |
+| 145 | 1 | `donations_made` | MW: donations made by this player / 5 |
+| 146 | 1 | `camouflage_left` | MW: Camouflage condition ignores remaining this turn / 3 |
+| 147 | 1 | `landscape_xtoken_used` | MW: S276 max 1 X-token used this action/break |
+| 148-150 | 3 | `unseen_type` | (my token only; 0 on opponent) share of all regular animals / sponsors / projects still unseen from my view |
+| 151-155 | 5 | `unseen_animal_size` | (my token only) per animal size 1-5: share still unseen from my view |
+| 156-171 | 16 | `unseen_icons` | (my token only) per Icon: share of all regular-card icons still unseen from my view |
+| 172-175 | 4 | `unseen_sponsor_level` | (my token only) per level band (<=2, 3, 4, >=5): share of sponsors still unseen |
+| 176-180 | 5 | `unseen_project_category` | (my token only) per ProjectCategory: share of projects still unseen |
+| 181 | 1 | `unseen_appeal` | (my token only) share of printed animal/sponsor appeal still unseen |
+| 182 | 1 | `unseen_conservation` | (my token only) share of printed animal/sponsor conservation still unseen |
+| 183-199 | 17 | `unseen_final` | (my token only) per Final Scoring card (17 incl. MW): 1 if unseen (in final deck or opponent's hand) |
+| 200 | 1 | `break_excess_cards` | max(0, hand_size - hand_limit) / 10 cards that would be discarded on a break now |
+| 201 | 1 | `gap_to_crossover` | signed VP distance to appeal/conservation crossover / 100 |
+| 202 | 1 | `post_cross_vp` | projected VP once past crossover / 50 |
+| 203 | 1 | `can_close_now` | 1 if this player's best legal turn can cross the tracks and trigger end of game now |
+| 204 | 1 | `hand_endgame_cp` | (my token only) sum of endgame CP on sponsors currently in my hand / 10 |
+| 205 | 1 | `reef_dwellers` | count of reef-dweller animals in this player's zoo / 8 |
 ### `action_card` token
 
 | offset | width | feature | meaning |
@@ -566,6 +554,7 @@ in the pools (only their composition).
 | 18 | 1 | `venom_cost` | using it now costs 2 money (the owner is poisoned and this card has no Venom token) |
 | 19 | 1 | `in_use` | it is the card of the action in progress |
 | 20-24 | 5 | `variant` | MW: asymmetric action card variant one-hot (`0`=standard, `1..4`=MW variant) |
+| 25 | 1 | `triggers_break` | 1 if using this action card now (Cards or Sponsors break) can trigger the break |
 ### `card` token
 
 | offset | width | feature | meaning |
@@ -576,57 +565,70 @@ in the pools (only their composition).
 | 3 | 1 | `public_list` | in the pending frame's public list (Hunter reveal, base project pile) |
 | 4 | 1 | `private_list` | in my pending private list (Perception / Scavenging / Resistance draw) |
 | 5 | 1 | `opp_maybe_tucked` | seen in the opponent's hand before a face-down tuck: in its hand or tucked |
-| 6 | 1 | `my_stored` | one of my cards stored face down (Caves) |
-| 7 | 1 | `chosen` | named by a take atom of the prefix (hand / display / project) |
-| 8 | 1 | `chosen_discard` | named by a discard atom of the prefix (setup discards so far) |
-| 9 | 1 | `display_pos` | display folder / 6 (also the extra money to play it from there) |
-| 10 | 1 | `in_range` | display card within my reputation range |
-| 11 | 1 | `unknown` | an unseen hand card of the opponent: entity 0, no other feature |
-| 12 | 1 | `my_zoo` | in my zoo |
-| 13 | 1 | `opp_zoo` | in the opponent's zoo |
-| 14 | 1 | `my_final` | one of my final scoring cards |
-| 15 | 1 | `pending` | the sponsor whose unique building is being placed |
-| 16-18 | 3 | `type` | animal, sponsor, final scoring card |
-| 19 | 1 | `cost` | printed cost / 36 |
-| 20 | 1 | `money_now` | money for its holder to play it now / 36: animals cost less the holder's partner zoo and expert discounts, plus the display folder (cards not yet in a zoo) |
-| 21 | 1 | `affordable` | the holder has that money |
-| 22 | 1 | `size` | animal size / 5 |
-| 23 | 1 | `appeal` | appeal / 10 |
-| 24 | 1 | `conservation` | conservation / 5 |
-| 25 | 1 | `reputation` | reputation / 5 |
-| 26 | 1 | `level` | sponsor level / 6 |
-| 27 | 1 | `rock` | rock spaces required next to the enclosure / 2 |
-| 28 | 1 | `water` | water spaces required / 2 |
-| 29 | 1 | `no_standard` | animal that cannot live in a standard enclosure (petting zoo animal) |
-| 30-37 | 8 | `special` | per special enclosure (reptile house, aviary, petting zoo): [may live there, spaces it takes / 5] |
-| 38-53 | 16 | `tags` | icons printed top right / 2 (same order as `player.icons`) |
-| 54-76 | 23 | `req` | conditions: 15 icons (count / 2), partner zoo (count / 2), Animals II, Sponsors II (0.5), maximum appeal / 50, minimum reputation / 15 |
-| 77 | 1 | `unmet` | conditions the holder does not meet / 3 |
-| 78 | 1 | `req_ok` | the holder meets the conditions to play it (cards not yet in a zoo) |
-| 79 | 1 | `has_place` | the holder's zoo has room for it: an enclosure for the animal, a spot for the sponsor's building |
-| 80-137 | 58 | `ability` | ability keywords in the order of `Keyword` (arknova_cards.h): 1, or (X + 1) / 6 for "keyword X" |
-| 138-142 | 5 | `effect` | the card has: an immediate effect, an icon-triggered effect, a break income, an end-of-game effect, any lasting effect |
-| 143-148 | 6 | `building` | sponsor's unique building: [present, size / 5, rock next to it / 2, water / 2, border spaces / 2, must touch a building] |
-| 149-156 | 8 | `scoring` | final scoring card: 4 x [threshold / 24, conservation / 4] |
-| 157-158 | 2 | `yield` | what its end-of-game effect would score now for its holder: [conservation / 4, appeal / 10] (final scoring cards: my final cards and offered ones; sponsors: in a zoo for its owner, anywhere else as if its holder played it now, its icons counted in the zoo) |
-| 159 | 1 | `tokens` | tokens on the card / 5 (breeding, Okapi; Waza: 1 small, 2 large) |
-| 160-165 | 6 | `immediate` | sponsor: what its immediate effect would give its holder if played now (cards not yet in a zoo; the rules' effect run on a copy of the state, with the card counted in the holder's zoo): [money / 20, appeal / 10, conservation / 5, cards to take / 2, workers / 2, free buildings / 2], each capped at 1 |
-| 166-169 | 4 | `income` | sponsor: what its break income pays its holder now (as if in the holder's zoo when not yet there): [money / 10, conservation / 2, X-tokens / 2, cards to take / 2], each capped at 1 |
-| 170-185 | 16 | `trigger_icon` | sponsor with an icon trigger: the icon whose plays trigger it, one-hot (same order as `player.icons`; none for Explorer, which reacts to icons new to the zoo) |
-| 186 | 1 | `trigger_any` | the trigger counts icons played into any zoo (else only into its owner's) |
-| 187-194 | 8 | `trigger_gain` | per triggering icon: [money / 3, appeal / 2, conservation, reputation, X-token, a free building, a card to pick, an ability (Pouch, Clever, Sun Bathing, Hunter, Okapi Stable, Explorer)] |
-| 195 | 1 | `strength_short` | animal / sponsor not yet in a zoo: strength points the holder's Animals / Sponsors card lacks to play it now, X-tokens aside, / 5 (capped at 1). Animals I plays from strength 2, Animals II from 1; Sponsors plays levels up to its strength, +1 on side II |
-| 196 | 1 | `opp_in_range` | display card within the opponent's reputation range |
-| 197 | 1 | `opp_money_now` | display card: `money_now` for the opponent |
-| 198 | 1 | `opp_affordable` | display card: the opponent has that money |
-| 199 | 1 | `opp_req_ok` | display card: the opponent meets its conditions |
-| 200 | 1 | `opp_has_place` | display card: the opponent's zoo has room for it |
-| 201 | 1 | `opp_strength_short` | display card: `strength_short` for the opponent |
-| 202 | 1 | `marked_me` | display card with my Mark token (2 money when it leaves the display, the card when discarded) |
-| 203 | 1 | `marked_opp` | display card with the opponent's Mark token |
-| 204 | 1 | `rescued` | zoo animal under the map (Rescue Station): counts for icons and sizes, cannot be released |
-| 205 | 1 | `wave` | MW: Wave icon (triggers display replenishment cascade) |
-| 206-220 | 15 | `reef` | MW: Reef Dweller trigger kind one-hot (`kReefHelpful`..`kReefSharkAttack1`) |
+| 6 | 1 | `opp_tucked` | 1 if this card is deterministically known to be tucked under the opponent's zoo |
+| 7 | 1 | `my_stored` | one of my cards stored face down (Caves) |
+| 8 | 1 | `chosen` | named by a take atom of the prefix (hand / display / project) |
+| 9 | 1 | `chosen_discard` | named by a discard atom of the prefix (setup discards so far) |
+| 10 | 1 | `display_pos` | display folder / 6 (also the extra money to play it from there) |
+| 11 | 1 | `in_range` | display card within my reputation range |
+| 12 | 1 | `unknown` | an unseen hand card of the opponent: entity 0, no other feature |
+| 13 | 1 | `my_zoo` | in my zoo |
+| 14 | 1 | `opp_zoo` | in the opponent's zoo |
+| 15 | 1 | `my_final` | one of my final scoring cards |
+| 16 | 1 | `pending` | the sponsor whose unique building is being placed |
+| 17-19 | 3 | `type` | animal, sponsor, final scoring card |
+| 20 | 1 | `cost` | printed cost / 36 |
+| 21 | 1 | `money_now` | money for its holder to play it now / 36: animals cost less the holder's partner zoo and expert discounts, plus the display folder (cards not yet in a zoo) |
+| 22 | 1 | `affordable` | the holder has that money |
+| 23 | 1 | `size` | animal size / 5 |
+| 24 | 1 | `appeal` | appeal / 10 |
+| 25 | 1 | `conservation` | conservation / 5 |
+| 26 | 1 | `reputation` | reputation / 5 |
+| 27 | 1 | `level` | sponsor level / 6 |
+| 28 | 1 | `rock` | rock spaces required next to the enclosure / 2 |
+| 29 | 1 | `water` | water spaces required / 2 |
+| 30 | 1 | `no_standard` | animal that cannot live in a standard enclosure (petting zoo animal) |
+| 31-38 | 8 | `special` | per special enclosure (reptile house, aviary, petting zoo): [may live there, spaces it takes / 5] |
+| 39-54 | 16 | `tags` | icons printed top right / 2 (same order as `player.icons`) |
+| 55-77 | 23 | `req` | conditions: 15 icons (count / 2), partner zoo (count / 2), Animals II, Sponsors II (0.5), maximum appeal / 50, minimum reputation / 15 |
+| 78 | 1 | `unmet` | conditions the holder does not meet / 3 |
+| 79 | 1 | `req_ok` | the holder meets the conditions to play it (cards not yet in a zoo) |
+| 80 | 1 | `has_place` | the holder's zoo has room for it: an enclosure for the animal, a spot for the sponsor's building |
+| 81-138 | 58 | `ability` | ability keywords in the order of `Keyword` (arknova_cards.h): 1, or (X + 1) / 6 for "keyword X" |
+| 139-143 | 5 | `effect` | the card has: an immediate effect, an icon-triggered effect, a break income, an end-of-game effect, any lasting effect |
+| 144-149 | 6 | `building` | sponsor's unique building: [present, size / 5, rock next to it / 2, water / 2, border spaces / 2, must touch a building] |
+| 150-157 | 8 | `scoring` | final scoring card: 4 x [threshold / 24, conservation / 4] |
+| 158-159 | 2 | `yield` | what its end-of-game effect would score now for its holder: [conservation / 4, appeal / 10] (final scoring cards: my final cards and offered ones; sponsors: in a zoo for its owner, anywhere else as if its holder played it now, its icons counted in the zoo) |
+| 160 | 1 | `tokens` | tokens on the card / 5 (breeding, Okapi; Waza: 1 small, 2 large) |
+| 161-162 | 2 | `waza_mode` | Waza Special Assignment compatibility: [small (<=2), large (>=4)] |
+| 163-168 | 6 | `immediate` | sponsor: what its immediate effect would give its holder if played now (cards not yet in a zoo; the rules' effect run on a copy of the state, with the card counted in the holder's zoo): [money / 20, appeal / 10, conservation / 5, cards to take / 2, workers / 2, free buildings / 2], each capped at 1 |
+| 169-172 | 4 | `income` | sponsor: what its break income pays its holder now (as if in the holder's zoo when not yet there): [money / 10, conservation / 2, X-tokens / 2, cards to take / 2], each capped at 1 |
+| 173-188 | 16 | `trigger_icon` | sponsor with an icon trigger: the icon whose plays trigger it, one-hot (same order as `player.icons`; none for Explorer, which reacts to icons new to the zoo) |
+| 189 | 1 | `trigger_any` | the trigger counts icons played into any zoo (else only into its owner's) |
+| 190-197 | 8 | `trigger_gain` | per triggering icon: [money / 3, appeal / 2, conservation, reputation, X-token, a free building, a card to pick, an ability (Pouch, Clever, Sun Bathing, Hunter, Okapi Stable, Explorer)] |
+| 198 | 1 | `strength_short` | animal / sponsor not yet in a zoo: strength points the holder's Animals / Sponsors card lacks to play it now, X-tokens aside, / 5 (capped at 1). Animals I plays from strength 2, Animals II from 1; Sponsors plays levels up to its strength, +1 on side II |
+| 199 | 1 | `opp_in_range` | display card within the opponent's reputation range |
+| 200 | 1 | `opp_money_now` | display card: `money_now` for the opponent |
+| 201 | 1 | `opp_affordable` | display card: the opponent has that money |
+| 202 | 1 | `opp_req_ok` | display card: the opponent meets its conditions |
+| 203 | 1 | `opp_has_place` | display card: the opponent's zoo has room for it |
+| 204 | 1 | `opp_strength_short` | display card: `strength_short` for the opponent |
+| 205 | 1 | `marked_me` | display card with my Mark token (2 money when it leaves the display, the card when discarded) |
+| 206 | 1 | `marked_opp` | display card with the opponent's Mark token |
+| 207 | 1 | `rescued` | zoo animal under the map (Rescue Station): counts for icons and sizes, cannot be released |
+| 208 | 1 | `wave` | MW: Wave icon (triggers display replenishment cascade) |
+| 209-223 | 15 | `reef` | MW: Reef Dweller trigger kind one-hot (`kReefHelpful`..`kReefSharkAttack1`) |
+| 224 | 1 | `vacates_size` | (in zoo, releaseable) standard enclosure size vacated if released / 5 |
+| 225 | 1 | `vacates_rock` | (in zoo, releaseable) rock adjacency of the enclosure vacated / 2 |
+| 226 | 1 | `vacates_water` | (in zoo, releaseable) water adjacency of the enclosure vacated / 2 |
+| 227 | 1 | `final_progress` | (final card) current count toward this Final Scoring card's ladder / max tier |
+| 228 | 1 | `final_to_next` | (final card) additional units needed to reach the next CP tier / 6 |
+| 229 | 1 | `final_next_cp` | (final card) incremental CP gained on reaching the next tier / 4 |
+| 230 | 1 | `post_refill_pos` | (display) predicted 1-based folder position after the next break discard & slide / 6 (0 if discarded) |
+| 231 | 1 | `dies_on_break` | (display) 1 if this display card is in folder 1 or 2 and will be discarded on a break |
+| 232 | 1 | `build_and_play_cost` | combined money cost to build the smallest missing enclosure and play this animal / 40 |
+| 233 | 1 | `can_build_and_play` | 1 if the holder has enough Build + Animals strength and money to build and play this animal in two actions |
+| 234 | 1 | `hits_opp_now` | 1 if playing this interactive card (Venom / Constriction / Pilfering / Hypnosis) can hit the opponent now |
 ### `project` token
 
 | offset | width | feature | meaning |
@@ -637,30 +639,34 @@ in the pools (only their composition).
 | 3 | 1 | `public_list` | in the pending frame's public list (Hunter reveal, base project pile) |
 | 4 | 1 | `private_list` | in my pending private list (Perception / Scavenging / Resistance draw) |
 | 5 | 1 | `opp_maybe_tucked` | seen in the opponent's hand before a face-down tuck: in its hand or tucked |
-| 6 | 1 | `my_stored` | one of my cards stored face down (Caves) |
-| 7 | 1 | `chosen` | named by a take atom of the prefix (hand / display / project) |
-| 8 | 1 | `chosen_discard` | named by a discard atom of the prefix (setup discards so far) |
-| 9 | 1 | `display_pos` | display folder / 6 (also the extra money to play it from there) |
-| 10 | 1 | `in_range` | display card within my reputation range |
-| 11 | 1 | `in_play` | a conservation project in play |
-| 12-16 | 5 | `category` | base, release, breed, normal |
-| 17-36 | 20 | `icon` | what it counts, in the order of `ProjIcon`: the 15 icons, all animal categories, all continents, small animals, large animals |
-| 37-39 | 3 | `level_required` | per level 1-3: icons required / 8 (0: none) |
-| 40-42 | 3 | `level_size_min` | per level: smallest animal size to release / 5 |
-| 43-45 | 3 | `level_size_max` | per level: largest animal size to release / 5 |
-| 46-48 | 3 | `level_conservation` | per level: conservation reward / 5 |
-| 49-51 | 3 | `level_reputation` | per level: reputation reward / 5 |
-| 52-55 | 4 | `play_bonus` | bonus for playing the card: [money / 10, appeal / 10, conservation / 5, reputation / 5] |
-| 56-58 | 3 | `occupied_free` | in play, per level: free |
-| 59-61 | 3 | `occupied_me` | in play, per level: mine |
-| 62-64 | 3 | `occupied_opp` | in play, per level: the opponent's |
-| 65-67 | 3 | `occupied_blocked` | in play, per level: blocked (2 players) |
-| 68-70 | 3 | `can_me` | per level: I could support it there now (level free, not yet supported by me, condition met, a map token left) |
-| 71-73 | 3 | `can_opp` | per level: the opponent could |
-| 74 | 1 | `count_me` | how many of its icon my zoo has / 8 |
-| 75 | 1 | `count_opp` | the opponent's count / 8 |
-| 76 | 1 | `affordable` | I have the money for its display folder (1 when not on the display) |
-| 77 | 1 | `strength_short` | strength points the holder's Association card lacks to support a project, X-tokens aside, / 5 (needs 5, 4 with the Veterinarian) |
+| 6 | 1 | `opp_tucked` | 1 if this project card is deterministically known to be tucked under the opponent's zoo |
+| 7 | 1 | `my_stored` | one of my cards stored face down (Caves) |
+| 8 | 1 | `chosen` | named by a take atom of the prefix (hand / display / project) |
+| 9 | 1 | `chosen_discard` | named by a discard atom of the prefix (setup discards so far) |
+| 10 | 1 | `display_pos` | display folder / 6 (also the extra money to play it from there) |
+| 11 | 1 | `in_range` | display card within my reputation range |
+| 12 | 1 | `in_play` | a conservation project in play |
+| 13-17 | 5 | `category` | base, release, breed, normal |
+| 18-37 | 20 | `icon` | what it counts, in the order of `ProjIcon`: the 15 icons, all animal categories, all continents, small animals, large animals |
+| 38-40 | 3 | `level_required` | per level 1-3: icons required / 8 (0: none) |
+| 41-43 | 3 | `level_size_min` | per level: smallest animal size to release / 5 |
+| 44-46 | 3 | `level_size_max` | per level: largest animal size to release / 5 |
+| 47-49 | 3 | `level_conservation` | per level: conservation reward / 5 |
+| 50-52 | 3 | `level_reputation` | per level: reputation reward / 5 |
+| 53-56 | 4 | `play_bonus` | bonus for playing the card: [money / 10, appeal / 10, conservation / 5, reputation / 5] |
+| 57-62 | 6 | `plan_bonus` | 6-dim summary of placement / reward bonuses unlocked by supporting this project |
+| 63-65 | 3 | `occupied_free` | in play, per level: free |
+| 66-68 | 3 | `occupied_me` | in play, per level: mine |
+| 69-71 | 3 | `occupied_opp` | in play, per level: the opponent's |
+| 72-74 | 3 | `occupied_blocked` | in play, per level: blocked (2 players) |
+| 75-77 | 3 | `can_me` | per level: I could support it there now (level free, not yet supported by me, condition met, a map token left) |
+| 78-80 | 3 | `can_opp` | per level: the opponent could |
+| 81 | 1 | `count_me` | how many of its icon my zoo has / 8 |
+| 82 | 1 | `count_opp` | the opponent's count / 8 |
+| 83 | 1 | `affordable` | I have the money for its display folder (1 when not on the display) |
+| 84 | 1 | `strength_short` | strength points the holder's Association card lacks to support a project, X-tokens aside, / 5 (needs 5, 4 with the Veterinarian) |
+| 85-87 | 3 | `appeal_lost` | per level 1-3: appeal lost by me when releasing an animal for a release project / 15 |
+| 88-90 | 3 | `opp_appeal_lost` | per level 1-3: appeal lost by the opponent when releasing an animal for a release project / 15 |
 ### `cell` token
 
 | offset | width | feature | meaning |
@@ -713,6 +719,7 @@ in the pools (only their composition).
 | 18 | 1 | `kiosks_adjacent` | kiosks next to it / 3 |
 | 19 | 1 | `animals` | animals housed / 4 |
 | 20 | 1 | `target` | the new special enclosure animals may move into (move_animals) |
+| 21 | 1 | `matches_hand_animal` | (my enclosure) 1 if at least one animal currently in my hand can be housed in this enclosure |
 ### `reward` token
 
 | offset | width | feature | meaning |
@@ -734,14 +741,15 @@ in the pools (only their composition).
 | `public_list` | 625 | 47 | card of the public list, by position | `list:j` |  |  |
 | `private_list` | 672 | 6 | card of my private list, by position | `private:j` |  |  |
 | `final` | 678 | 6 | my final scoring card, by position |  | `final_discard:i` |  |
-| `enclosure` | 684 | 58 | my enclosure, by building id | `enclosure:b` |  |  |
-| `cell` | 742 | 58 | my map cell | `cell:c/o0` | `cell:c/o1` | `cell:c/o2` (heads 3-5: `o3`-`o5`) |
+| `stored` | 684 | 3 | my Caves stored card, by slot 0-2 | `stored:i` |  |  |
+| `enclosure` | 687 | 58 | my enclosure, by building id | `enclosure:b` |  |  |
+| `cell` | 745 | 58 | my map cell | `cell:c/o0` | `cell:c/o1` | `cell:c/o2` (heads 3-5: `o3`-`o5`) |
 
 Pointer heads: 6 per token (`TokenLayout.pointer_heads`). Head 0 = take / pick,
 head 1 = give, head 2 = snap, head 3 = mark (`display_mark:i`); on `cell` tokens heads 0–5 are the six rotations
 of the building whose lowest cell this is. The logit of pointer atom `a` is
 read from the token whose header names the atom's anchor, on the atom's head;
-an atom whose token is absent is never legal. Atoms 0–132 have no anchor.
+an atom whose token is absent is never legal. Atoms 0–224 have no anchor.
 `tests/arknova/test_arknova_actions.py` checks on a model built from
 `config/train.json` that each legal atom's logit comes from exactly that token
 and head, and that no two legal atoms share one.
@@ -750,10 +758,9 @@ and head, and that no two legal atoms share one.
 | entity | first id | count |
 |---|---|---|
 | `card` | 1 | 304 |
-| `cell` | 305 | 58 |
-| `action_card` | 363 | 5 |
+| `action_card` | 305 | 5 |
 
-Tokens of other types have entity 0, as has an `unknown` card.
+`cell` tokens and all other token types have `entity = 0`, as has an `unknown` card (`num_entity_ids = 310`).
 ### Verification
 
 `tests/arknova/arknova_reference.py` re-derives the facts from sources other
@@ -809,9 +816,7 @@ are checked against the engine's layout by
 
 ## Configs
 
-`config/game.json` (feature 0 = variable tokens, actions 1593, belief 1218 / 240, max 1500
-plies), `mcts.json`, `train.json` (token transformer with
-`relative_position_radius` 4, beam_2x3 guidance),
+`config/game.json` (feature 0 = variable tokens, `action_space = 1943`, `belief_feature_dim = 1144` / `304`, max 1500 plies; variants `arknova`, `arknova_bga`, `arknova_mw`), `mcts.json`, `train.json` (token transformer with `token_dim = 248`, `RelationBias`, `relative_position_radius` 9, ISMCTS `world_cap` 32, restrained `beam_2x3` guidance),
 `belief.json`, `heuristic.json`, `web.json`.
 
 Two game ids share these configs and the model folder. `arknova` deals every map in self-play;

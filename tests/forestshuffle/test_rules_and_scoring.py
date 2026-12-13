@@ -453,7 +453,11 @@ def test_encoder_unrealized_vp_and_belief_928_features(tmp_path):
 
     root = Path(__file__).resolve().parents[2]
     meta = eng.game_metadata("forestshuffle")
-    assert meta["token_layout"]["token_dim"] == 56
+    assert meta["token_layout"]["token_dim"] == 64
+    assert meta["token_layout"]["relation_max_id"] == 128
+    meta_v1 = eng.game_metadata("forestshuffle_v1")
+    assert meta_v1["token_layout"]["token_dim"] == 56
+    assert meta_v1["token_layout"]["relation_max_id"] == 24
     assert meta["belief_feature_dim"] == 928
     assert meta["belief_logit_count"] == 233
 
@@ -468,17 +472,17 @@ def test_encoder_unrealized_vp_and_belief_928_features(tmp_path):
         ply = 0
         while not sess.is_terminal and ply < 400:
             cur = sess.current_player
-            toks = np.asarray(sess._encode(cur)["features"], dtype=np.float32).reshape(-1, 56)
+            toks = np.asarray(sess._encode(cur)["features"], dtype=np.float32).reshape(-1, 64)
             assert np.all(np.isfinite(toks))
-            g = toks[toks[:, 3] == 0][0, 4:52]
-            if g[47] > 0.0:
+            g = toks[toks[:, 3] == 0][0, 4:58]
+            if g[53] > 0.0:
                 seen_opp_unrealized = True
-            if abs(g[46]) > 0.0:
+            if abs(g[52]) > 0.0:
                 seen_proj_diff = True
-            if g[44] > 0.0 or g[45] > 0.0:
+            if g[19] > 0.0 or g[43] > 0.0:
                 seen_extra_turn_or_wipe = True
-            trees = toks[toks[:, 3] == 5][:, 4:52]
-            if trees.shape[0] > 0 and np.any(trees[:, 40] != 0.0):
+            trees = toks[toks[:, 3] == 5][:, 4:58]
+            if trees.shape[0] > 0 and np.any(trees[:, 38] != 0.0):
                 seen_tree_marginal = True
             bf = np.asarray(sess.belief_features(cur), dtype=np.float32)
             assert bf.shape == (928,) and np.all(np.isfinite(bf))

@@ -185,7 +185,7 @@ def test_variable_layout_binds_every_pointer_atom_by_anchor():
     pointer = {a for a in range(meta["action_space"])
                if gs.get_action_info(a)["name"].split(":")[0] in
                ("hand", "hand_discard", "display", "display_discard", "snap", "display_mark", "project", "zoo",
-                "zoo_give", "list", "private", "final_discard", "enclosure", "cell")}
+                "zoo_give", "list", "private", "final_discard", "stored", "enclosure", "cell")}
     assert set(bound) == pointer
 
 

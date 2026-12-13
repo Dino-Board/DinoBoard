@@ -6,6 +6,7 @@
 
 #include "../../engine/core/snapshot_io.h"
 #include "../../engine/core/viz_runtime.h"
+#include "arknova_actions.h"
 #include "arknova_internal.h"
 #include "arknova_json.h"
 #include "arknova_rules.h"
@@ -14,11 +15,14 @@ namespace board_ai::arknova {
 
 namespace {
 
-constexpr int kPackVersion = 0xA49;
+constexpr int kPackVersion = 0xA4B;
+static_assert(fd::pick_from_discard == fd::pick_cards + kPrivateCards,
+              "fd::pick_from_discard must sit right after ab_pick's private card slots");
 
 void fill_slots(std::int16_t* first, int n, std::int16_t v) { std::fill(first, first + n, v); }
 
 bool valid_card(int v) { return v >= 0 && v < num_cards(); }
+bool valid_draft_card(int v) { return v >= 0 && v < kDraftCards; }
 
 class Reader {
  public:
@@ -106,6 +110,9 @@ const viz::VisibilitySchema& ArknovaState::schema() {
                        viz::owner_only_first_axis({kPlayers, kPrivateFrames, kPrivateCards}, kPlayers));
     viz::declare_field(schema, "final_known", viz::owner_only_first_axis({kPlayers, kFinalKnown}, kPlayers));
     viz::declare_field(schema, "stored", viz::owner_only_first_axis({kPlayers, kMapPackSlots}, kPlayers));
+    viz::declare_field(schema, "draft_pool", viz::owner_only_first_axis({kPlayers, kDraftSlots}, kPlayers));
+    viz::declare_field(schema, "draft_kept", viz::owner_only_first_axis({kPlayers, kDraftSlots}, kPlayers));
+    viz::declare_field(schema, "draft_seen", viz::owner_only_first_axis({kPlayers, kDraftSeenSlots}, kPlayers));
     return schema;
   }();
   return s;
@@ -118,6 +125,9 @@ ArknovaState::ArknovaState() {
   fill_slots(&private_cards[0][0][0], kPlayers * kPrivateFrames * kPrivateCards, kEmptySlot);
   fill_slots(&final_known[0][0], kPlayers * kFinalKnown, kEmptySlot);
   fill_slots(&stored[0][0], kPlayers * kMapPackSlots, kEmptySlot);
+  fill_slots(&draft_pool[0][0], kPlayers * kDraftSlots, kEmptySlot);
+  fill_slots(&draft_kept[0][0], kPlayers * kDraftSlots, kEmptySlot);
+  fill_slots(&draft_seen[0][0], kPlayers * kDraftSeenSlots, kEmptySlot);
 }
 
 void ArknovaState::reset_with_seed(std::uint64_t seed) {
@@ -182,6 +192,13 @@ State& ArknovaState::synced_core() const {
     for (int i = 0; i < pl.n_final; ++i) pl.final_cards[i] = valid_card(final_cards[p][i]) ? final_cards[p][i] : kNoCard;
     for (int i = 0; i < pl.n_tucked; ++i) pl.tucked[i] = valid_card(tucked[p][i]) ? tucked[p][i] : kNoCard;
     for (int i = 0; i < pl.n_stored; ++i) pl.stored[i] = valid_card(stored[p][i]) ? stored[p][i] : kNoCard;
+    for (int i = 0; i < kDraftSlots; ++i) {
+      pl.draft_pool[i] = valid_draft_card(draft_pool[p][i]) ? static_cast<std::int8_t>(draft_pool[p][i]) : -1;
+      pl.draft_kept[i] = valid_draft_card(draft_kept[p][i]) ? static_cast<std::int8_t>(draft_kept[p][i]) : -1;
+    }
+    for (int i = 0; i < 4; ++i) {
+      pl.draft_seen[i] = valid_draft_card(draft_seen[p][i]) ? static_cast<std::int8_t>(draft_seen[p][i]) : -1;
+    }
     std::vector<int> frames = private_frames_of(core, p);
     for (std::size_t k = 0; k < frames.size(); ++k) {
       Frame& f = core.stack[frames[k]];
@@ -229,6 +246,14 @@ void ArknovaState::absorb_core() {
     std::copy(pl.tucked, pl.tucked + pl.n_tucked, tucked[p]);
     fill_slots(stored[p], kMapPackSlots, kEmptySlot);
     std::copy(pl.stored, pl.stored + pl.n_stored, stored[p]);
+    for (int i = 0; i < kDraftSlots; ++i) {
+      draft_pool[p][i] = valid_draft_card(pl.draft_pool[i]) ? pl.draft_pool[i] : kEmptySlot;
+      draft_kept[p][i] = valid_draft_card(pl.draft_kept[i]) ? pl.draft_kept[i] : kEmptySlot;
+    }
+    for (int i = 0; i < 4; ++i) {
+      draft_seen[p][i] = valid_draft_card(pl.draft_seen[i]) ? pl.draft_seen[i] : kEmptySlot;
+    }
+    draft_seen[p][4] = kEmptySlot;
     fill_slots(&private_cards[p][0][0], kPrivateFrames * kPrivateCards, kEmptySlot);
     std::vector<int> frames = private_frames_of(s, p);
     for (std::size_t k = 0; k < frames.size(); ++k) {
@@ -276,6 +301,12 @@ void ArknovaState::pack_public(std::vector<int>& out) const {
       if (pl.maybe_tucked[c]) out.push_back(c);
     }
     out[at] = static_cast<int>(out.size() - at - 1);
+    at = out.size();
+    out.push_back(0);
+    for (int c = 0; c < num_cards(); ++c) {
+      if (pl.known_tucked[c]) out.push_back(c);
+    }
+    out[at] = static_cast<int>(out.size() - at - 1);
     out.push_back(pl.n_zoo_cards);
     out.insert(out.end(), pl.zoo_cards, pl.zoo_cards + pl.n_zoo_cards);
     out.push_back(pl.n_final);
@@ -299,9 +330,7 @@ void ArknovaState::pack_public(std::vector<int>& out) const {
     out.insert(out.end(), {pl.n_stored, pl.concealed, pl.quarters, pl.hand_boost});
     out.insert(out.end(), pl.action_variant, pl.action_variant + kNumActions);
     out.insert(out.end(), {pl.gray_tiles, pl.hand_plus1, pl.no_placement_bonuses, pl.donations_made,
-                           pl.camouflage_left, pl.landscape_xtoken_used});
-    out.insert(out.end(), pl.draft_pool, pl.draft_pool + 3);
-    out.insert(out.end(), pl.draft_kept, pl.draft_kept + 3);
+                           pl.camouflage_left, pl.landscape_xtoken_used, pl.n_draft_pool, pl.n_draft_kept});
   }
   out.push_back(s.current);
   out.push_back(static_cast<int>(s.deck.size()));
@@ -339,7 +368,10 @@ void ArknovaState::pack_public(std::vector<int>& out) const {
   out.push_back(s.stack_n);
   for (int i = 0; i < s.stack_n; ++i) pack_frame(out, s.stack[i], true);
   out.push_back(static_cast<int>(prefix.size()));
-  out.insert(out.end(), prefix.begin(), prefix.end());
+  for (ActionId a : prefix) {
+    const bool draft_atom = a >= atom::kDraftCard && a < atom::kDraftCard + kDraftCards;
+    out.push_back(draft_atom ? atom::kHiddenHandCard : a);
+  }
 }
 
 void ArknovaState::unpack_public(const std::vector<int>& in) {
@@ -388,6 +420,8 @@ void ArknovaState::unpack_public(const std::vector<int>& in) {
     }
     int n_maybe = r.count(kCardSlots, "maybe tucked cards");
     for (int i = 0; i < n_maybe; ++i) pl.maybe_tucked.at(static_cast<std::size_t>(r.next())) = 1;
+    int n_known_tucked = r.count(kCardSlots, "known tucked cards");
+    for (int i = 0; i < n_known_tucked; ++i) pl.known_tucked.at(static_cast<std::size_t>(r.next())) = 1;
     pl.n_zoo_cards = static_cast<std::int8_t>(r.count(kMaxZooCards, "zoo cards"));
     for (int i = 0; i < pl.n_zoo_cards; ++i) pl.zoo_cards[i] = r.as<CardIdx>();
     pl.n_final = static_cast<std::int8_t>(r.count(kMaxFinalCards, "final cards"));
@@ -440,8 +474,11 @@ void ArknovaState::unpack_public(const std::vector<int>& in) {
     pl.donations_made = r.as<std::int8_t>();
     pl.camouflage_left = r.as<std::int8_t>();
     pl.landscape_xtoken_used = r.next() != 0;
-    for (auto& v : pl.draft_pool) v = r.as<std::int8_t>();
-    for (auto& v : pl.draft_kept) v = r.as<std::int8_t>();
+    pl.n_draft_pool = static_cast<std::int8_t>(r.count(kDraftSlots, "draft pool"));
+    pl.n_draft_kept = static_cast<std::int8_t>(r.count(kDraftSlots, "draft kept"));
+    std::fill(pl.draft_pool, pl.draft_pool + kDraftSlots, std::int8_t{-1});
+    std::fill(pl.draft_kept, pl.draft_kept + kDraftSlots, std::int8_t{-1});
+    std::fill(pl.draft_seen, pl.draft_seen + 4, std::int8_t{-1});
   }
   State& s = core;
   s.current = r.as<std::int8_t>();
@@ -500,6 +537,10 @@ void ArknovaState::unpack_public(const std::vector<int>& in) {
   prefix.resize(static_cast<std::size_t>(n_prefix));
   for (ActionId& a : prefix) a = r.next();
   r.finish();
+  const int mover = current_player();
+  if (!prefix.empty() && prefix[0] == atom::kHiddenHandCard && valid_draft_card(draft_seen[mover][4])) {
+    prefix[0] = atom::kDraftCard + draft_seen[mover][4];
+  }
   core_stale_ = true;
 }
 
@@ -520,6 +561,9 @@ std::int16_t& hidden_slot(ArknovaState& s, viz::FieldId fid, const std::vector<i
     case kFieldPrivateCards: return s.private_cards[idx.at(0)][idx.at(1)][idx.at(2)];
     case kFieldFinalKnown: return s.final_known[idx.at(0)][idx.at(1)];
     case kFieldStored: return s.stored[idx.at(0)][idx.at(1)];
+    case kFieldDraftPool: return s.draft_pool[idx.at(0)][idx.at(1)];
+    case kFieldDraftKept: return s.draft_kept[idx.at(0)][idx.at(1)];
+    case kFieldDraftSeen: return s.draft_seen[idx.at(0)][idx.at(1)];
     default: throw std::invalid_argument("arknova: not a card slot field");
   }
 }
@@ -548,6 +592,9 @@ StateHash64 ArknovaState::state_hash() const {
   h.combine_bytes(private_cards, sizeof private_cards);
   h.combine_bytes(final_known, sizeof final_known);
   h.combine_bytes(stored, sizeof stored);
+  h.combine_bytes(draft_pool, sizeof draft_pool);
+  h.combine_bytes(draft_kept, sizeof draft_kept);
+  h.combine_bytes(draft_seen, sizeof draft_seen);
   // Draw order never enters the hash; the deck contents follow from every other zone.
   h.add(core.deck.size());
   h.add(core.final_deck.size());
@@ -607,6 +654,18 @@ void ArknovaState::hash_field_bulk(Hasher& h, viz::FieldId fid,
       src = &stored[0][0];
       count = static_cast<std::size_t>(kPlayers) * static_cast<std::size_t>(kMapPackSlots);
       break;
+    case kFieldDraftPool:
+      src = &draft_pool[0][0];
+      count = static_cast<std::size_t>(kPlayers) * static_cast<std::size_t>(kDraftSlots);
+      break;
+    case kFieldDraftKept:
+      src = &draft_kept[0][0];
+      count = static_cast<std::size_t>(kPlayers) * static_cast<std::size_t>(kDraftSlots);
+      break;
+    case kFieldDraftSeen:
+      src = &draft_seen[0][0];
+      count = static_cast<std::size_t>(kPlayers) * static_cast<std::size_t>(kDraftSeenSlots);
+      break;
     default:
       IGameState::hash_field_bulk(h, fid, v, perspective);
       return;
@@ -640,7 +699,12 @@ void ArknovaState::write_field_slot(viz::FieldId fid, const std::vector<int>& id
     unpack_public(viz::detail::any_to_int_vec(value, "arknova public"));
     return;
   }
-  hidden_slot(*this, fid, idx) = static_cast<std::int16_t>(any_to_int(value));
+  const std::int16_t v = static_cast<std::int16_t>(any_to_int(value));
+  hidden_slot(*this, fid, idx) = v;
+  if (fid == kFieldDraftSeen && idx.at(1) == 4 && idx.at(0) == current_player() && !prefix.empty() &&
+      prefix[0] == atom::kHiddenHandCard && valid_draft_card(v)) {
+    prefix[0] = atom::kDraftCard + v;
+  }
   core_stale_ = true;
 }
 
@@ -662,11 +726,19 @@ void ArknovaState::mask_all_hidden_slots(const viz::VisibilitySchema& sch, int p
     std::fill(pl.final_cards, pl.final_cards + kMaxFinalCards, kNoCard);
     std::fill(pl.tucked, pl.tucked + kMaxTucked, kNoCard);
     std::fill(pl.stored, pl.stored + kMapPackSlots, kNoCard);
+    std::fill(pl.draft_pool, pl.draft_pool + kDraftSlots, std::int8_t{-1});
+    std::fill(pl.draft_kept, pl.draft_kept + kDraftSlots, std::int8_t{-1});
+    std::fill(pl.draft_seen, pl.draft_seen + 4, std::int8_t{-1});
     for (int fi : private_frames_of(core, p)) {
       Frame& f = core.stack[fi];
       int n_off, list_off;
       private_list_offsets(f.kind, &n_off, &list_off);
       for (int j = 0; j < f.d[n_off]; ++j) f.d[list_off + j] = kNull;
+    }
+  }
+  if (current_player() != perspective) {
+    for (ActionId& a : prefix) {
+      if (a >= atom::kDraftCard && a < atom::kDraftCard + kDraftCards) a = atom::kHiddenHandCard;
     }
   }
   std::fill(core.deck.begin(), core.deck.end(), kNoCard);

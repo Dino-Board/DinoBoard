@@ -114,6 +114,16 @@ void draft_options(State& s, int fi, std::vector<Option>& out) {
   }
 }
 
+void refresh_draft_counts(Player& pl) {
+  int np = 0, nk = 0;
+  for (int i = 0; i < 3; ++i) {
+    if (pl.draft_pool[i] >= 0) ++np;
+    if (pl.draft_kept[i] >= 0) ++nk;
+  }
+  pl.n_draft_pool = static_cast<std::int8_t>(np);
+  pl.n_draft_kept = static_cast<std::int8_t>(nk);
+}
+
 void ensure_two_action_types(State& s, int p, Chance& ch) {
   Player& pl = s.players[p];
   if (pl.draft_kept[0] < 0 || pl.draft_kept[1] < 0 || pl.draft_kept[2] < 0) return;
@@ -129,10 +139,12 @@ void ensure_two_action_types(State& s, int p, Chance& ch) {
       for (int k = 0; k < 3; ++k) {
         if (s.players[q].draft_kept[k] == code) used = true;
       }
+      if (s.players[q].draft_seen[2] == code) used = true;
     }
     if (!used) cands.push_back(static_cast<CardIdx>(code));
   }
   if (!cands.empty()) {
+    pl.draft_seen[2] = pl.draft_kept[2];
     pl.draft_kept[2] = static_cast<std::int8_t>(ch.pick(cands));
   }
 }
@@ -152,6 +164,7 @@ void draft_apply(State& s, int fi, const Option& o, Chance& ch) {
         break;
       }
     }
+    refresh_draft_counts(pl);
     // Check if the other player has also picked for this round (i.e. no other setup_draft frame
     // of this phase remains on the stack).
     bool other_pending = false;
@@ -162,8 +175,20 @@ void draft_apply(State& s, int fi, const Option& o, Chance& ch) {
       }
     }
     if (!other_pending) {
+      if (phase == 0) {
+        // Record the 2 cards each player is passing to the opponent before swapping pools.
+        for (int q = 0; q < kPlayers; ++q) {
+          int at = 0;
+          for (int i = 0; i < 3; ++i) {
+            if (s.players[q].draft_pool[i] >= 0 && at < 2) {
+              s.players[q].draft_seen[at++] = s.players[q].draft_pool[i];
+            }
+          }
+        }
+      }
       // Swap remaining draft_pool cards between P0 and P1.
       std::swap(s.players[0].draft_pool, s.players[1].draft_pool);
+      for (int q = 0; q < kPlayers; ++q) refresh_draft_counts(s.players[q]);
       if (phase == 0) {
         // Round 2: each player picks 1 of the 2 received cards.
         for (int q = kPlayers - 1; q >= 0; --q) {
@@ -181,6 +206,7 @@ void draft_apply(State& s, int fi, const Option& o, Chance& ch) {
             }
           }
           ensure_two_action_types(s, q, ch);
+          refresh_draft_counts(s.players[q]);
         }
         // Keep phase: each player chooses 2 of their 3 drafted cards (different action types).
         for (int q = kPlayers - 1; q >= 0; --q) {
@@ -191,15 +217,42 @@ void draft_apply(State& s, int fi, const Option& o, Chance& ch) {
     }
     return;
   }
-  // phase == 2: install the 2 chosen action card variants.
-  for (int idx = 0; idx < o.n; ++idx) {
-    int code = o.a[idx];
-    if (code >= 0) {
-      pl.action_variant[code / 4] = static_cast<std::int8_t>((code % 4) + 1);
+  // phase == 2: store chosen 2 cards privately in draft_kept[0..1] until BOTH players have chosen,
+  // then simultaneously reveal action_variant for both players so the first mover leaks nothing.
+  const int c0 = o.n >= 1 ? o.a[0] : -1;
+  const int c1 = o.n >= 2 ? o.a[1] : -1;
+  for (int i = 0; i < 3; ++i) {
+    const int kc = pl.draft_kept[i];
+    if (kc >= 0 && kc != c0 && kc != c1) pl.draft_seen[3] = static_cast<std::int8_t>(kc);
+  }
+  pl.draft_kept[0] = static_cast<std::int8_t>(c0);
+  pl.draft_kept[1] = static_cast<std::int8_t>(c1);
+  pl.draft_kept[2] = -1;
+  std::fill(std::begin(pl.draft_pool), std::end(pl.draft_pool), std::int8_t{-1});
+  refresh_draft_counts(pl);
+
+  bool any_draft_pending = false;
+  for (int k = 0; k < s.stack_n; ++k) {
+    if (s.stack[k].kind == FrameKind::setup_draft) {
+      any_draft_pending = true;
+      break;
     }
   }
-  std::fill(std::begin(pl.draft_pool), std::end(pl.draft_pool), std::int8_t{-1});
-  std::fill(std::begin(pl.draft_kept), std::end(pl.draft_kept), std::int8_t{-1});
+  if (!any_draft_pending) {
+    for (int q = 0; q < kPlayers; ++q) {
+      Player& pq = s.players[q];
+      for (int i = 0; i < 2; ++i) {
+        int code = pq.draft_kept[i];
+        if (code >= 0) {
+          pq.action_variant[code / 4] = static_cast<std::int8_t>((code % 4) + 1);
+        }
+      }
+      std::fill(std::begin(pq.draft_pool), std::end(pq.draft_pool), std::int8_t{-1});
+      std::fill(std::begin(pq.draft_kept), std::end(pq.draft_kept), std::int8_t{-1});
+      std::fill(std::begin(pq.draft_seen), std::end(pq.draft_seen), std::int8_t{-1});
+      refresh_draft_counts(pq);
+    }
+  }
 }
 
 // ---- 2. Reputation 15 Bonus Tile (rep_bonus_tile) ---------------------------------------
@@ -820,6 +873,8 @@ void start_draft(State& s, std::mt19937_64& rng) {
       s.players[p].draft_pool[k] = static_cast<std::int8_t>(deck[3 * p + k]);
       s.players[p].draft_kept[k] = -1;
     }
+    std::fill(std::begin(s.players[p].draft_seen), std::end(s.players[p].draft_seen), std::int8_t{-1});
+    refresh_draft_counts(s.players[p]);
   }
   for (int p = kPlayers - 1; p >= 0; --p) {
     int fi = push(s, FrameKind::setup_draft, p);

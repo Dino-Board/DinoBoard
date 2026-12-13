@@ -52,7 +52,7 @@ def test_01_registry_metadata_and_configs() -> None:
     assert meta["action_space"] == 158
     assert meta["feature_dim"] == 0
     assert meta["has_belief_extractor"] is True
-    assert meta["belief_feature_dim"] == 512
+    assert meta["belief_feature_dim"] == 768
     assert meta["belief_logit_count"] == 30
     assert meta["belief_sequence_layout"]["classes"] == 30
     assert meta["belief_sequence_layout"]["segments"] == 1
@@ -61,8 +61,8 @@ def test_01_registry_metadata_and_configs() -> None:
     tl = meta["token_layout"]
     assert tl["variable_tokens"] is True
     assert tl["token_positions"] is False
-    assert tl["graph_sparse_mask"] is True
-    assert tl["global_token_types"] == 4
+    assert tl["graph_sparse_mask"] is False
+    assert tl["global_token_types"] == 0
     assert tl["token_dim"] == 48
     assert tl["num_token_types"] == 6
     assert tl["num_entity_ids"] == 169
@@ -163,6 +163,14 @@ def test_03_token_encoder_anchors_and_relation_bias() -> None:
                                 route_color_edges += matches
                             elif tt == 3 and 1 <= l <= 36:
                                 ticket_city_edges += matches
+                    # Gray routes must never link RelationBias to kColorWild (45)!
+                    if tt == 5:
+                        r_idx = int(round(toks[i, 1])) - 46
+                        r_col = ROUTES[r_idx][4]
+                        if r_col == 9:
+                            assert rel_links[i, 2] == 0, f"Gray route {r_idx} linked to {rel_links[i, 2]}"
+                        else:
+                            assert rel_links[i, 2] == 37 + r_col
 
             sess.apply_action(rng.choice(legal))
 
@@ -179,14 +187,16 @@ def test_03_token_encoder_anchors_and_relation_bias() -> None:
 
 
 def test_03b_p1_unrealized_vp_blocking_and_belief_features() -> None:
-    """Verify opponent unrealized VP, combined train demand, pairwise offered synergy,
-    route longest-path delta, blocking value, and upgraded 512-dim belief channels."""
-    seen_opp_proj = False
+    """Verify stand-pat & projected VP margins, KeepMask 1..7 subset scores, my/opp longest-path
+    deltas, symmetric double-track path/blocking features, and upgraded 768-dim belief channels."""
+    seen_stand_pat = False
     seen_union_trains = False
-    seen_pair_synergy = False
-    seen_longest_delta = False
+    seen_keep_mask_scores = False
+    seen_my_longest_delta = False
+    seen_opp_longest_delta = False
     seen_block_score = False
-    active_belief = np.zeros(512, dtype=bool)
+    seen_opp_player_sym = False
+    active_belief = np.zeros(768, dtype=bool)
 
     for seed in range(501, 509):
         sess = eng.GameSession(GAME_ID, seed=seed, model_path="", use_filter=False)
@@ -194,30 +204,49 @@ def test_03b_p1_unrealized_vp_blocking_and_belief_features() -> None:
             cur = sess.current_player
             toks = np.asarray(sess._encode(cur)["features"], dtype=np.float32).reshape(-1, 48)
             g = toks[toks[:, 3] == 0][0, 4:44]
-            if g[39] > 0.0:
-                seen_opp_proj = True
-            if g[32] > 0.0:
+            if abs(g[25]) > 0.0 and abs(g[30]) > 0.0:
+                seen_stand_pat = True
+            if g[31] > 0.0:
                 seen_union_trains = True
-            if g[34] > 0.0 or g[35] > 0.0 or g[36] > 0.0:
-                seen_pair_synergy = True
+            if np.any(np.abs(g[33:40]) > 0.0):
+                seen_keep_mask_scores = True
+
+            players = toks[toks[:, 3] == 1][:, 4:44]
+            if np.any(players[1, 13:18] > 0.0):
+                seen_opp_player_sym = True
+
             routes = toks[toks[:, 3] == 5][:, 4:44]
             if np.any(routes[:, 35] > 0.0):
-                seen_longest_delta = True
+                seen_my_longest_delta = True
+            if np.any(routes[:, 11] > 0.0):
+                seen_opp_longest_delta = True
             if np.any(routes[:, 37] > 0.0):
                 seen_block_score = True
+            # Verify all open colored double-track pairs have symmetric path & blocking features!
+            for r_id, _, _, _, _, twin_id, _ in ROUTES:
+                if twin_id > r_id and routes[r_id, 14] > 0.5 and routes[twin_id, 14] > 0.5:
+                    assert abs(routes[r_id, 23] - routes[twin_id, 23]) < 1e-6
+                    assert abs(routes[r_id, 24] - routes[twin_id, 24]) < 1e-6
+                    assert abs(routes[r_id, 25] - routes[twin_id, 25]) < 1e-6
+                    assert abs(routes[r_id, 37] - routes[twin_id, 37]) < 1e-6
+
             bf = np.asarray(sess.belief_features(cur), dtype=np.float32)
-            assert bf.shape == (512,) and np.all(np.isfinite(bf))
+            assert bf.shape == (768,) and np.all(np.isfinite(bf))
             active_belief |= (bf != 0.0)
             sess.apply_action(sess.get_heuristic_action("rule_v1", 0.1)["action"])
 
-    assert seen_opp_proj, "opponent projected unrealized VP never active"
+    assert seen_stand_pat, "stand-pat / projected VP margins never active"
     assert seen_union_trains, "combined union held trains never active"
-    assert seen_pair_synergy, "pairwise offered ticket synergy never active"
-    assert seen_longest_delta, "exact longest-path delta never active"
+    assert seen_keep_mask_scores, "KeepMask 1..7 subset scores never active"
+    assert seen_opp_player_sym, "symmetric opponent Player token ticket/wild slots never active"
+    assert seen_my_longest_delta, "my exact longest-path delta never active"
+    assert seen_opp_longest_delta, "opp exact longest-path denial delta never active"
     assert seen_block_score, "opponent blocking detour value never active"
-    assert int(active_belief.sum()) >= 460, f"too few active belief dims: {int(active_belief.sum())}/512"
-    assert int(active_belief[468:].sum()) == 44, f"dead BGA tail dims: {44 - int(active_belief[468:].sum())}"
-    print(f"\n[TTR Belief audit] active belief dims: {int(active_belief.sum())}/512 (tail 44/44)")
+    assert int(active_belief.sum()) >= 620, f"too few active belief dims: {int(active_belief.sum())}/768"
+    assert int(active_belief[672:].sum()) >= 60, (
+        f"reversed opponent history chain dims inactive: {int(active_belief[672:].sum())}/96"
+    )
+    print(f"\n[TTR Belief audit] active belief dims: {int(active_belief.sum())}/768")
 
 
 def test_04_rule_v1_beats_random_and_scores_healthily() -> None:
@@ -393,5 +422,40 @@ def test_07_card_and_ticket_conservation_invariants() -> None:
             sess.apply_action(rng.choice(sess.get_legal_actions()))
 
 
-# Reuse parsed ROUTES for test_07
+def test_08_fifo_buried_tickets_and_blind_hand_card_counting() -> None:
+    """P0 regressions:
+      1. Rejected destination tickets pushed to the bottom of ticket_deck are tracked in
+         `buried_above[me][t]` and excluded from opponent's sampled tickets until popped.
+      2. Card-counted `Route[:, 39]` (`exp_opp_col / length`) detects blind-hoarded opponent
+         cards (> 0) even when opponent has taken 0 face-up cards.
+    """
+    sess = eng.GameSession(GAME_ID, seed=777, model_path="", use_filter=False)
+    st0 = sess.get_state_dict()
+    off0 = list(st0["players"][0]["offered_tickets"])
+    assert len(off0) == 3
+    rejected_t0 = off0[2]
+
+    # Seat 0 keeps slots 0 & 1 (mask=3 -> action 152), rejecting slot 2; seat 1 keeps all 3 (mask=7 -> 156).
+    sess.apply_action(152)
+    sess.apply_action(156)
+    st_after = sess.get_state_dict()
+    assert st_after["players"][0]["buried_above"][rejected_t0] == 24
+    assert rejected_t0 not in st_after["players"][0]["tickets"]
+
+    # Belief features for seat 0 must mark `rejected_t0` unavailable for opponent (slot 6 in 8-feat block).
+    bf0 = np.asarray(sess.belief_features(0), dtype=np.float32)
+    t_block = bf0[378 : 378 + 240].reshape(30, 8)
+    assert t_block[rejected_t0, 6] == 1.0, "Buried rejected ticket was not marked unavailable for opp!"
+
+    # Blind-draw hoarding: have current player draw 2 blind cards -> opponent sees 6 blind cards, 0 face-up.
+    fp = sess.current_player
+    sess.apply_action(9)  # blind draw 1
+    sess.apply_action(9)  # blind draw 2
+    obs = 1 - fp
+    toks = np.asarray(sess._encode(obs)["features"], dtype=np.float32).reshape(-1, 48)
+    routes = toks[toks[:, 3] == 5][:, 4:44]
+    assert np.all(routes[:, 39] > 0.0), "Blind-drawn opponent hand still produced 0.0 color threat!"
+
+
+# Reuse parsed ROUTES for test_03/test_03b/test_07
 from tests.tickettoride.test_differential_oracle import ROUTES  # noqa: E402

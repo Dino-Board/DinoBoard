@@ -227,6 +227,7 @@ class KlentTrainer:
         augment_rng: np.random.Generator | None = None,
     ):
         self.cfg = cfg
+        self.current_kl_to_leader = float(cfg.cpo.kl_to_leader) if cfg.cpo is not None else 0.0
         self.num_players = num_players
         self.action_space = action_space
         self.devices = resolve_devices(device, devices)
@@ -258,6 +259,17 @@ class KlentTrainer:
         self._compile_lock = threading.Lock()
         self._compiled_klent: dict[tuple[int, int, int], list[Any]] = {}
         self._compiled_cpo: dict[tuple[int, int, int, int], list[Any]] = {}
+
+    def state_dict(self) -> dict[str, Any]:
+        return {"current_kl_to_leader": float(self.current_kl_to_leader)}
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        if isinstance(state, dict) and "current_kl_to_leader" in state and self.cfg.cpo is not None:
+            cpo = self.cfg.cpo
+            val = float(state["current_kl_to_leader"])
+            if cpo.ess_target is not None:
+                val = min(cpo.kl_to_leader_max, max(cpo.kl_to_leader_min, val))
+            self.current_kl_to_leader = val
 
     def close(self) -> None:
         if self._mgpu is not None:
@@ -359,13 +371,14 @@ class KlentTrainer:
             f_on_l_w = float(cpo.follower_on_leader_weight)
             f_loss_w = float(cpo.follower_loss_weight)
             div_coef = float(cpo.diversity_coef)
+            beta_val = float(cfg.beta)
             use_jsd = div_coef > 0.0 and k_followers >= 2
 
             def _fwd_loss_cpo(
-                feats, mask, target_l, target_f, actions, g_t, vt, score_t,
-                beh, w_l_pi, w_l, f_pi_den, f_q_den, k_ids, scalars_t,
+                feats, mask, target_l, target_f, actions, g_t, q_target_l, vt, score_t,
+                beh, w_l_pi, denoms_f, f_pi_den, f_q_den, k_ids, scalars_t,
             ):
-                # scalars_t = [leader_pi_w_sum, leader_w_sum, logical_m, active_f_pi, active_f_q]
+                # scalars_t = [leader_pi_w_sum, gamma, logical_m, active_f_pi, active_f_q]
                 with torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16, enabled=use_amp):
                     l_logits, l_value, emb, l_q, f_logits, f_q, trunk_cache = (
                         cpo_heads.forward_all_klent(net, q_head, feats)
@@ -385,17 +398,17 @@ class KlentTrainer:
                 log_p_l = F.log_softmax(l_logits.masked_fill(~mask, -1e9), dim=-1)
                 ce_l_row = -torch.where(mask, target_l * log_p_l, torch.zeros_like(log_p_l)).sum(dim=-1)
                 q_l_taken = l_q.gather(1, actions.unsqueeze(1)).squeeze(1)
-                q_l_row = (q_l_taken - g_t) ** 2
+                q_l_row = (q_l_taken - q_target_l) ** 2
                 v_l_row = ((l_value - vt) ** 2).mean(dim=-1)
 
                 policy_loss_l = (w_l_pi * ce_l_row).sum() / scalars_t[0]
-                q_loss_l = (w_l * q_l_row).sum() / scalars_t[1]
-                value_loss_l = (w_l * v_l_row).sum() / scalars_t[1]
+                q_loss_l = (w_l_pi * q_l_row).sum() / scalars_t[0]
+                value_loss_l = (w_l_pi * v_l_row).sum() / scalars_t[0]
                 loss = policy_loss_l + q_w * q_loss_l + v_w * value_loss_l
 
                 if score_pred is not None and score_t is not None:
                     sc_row = ((score_pred.float() - score_t) ** 2).mean(dim=-1)
-                    score_loss = (w_l * sc_row).sum() / scalars_t[1]
+                    score_loss = (w_l_pi * sc_row).sum() / scalars_t[0]
                     loss = loss + s_w * score_loss
                 else:
                     score_loss = loss.new_zeros(())
@@ -417,7 +430,12 @@ class KlentTrainer:
                 loss = loss + f_loss_w * f_total_loss
 
                 if f_logits_det is not None:
-                    jsd_bonus = compute_discrete_jsd(f_logits_det.float(), mask).sum() / scalars_t[2]
+                    coupled_f_det = (
+                        beta_val * f_logits_det.float()
+                        + scalars_t[1] * l_logits.detach().unsqueeze(1)
+                        + f_q.detach()
+                    ) / denoms_f
+                    jsd_bonus = compute_discrete_jsd(coupled_f_det, mask).sum() / scalars_t[2]
                     loss = loss - div_coef * jsd_bonus
 
                 return loss, policy_loss_l, q_loss_l, value_loss_l, score_loss, f_total_loss
@@ -893,7 +911,7 @@ class KlentTrainer:
         # Step 1: evaluate current (net, q_head) over kept states to compute
         # exact analytical targets pi'(a|s) and expected values V(s) = sum_a pi'(a|s) Q(s, a).
         all_idx_np = np.arange(n, dtype=np.int64)
-        infer_cap = max(cfg.minibatch_size, self.microbatch_cap) if not use_var_bucket else self.microbatch_cap
+        infer_cap = self.microbatch_cap
         per_gpu_eval_idx = plan_microbatches(
             all_idx_np, lengths_keep, num_devices, infer_cap, td
         )
@@ -1196,18 +1214,19 @@ class KlentTrainer:
         net: nn.Module,
         q_head: KlentQHead,
         cpo_heads: CpoFollowerHeads,
-        chunks: list[tuple[np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
+        chunks: list[tuple[np.ndarray, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
     ) -> tuple[list[tuple[np.ndarray, torch.Tensor, torch.Tensor, np.ndarray, np.ndarray]], dict[str, float]]:
         cfg = self.cfg
         cpo = cfg.cpo
         assert cpo is not None
+        gamma = self.current_kl_to_leader
         denom_l = cfg.alpha + cfg.beta + 1e-12
         k_followers = cpo.num_followers
         alphas_f = torch.tensor(
             [cfg.alpha * s for s in cpo.follower_scales()],
             device=dev, dtype=torch.float32,
         )
-        denoms_f = (alphas_f + cfg.beta + cpo.kl_to_leader + 1e-12).view(1, k_followers, 1)
+        denoms_f = (alphas_f + cfg.beta + gamma + 1e-12).view(1, k_followers, 1)
         non_blocking = dev.type == "cuda"
         outputs: list[tuple[np.ndarray, torch.Tensor, torch.Tensor, np.ndarray, np.ndarray]] = []
         stats = {
@@ -1220,13 +1239,14 @@ class KlentTrainer:
             acc = torch.zeros(7, device=dev, dtype=torch.float64)
             cpo_kl_fl_cnt = 0.0
             with torch.no_grad():
-                for idx_np, feats_cpu, mask_cpu, actions_cpu, beh_cpu in chunks:
+                for idx_np, feats_cpu, mask_cpu, actions_cpu, beh_cpu, beh_logp_cpu in chunks:
                     feats = feats_cpu.to(dev, non_blocking=non_blocking)
                     if feats.dtype != torch.float32:
                         feats = feats.float()
                     mask = mask_cpu.to(dev, non_blocking=non_blocking)
                     actions = actions_cpu.to(dev, non_blocking=non_blocking)
                     beh = beh_cpu.to(dev, non_blocking=non_blocking)
+                    beh_logp = beh_logp_cpu.to(dev, non_blocking=non_blocking)
 
                     with torch.amp.autocast(
                         device_type="cuda",
@@ -1248,15 +1268,16 @@ class KlentTrainer:
                     pi_l_imp = log_pi_l_imp.exp()
 
                     mask_f = mask.unsqueeze(1)  # [B, 1, A]
-                    imp_f = (
-                        (cfg.beta * f_logits + cpo.kl_to_leader * l_logits.unsqueeze(1) + f_q) / denoms_f
-                    ).masked_fill(~mask_f, -1e9)
+                    imp_f_raw = (cfg.beta * f_logits + gamma * l_logits.unsqueeze(1) + f_q) / denoms_f
+                    imp_f = imp_f_raw.masked_fill(~mask_f, -1e9)
                     log_pi_f_imp = F.log_softmax(imp_f, dim=-1)
                     pi_f_imp = log_pi_f_imp.exp()
 
-                    # IS ratio r_{L,off}(s, a) = pi'_L(a|s) / pi'_{F_i}(a|s) for follower samples.
+                    # Exact IS ratio r_{L,off}(s, a) = exp(log pi'_L(a|s) - behavior_logp) on follower rows
+                    # (falling back to current model pi'_L / pi'_{F_i} only when behavior_logp is NaN).
                     b_size = feats.shape[0]
                     ar = torch.arange(b_size, device=dev)
+                    log_p_l_taken = log_pi_l_imp[ar, actions]
                     p_l_taken = pi_l_imp[ar, actions]
                     is_ratios = torch.ones(b_size, device=dev, dtype=torch.float32)
                     f_mask_rows = beh >= 0
@@ -1265,7 +1286,12 @@ class KlentTrainer:
                         f_ids = beh[f_mask_rows]
                         f_acts = actions[f_mask_rows]
                         p_f_taken = pi_f_imp[f_rows, f_ids, f_acts].clamp_min(1e-8)
-                        is_ratios[f_mask_rows] = p_l_taken[f_mask_rows] / p_f_taken
+                        fallback_is = p_l_taken[f_mask_rows] / p_f_taken
+                        blp_sub = beh_logp[f_mask_rows]
+                        blp_fin = torch.isfinite(blp_sub)
+                        safe_blp = torch.where(blp_fin, blp_sub, torch.zeros_like(blp_sub))
+                        exact_is = torch.exp((log_p_l_taken[f_mask_rows] - safe_blp).clamp(-20.0, 20.0))
+                        is_ratios[f_mask_rows] = torch.where(blp_fin, exact_is, fallback_is)
 
                         # Exact D_KL(pi'_{F_i} || pi'_L) on follower samples.
                         m_sub = mask[f_rows]
@@ -1291,7 +1317,7 @@ class KlentTrainer:
                     acc[2] += (torch.where(mask, pi_l_imp * (log_pi_l_imp - log_pi_l), zero).sum(dim=-1)).sum().to(torch.float64)
                     acc[3] += (pi_l * l_q).sum(dim=-1).sum().to(torch.float64)
                     acc[4] += v_exp.sum().to(torch.float64)
-                    acc[6] += compute_discrete_jsd(f_logits, mask).sum().to(torch.float64)
+                    acc[6] += compute_discrete_jsd(imp_f_raw, mask).sum().to(torch.float64)
             vals = acc.cpu().tolist()
             stats["ent0"] = vals[0]
             stats["ent1"] = vals[1]
@@ -1319,14 +1345,19 @@ class KlentTrainer:
         microbatches: list[tuple],
         logical_m: int,
         leader_pi_w_sum: float,
-        leader_w_sum: float,
         f_pi_w_sums: list[float],
         f_q_w_sums: list[float],
     ) -> dict[str, float]:
         cfg = self.cfg
         cpo = cfg.cpo
         assert cpo is not None
+        gamma = self.current_kl_to_leader
         k_followers = cpo.num_followers
+        alphas_f = torch.tensor(
+            [cfg.alpha * s for s in cpo.follower_scales()],
+            device=dev, dtype=torch.float32,
+        )
+        denoms_f = (alphas_f + cfg.beta + gamma + 1e-12).view(1, k_followers, 1)
         non_blocking = dev.type == "cuda"
         totals = {
             "policy_loss": 0.0, "q_loss": 0.0, "value_loss": 0.0,
@@ -1345,7 +1376,7 @@ class KlentTrainer:
             # Accumulate scalar losses on GPU to avoid 5 blocking .item() syncs per microbatch.
             loss_acc = torch.zeros(5, device=dev, dtype=torch.float64)
             for (m_size, feats_cpu, mask_cpu, target_l_cpu, target_f_cpu,
-                 actions_cpu, g_cpu, vt_cpu, score_cpu, beh_cpu, w_l_pi_cpu, w_l_cpu) in microbatches:
+                 actions_cpu, g_cpu, q_target_l_cpu, vt_cpu, score_cpu, beh_cpu, w_l_pi_cpu) in microbatches:
                 feats = feats_cpu.to(dev, non_blocking=non_blocking)
                 if feats.dtype != torch.float32:
                     feats = feats.float()
@@ -1354,11 +1385,11 @@ class KlentTrainer:
                 target_f = target_f_cpu.to(dev, non_blocking=non_blocking)
                 actions = actions_cpu.to(dev, non_blocking=non_blocking)
                 g_t = g_cpu.to(dev, non_blocking=non_blocking)
+                q_target_l = q_target_l_cpu.to(dev, non_blocking=non_blocking)
                 vt = vt_cpu.to(dev, non_blocking=non_blocking)
                 score_t = score_cpu.to(dev, non_blocking=non_blocking) if score_cpu is not None else None
                 beh = beh_cpu.to(dev, non_blocking=non_blocking)
                 w_l_pi = w_l_pi_cpu.to(dev, non_blocking=non_blocking)
-                w_l = w_l_cpu.to(dev, non_blocking=non_blocking)
 
                 with torch.amp.autocast(
                     device_type="cuda",
@@ -1377,24 +1408,22 @@ class KlentTrainer:
                 f_q = f_q.float()
 
                 # --- Leader loss ---
-                # Leader policy distillation CE sums over ALL legal actions at s_t and does
-                # not depend on the sampled action a_t, so multiplying by single-action IS
-                # ratio rho_t adds pure variance without de-biasing. Use state-level w_l_pi
-                # for policy CE, and keep IS-weighted w_l for action/outcome-dependent heads.
+                # V-trace q_target_l / vt already de-bias future Follower steps (t > k),
+                # so all Leader heads use unsuppressed w_l_pi (no single-action rho_t factor).
                 log_p_l = F.log_softmax(l_logits.masked_fill(~mask, -1e9), dim=-1)
                 ce_l_row = -torch.where(mask, target_l * log_p_l, torch.zeros_like(log_p_l)).sum(dim=-1)
                 q_l_taken = l_q.gather(1, actions.unsqueeze(1)).squeeze(1)
-                q_l_row = (q_l_taken - g_t) ** 2
+                q_l_row = (q_l_taken - q_target_l) ** 2
                 v_l_row = ((l_value - vt) ** 2).mean(dim=-1)
 
                 policy_loss_l = (w_l_pi * ce_l_row).sum() / leader_pi_w_sum
-                q_loss_l = (w_l * q_l_row).sum() / leader_w_sum
-                value_loss_l = (w_l * v_l_row).sum() / leader_w_sum
+                q_loss_l = (w_l_pi * q_l_row).sum() / leader_pi_w_sum
+                value_loss_l = (w_l_pi * v_l_row).sum() / leader_pi_w_sum
                 loss = policy_loss_l + cfg.q_loss_weight * q_loss_l + cfg.value_loss_weight * value_loss_l
 
                 if score_pred is not None and score_t is not None:
                     sc_row = ((score_pred.float() - score_t) ** 2).mean(dim=-1)
-                    score_loss = (w_l * sc_row).sum() / leader_w_sum
+                    score_loss = (w_l_pi * sc_row).sum() / leader_pi_w_sum
                     loss = loss + self.score_loss_weight * score_loss
                     loss_acc[3] += score_loss.detach().to(torch.float64)
 
@@ -1416,7 +1445,7 @@ class KlentTrainer:
                 f_total_loss = f_pi_loss + cfg.q_loss_weight * f_q_loss
                 loss = loss + cpo.follower_loss_weight * f_total_loss
 
-                # Optional exact discrete JSD diversity bonus (trunk-detached).
+                # Optional exact discrete JSD diversity bonus on coupled Follower policies (trunk+FiLM detached).
                 if cpo.diversity_coef > 0.0 and k_followers >= 2:
                     with torch.amp.autocast(
                         device_type="cuda",
@@ -1424,7 +1453,10 @@ class KlentTrainer:
                         enabled=self.use_amp and dev.type == "cuda",
                     ):
                         f_logits_det = cpo_heads.forward_follower_logits_detached_trunk(net, trunk_cache)
-                    jsd_bonus = compute_discrete_jsd(f_logits_det.float(), mask).sum() / logical_m
+                    coupled_f_det = (
+                        cfg.beta * f_logits_det.float() + gamma * l_logits.detach().unsqueeze(1) + f_q.detach()
+                    ) / denoms_f
+                    jsd_bonus = compute_discrete_jsd(coupled_f_det, mask).sum() / logical_m
                     loss = loss - cpo.diversity_coef * jsd_bonus
 
                 loss.backward()
@@ -1462,12 +1494,14 @@ class KlentTrainer:
         cfg = self.cfg
         cpo = cfg.cpo
         assert cpo is not None
+        gamma = self.current_kl_to_leader
         denom_l = cfg.alpha + cfg.beta + 1e-12
         k_followers = cpo.num_followers
         mask_all = store.tensors["mask"]
         actions_all = store.tensors["actions"]
         beh_all = store.tensors["beh"]
-        assert mask_all is not None and actions_all is not None and beh_all is not None
+        beh_logp_all = store.tensors["beh_logp"]
+        assert mask_all is not None and actions_all is not None and beh_all is not None and beh_logp_all is not None
         outputs: list[tuple[np.ndarray, torch.Tensor | None, torch.Tensor | None, np.ndarray, np.ndarray]] = []
         stats = {
             "ent0": 0.0, "ent1": 0.0, "kl": 0.0, "ret0": 0.0, "ret1": 0.0,
@@ -1479,7 +1513,7 @@ class KlentTrainer:
                 [cfg.alpha * s for s in cpo.follower_scales()],
                 device=dev, dtype=torch.float32,
             )
-            denoms_f = (alphas_f + cfg.beta + cpo.kl_to_leader + 1e-12).view(1, k_followers, 1)
+            denoms_f = (alphas_f + cfg.beta + gamma + 1e-12).view(1, k_followers, 1)
             acc = torch.zeros(7, device=dev, dtype=torch.float64)
             cpo_kl_fl_cnt = 0.0
             with torch.no_grad():
@@ -1489,6 +1523,7 @@ class KlentTrainer:
                     mask = mask_all[c_t]
                     actions = actions_all[c_t]
                     beh = beh_all[c_t]
+                    beh_logp = beh_logp_all[c_t]
 
                     with torch.amp.autocast(
                         device_type="cuda",
@@ -1510,14 +1545,14 @@ class KlentTrainer:
                     pi_l_imp = log_pi_l_imp.exp()
 
                     mask_f = mask.unsqueeze(1)
-                    imp_f = (
-                        (cfg.beta * f_logits + cpo.kl_to_leader * l_logits.unsqueeze(1) + f_q) / denoms_f
-                    ).masked_fill(~mask_f, -1e9)
+                    imp_f_raw = (cfg.beta * f_logits + gamma * l_logits.unsqueeze(1) + f_q) / denoms_f
+                    imp_f = imp_f_raw.masked_fill(~mask_f, -1e9)
                     log_pi_f_imp = F.log_softmax(imp_f, dim=-1)
                     pi_f_imp = log_pi_f_imp.exp()
 
                     b_size = feats.shape[0]
                     ar = torch.arange(b_size, device=dev)
+                    log_p_l_taken = log_pi_l_imp[ar, actions]
                     p_l_taken = pi_l_imp[ar, actions]
                     is_ratios = torch.ones(b_size, device=dev, dtype=torch.float32)
                     f_mask_rows = beh >= 0
@@ -1526,7 +1561,12 @@ class KlentTrainer:
                         f_ids = beh[f_mask_rows]
                         f_acts = actions[f_mask_rows]
                         p_f_taken = pi_f_imp[f_rows, f_ids, f_acts].clamp_min(1e-8)
-                        is_ratios[f_mask_rows] = p_l_taken[f_mask_rows] / p_f_taken
+                        fallback_is = p_l_taken[f_mask_rows] / p_f_taken
+                        blp_sub = beh_logp[f_mask_rows]
+                        blp_fin = torch.isfinite(blp_sub)
+                        safe_blp = torch.where(blp_fin, blp_sub, torch.zeros_like(blp_sub))
+                        exact_is = torch.exp((log_p_l_taken[f_mask_rows] - safe_blp).clamp(-20.0, 20.0))
+                        is_ratios[f_mask_rows] = torch.where(blp_fin, exact_is, fallback_is)
 
                         m_sub = mask[f_rows]
                         pf_sub = pi_f_imp[f_rows, f_ids]
@@ -1556,7 +1596,7 @@ class KlentTrainer:
                     acc[2] += (torch.where(mask, pi_l_imp * (log_pi_l_imp - log_pi_l), zero).sum(dim=-1)).sum().to(torch.float64)
                     acc[3] += (pi_l * l_q).sum(dim=-1).sum().to(torch.float64)
                     acc[4] += v_exp.sum().to(torch.float64)
-                    acc[6] += compute_discrete_jsd(f_logits, mask).sum().to(torch.float64)
+                    acc[6] += compute_discrete_jsd(imp_f_raw, mask).sum().to(torch.float64)
             if target_l_gpu is not None and target_f_gpu is not None and outputs:
                 cat_v = torch.cat([o[3] for o in outputs], dim=0).cpu().numpy()
                 cat_is = torch.cat([o[4] for o in outputs], dim=0).cpu().numpy()
@@ -1589,7 +1629,6 @@ class KlentTrainer:
         chunks: list[tuple[np.ndarray, int]],
         logical_m: int,
         leader_pi_w_sum: float,
-        leader_w_sum: float,
         f_pi_w_sums: list[float],
         f_q_w_sums: list[float],
         step_loss_acc: torch.Tensor | None = None,
@@ -1597,6 +1636,7 @@ class KlentTrainer:
         cfg = self.cfg
         cpo = cfg.cpo
         assert cpo is not None
+        gamma = self.current_kl_to_leader
         k_followers = cpo.num_followers
         totals = {
             "policy_loss": 0.0, "q_loss": 0.0, "value_loss": 0.0,
@@ -1611,16 +1651,21 @@ class KlentTrainer:
         target_f_all = store.tensors["target_f"]
         actions_all = store.tensors["actions"]
         g_all = store.tensors["g"]
+        q_target_l_all = store.tensors["q_target_l"]
         vt_all = store.tensors["vt"]
         score_all = store.tensors["score"]
         beh_all = store.tensors["beh"]
         w_l_pi_all = store.tensors["w_l_pi"]
-        w_l_all = store.tensors["w_l"]
         assert mask_all is not None and target_l_all is not None and target_f_all is not None
-        assert actions_all is not None and g_all is not None and vt_all is not None
-        assert beh_all is not None and w_l_pi_all is not None and w_l_all is not None
+        assert actions_all is not None and g_all is not None and q_target_l_all is not None and vt_all is not None
+        assert beh_all is not None and w_l_pi_all is not None
 
         with torch.cuda.device(dev):
+            alphas_f = torch.tensor(
+                [cfg.alpha * s for s in cpo.follower_scales()],
+                device=dev, dtype=torch.float32,
+            )
+            denoms_f = (alphas_f + cfg.beta + gamma + 1e-12).view(1, k_followers, 1)
             f_pi_den = torch.tensor(
                 [w if w > 0.0 else 1.0 for w in f_pi_w_sums], device=dev, dtype=torch.float32
             )
@@ -1629,7 +1674,7 @@ class KlentTrainer:
             )
             k_ids = torch.arange(k_followers, device=dev).unsqueeze(0)
             scalars_t = torch.tensor(
-                [leader_pi_w_sum, leader_w_sum, float(logical_m), float(active_f_pi), float(active_f_q)],
+                [leader_pi_w_sum, gamma, float(logical_m), float(active_f_pi), float(active_f_q)],
                 device=dev, dtype=torch.float32,
             )
             loss_acc = step_loss_acc if step_loss_acc is not None else torch.zeros(5, device=dev, dtype=torch.float64)
@@ -1646,11 +1691,11 @@ class KlentTrainer:
                     target_f = target_f.float()
                 actions = actions_all[c_t]
                 g_t = g_all[c_t]
+                q_target_l = q_target_l_all[c_t]
                 vt = vt_all[c_t]
                 score_t = score_all[c_t] if score_all is not None else None
                 beh = beh_all[c_t]
                 w_l_pi = w_l_pi_all[c_t]
-                w_l = w_l_all[c_t]
 
                 ran_compiled = False
                 if compiled_entry is not None and self._compile_enabled:
@@ -1658,15 +1703,15 @@ class KlentTrainer:
                         if not compiled_entry[1]:
                             with self._compile_lock:
                                 loss, policy_loss_l, q_loss_l, value_loss_l, score_loss, f_total_loss = compiled_entry[0](
-                                    feats, mask, target_l, target_f, actions, g_t, vt, score_t,
-                                    beh, w_l_pi, w_l, f_pi_den, f_q_den, k_ids, scalars_t,
+                                    feats, mask, target_l, target_f, actions, g_t, q_target_l, vt, score_t,
+                                    beh, w_l_pi, denoms_f, f_pi_den, f_q_den, k_ids, scalars_t,
                                 )
                                 loss.backward()
                                 compiled_entry[1] = True
                         else:
                             loss, policy_loss_l, q_loss_l, value_loss_l, score_loss, f_total_loss = compiled_entry[0](
-                                feats, mask, target_l, target_f, actions, g_t, vt, score_t,
-                                beh, w_l_pi, w_l, f_pi_den, f_q_den, k_ids, scalars_t,
+                                feats, mask, target_l, target_f, actions, g_t, q_target_l, vt, score_t,
+                                beh, w_l_pi, denoms_f, f_pi_den, f_q_den, k_ids, scalars_t,
                             )
                             loss.backward()
                         if score_head is not None and score_t is not None:
@@ -1697,17 +1742,17 @@ class KlentTrainer:
                     log_p_l = F.log_softmax(l_logits.masked_fill(~mask, -1e9), dim=-1)
                     ce_l_row = -torch.where(mask, target_l * log_p_l, torch.zeros_like(log_p_l)).sum(dim=-1)
                     q_l_taken = l_q.gather(1, actions.unsqueeze(1)).squeeze(1)
-                    q_l_row = (q_l_taken - g_t) ** 2
+                    q_l_row = (q_l_taken - q_target_l) ** 2
                     v_l_row = ((l_value - vt) ** 2).mean(dim=-1)
 
                     policy_loss_l = (w_l_pi * ce_l_row).sum() / leader_pi_w_sum
-                    q_loss_l = (w_l * q_l_row).sum() / leader_w_sum
-                    value_loss_l = (w_l * v_l_row).sum() / leader_w_sum
+                    q_loss_l = (w_l_pi * q_l_row).sum() / leader_pi_w_sum
+                    value_loss_l = (w_l_pi * v_l_row).sum() / leader_pi_w_sum
                     loss = policy_loss_l + cfg.q_loss_weight * q_loss_l + cfg.value_loss_weight * value_loss_l
 
                     if score_pred is not None and score_t is not None:
                         sc_row = ((score_pred.float() - score_t) ** 2).mean(dim=-1)
-                        score_loss = (w_l * sc_row).sum() / leader_w_sum
+                        score_loss = (w_l_pi * sc_row).sum() / leader_pi_w_sum
                         loss = loss + self.score_loss_weight * score_loss
                         loss_acc[3] += score_loss.detach().to(torch.float64)
 
@@ -1734,7 +1779,10 @@ class KlentTrainer:
                             enabled=self.use_amp,
                         ):
                             f_logits_det = cpo_heads.forward_follower_logits_detached_trunk(net, trunk_cache)
-                        jsd_bonus = compute_discrete_jsd(f_logits_det.float(), mask).sum() / logical_m
+                        coupled_f_det = (
+                            cfg.beta * f_logits_det.float() + gamma * l_logits.detach().unsqueeze(1) + f_q.detach()
+                        ) / denoms_f
+                        jsd_bonus = compute_discrete_jsd(coupled_f_det, mask).sum() / logical_m
                         loss = loss - cpo.diversity_coef * jsd_bonus
 
                     loss.backward()
@@ -1778,10 +1826,12 @@ class KlentTrainer:
         keep_g: list[float] = []
         keep_scores: list[list[float]] = []
         keep_beh: list[int] = []
+        keep_beh_logp: list[float] = []
+        keep_traj_groups: dict[tuple[int, int], list[int]] = defaultdict(list)
         f_vs_l_wins = 0.0
         f_vs_l_games = 0
 
-        for start, end, ep in ep_slices:
+        for ep_i, (start, end, ep) in enumerate(ep_slices):
             cpo_aid = int(ep.get("cpo_agent_id", -1))
             if cpo_aid >= k_followers or cpo_aid < -1:
                 raise ValueError(f"Invalid ep['cpo_agent_id']={cpo_aid} for num_followers={k_followers}")
@@ -1810,10 +1860,15 @@ class KlentTrainer:
                         beh_id = -1
                     else:
                         continue
+                k_pos = len(keep_indices)
                 keep_indices.append(idx)
                 keep_actions.append(int(flat_samples[idx]["action_id"]))
                 keep_g.append(g)
                 keep_beh.append(beh_id)
+                raw_blp = flat_samples[idx].get("behavior_logp", float("nan"))
+                keep_beh_logp.append(float("nan") if raw_blp is None else float(raw_blp))
+                if beh_id >= 0:
+                    keep_traj_groups[(ep_i, p)].append(k_pos)
                 if self.score_head is not None and self.score_targets is not None:
                     if p not in score_cache:
                         score_cache[p] = self.score_targets(ep, p)
@@ -1838,12 +1893,8 @@ class KlentTrainer:
             raw_feats_keep, feats_fixed_keep, mask_keep, actions_keep
         )
         g_keep = torch.as_tensor(keep_g, dtype=torch.float32)
-        if self.num_players == 2:
-            vt_keep = torch.stack((g_keep, -g_keep), dim=1)
-        else:
-            other_col = (-g_keep / max(1, self.num_players - 1)).unsqueeze(1).expand(-1, self.num_players - 1)
-            vt_keep = torch.cat((g_keep.unsqueeze(1), other_col), dim=1)
         beh_keep = torch.as_tensor(keep_beh, dtype=torch.long)
+        beh_logp_keep = torch.as_tensor(keep_beh_logp, dtype=torch.float32)
         score_keep = (
             torch.as_tensor(keep_scores, dtype=torch.float32)
             if self.score_head is not None else None
@@ -1873,20 +1924,58 @@ class KlentTrainer:
                 "mask": mask_keep,
                 "actions": actions_keep,
                 "g": g_keep,
-                "vt": vt_keep,
                 "beh": beh_keep,
+                "beh_logp": beh_logp_keep,
                 "score": score_keep,
             },
             pool=mgpu.pool if mgpu is not None else None,
-            extra_reserved_bytes=n * (1 + k_followers) * self.action_space * target_elem_bytes + n * 8,
+            extra_reserved_bytes=(
+                n * (1 + k_followers) * self.action_space * target_elem_bytes
+                + n * (2 + self.num_players) * 4
+            ),
         )
 
+        # Pre-generate epoch permutations & per-GPU minibatch shards before Step 1.
+        # When `cfg.epochs == 1` on multi-GPU resident buffers, each GPU evaluates
+        # ONLY the exact disjoint union of sample indices it will train on,
+        # eliminating zero-init + 100% of NCCL `[N, A]` / `[N, K, A]` all_reduce.
+        epoch_perms = [torch.randperm(n).numpy() for _ in range(cfg.epochs)]
+        epoch_mb_plans: list[list[tuple[np.ndarray, list[list[np.ndarray]]]]] = [
+            [
+                (
+                    perm[b0:b0 + cfg.minibatch_size],
+                    plan_microbatches(
+                        perm[b0:b0 + cfg.minibatch_size],
+                        lengths_keep,
+                        num_devices,
+                        self.microbatch_cap,
+                        td,
+                    ),
+                )
+                for b0 in range(0, n, cfg.minibatch_size)
+            ]
+            for perm in epoch_perms
+        ]
+
         # Step 1: evaluate Leader + all K Followers over kept states.
-        all_idx_np = np.arange(n, dtype=np.int64)
-        infer_cap = max(cfg.minibatch_size, self.microbatch_cap) if not use_var_bucket else self.microbatch_cap
-        per_gpu_eval_idx = plan_microbatches(
-            all_idx_np, lengths_keep, num_devices, infer_cap, td
-        )
+        infer_cap = self.microbatch_cap
+        single_epoch_sharded = cfg.epochs == 1 and gpu_stores is not None and mgpu is not None
+        if single_epoch_sharded:
+            per_gpu_eval_idx = []
+            for i in range(num_devices):
+                gpu_chunks = [c for _, per_gpu in epoch_mb_plans[0] for c in per_gpu[i]]
+                if gpu_chunks:
+                    gpu_union = np.concatenate(gpu_chunks)
+                    per_gpu_eval_idx.append(
+                        plan_microbatches(gpu_union, lengths_keep, 1, infer_cap, td)[0]
+                    )
+                else:
+                    per_gpu_eval_idx.append([])
+        else:
+            all_idx_np = np.arange(n, dtype=np.int64)
+            per_gpu_eval_idx = plan_microbatches(
+                all_idx_np, lengths_keep, num_devices, infer_cap, td
+            )
         v_exp_np = np.empty(n, dtype=np.float64)
         is_ratio_np = np.ones(n, dtype=np.float64)
         stat_totals = {
@@ -1917,6 +2006,34 @@ class KlentTrainer:
                 gpu_stores[0].attach("target_l", target_l_gpu)
                 gpu_stores[0].attach("target_f", target_f_gpu)
                 eval_results = [(outs, st)]
+            elif single_epoch_sharded:
+                target_l_devs = []
+                target_f_devs = []
+                for d in mgpu.devices:
+                    with torch.cuda.device(d):
+                        target_l_devs.append(torch.empty((n, self.action_space), device=d, dtype=target_dtype))
+                        target_f_devs.append(
+                            torch.empty((n, k_followers, self.action_space), device=d, dtype=target_dtype)
+                        )
+                futs = [
+                    mgpu.pool.submit(
+                        self._eval_targets_cpo_resident,
+                        mgpu.devices[i],
+                        mgpu.nets[i],
+                        mgpu.aux_replicas[0][i],
+                        mgpu.aux_replicas[2][i],
+                        gpu_stores[i],
+                        per_gpu_eval_res[i],
+                        target_l_devs[i],
+                        target_f_devs[i],
+                    )
+                    for i in range(num_devices)
+                    if per_gpu_eval_res[i]
+                ]
+                eval_results = [f.result() for f in futs]
+                for i in range(num_devices):
+                    gpu_stores[i].attach("target_l", target_l_devs[i])
+                    gpu_stores[i].attach("target_f", target_f_devs[i])
             elif mgpu._use_nccl:
                 target_l_devs = [
                     torch.zeros((n, self.action_space), device=d, dtype=target_dtype)
@@ -2002,6 +2119,7 @@ class KlentTrainer:
                             mask_keep[s0:s1],
                             actions_keep[s0:s1],
                             beh_keep[s0:s1],
+                            beh_logp_keep[s0:s1],
                         ))
                     else:
                         c_t = torch.from_numpy(c_idx)
@@ -2011,7 +2129,7 @@ class KlentTrainer:
                             assert feats_fixed_keep is not None
                             f_cpu = feats_fixed_keep[c_t]
                         per_gpu_eval_chunks[dev_i].append(
-                            (c_idx, f_cpu, mask_keep[c_t], actions_keep[c_t], beh_keep[c_t])
+                            (c_idx, f_cpu, mask_keep[c_t], actions_keep[c_t], beh_keep[c_t], beh_logp_keep[c_t])
                         )
 
             target_l_keep = torch.empty((n, self.action_space), dtype=torch.float32)
@@ -2065,11 +2183,27 @@ class KlentTrainer:
             torch.full_like(is_ratio_t, cpo.off_policy_weight),
             torch.ones_like(is_ratio_t),
         )
-        w_l_keep = torch.where(
-            follower_rows,
-            cpo.off_policy_weight * is_ratio_t.clamp(0.0, cpo.is_clip),
-            torch.ones_like(is_ratio_t),
-        )
+        q_target_l = g_keep.clone()
+        v_target_l = g_keep.clone()
+        q_target_np = q_target_l.numpy()
+        v_target_np = v_target_l.numpy()
+        g_np = g_keep.numpy()
+        for traj in keep_traj_groups.values():
+            if not traj:
+                continue
+            v_next = max(-1.0, min(1.0, float(g_np[traj[-1]])))
+            for k in reversed(traj):
+                q_target_np[k] = v_next
+                v_pred = max(-1.0, min(1.0, float(v_exp_np[k])))
+                c_trace = min(1.0, max(0.0, float(is_ratio_np[k])))
+                v_curr = max(-1.0, min(1.0, v_pred + c_trace * (v_next - v_pred)))
+                v_target_np[k] = v_curr
+                v_next = v_curr
+        if self.num_players == 2:
+            vt_keep = torch.stack((v_target_l, -v_target_l), dim=1)
+        else:
+            other_col = (-v_target_l / max(1, self.num_players - 1)).unsqueeze(1).expand(-1, self.num_players - 1)
+            vt_keep = torch.cat((v_target_l.unsqueeze(1), other_col), dim=1)
         if gpu_stores is not None:
             def _attach_cpo_targets(dev_i: int) -> None:
                 d = active_devs[dev_i]
@@ -2077,8 +2211,9 @@ class KlentTrainer:
                     if mgpu is not None and target_l_keep is not None and target_f_keep is not None:
                         gpu_stores[dev_i].attach("target_l", target_l_keep.to(d, non_blocking=True))
                         gpu_stores[dev_i].attach("target_f", target_f_keep.to(d, non_blocking=True))
+                    gpu_stores[dev_i].attach("q_target_l", q_target_l.to(d, non_blocking=True))
+                    gpu_stores[dev_i].attach("vt", vt_keep.to(d, non_blocking=True))
                     gpu_stores[dev_i].attach("w_l_pi", w_l_pi_keep.to(d, non_blocking=True))
-                    gpu_stores[dev_i].attach("w_l", w_l_keep.to(d, non_blocking=True))
             if mgpu is None:
                 _attach_cpo_targets(0)
             else:
@@ -2113,15 +2248,12 @@ class KlentTrainer:
             if gpu_stores is not None else None
         )
         batches = 0
-        total_mb_planned = cfg.epochs * ((n + cfg.minibatch_size - 1) // cfg.minibatch_size)
-        for _epoch in range(cfg.epochs):
-            perm = torch.randperm(n).numpy()
-            for b0 in range(0, n, cfg.minibatch_size):
-                mb_idx_np = perm[b0:b0 + cfg.minibatch_size]
+        total_mb_planned = sum(len(mb_plan) for mb_plan in epoch_mb_plans)
+        for mb_plan in epoch_mb_plans:
+            for mb_idx_np, per_gpu_indices in mb_plan:
                 logical_m = len(mb_idx_np)
                 mb_idx_t = torch.from_numpy(mb_idx_np)
                 leader_pi_w_sum = max(float(w_l_pi_keep[mb_idx_t].sum().item()), 1e-8)
-                leader_w_sum = max(float(w_l_keep[mb_idx_t].sum().item()), 1e-8)
                 beh_mb = beh_keep[mb_idx_t]
                 n_lead_mb = float((beh_mb == -1).sum().item())
                 f_q_w_sums = [float((beh_mb == i).sum().item()) for i in range(k_followers)]
@@ -2129,10 +2261,6 @@ class KlentTrainer:
                     f_q_w_sums[i] + cpo.follower_on_leader_weight * n_lead_mb
                     for i in range(k_followers)
                 ]
-
-                per_gpu_indices = plan_microbatches(
-                    mb_idx_np, lengths_keep, num_devices, self.microbatch_cap, td
-                )
                 mb_stats: dict[str, float] | None = None
                 if gpu_stores is not None:
                     assert step_loss_accs is not None
@@ -2148,7 +2276,7 @@ class KlentTrainer:
                         self._run_train_microbatches_cpo_resident(
                             self.device, net, q_head, self.score_head, cpo_heads,
                             gpu_stores[0], per_gpu_chunks[0], logical_m,
-                            leader_pi_w_sum, leader_w_sum, f_pi_w_sums, f_q_w_sums,
+                            leader_pi_w_sum, f_pi_w_sums, f_q_w_sums,
                             step_loss_acc=step_loss_accs[0],
                         )
                     else:
@@ -2169,7 +2297,6 @@ class KlentTrainer:
                                 per_gpu_chunks[i],
                                 logical_m,
                                 leader_pi_w_sum,
-                                leader_w_sum,
                                 f_pi_w_sums,
                                 f_q_w_sums,
                                 step_loss_accs[i],
@@ -2198,18 +2325,18 @@ class KlentTrainer:
                                 target_f_keep[c_t],
                                 actions_keep[c_t],
                                 g_keep[c_t],
+                                q_target_l[c_t],
                                 vt_keep[c_t],
                                 score_keep[c_t] if score_keep is not None else None,
                                 beh_keep[c_t],
                                 w_l_pi_keep[c_t],
-                                w_l_keep[c_t],
                             ))
 
                     if mgpu is None:
                         optimizer.zero_grad(set_to_none=True)
                         mb_stats = self._run_train_microbatches_cpo(
                             self.device, net, q_head, self.score_head, cpo_heads,
-                            per_gpu_batches[0], logical_m, leader_pi_w_sum, leader_w_sum,
+                            per_gpu_batches[0], logical_m, leader_pi_w_sum,
                             f_pi_w_sums, f_q_w_sums,
                         )
                     else:
@@ -2229,7 +2356,6 @@ class KlentTrainer:
                                 per_gpu_batches[i],
                                 logical_m,
                                 leader_pi_w_sum,
-                                leader_w_sum,
                                 f_pi_w_sums,
                                 f_q_w_sums,
                             )
@@ -2273,6 +2399,14 @@ class KlentTrainer:
                 totals["score_loss"] = summed[3]
             totals["cpo_f_loss"] = summed[4]
 
+        if cpo.ess_target is not None and bool(follower_rows.any().item()):
+            updated_gamma = self.current_kl_to_leader * math.exp(
+                cpo.kl_to_leader_lr * (cpo.ess_target - cpo_ess)
+            )
+            self.current_kl_to_leader = min(
+                cpo.kl_to_leader_max, max(cpo.kl_to_leader_min, updated_gamma)
+            )
+
         out = {k: v / max(1, batches) for k, v in totals.items()}
         kl_fl_cnt = stat_totals["cpo_kl_fl_cnt"]
         out.update({
@@ -2289,5 +2423,6 @@ class KlentTrainer:
             "cpo_kl_fl": stat_totals["cpo_kl_fl_sum"] / kl_fl_cnt if kl_fl_cnt > 0 else 0.0,
             "cpo_jsd": stat_totals["cpo_jsd_sum"] / n,
             "cpo_f_winrate": f_vs_l_wins / f_vs_l_games if f_vs_l_games > 0 else 0.5,
+            "cpo_gamma": float(self.current_kl_to_leader),
         })
         return out

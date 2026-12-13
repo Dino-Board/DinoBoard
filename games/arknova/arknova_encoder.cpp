@@ -29,6 +29,7 @@ static_assert(gf::pending_last - gf::pending + 1 == kNumFrameKinds);
 static_assert(gf::partner_zoo_available_last - gf::partner_zoo_available + 1 == kNumContinents);
 static_assert(gf::university_available_last - gf::university_available + 1 == kNumUniversities);
 static_assert(gf::bonus_tiles_last - gf::bonus_tiles + 1 == 2 * kNumBonusTiles);
+static_assert(gf::rep_bonus_tile_last - gf::rep_bonus_tile + 1 == kNumBonusTiles);
 static_assert(df::frame_last - df::frame + 1 == kNumFrameKinds);
 static_assert(df::turn_action_last - df::turn_action + 1 == kNumActions);
 static_assert(df::tasks_used_last - df::tasks_used + 1 == kNumTasks);
@@ -37,10 +38,11 @@ static_assert(df::offered_last - df::offered + 1 == atom::kBuildingTypes);
 static_assert(df::chosen_verb_last - df::chosen_verb + 1 == atom::kBuildVerbs);
 static_assert(df::chosen_type_last - df::chosen_type + 1 == atom::kBuildingTypes);
 static_assert(df::chosen_map_token_last - df::chosen_map_token + 1 == kNumMapTokens);
+static_assert(df::my_draft_pool_last - df::my_draft_pool + 1 == kDraftCards);
+static_assert(df::my_draft_kept_last - df::my_draft_kept + 1 == kDraftCards);
 static_assert(pf::workers_out_last - pf::workers_out + 1 == kNumTasks);
 static_assert(pf::partner_zoos_last - pf::partner_zoos + 1 == kNumContinents);
 static_assert(pf::universities_last - pf::universities + 1 == kNumUniversities);
-static_assert(pf::map_tokens_last - pf::map_tokens + 1 == kNumMapTokens);
 static_assert(pf::icons_last - pf::icons + 1 == kNumIcons);
 static_assert(af::action_last - af::action + 1 == kNumActions);
 static_assert(af::slot_last - af::slot + 1 == kNumActions);
@@ -65,14 +67,13 @@ static_assert(gf::kCount <= Enc::kFeatures && df::kCount <= Enc::kFeatures && pf
               ef::kCount <= Enc::kFeatures && rf::kCount <= Enc::kFeatures);
 // The discard and unseen pools share one block layout.
 constexpr int kPoolWidth = gf::discard_conservation_last - gf::discard_type + 1;
-static_assert(gf::unseen_type == gf::discard_type + kPoolWidth &&
-              gf::unseen_conservation_last == gf::unseen_type + kPoolWidth - 1);
+static_assert(pf::unseen_conservation_last - pf::unseen_type + 1 == kPoolWidth);
 static_assert(gf::discard_icons_last - gf::discard_icons + 1 == kNumIcons);
 static_assert(gf::discard_project_category_last - gf::discard_project_category + 1 == kNumProjCategories);
 constexpr int kAnimalSizes = gf::discard_animal_size_last - gf::discard_animal_size + 1;
 constexpr int kLowestSponsorLevel = 3;  // sponsor level columns: 3 or less, 4, 5, 6 or more
 constexpr int kSponsorLevels = gf::discard_sponsor_level_last - gf::discard_sponsor_level + 1;
-constexpr int kFinalCardTypes = gf::unseen_final_last - gf::unseen_final + 1;
+constexpr int kFinalCardTypes = pf::unseen_final_last - pf::unseen_final + 1;
 
 bool valid_card(int v) { return v >= 0 && v < num_cards(); }
 
@@ -83,14 +84,20 @@ constexpr int kConservationBonusSpaces[] = {2, 5, 8, 10};
 using PoolRow = std::array<float, kPoolWidth>;
 
 // Per CardIdx, what the card adds to each pool column: its count (or value) in the column's bucket
-// over that bucket's count (or sum) among all regular cards; zero for final scoring cards.
-const std::vector<PoolRow>& pool_shares() {
-  static const std::vector<PoolRow> shares = [] {
+// over that bucket's count (or sum) among all regular cards of the active variant; zero for final scoring cards.
+const std::vector<PoolRow>& pool_shares(bool marine_worlds) {
+  auto build = [](bool mw_flag) {
+    State proto{};
+    proto.marine_worlds = mw_flag;
+    proto.promos = false;
     auto at = [](int feature) { return feature - gf::discard_type; };
     std::vector<PoolRow> rows(static_cast<std::size_t>(num_cards()), PoolRow{});
     PoolRow total{};
     for (int i = 0; i < num_cards(); ++i) {
       const CardIdx c = static_cast<CardIdx>(i);
+      State check_st = proto;
+      check_st.promos = true;
+      if (!mw::card_in_game(check_st, c)) continue;
       const CardDef& d = card(c);
       PoolRow& r = rows[static_cast<std::size_t>(i)];
       switch (d.type) {
@@ -112,16 +119,19 @@ const std::vector<PoolRow>& pool_shares() {
         case CardType::kEndgame:
           continue;
       }
-      for (int k = 0; k < kNumIcons; ++k) r[at(gf::discard_icons) + k] = card_icons(c)[k];
-      if (is_bga_promo(c)) continue;  // shares stay those of the base game's cards
+      const IconCounts ic = mw::effective_card_icons(proto, c);
+      for (int k = 0; k < kNumIcons; ++k) r[at(gf::discard_icons) + k] = ic[k];
+      if (!mw::card_in_game(proto, c) || is_bga_promo(c)) continue;
       for (int k = 0; k < kPoolWidth; ++k) total[k] += r[k];
     }
     for (PoolRow& r : rows) {
       for (int k = 0; k < kPoolWidth; ++k) r[k] = total[k] > 0.0f ? r[k] / total[k] : 0.0f;
     }
     return rows;
-  }();
-  return shares;
+  };
+  static const std::vector<PoolRow> base_shares = build(false);
+  static const std::vector<PoolRow> mw_shares = build(true);
+  return marine_worlds ? mw_shares : base_shares;
 }
 
 // Per CardIdx, the unseen_final column of a final scoring card (they come in CardIdx order), or -1.
@@ -144,6 +154,31 @@ void put_effect(float* f, const Effect& e) {
   if (e.amount <= 0) return;
   const float scale = e.kind == EffectKind::kEffMoney ? 10.0f : e.kind == EffectKind::kEffEnclosure ? 5.0f : 3.0f;
   f[static_cast<int>(e.kind)] = e.amount / scale;
+}
+
+int side_effect_slot(EffectKind k) {
+  switch (k) {
+    case EffectKind::kEffMoney: return 0;
+    case EffectKind::kEffConservation: return 1;
+    case EffectKind::kEffReputation: return 2;
+    case EffectKind::kEffXtoken: return 3;
+    case EffectKind::kEffWorker: return 4;
+    case EffectKind::kEffUpgrade: return 5;
+    case EffectKind::kEffCard: return 6;
+    case EffectKind::kEffClever: return 7;
+    case EffectKind::kEffExtraShift: return 8;
+    case EffectKind::kEffStrength: return 9;
+    default: return -1;
+  }
+}
+
+void put_side_effect(float* f, const Effect& e) {
+  if (e.amount <= 0) return;
+  const int idx = side_effect_slot(e.kind);
+  if (idx < 0 || idx >= ARKNOVA_SIDE_EFFECT_WIDTH) {
+    throw std::logic_error("arknova encoder: side-panel effect outside ARKNOVA_SIDE_EFFECT_WIDTH");
+  }
+  f[idx] = e.amount / (e.kind == EffectKind::kEffMoney ? 10.0f : 3.0f);
 }
 
 // Cells next to some cell of `cells`, those cells included when next to another one (the
@@ -178,11 +213,15 @@ class Writer {
     if (s_.stack_n) top_ = &s_.top();
     for (int i : cards_in_range(s_, me_)) in_range_[i] = true;
     for (int i : cards_in_range(s_, opp_)) opp_in_range_[i] = true;
+    int rank = 0;
+    for (int i = 0; i < kDisplaySize; ++i) {
+      if (s_.display[i] != kNoCard) display_rank_[i] = ++rank;
+    }
   }
 
   // Appends a token and returns its features; valid until the next token is appended. `anchor` is
   // an anchor index (ArknovaTokenEncoder::kAnchor*) or -1, `pos_cell` the map cell it sits at or -1.
-  float* add(int type, int entity, int anchor, int pos_cell = -1) {
+  float* add(int type, int entity, int anchor, int pos_cell = -1, float board_group = 1.0f) {
     const std::size_t at = out_->size();
     out_->resize(at + Enc::kTokenDim, 0.0f);
     float* t = out_->data() + at;
@@ -191,11 +230,17 @@ class Writer {
     t[2] = static_cast<float>(anchor + 1);
     t[3] = static_cast<float>(type);
     if (pos_cell >= 0) {
-      t[4] = 1.0f;
+      t[4] = board_group;
       t[5] = static_cast<float>(map_cell(pos_cell).q);
       t[6] = static_cast<float>(map_cell(pos_cell).r);
     }
     return t + Enc::kHeader;
+  }
+
+  static int enclosure_rel_key(int mine_flag, int b) { return (mine_flag ? 1 : 1 + kMaxBuildings) + b; }
+  static void set_rel_key(float* f, int key) { f[Enc::kFeatures] = static_cast<float>(key); }
+  static void set_rel_link(float* f, int slot, int key) {
+    if (slot >= 0 && slot < Enc::kRelLinkCount) f[Enc::kFeatures + 1 + slot] = static_cast<float>(key);
   }
 
   bool chosen(ActionId a) const { return std::find(st_.prefix.begin(), st_.prefix.end(), a) != st_.prefix.end(); }
@@ -235,7 +280,7 @@ class Writer {
     }
     for (int k = 0; k < kNumFrameKinds; ++k) f[gf::pending + k] = std::min(below[k], 4) / 4.0f;
     // "After finishing" effects queued by the turns in progress.
-    int after[4] = {};
+    int after[5] = {};
     for (int d = 0; d < s_.turn_depth; ++d) {
       const TurnCtx& t = s_.turns[d];
       for (int i = 0; i < t.n_after; ++i) {
@@ -247,7 +292,7 @@ class Writer {
           case FrameKind::ab_mark: ++after[3]; break;
           case FrameKind::act_animals_bonus:
           case FrameKind::act_sponsors_bonus:
-          case FrameKind::act_build_extra: break;
+          case FrameKind::act_build_extra: ++after[4]; break;
           default: throw std::logic_error("arknova encoder: unexpected deferred frame");
         }
       }
@@ -256,26 +301,25 @@ class Writer {
     f[gf::after_boost] = std::min(after[1], 4) / 4.0f;
     f[gf::after_extra_action] = std::min(after[2], 4) / 4.0f;
     f[gf::after_mark] = std::min(after[3], 4) / 4.0f;
-    // The discard pile (public), and the cards whose place I do not know: the deck and the
-    // opponent's hidden hand, tucked cards and private draws (the belief tracker's pools), less
-    // the cards it may have tucked, which have tokens of their own.
-    const std::vector<PoolRow>& share = pool_shares();
-    auto add_pool = [&](int base, int c) {
+    f[gf::after_mw_bonus] = std::min(after[4], 4) / 4.0f;
+    // The discard pile (public). Unseen pool & unseen_final live on me_'s player token for width balance.
+    const std::vector<PoolRow>& share = pool_shares(s_.marine_worlds);
+    for (CardIdx c : s_.discard) {
       const PoolRow& r = share[static_cast<std::size_t>(c)];
-      for (int k = 0; k < kPoolWidth; ++k) f[base + k] += r[k];
-    };
-    for (CardIdx c : s_.discard) add_pool(gf::discard_type, c);
-    const std::vector<std::uint8_t> known = known_cards(st_, me_, false);
-    const Player& opp = s_.players[opp_];
-    for (int c = 0; c < num_cards(); ++c) {
-      if (known[static_cast<std::size_t>(c)] || opp.maybe_tucked[c]) continue;
-      const int final_column = final_columns()[static_cast<std::size_t>(c)];
-      if (final_column >= 0) {
-        f[gf::unseen_final + final_column] = 1.0f;
-      } else {
-        add_pool(gf::unseen_type, c);
-      }
+      for (int k = 0; k < kPoolWidth; ++k) f[gf::discard_type + k] += r[k];
     }
+    const int steps = std::max(1, kBreakTrack - static_cast<int>(s_.break_pos));
+    auto can_break = [&](int p) {
+      const int x = s_.players[p].xtokens;
+      return (steps <= 2 && effective_strength(s_, p, kCards) + x >= 1) ||
+             (effective_strength(s_, p, kSponsors) + x >= steps);
+    };
+    f[gf::steps_to_break] = (kBreakTrack - s_.break_pos) / static_cast<float>(kBreakTrack);
+    f[gf::me_can_break_now] = can_break(me_) ? 1.0f : 0.0f;
+    f[gf::opp_can_break_now] = can_break(opp_) ? 1.0f : 0.0f;
+    const float lead_vp = static_cast<float>(std::max(s_.players[0].victory_points(), s_.players[1].victory_points()));
+    f[gf::est_breaks_left] = std::clamp(-lead_vp / 22.0f, 0.0f, 5.0f) / 5.0f;
+    f[gf::projected_vp_diff] = std::clamp((projected_vp_of(me_) - projected_vp_of(opp_)) / 30.0f, -1.0f, 1.0f);
     f[gf::trade_used] = s_.harbor_used ? 1.0f : 0.0f;
     f[gf::marine_worlds] = s_.marine_worlds ? 1.0f : 0.0f;
     if (s_.marine_worlds) {
@@ -283,7 +327,9 @@ class Writer {
       for (int i = 0; i < kNumNewUniversities; ++i) {
         f[gf::new_unis_available + i] = s_.new_unis_available >> i & 1 ? 1.0f : 0.0f;
       }
-      f[gf::rep_bonus_tile] = s_.rep_bonus_tile >= 0 ? 1.0f : 0.0f;
+      if (s_.rep_bonus_tile >= 0 && s_.rep_bonus_tile < kNumBonusTiles) {
+        f[gf::rep_bonus_tile + s_.rep_bonus_tile] = 1.0f;
+      }
       for (int c = 0; c < kNumContinents; ++c) f[gf::partner_zoo_supply + c] = s_.partner_zoo_supply[c] / 3.0f;
       for (int u = 0; u < kBaseUniversities; ++u) f[gf::base_uni_supply + u] = s_.base_uni_supply[u] / 3.0f;
       f[gf::mw_turn_flags + 0] = s_.sponsors2_money_gained ? 1.0f : 0.0f;
@@ -331,19 +377,24 @@ class Writer {
       }
     };
     switch (t.kind) {
-      case FrameKind::act_cards:
+      case FrameKind::act_cards: {
+        const bool mid_snap = d(fd::cards_may_snap) == 2;
         f[df::remaining] = (d(fd::cards_draw) - d(fd::cards_drawn)) / 5.0f;
         f[df::done_count] = d(fd::cards_drawn) / 5.0f;
         f[df::side2] = d(fd::cards_upgraded) ? 1.0f : 0.0f;
-        f[df::discard_after] = static_cast<float>(d(fd::cards_discard));
-        f[df::may_snap] = d(fd::cards_may_snap) && d(fd::cards_drawn) == 0 ? 1.0f : 0.0f;
+        f[df::discard_after] = d(fd::cards_discard) / 2.0f;
+        f[df::may_snap] = ((d(fd::cards_may_snap) && d(fd::cards_drawn) == 0) || mid_snap) ? 1.0f : 0.0f;
+        f[df::snap_left] = d(fd::cards_snap_left) / 2.0f;
+        f[df::mid_multi_snap] = mid_snap ? 1.0f : 0.0f;
         break;
+      }
       case FrameKind::act_build:
         f[df::budget] = d(fd::build_budget) / 10.0f;
         f[df::done_count] = d(fd::build_built_n) / 5.0f;
         f[df::side2] = d(fd::build_upgraded) ? 1.0f : 0.0f;
         f[df::normal_done] = d(fd::build_normal_done) ? 1.0f : 0.0f;
         f[df::engineer_used] = d(fd::build_engineer_used) ? 1.0f : 0.0f;
+        f[df::build_extra_used] = d(fd::build_extra_used) ? 1.0f : 0.0f;
         type_list(df::built, fd::build_built_n, fd::build_built);
         break;
       case FrameKind::act_animals:
@@ -383,6 +434,16 @@ class Writer {
         f[df::list_len] = static_cast<float>(s_.base_project_deck.size()) / 10.0f;
         f[df::only_one] = t.d[fd::project_only] != kNull ? 1.0f : 0.0f;
         break;
+      case FrameKind::ab_search_pet: {
+        std::vector<CardIdx> pets;
+        for (CardIdx c : s_.discard) {
+          if (is_animal(c) && card(c).tags[kIcon_pet] > 0 && std::find(pets.begin(), pets.end(), c) == pets.end()) {
+            pets.push_back(c);
+          }
+        }
+        f[df::list_len] = static_cast<float>(pets.size()) / 10.0f;
+        break;
+      }
       case FrameKind::discard_hand: {
         // At a break the frame holds the hand limit, after a Cards action the number to discard.
         const int hand = s_.players[p].hand_size;
@@ -402,11 +463,20 @@ class Writer {
       case FrameKind::conservation_tile:
         f[df::tile_space + (d(fd::tile_space) == kConservationTileSpaces[0] ? 0 : 1)] = 1.0f;
         break;
+      case FrameKind::ab_pilfer:
+        f[df::pilfer_money] = std::min<int>(5, s_.players[p].money) / 5.0f;
+        break;
       case FrameKind::free_build:
         type_list(df::offered, fd::free_build_n, fd::free_build_kinds);
         break;
       case FrameKind::setup_draft:
         if (d(0) >= 0 && d(0) < 3) f[df::draft_phase + d(0)] = 1.0f;
+        for (int i = 0; i < kDraftSlots; ++i) {
+          const int dp = st_.draft_pool[me_][i];
+          const int dk = st_.draft_kept[me_][i];
+          if (dp >= 0 && dp < kDraftCards) f[df::my_draft_pool + dp] = 1.0f;
+          if (dk >= 0 && dk < kDraftCards) f[df::my_draft_kept + dk] = 1.0f;
+        }
         break;
       case FrameKind::ab_trade:
         f[df::side2] = d(0) ? 1.0f : 0.0f;
@@ -458,7 +528,8 @@ class Writer {
     f[p == me_ ? pf::me : pf::opponent] = 1.0f;
     f[pf::to_move] = st_.current_player() == p ? 1.0f : 0.0f;
     f[pf::appeal] = pl.appeal / 60.0f;
-    f[pf::money] = pl.money / 50.0f;
+    f[pf::money] = std::min<int>(pl.money, 50) / 50.0f;
+    f[pf::money_extra] = std::min<int>(std::max<int>(0, pl.money - 50), 100) / 100.0f;
     f[pf::conservation] = pl.conservation / 30.0f;
     f[pf::reputation] = pl.reputation / static_cast<float>(kReputationMax);
     f[pf::xtokens] = pl.xtokens / static_cast<float>(kMaxXtokens);
@@ -472,10 +543,9 @@ class Writer {
     f[pf::final_cards] = pl.n_final / static_cast<float>(kMaxFinalCards);
     for (int i = 0; i < pl.n_partner_zoos; ++i) f[pf::partner_zoos + pl.partner_zoos[i]] = 1.0f;
     for (int i = 0; i < pl.n_universities; ++i) f[pf::universities + pl.universities[i]] = 1.0f;
-    for (int i = 0; i < kNumMapTokens; ++i) f[pf::map_tokens + i] = pl.tokens[i] ? 1.0f : 0.0f;
     IconCounts ic = icons(pl);
     for (int i = 0; i < kNumIcons; ++i) f[pf::icons + i] = ic[i] / 10.0f;
-    f[pf::victory_points] = pl.victory_points() / 30.0f;
+    f[pf::victory_points] = std::clamp(pl.victory_points() / 100.0f, -1.0f, 1.0f);
     f[pf::poisoned] = has_venom(s_, p) ? 1.0f : 0.0f;
     f[pf::covered_cells] = popcount(pl.zoo.covered()) / 50.0f;
     for (int b = 0; b < pl.zoo.n_buildings; ++b) f[pf::buildings + static_cast<int>(pl.zoo.buildings[b].kind)] += 0.1f;
@@ -485,11 +555,11 @@ class Writer {
     for (const KindSize& ks : placeable_buildings(s_, p)) f[pf::placeable + building_type(ks.kind, ks.size)] = 1.0f;
     // The side panel: what the next partner zoo, the next university and the last worker give.
     const MapDef& md = pl.zoo.def();
-    if (pl.n_partner_zoos < kMaxPartnerZoos) put_effect(f + pf::next_partner_zoo, md.partner_zoo_slots[pl.n_partner_zoos]);
-    if (pl.n_universities < kMaxPlayerUniversities) put_effect(f + pf::next_university, md.university_slots[pl.n_universities]);
-    if (pl.workers < kMaxWorkers) put_effect(f + pf::next_worker, md.worker_slots[pl.workers]);
+    if (pl.n_partner_zoos < kMaxPartnerZoos) put_side_effect(f + pf::next_partner_zoo, md.partner_zoo_slots[pl.n_partner_zoos]);
+    if (pl.n_universities < kMaxPlayerUniversities) put_side_effect(f + pf::next_university, md.university_slots[pl.n_universities]);
+    if (pl.workers < kMaxWorkers) put_side_effect(f + pf::next_worker, md.worker_slots[pl.workers]);
     // Where the map's special rule stands for this zoo.
-    f[pf::map_income] = map_break_money(pl) / 5.0f;
+    f[pf::map_income] = total_map_break_money(pl) / 5.0f;
     f[pf::can_trade] = harbor_active(pl) ? 1.0f : 0.0f;
     f[pf::ignore_conditions] = static_cast<float>(map_condition_allowance(pl));
     f[pf::sponsor_discount] = static_cast<float>(-map_sponsor_level_delta(pl));
@@ -504,7 +574,7 @@ class Writer {
     f[pf::endgame_appeal] = static_cast<float>(eg.card_appeal) / 10.0f;
     const int end_appeal = pl.appeal + static_cast<int>(std::lround(eg.card_appeal));
     const int end_conservation = pl.conservation + static_cast<int>(std::lround(eg.final_cp + eg.card_cp));
-    f[pf::projected_vp] = victory_points(end_appeal, end_conservation) / 30.0f;
+    f[pf::projected_vp] = std::clamp(victory_points(end_appeal, end_conservation) / 100.0f, -1.0f, 1.0f);
     const auto [project_cp, project_lost] = best_project(p);
     const auto [animal_appeal, animal_cp] = best_animals(p);
     f[pf::best_project] = project_cp / 5.0f;
@@ -513,7 +583,42 @@ class Writer {
     const int gain = std::max(victory_points(pl.appeal - project_lost, pl.conservation + project_cp),
                               victory_points(pl.appeal + animal_appeal, pl.conservation + animal_cp)) -
                      pl.victory_points();
-    f[pf::best_turn_vp] = std::max(gain, 0) / 15.0f;
+    const int best_turn_gain = std::max(gain, 0);
+    f[pf::best_turn_vp] = best_turn_gain / 15.0f;
+    f[pf::break_excess_cards] = std::max(0, static_cast<int>(pl.hand_size) - pl.hand_limit()) / 5.0f;
+    f[pf::gap_to_crossover] = std::clamp(-pl.victory_points(), 0, 100) / 100.0f;
+    f[pf::post_cross_vp] = std::clamp(pl.victory_points(), -30, 45) / 30.0f;
+    f[pf::can_close_now] = pl.victory_points() + best_turn_gain >= 0 ? 1.0f : 0.0f;
+    int hand_cp = 0;
+    for (int c = 0; c < num_cards(); ++c) {
+      const CardIdx ci = static_cast<CardIdx>(c);
+      if (st_.hand[p][c] != 1 || card(ci).type != CardType::kSponsor || !has_endgame(ci)) continue;
+      State& x = scratch();
+      Player& xpl = x.players[p];
+      const bool added = xpl.n_zoo_cards < kMaxZooCards;
+      if (added) add_zoo_card(xpl, ci);
+      hand_cp += endgame_yield(x, ci, p).second;
+      if (added) --xpl.n_zoo_cards;
+    }
+    f[pf::hand_endgame_cp] = hand_cp / 6.0f;
+    int reefs = 0;
+    for (int i = 0; i < pl.n_zoo_cards; ++i) reefs += card(pl.zoo_cards[i]).reef != ReefKind::kReefNone;
+    f[pf::reef_dwellers] = reefs / 6.0f;
+    if (p == me_) {
+      const std::vector<PoolRow>& share = pool_shares(s_.marine_worlds);
+      const std::vector<std::uint8_t> known = known_cards(st_, me_, false);
+      const Player& opp = s_.players[opp_];
+      for (int c = 0; c < num_cards(); ++c) {
+        if (known[static_cast<std::size_t>(c)] || opp.maybe_tucked[c] || opp.known_tucked[c]) continue;
+        const int final_column = final_columns()[static_cast<std::size_t>(c)];
+        if (final_column >= 0) {
+          f[pf::unseen_final + final_column] = 1.0f;
+        } else {
+          const PoolRow& r = share[static_cast<std::size_t>(c)];
+          for (int k = 0; k < kPoolWidth; ++k) f[pf::unseen_type + k] += r[k];
+        }
+      }
+    }
     // Track bonuses still ahead: conservation 2, 5, 8 and 10; reputation (9 at most before Cards II).
     for (int t : kConservationBonusSpaces) {
       if (pl.conservation < t) {
@@ -547,10 +652,6 @@ class Writer {
       f[pf::donations_made] = pl.donations_made / 5.0f;
       f[pf::camouflage_left] = pl.camouflage_left / 3.0f;
       f[pf::landscape_xtoken_used] = pl.landscape_xtoken_used ? 1.0f : 0.0f;
-      for (int i = 0; i < 3; ++i) {
-        if (pl.draft_pool[i] >= 0 && pl.draft_pool[i] < 20) f[pf::draft_pool + pl.draft_pool[i]] = 1.0f;
-        if (pl.draft_kept[i] >= 0 && pl.draft_kept[i] < 20) f[pf::draft_kept + pl.draft_kept[i]] = 1.0f;
-      }
     }
   }
 
@@ -583,7 +684,10 @@ class Writer {
       const int slot = static_cast<int>(std::find(pl.slots, pl.slots + kNumActions, a) - pl.slots);
       f[af::slot + slot] = 1.0f;
       f[af::strength] = pl.strength(a) / 5.0f;  // Artificial Intelligence: up to 6
-      f[af::effective_strength] = effective_strength(s_, p, a) / 5.0f;
+      const int eff = effective_strength(s_, p, a);
+      f[af::effective_strength] = eff / 5.0f;
+      const int steps = std::max(1, kBreakTrack - static_cast<int>(s_.break_pos));
+      f[af::triggers_break] = ((a == kCards && steps <= 2 && eff >= 1) || (a == kSponsors && eff >= steps)) ? 1.0f : 0.0f;
       f[af::upgraded] = pl.is_upgraded(a) ? 1.0f : 0.0f;
       const bool venom = has_token(s_, p, a, TokenKind::kVenom);
       f[af::venom] = venom ? 1.0f : 0.0f;
@@ -626,11 +730,20 @@ class Writer {
       }
       if (in_zoo && is_rescued(s_.players[w.loc == cf::my_zoo ? me_ : opp_], static_cast<CardIdx>(c))) f[cf::rescued] = 1.0f;
     }
-    // The sponsor whose unique building is being placed, or the Symbiosis animal awaiting its partner.
-    if (in_zoo && top_ &&
-        ((top_->kind == FrameKind::sponsor_building && top_->d[sponsor_building_card] == c) ||
-         (top_->kind == FrameKind::ab_symbiosis && top_->d[0] == c))) {
-      f[cf::pending] = 1.0f;
+    // The sponsor whose unique building is being placed, Symbiosis awaiting its partner, or Reef Dwellers queued.
+    if (in_zoo && top_) {
+      bool is_pending = (top_->kind == FrameKind::sponsor_building && top_->d[sponsor_building_card] == c) ||
+                        (top_->kind == FrameKind::ab_symbiosis && top_->d[0] == c);
+      if (!is_pending && top_->kind == FrameKind::ab_reef &&
+          top_->player == (w.loc == cf::my_zoo ? me_ : opp_)) {
+        for (int i = 0; i < top_->d[fd::cards_n]; ++i) {
+          if (top_->d[fd::cards_list + i] == c) {
+            is_pending = true;
+            break;
+          }
+        }
+      }
+      if (is_pending) f[cf::pending] = 1.0f;
     }
     if (project) {
       project_features(f, static_cast<CardIdx>(c), w);
@@ -645,8 +758,9 @@ class Writer {
     const Zoo& zoo = pl.zoo;
     const CellMask covered = zoo.covered();
     const CellMask adjacent = neighbor_mask(covered);
-    const bool build2 = pl.is_upgraded(kBuild);
+    const bool build2 = is_upgraded(s_, me_, kBuild);
     const bool any_terrain = sr::ignores_terrain(pl);
+    const bool allow_one_terrain = action_variant(s_, me_, kBuild) == 4 && !s_.build4_terrain_used;
     const MapDef& md = zoo.def();
     const CellMask rule = md.rule_cells, near_rule = touching(rule);
     const Zoo& opp_zoo = s_.players[opp_].zoo;
@@ -654,7 +768,7 @@ class Writer {
     for (int c = 0; c < kMapCells; ++c) {
       const MapCell& mc = map_cell(c);
       const MapTerrain& mt = md.cells[c];
-      float* f = add(Enc::kCellToken, Enc::kEntityCell + c, Enc::kAnchorCell + c, c);
+      float* f = add(Enc::kCellToken, 0, Enc::kAnchorCell + c, c);
       const CellMask bit = CellMask{1} << c;
       f[xf::terrain + static_cast<int>(mt.terrain)] = 1.0f;
       f[xf::build2_only] = mt.build2_only ? 1.0f : 0.0f;
@@ -662,7 +776,7 @@ class Writer {
       if (mt.bonus != kPBNone) put_effect(f + xf::bonus, placement_bonus_effect(mt.bonus));
       f[xf::covered] = covered & bit ? 1.0f : 0.0f;
       f[xf::adjacent] = adjacent & bit ? 1.0f : 0.0f;
-      const bool free_terrain = mt.terrain == Terrain::kPlain || any_terrain;
+      const bool free_terrain = mt.terrain == Terrain::kPlain || any_terrain || allow_one_terrain;
       f[xf::buildable] = !(covered & bit) && free_terrain && (!mt.build2_only || build2) ? 1.0f : 0.0f;
       f[xf::landmark] = rule & bit ? 1.0f : 0.0f;
       switch (md.rule) {
@@ -673,7 +787,7 @@ class Writer {
           if (near_rule & bit) f[xf::extra_capacity] = kOutdoorExtraSize / 2.0f;
           break;
         case MapRule::kParkRestaurant:
-          f[xf::break_money] = static_cast<float>(popcount(neighbor_mask(bit) & rule));
+          f[xf::break_money] = popcount(neighbor_mask(bit) & rule) / 3.0f;
           break;
         case MapRule::kHarbor:
           if (rule & bit) f[xf::unlocks_trade] = 1.0f;
@@ -740,21 +854,41 @@ class Writer {
     const bool mine = p == me_;
     int target = -1;  // the new special enclosure animals may move into
     if (top_ && top_->kind == FrameKind::move_animals && top_->player == p) target = top_->d[move_animals_building];
+    const bool recon_remove = mine && top_ && top_->kind == FrameKind::ab_recon_remove;
+    bool hand_matches[kMaxBuildings] = {};
+    for (int c = 0; c < num_cards(); ++c) {
+      const CardIdx ci = static_cast<CardIdx>(c);
+      if (st_.hand[p][c] != 1 || !is_animal(ci) || !sr::requirements_ok(s_, p, ci) || !sr::animal_allowed(pl, ci)) continue;
+      for (const Housing& h : housings(pl, ci)) {
+        if (h.n_split >= 2) {
+          for (int k = 0; k < h.n_split; ++k) {
+            if (h.split_b[k] >= 0 && h.split_b[k] < kMaxBuildings) hand_matches[h.split_b[k]] = true;
+          }
+        } else if (h.building >= 0 && h.building < kMaxBuildings) {
+          hand_matches[h.building] = true;
+        }
+      }
+    }
     for (int b = 0; b < zoo.n_buildings; ++b) {
       const Building& bb = zoo.buildings[b];
-      if (bb.kind != BuildingKind::kEnclosure && !is_special(bb.kind)) continue;
-      float* f = add(Enc::kEnclosureToken, 0, mine ? Enc::kAnchorBuilding + b : -1, mine ? lowest_cell(bb.cells) : -1);
+      const bool special_or_aq = is_special(bb.kind) || is_aquarium(bb);
+      if (bb.kind != BuildingKind::kEnclosure && !special_or_aq && !recon_remove) continue;
+      float* f = add(Enc::kEnclosureToken, 0, mine ? Enc::kAnchorBuilding + b : -1,
+                     bb.cells ? lowest_cell(bb.cells) : -1, mine ? 1.0f : 2.0f);
+      set_rel_key(f, enclosure_rel_key(mine, b));
       f[mine ? ef::mine : ef::opponent] = 1.0f;
       f[ef::kind + static_cast<int>(bb.kind)] = 1.0f;
       f[ef::size] = bb.size / 5.0f;
       if (bb.kind == BuildingKind::kEnclosure) {
-        f[ef::capacity] = bb.capacity() / 5.0f;
+        const int cap = effective_capacity(pl, bb);
+        f[ef::capacity] = cap / 5.0f;
         f[ef::occupied] = bb.occupied ? 1.0f : 0.0f;
-        f[ef::free] = bb.occupied ? 0.0f : bb.capacity() / 5.0f;
-      } else {
-        f[ef::capacity] = bb.size / 5.0f;
+        f[ef::free] = bb.occupied ? 0.0f : cap / 5.0f;
+      } else if (special_or_aq) {
+        const int cap = effective_capacity(pl, bb);
+        f[ef::capacity] = cap / 5.0f;
         f[ef::used] = bb.used / 5.0f;
-        f[ef::free] = (bb.size - bb.used) / 5.0f;
+        f[ef::free] = std::max(0, cap - bb.used) / 5.0f;
       }
       f[ef::rock] = zoo.adjacent_terrain(bb.cells, Terrain::kRock) / 6.0f;
       f[ef::water] = zoo.adjacent_terrain(bb.cells, Terrain::kWater) / 6.0f;
@@ -765,6 +899,7 @@ class Writer {
       for (int i = 0; i < pl.n_housing; ++i) animals += pl.housing[i].building == b;
       f[ef::animals] = animals / 4.0f;
       f[ef::target] = b == target ? 1.0f : 0.0f;
+      f[ef::matches_hand_animal] = hand_matches[b] ? 1.0f : 0.0f;
     }
   }
 
@@ -777,12 +912,21 @@ class Writer {
   // Whose card it is for the "what would it do now" features: the opponent's for its hand,
   // maybe-tucked and zoo cards, mine otherwise.
   int holder_of(const Where& w) const {
-    return w.loc == cf::opp_hand || w.loc == cf::opp_maybe_tucked || w.loc == cf::opp_zoo ? opp_ : me_;
+    return w.loc == cf::opp_hand || w.loc == cf::opp_maybe_tucked || w.loc == cf::opp_tucked || w.loc == cf::opp_zoo
+               ? opp_
+               : me_;
   }
 
-  // Strength points the holder's action card lacks for it now, before X-tokens, / 5.
+  // Strength points the action card holder would use lacks for it now, before X-tokens, / 5.
   float strength_short(int holder, int action, int needed) const {
-    return std::clamp(needed - effective_strength(s_, holder, action), 0, 5) / 5.0f;
+    int owner = holder;
+    if (top_ && top_->kind == FrameKind::extra_action && top_->player == holder &&
+        top_->d[fd::extra_owner] != kNull && (top_->d[fd::extra_actions] >> action & 1)) {
+      owner = top_->d[fd::extra_owner];
+    } else if (s_.borrowed_action == action && holder == s_.current) {
+      owner = 1 - holder;
+    }
+    return std::clamp(needed - effective_strength(s_, owner, action), 0, 5) / 5.0f;
   }
 
   struct Endgame {
@@ -824,17 +968,157 @@ class Writer {
     double mean = 0;
     for (int y : ys) mean += y;
     mean /= static_cast<double>(ys.size());
-    if (one_to_go && held >= 2 && ys.size() >= 2) {
+    if (ys.size() >= 2 && (one_to_go ? held >= 2 : held >= 1)) {
       double best_of_two = 0;
       int pairs = 0;
       for (std::size_t i = 0; i < ys.size(); ++i) {
         for (std::size_t j = i + 1; j < ys.size(); ++j, ++pairs) best_of_two += std::max(ys[i], ys[j]);
       }
-      e.final_cp = best_of_two / pairs + (held - 2) * mean;
+      e.final_cp = best_of_two / pairs + (held - (one_to_go ? 2 : 1)) * mean;
     } else {
       e.final_cp = held * mean;
     }
     return e;
+  }
+
+  int projected_vp_of(int p) {
+    const Player& pl = s_.players[p];
+    const Endgame eg = endgame_points(p);
+    return victory_points(pl.appeal + static_cast<int>(std::lround(eg.card_appeal)),
+                          pl.conservation + static_cast<int>(std::lround(eg.final_cp + eg.card_cp)));
+  }
+
+  bool supported_base_proj_icon(int p, ProjIcon picon) const {
+    for (int i = 0; i < s_.n_base_projects; ++i) {
+      const CardIdx pc = s_.base_projects[i];
+      if (card(pc).proj_icon != picon) continue;
+      if (const ProjectTokens* t = s_.tokens_of(pc)) {
+        for (int k = 0; k < 3; ++k) {
+          if (t->slot[k] == p) return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  int final_card_metric(CardIdx c, int p) const {
+    const Player& pl = s_.players[p];
+    const Zoo& zoo = pl.zoo;
+    const IconCounts have = icons(pl);
+    auto count_zoo = [&](bool (*fn)(CardIdx)) {
+      int n = 0;
+      for (int i = 0; i < pl.n_zoo_cards; ++i) n += fn(pl.zoo_cards[i]);
+      return n;
+    };
+    auto unconn_terrain = [&](Terrain t) {
+      int unc = 0;
+      for (int cell = 0; cell < kMapCells; ++cell) {
+        if (zoo.cell(cell).terrain != t || zoo.cell_owner[cell] != kNoBuilding) continue;
+        bool adj = false;
+        for (int nb : map_cell(cell).nbr) adj |= (nb >= 0 && zoo.cell_owner[nb] != kNoBuilding);
+        unc += !adj;
+      }
+      return unc;
+    };
+    switch (card(c).id) {
+      case 1: return count_zoo(is_large);
+      case 2: return count_zoo(is_small);
+      case 3: return have[kIcon_science];
+      case 4: {
+        bool border_ok = true;
+        for (int cell = 0; cell < kMapCells; ++cell) {
+          if (zoo.cell(cell).terrain == Terrain::kPlain && zoo.cell_owner[cell] == kNoBuilding && map_cell(cell).border) {
+            border_ok = false;
+          }
+        }
+        return (unconn_terrain(Terrain::kWater) == 0) + (unconn_terrain(Terrain::kRock) == 0) + border_ok +
+               zoo.is_fully_covered();
+      }
+      case 5: return pl.projects_supported();
+      case 6: {
+        int empty = 0;
+        for (int cell = 0; cell < kMapCells; ++cell) {
+          empty += (zoo.cell(cell).terrain == Terrain::kPlain && zoo.cell_owner[cell] == kNoBuilding);
+        }
+        return empty;
+      }
+      case 7: return pl.reputation;
+      case 8: return count_zoo(is_sponsor);
+      case 9: {
+        const IconCounts theirs = icons(s_.players[1 - p]);
+        int more = 0;
+        for (int k = 0; k < kNumAnimalCategories; ++k) more += have[k] > theirs[k];
+        if (s_.marine_worlds) more += have[kIcon_sea_animal] > theirs[kIcon_sea_animal];
+        return more;
+      }
+      case 10: return have[kIcon_rock];
+      case 11: return have[kIcon_water];
+      case 12: {
+        std::vector<std::vector<std::pair<int, int>>> shapes;
+        for (int b = 0; b < zoo.n_buildings; ++b) {
+          std::vector<std::pair<int, int>> pts, best;
+          for (int cell = 0; cell < kMapCells; ++cell) {
+            if ((zoo.buildings[b].cells >> cell) & 1) pts.push_back({map_cell(cell).q, map_cell(cell).r});
+          }
+          for (int refl = 0; refl < 2; ++refl) {
+            auto cur = pts;
+            if (refl) for (auto& [q, r] : cur) std::swap(q, r);
+            for (int rot = 0; rot < 6; ++rot) {
+              auto norm = cur;
+              std::sort(norm.begin(), norm.end());
+              if (!norm.empty()) {
+                const int q0 = norm[0].first, r0 = norm[0].second;
+                for (auto& [q, r] : norm) { q -= q0; r -= r0; }
+              }
+              if (best.empty() || norm < best) best = norm;
+              for (auto& [q, r] : cur) { const int nq = q + r, nr = -q; q = nq; r = nr; }
+            }
+          }
+          if (std::find(shapes.begin(), shapes.end(), best) == shapes.end()) shapes.push_back(std::move(best));
+        }
+        return static_cast<int>(shapes.size());
+      }
+      case 13: {
+        static constexpr ProjIcon kCont[kNumContinents] = {ProjIcon::kPIcon_africa, ProjIcon::kPIcon_americas,
+                                                           ProjIcon::kPIcon_asia, ProjIcon::kPIcon_australia,
+                                                           ProjIcon::kPIcon_europe};
+        int best = 0;
+        for (int k = 0; k < kNumContinents; ++k) {
+          if (!supported_base_proj_icon(p, kCont[k])) best = std::max<int>(best, have[kContinentIcon0 + k]);
+        }
+        return best;
+      }
+      case 14: {
+        static constexpr ProjIcon kCat[kNumAnimalCategories] = {
+            ProjIcon::kPIcon_bird, ProjIcon::kPIcon_herbivore, ProjIcon::kPIcon_predator, ProjIcon::kPIcon_primate,
+            ProjIcon::kPIcon_reptile, ProjIcon::kNone, ProjIcon::kNone};
+        int best = 0;
+        for (int k = 0; k < kNumAnimalCategories; ++k) {
+          if (kCat[k] == ProjIcon::kNone || !supported_base_proj_icon(p, kCat[k])) best = std::max<int>(best, have[k]);
+        }
+        if (s_.marine_worlds && !supported_base_proj_icon(p, ProjIcon::kPIcon_sea_animal)) {
+          best = std::max<int>(best, have[kIcon_sea_animal]);
+        }
+        return best;
+      }
+      case 15: return std::min(zoo.count(BuildingKind::kKiosk), zoo.count(BuildingKind::kPavilion));
+      case 16: {
+        int total = 0;
+        for (int i = 0; i < pl.n_zoo_cards; ++i) {
+          for (int r = 0; r < kNumReqs; ++r) total += card(pl.zoo_cards[i]).req[r];
+        }
+        return total;
+      }
+      case 17: {
+        const IconCounts theirs = icons(s_.players[1 - p]);
+        int more = 0;
+        for (int k = 0; k < kNumContinents; ++k) {
+          more += (have[kContinentIcon0 + k] + pl.partner_zoo_count(k)) > theirs[kContinentIcon0 + k];
+        }
+        return more;
+      }
+      default: return 0;
+    }
   }
 
   // The best project level one Association action could support for p now ({conservation, appeal
@@ -853,7 +1137,7 @@ class Writer {
         projects.push_back(static_cast<CardIdx>(c));
       }
     }
-    if (pl.is_upgraded(kAssociation)) {
+    if (is_upgraded(s_, p, kAssociation)) {
       for (int i : cards_in_range(s_, p)) {
         const CardIdx c = s_.display[i];
         if (c != kNoCard && card(c).type == CardType::kProject && pl.money >= i + 1) projects.push_back(c);
@@ -907,7 +1191,7 @@ class Writer {
     for (int c = 0; c < num_cards(); ++c) {
       if (st_.hand[p][c] == 1) consider(static_cast<CardIdx>(c), 0);
     }
-    if (pl.is_upgraded(kAnimals)) {
+    if (is_upgraded(s_, p, kAnimals)) {
       for (int i : cards_in_range(s_, p)) {
         if (s_.display[i] != kNoCard) consider(s_.display[i], i + 1);
       }
@@ -925,6 +1209,22 @@ class Writer {
         const Candidate& a = cands[i];
         if (a.cost > money) continue;
         for (const Housing& h : a.homes) {
+          if (h.n_split >= 2) {
+            bool fits = true;
+            for (int k = 0; k < h.n_split; ++k) {
+              const int sb = h.split_b[k];
+              const Building& bb = zoo.buildings[sb];
+              if (effective_capacity(pl, bb) - bb.used - used[static_cast<std::size_t>(sb)] < h.split_u[k]) {
+                fits = false;
+                break;
+              }
+            }
+            if (!fits) continue;
+            for (int k = 0; k < h.n_split; ++k) used[static_cast<std::size_t>(h.split_b[k])] += h.split_u[k];
+            self(self, i + 1, left - 1, money - a.cost, appeal + a.appeal, conservation + a.conservation);
+            for (int k = 0; k < h.n_split; ++k) used[static_cast<std::size_t>(h.split_b[k])] -= h.split_u[k];
+            continue;
+          }
           const Building& b = zoo.buildings[h.building];
           const auto at = static_cast<std::size_t>(h.building);
           if (b.kind == BuildingKind::kEnclosure) {
@@ -937,7 +1237,7 @@ class Writer {
             self(self, i + 1, left - 1, money - a.cost, appeal + a.appeal, conservation + a.conservation);
             taken[at] = false;
           } else {
-            if (b.size - b.used - used[at] < h.spaces) continue;
+            if (effective_capacity(pl, b) - b.used - used[at] < h.spaces) continue;
             used[at] += h.spaces;
             self(self, i + 1, left - 1, money - a.cost, appeal + a.appeal, conservation + a.conservation);
             used[at] -= h.spaces;
@@ -953,7 +1253,6 @@ class Writer {
   void card_features(float* f, CardIdx c, const Where& w) {
     const CardDef& d = card(c);
     const int holder = holder_of(w);
-    const Player& owner = s_.players[holder];
     const bool animal = d.type == CardType::kAnimal, sponsor = d.type == CardType::kSponsor;
     f[cf::type + (animal ? 0 : sponsor ? 1 : 2)] = 1.0f;
     f[cf::cost] = d.cost / 36.0f;
@@ -962,15 +1261,17 @@ class Writer {
     f[cf::conservation] = d.conservation / 5.0f;
     f[cf::reputation] = d.reputation / 5.0f;
     f[cf::level] = d.level / 6.0f;
+    const bool s250_mw = s_.marine_worlds && d.id == 250;
     f[cf::rock] = d.enc_rock / 2.0f;
-    f[cf::water] = d.enc_water / 2.0f;
+    f[cf::water] = (s250_mw ? 2 : d.enc_water) / 2.0f;
     f[cf::no_standard] = animal && d.enc_standard < 0 ? 1.0f : 0.0f;
     for (int k = 0; k < d.n_special; ++k) {
-      const int kind = static_cast<int>(d.special[k].kind) - 1;  // reptile house, aviary, petting zoo
+      const int kind = static_cast<int>(d.special[k].kind) - 1;  // reptile house, aviary, petting zoo, aquarium
       f[cf::special + 2 * kind] = 1.0f;
       f[cf::special + 2 * kind + 1] = d.special[k].size / 5.0f;
     }
-    for (int i = 0; i < kNumIcons; ++i) f[cf::tags + i] = d.tags[i] / 2.0f;
+    const IconCounts eff_icons = mw::effective_card_icons(s_, c);
+    for (int i = 0; i < kNumIcons; ++i) f[cf::tags + i] = eff_icons[i] / 2.0f;
     for (int r = 0; r < kNumReqs; ++r) {
       if (!d.req[r]) continue;
       f[cf::req + r] = r == kReqReputation ? d.min_reputation / static_cast<float>(kReputationMax)
@@ -991,27 +1292,159 @@ class Writer {
       f[cf::building + 0] = 1.0f;
       f[cf::building + 1] = d.building.size / 5.0f;
       f[cf::building + 2] = d.building.rock / 2.0f;
-      f[cf::building + 3] = d.building.water / 2.0f;
+      f[cf::building + 3] = (s250_mw ? 2 : d.building.water) / 2.0f;
       f[cf::building + 4] = d.building.min_border / 2.0f;
       f[cf::building + 5] = d.building.needs_adjacency ? 1.0f : 0.0f;
     }
-    for (int i = 0; i < d.n_scoring; ++i) {
-      f[cf::scoring + 2 * i] = d.scoring[i].threshold / 24.0f;
-      f[cf::scoring + 2 * i + 1] = d.scoring[i].conservation / 4.0f;
+    if (s_.marine_worlds && d.type == CardType::kEndgame && mw::final_scoring_thresholds(d.id, 0) >= 0) {
+      for (int i = 0; i < 4; ++i) {
+        int thresh = 24;
+        for (int cnt = 1; cnt <= 24; ++cnt) {
+          if (mw::final_scoring_thresholds(d.id, cnt) >= i + 1) {
+            thresh = cnt;
+            break;
+          }
+        }
+        f[cf::scoring + 2 * i] = thresh / 24.0f;
+        f[cf::scoring + 2 * i + 1] = (i + 1) / 4.0f;
+      }
+    } else {
+      for (int i = 0; i < d.n_scoring; ++i) {
+        f[cf::scoring + 2 * i] = d.scoring[i].threshold / 24.0f;
+        f[cf::scoring + 2 * i + 1] = d.scoring[i].conservation / 4.0f;
+      }
     }
     for (int p = 0; p < kPlayers; ++p) {
       const int n = card_tokens_get(s_.players[p], c);
-      if (n > 0) f[cf::tokens] = n / 5.0f;
+      if (n <= 0) continue;
+      if (d.id == 227) {
+        if (n == kWazaSmall || n == kWazaLarge) f[cf::waza_mode + (n - 1)] = 1.0f;
+      } else {
+        f[cf::tokens] = n / 5.0f;
+      }
     }
-    if (animal || sponsor) f[cf::unmet] = unmet_requirements(owner, c) / 3.0f;
 
     const bool held = w.loc == cf::my_zoo || w.loc == cf::opp_zoo || w.loc == cf::my_final;
+    if (w.display >= 0) {
+      f[cf::post_refill_pos] = display_rank_[w.display] / static_cast<float>(kDisplaySize);
+      f[cf::dies_on_break] = (display_rank_[w.display] > 0 && display_rank_[w.display] <= 2) ? 1.0f : 0.0f;
+    }
+    if ((w.loc == cf::my_zoo || w.loc == cf::opp_zoo) && animal) {
+      const int zp = w.loc == cf::my_zoo ? me_ : opp_;
+      const Player& zpl = s_.players[zp];
+      int slot = 0, home = -1;
+      for (int i = 0; i < zpl.n_housing; ++i) {
+        if (zpl.housing[i].card != c) continue;
+        if (home < 0) home = zpl.housing[i].building;
+        if (slot < Enc::kRelLinkCount) set_rel_link(f, slot++, enclosure_rel_key(zp == me_, zpl.housing[i].building));
+      }
+      if (home >= 0 && zpl.zoo.buildings[home].kind == BuildingKind::kEnclosure) {
+        int occupants = 0;
+        for (int i = 0; i < zpl.n_housing; ++i) occupants += zpl.housing[i].building == home;
+        if (occupants == 1) {
+          int fits = -1, sized = -1;
+          for (int b = 0; b < zpl.zoo.n_buildings; ++b) {
+            const Building& bb = zpl.zoo.buildings[b];
+            if (bb.kind != BuildingKind::kEnclosure || !bb.occupied || effective_capacity(zpl, bb) < d.enc_standard) continue;
+            if (sized < 0 || effective_capacity(zpl, bb) < effective_capacity(zpl, zpl.zoo.buildings[sized])) sized = b;
+            if (terrain_ok(zpl, bb, d) &&
+                (fits < 0 || effective_capacity(zpl, bb) < effective_capacity(zpl, zpl.zoo.buildings[fits]))) {
+              fits = b;
+            }
+          }
+          const int vac_b = fits >= 0 ? fits : sized >= 0 ? sized : home;
+          const Building& vb = zpl.zoo.buildings[vac_b];
+          f[cf::vacates_size] = effective_capacity(zpl, vb) / 5.0f;
+          f[cf::vacates_rock] = zpl.zoo.adjacent_terrain(vb.cells, Terrain::kRock) > 0 ? 1.0f : 0.0f;
+          f[cf::vacates_water] = zpl.zoo.adjacent_terrain(vb.cells, Terrain::kWater) > 0 ? 1.0f : 0.0f;
+        }
+      }
+    }
     if (!held && (animal || sponsor)) {
+      f[cf::unmet] = unmet_requirements(s_, holder, c) / 3.0f;
       play_features(f, c, holder, w.display, kHolderPlay);
       if (w.loc == cf::display) {
         f[cf::opp_in_range] = opp_in_range_[w.display] ? 1.0f : 0.0f;
         play_features(f, c, opp_, w.display, kOpponentPlay);
       }
+      if (animal) {
+        if (w.loc == cf::my_hand || w.loc == cf::display || w.loc == cf::public_list ||
+            w.loc == cf::private_list || w.loc == cf::my_stored) {
+          int linked[Enc::kRelLinkCount] = {-1, -1, -1, -1}, n_linked = 0;
+          auto add_b = [&](int b) {
+            if (b < 0 || b >= kMaxBuildings || n_linked >= Enc::kRelLinkCount) return;
+            for (int k = 0; k < n_linked; ++k) if (linked[k] == b) return;
+            linked[n_linked] = b;
+            set_rel_link(f, n_linked++, enclosure_rel_key(true, b));
+          };
+          for (const Housing& h : housings(s_.players[me_], c)) {
+            if (h.n_split >= 2) {
+              for (int k = 0; k < h.n_split; ++k) add_b(h.split_b[k]);
+            } else {
+              add_b(h.building);
+            }
+          }
+        }
+        const Player& hpl = s_.players[holder];
+        const int money_raw = (w.display >= 0 ? w.display + 1 : 0) + animal_cost(hpl, c);
+        const bool has_pl = f[cf::has_place] > 0.5f, req_ok = f[cf::req_ok] > 0.5f;
+        const int enc_sz = std::max(1, d.enc_standard > 0 ? static_cast<int>(d.enc_standard)
+                                                          : (d.n_special ? static_cast<int>(d.special[0].size) : 0));
+        const int raw_bnp = (has_pl ? 0 : 2 * enc_sz) + money_raw;
+        f[cf::build_and_play_cost] = std::min(raw_bnp, 80) / 40.0f;
+        f[cf::can_build_and_play] = (req_ok && hpl.money >= raw_bnp) ? 1.0f : 0.0f;
+        const int foe = 1 - holder;
+        const Player& fpl = s_.players[foe];
+        if (affected(s_, foe) && fpl.camouflage_left == 0) {
+          bool hits = false;
+          for (int i = 0; i < d.n_abilities; ++i) {
+            switch (d.abilities[i].keyword) {
+              case Keyword::kVENOM:
+              case Keyword::kPILFERING_1:
+              case Keyword::kHYPNOSIS:
+                hits |= fpl.appeal > hpl.appeal;
+                break;
+              case Keyword::kCONSTRICTION:
+                hits |= (fpl.appeal > hpl.appeal || fpl.conservation > hpl.conservation);
+                break;
+              case Keyword::kPILFERING_2:
+                hits |= (fpl.appeal > hpl.appeal || (fpl.conservation >= 1 && fpl.conservation > hpl.conservation));
+                break;
+              default: break;
+            }
+          }
+          f[cf::hits_opp_now] = hits ? 1.0f : 0.0f;
+        }
+      }
+    }
+    if (d.type == CardType::kEndgame && (w.loc == cf::my_final || w.loc == cf::private_list)) {
+      const int metric = final_card_metric(c, holder);
+      int cur_cp = 0, needed = 0, delta = 0;
+      if (s_.marine_worlds && mw::final_scoring_thresholds(d.id, 0) >= 0) {
+        cur_cp = std::min(4, mw::final_scoring_thresholds(d.id, metric));
+        if (cur_cp < 4) {
+          for (int cnt = metric + 1; cnt <= 24; ++cnt) {
+            const int pts = std::min(4, mw::final_scoring_thresholds(d.id, cnt));
+            if (pts > cur_cp) { needed = cnt - metric; delta = pts - cur_cp; break; }
+          }
+        }
+      } else if (d.n_scoring > 0) {
+        for (int i = 0; i < d.n_scoring; ++i) {
+          if (metric >= d.scoring[i].threshold) {
+            cur_cp = d.scoring[i].conservation;
+          } else {
+            needed = d.scoring[i].threshold - metric;
+            delta = d.scoring[i].conservation - cur_cp;
+            break;
+          }
+        }
+      } else {
+        cur_cp = std::min(4, metric);
+        if (cur_cp < 4) { needed = 1; delta = 1; }
+      }
+      f[cf::final_progress] = std::min(metric, 30) / 15.0f;
+      f[cf::final_to_next] = std::min(needed, 12) / 6.0f;
+      f[cf::final_next_cp] = delta / 2.0f;
     }
     // What the card's end-of-game effect would score right now for the player holding it (me for
     // my final cards and the ones I am offered); a sponsor not yet in a zoo as if played now.
@@ -1052,7 +1485,7 @@ class Writer {
       has_place = !housings(pl, c).empty();
       f[at.strength_short] = strength_short(p, kAnimals, animals_strength_needed(pl));
     } else {
-      req_ok = unmet_requirements(pl, c) == 0;
+      req_ok = unmet_requirements(s_, p, c) == 0;
       bool has_building = false;
       const bool spot = !building_spots(s_, p, c, &has_building).empty();
       has_place = !has_building || spot;
@@ -1126,7 +1559,8 @@ class Writer {
     f[jf::icon + static_cast<int>(d.proj_icon) - 1] = 1.0f;
     for (int k = 0; k < d.n_slots; ++k) {
       const ProjectSlot& slot = d.slots[k];
-      if (slot.required >= 0) f[jf::level_required + k] = slot.required / 8.0f;
+      const int req = mw::effective_project_slot_req(s_, c, k);
+      if (req >= 0) f[jf::level_required + k] = req / 8.0f;
       if (slot.size_min >= 0) f[jf::level_size_min + k] = slot.size_min / 5.0f;
       if (slot.size_max >= 0) f[jf::level_size_max + k] = slot.size_max / 5.0f;
       for (int i = 0; i < slot.n_rewards; ++i) {
@@ -1134,6 +1568,7 @@ class Writer {
         f[at + k] += slot.rewards[i].amount / 5.0f;
       }
     }
+    if (d.id >= 134 && d.id <= 139) f[jf::plan_bonus + (d.id - 134)] = 1.0f;
     for (int i = 0; i < d.n_play_bonus; ++i) {
       const Effect& e = d.play_bonus[i];
       if (e.kind != EffectKind::kEffMoney && e.kind != EffectKind::kEffAppeal &&
@@ -1161,6 +1596,11 @@ class Writer {
     f[jf::affordable] = w.display < 0 || mine.money >= w.display + 1 ? 1.0f : 0.0f;
     const int holder = holder_of(w);
     f[jf::strength_short] = strength_short(holder, kAssociation, project_strength_needed(s_.players[holder]));
+    const std::array<int, 3> lost_me = support_appeal_lost(s_, me_, c), lost_opp = support_appeal_lost(s_, opp_, c);
+    for (int k = 0; k < 3; ++k) {
+      f[jf::appeal_lost + k] = std::max(0, lost_me[k]) / 10.0f;
+      f[jf::opp_appeal_lost + k] = std::max(0, lost_opp[k]) / 10.0f;
+    }
   }
 
   // A private copy of the core for end-of-game effects, which write the score they award.
@@ -1172,6 +1612,7 @@ class Writer {
   std::vector<float>* out_;
   bool in_range_[kDisplaySize] = {};
   bool opp_in_range_[kDisplaySize] = {};
+  int display_rank_[kDisplaySize] = {};
   std::optional<State> scratch_;
 };
 
@@ -1278,6 +1719,7 @@ void append_range(std::string& out, const char* name, int base, int count, bool 
 }  // namespace
 
 ArknovaTokenEncoder::ArknovaTokenEncoder() {
+  static_assert(kTokenDim <= 248, "ArknovaTokenEncoder::kTokenDim must stay <= 248");
   check_card_table();
   layout_.variable_tokens = true;
   layout_.token_positions = true;
@@ -1285,6 +1727,10 @@ ArknovaTokenEncoder::ArknovaTokenEncoder() {
   layout_.num_token_types = kTokenTypeCount;
   layout_.num_entity_ids = kNumEntities;
   layout_.num_pointer_heads = kNumHeads;
+  layout_.relation_key_column = kRelKeyCol;
+  layout_.relation_link_column = kRelLinkCol;
+  layout_.relation_link_count = kRelLinkCount;
+  layout_.relation_max_id = kRelMaxId;
   layout_.action_token.assign(atom::kNumAtoms, -1);
   layout_.action_head.assign(atom::kNumAtoms, -1);
   layout_.num_anchor_ids = kNumAnchors;
@@ -1308,6 +1754,7 @@ ArknovaTokenEncoder::ArknovaTokenEncoder() {
   for (int i = 0; i < atom::kPublicSlots; ++i) bind(kAnchorPublic + i, kHeadTake, atom::kPublic + i);
   for (int i = 0; i < kPrivateCards; ++i) bind(kAnchorPrivate + i, kHeadTake, atom::kPrivate + i);
   for (int i = 0; i < kMaxFinalCards; ++i) bind(kAnchorFinal + i, kHeadDiscard, atom::kFinal + i);
+  for (int i = 0; i < kMapPackSlots; ++i) bind(kAnchorStored + i, kHeadTake, atom::kStored + i);
   for (int b = 0; b < kMaxBuildings; ++b) bind(kAnchorBuilding + b, kHeadTake, atom::kBuilding + b);
   for (int c = 0; c < kMapCells; ++c) {
     for (int h = 0; h < atom::kCellHeads; ++h) bind(kAnchorCell + c, h, atom::cell(c, h));
@@ -1337,7 +1784,6 @@ std::string ArknovaTokenEncoder::layout_json() {
   append_type(out, "reward", kRewardDesc);
   out += "],\"entities\":[";
   append_range(out, "card", kEntityCard, kCardSlots);
-  append_range(out, "cell", kEntityCell, kMapCells);
   append_range(out, "action_card", kEntityAction, kNumActions, true);
   out += "],\"anchors\":[";  // anchor ids, i.e. 1 + index
   append_range(out, "hand", 1 + kAnchorHand, kCardSlots);
@@ -1347,9 +1793,13 @@ std::string ArknovaTokenEncoder::layout_json() {
   append_range(out, "public_list", 1 + kAnchorPublic, atom::kPublicSlots);
   append_range(out, "private_list", 1 + kAnchorPrivate, kPrivateCards);
   append_range(out, "final", 1 + kAnchorFinal, kMaxFinalCards);
+  append_range(out, "stored", 1 + kAnchorStored, kMapPackSlots);
   append_range(out, "enclosure", 1 + kAnchorBuilding, kMaxBuildings);
   append_range(out, "cell", 1 + kAnchorCell, kMapCells, true);
-  out += "]}";
+  out += "],\"relation_key_column\":" + std::to_string(kRelKeyCol) +
+         ",\"relation_link_column\":" + std::to_string(kRelLinkCol) +
+         ",\"relation_link_count\":" + std::to_string(kRelLinkCount) +
+         ",\"relation_max_id\":" + std::to_string(kRelMaxId) + "}";
   return out;
 }
 
@@ -1383,6 +1833,7 @@ void ArknovaTokenEncoder::encode_features(const IGameState& masked_state, int pe
   for (int i = 0; i < unseen; ++i) w.card_token(kHiddenCard, {cf::opp_hand});
   for (int c = 0; c < num_cards(); ++c) {
     if (s.players[opp].maybe_tucked[c]) w.card_token(c, {cf::opp_maybe_tucked});
+    if (s.players[opp].known_tucked[c]) w.card_token(c, {cf::opp_tucked});
   }
   for (int i = 0; i < kDisplaySize; ++i) {
     if (s.display[i] == kNoCard) continue;
@@ -1406,6 +1857,12 @@ void ArknovaTokenEncoder::encode_features(const IGameState& masked_state, int pe
       for (int j = 0; j < f.d[fd::cards_n]; ++j) list.push_back(f.d[fd::cards_list + j]);
     } else if (f.kind == FrameKind::ab_project) {
       list.assign(s.base_project_deck.begin(), s.base_project_deck.end());
+    } else if (f.kind == FrameKind::ab_search_pet) {
+      for (CardIdx c : s.discard) {
+        if (is_animal(c) && card(c).tags[kIcon_pet] > 0 && std::find(list.begin(), list.end(), c) == list.end()) {
+          list.push_back(c);
+        }
+      }
     }
     // A Hunter reveal is a frame list, so it has at most kPublicSlots cards; the base project
     // pile only shrinks from the base project cards left after setup.
@@ -1428,7 +1885,9 @@ void ArknovaTokenEncoder::encode_features(const IGameState& masked_state, int pe
   for (int i = 0; i < s.players[me].n_final; ++i) {
     w.card_token(st.final_cards[me][i], {cf::my_final, kAnchorFinal + i});
   }
-  for (int i = 0; i < s.players[me].n_stored; ++i) w.card_token(st.stored[me][i], {cf::my_stored});
+  for (int i = 0; i < s.players[me].n_stored; ++i) {
+    w.card_token(st.stored[me][i], {cf::my_stored, kAnchorStored + i, atom::kStored + i});
+  }
   for (int i = 0; i < s.n_base_projects; ++i) {
     w.card_token(s.base_projects[i], {jf::in_play, kAnchorProject + i, atom::kProject + i});
   }

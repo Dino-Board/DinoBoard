@@ -61,6 +61,7 @@ from .config import (
 )
 from .cpo import (
     CpoFollowerHeads,
+    FusedKlentCpoSelfplayWrapper,
     KlentCpoFollowerSelfplayWrapper,
     PpoCpoFollowerSelfplayWrapper,
     split_cpo_episodes,
@@ -389,6 +390,10 @@ def run_training_loop(
 
     if save_every <= 0:
         save_every = eval_every if eval_every > 0 else 50
+    runtime_cfg = train_config.get("runtime") or {}
+    ckpt_every = int(train_cfg.get("checkpoint_every", runtime_cfg.get("checkpoint_every", 0)) or 0) or (
+        1 if steps <= 200 else min(save_every, 25)
+    )
 
     # Checkpoints stay fp32 (resume, deployment, pool); only the copies fed to
     # selfplay / eval inference are converted.
@@ -402,7 +407,7 @@ def run_training_loop(
             return path
         src = Path(path)
         dst = src.parent / "fp16" / src.name
-        if use_cache and dst.exists() and dst.stat().st_mtime >= src.stat().st_mtime:
+        if use_cache and dst.exists() and (not src.exists() or dst.stat().st_mtime >= src.stat().st_mtime):
             return str(dst)
         return convert_onnx_fp16(src, dst)
 
@@ -719,14 +724,24 @@ def run_training_loop(
     def _fp16_sidecar(p: Path) -> Path | None:
         return (p.parent / "fp16" / p.name) if make_fp16 else None
 
+    use_fused_klent_cpo = bool(
+        klent_cfg is not None
+        and export_klent_q_head is not None
+        and cpo_cfg is not None
+        and export_cpo_heads is not None
+        and (train_cfg.get("selfplay_concurrency") or {}).get("enabled", False)
+    )
     latest_exporter = FastOnnxExporter(export_onnx, make_fp16=make_fp16)
+    cpo_fused_exporter = (
+        FastOnnxExporter(export_onnx, make_fp16=make_fp16) if use_fused_klent_cpo else None
+    )
     klent_exporter = (
         FastOnnxExporter(export_onnx, make_fp16=make_fp16)
-        if klent_cfg is not None and export_klent_q_head is not None else None
+        if (not use_fused_klent_cpo and klent_cfg is not None and export_klent_q_head is not None) else None
     )
     cpo_exporters = (
         [FastOnnxExporter(export_onnx, make_fp16=make_fp16) for _ in range(cpo_cfg.num_followers)]
-        if cpo_cfg is not None and export_cpo_heads is not None else []
+        if (not use_fused_klent_cpo and cpo_cfg is not None and export_cpo_heads is not None) else []
     )
 
     initial_onnx = models_dir / "model_init.onnx"
@@ -745,11 +760,54 @@ def run_training_loop(
             KlentSelfplayWrapper(export_net, export_klent_q_head, klent_cfg.alpha, klent_cfg.beta),
             klent_selfplay_onnx, feature_dim, _fp16_sidecar(klent_selfplay_onnx))
 
-    def _export_cpo_followers_onnx() -> list[str]:
-        if cpo_cfg is None or export_cpo_heads is None:
+    klent_trainer: KlentTrainer | None = None
+    initial_cpo_gamma = float(cpo_cfg.kl_to_leader) if cpo_cfg is not None else 0.0
+    if (
+        resume_ckpt is not None
+        and cpo_cfg is not None
+        and isinstance(resume_ckpt.get("klent_state"), dict)
+        and "current_kl_to_leader" in resume_ckpt["klent_state"]
+    ):
+        initial_cpo_gamma = float(resume_ckpt["klent_state"]["current_kl_to_leader"])
+        if cpo_cfg.ess_target is not None:
+            initial_cpo_gamma = min(
+                cpo_cfg.kl_to_leader_max, max(cpo_cfg.kl_to_leader_min, initial_cpo_gamma)
+            )
+
+    def _active_cpo_gamma() -> float:
+        if klent_trainer is not None:
+            return float(klent_trainer.current_kl_to_leader)
+        return initial_cpo_gamma
+
+    cpo_fused_selfplay_onnx = models_dir / "model_cpo_fused_selfplay.onnx"
+    cpo_fused_wrapper: FusedKlentCpoSelfplayWrapper | None = (
+        FusedKlentCpoSelfplayWrapper(
+            export_net, export_klent_q_head, export_cpo_heads,
+            klent_cfg.alpha, klent_cfg.beta, initial_cpo_gamma, cpo_cfg.follower_scales(),
+        )
+        if (use_fused_klent_cpo and klent_cfg is not None and export_klent_q_head is not None
+            and cpo_cfg is not None and export_cpo_heads is not None)
+        else None
+    )
+
+    def _export_cpo_fused_onnx(*, write_fp32: bool = True) -> None:
+        if cpo_fused_exporter is None or cpo_fused_wrapper is None:
+            return
+        assert klent_cfg is not None and cpo_cfg is not None
+        cpo_fused_wrapper.set_hyperparams(klent_cfg.alpha, _active_cpo_gamma())
+        cpo_fused_exporter.export(
+            cpo_fused_wrapper, cpo_fused_selfplay_onnx, feature_dim,
+            _fp16_sidecar(cpo_fused_selfplay_onnx), write_fp32=write_fp32,
+        )
+
+    _export_cpo_fused_onnx(write_fp32=not make_fp16)
+
+    def _export_cpo_followers_onnx(*, write_fp32: bool = True) -> list[str]:
+        if use_fused_klent_cpo or cpo_cfg is None or export_cpo_heads is None:
             return []
         paths: list[str] = []
         scales = cpo_cfg.follower_scales()
+        gamma = _active_cpo_gamma()
         for fi in range(cpo_cfg.num_followers):
             fp = models_dir / f"model_cpo_follower_{fi}.onnx"
             if klent_cfg is not None:
@@ -757,11 +815,13 @@ def run_training_loop(
                     export_net, export_cpo_heads, fi,
                     alpha_i=klent_cfg.alpha * scales[fi],
                     beta=klent_cfg.beta,
-                    kl_to_leader=cpo_cfg.kl_to_leader,
+                    kl_to_leader=gamma,
                 )
             else:
                 wrapper = PpoCpoFollowerSelfplayWrapper(export_net, export_cpo_heads, fi)
-            cpo_exporters[fi].export(wrapper, fp, feature_dim, _fp16_sidecar(fp))
+            cpo_exporters[fi].export(
+                wrapper, fp, feature_dim, _fp16_sidecar(fp), write_fp32=write_fp32
+            )
             paths.append(str(fp))
         return paths
 
@@ -938,7 +998,6 @@ def run_training_loop(
             logger.info(f"Resume: PPO state restored (started at step {ppo_trainer.start_step})")
     ppo_search = ({"policy_sampling": True, "policy_sampling_temperature": ppo_cfg.policy_temperature}
                   if ppo_cfg is not None else {})
-    klent_trainer: KlentTrainer | None = None
     if klent_cfg is not None:
         if selfplay_search:
             raise ValueError("training.selfplay_search does not apply to training.algorithm='klent'")
@@ -985,6 +1044,11 @@ def run_training_loop(
             )),
             augmenter=augmenter,
             augment_rng=augment_rng)
+        if resume_ckpt is not None and "klent_state" in resume_ckpt:
+            klent_trainer.load_state_dict(resume_ckpt["klent_state"])
+            logger.info(
+                f"Resume: KLENT state restored (kl_to_leader={klent_trainer.current_kl_to_leader:.4f})"
+            )
     klent_search = {"policy_sampling": True, "policy_sampling_temperature": 1.0} if klent_cfg is not None else {}
     az_use_amp = resolve_amp_mode(
         device,
@@ -1268,9 +1332,13 @@ def run_training_loop(
         return [_publish_to_slot(p, sp) for p, sp in planned]
 
     active_infer_model_path = publish_infer_model(current_model_path, prefix="slot")
+    active_cpo_fused_infer_path = (
+        publish_infer_model(str(cpo_fused_selfplay_onnx), prefix="cpo_fused_slot")
+        if use_fused_klent_cpo else ""
+    )
     active_klent_infer_model_path = (
         publish_infer_model(str(klent_selfplay_onnx), prefix="klent_slot")
-        if klent_cfg is not None and export_klent_q_head is not None else ""
+        if (not use_fused_klent_cpo and klent_cfg is not None and export_klent_q_head is not None) else ""
     )
     def _publish_cpo_followers(onnx_paths: list[str]) -> list[str]:
         return [
@@ -1392,6 +1460,7 @@ def run_training_loop(
         # ndarray transfer (eliminating tens of millions of PyFloat allocations
         # per step) even when off-policy `compact_replay` is not configured.
         cfg_d["compact_samples"] = True
+        cfg_d["compact_fp16"] = bool(compact_dtype == np.float16)
         return cfg_d, is_ppo_step, is_klent_step
 
     def _run_sp_timed(
@@ -1400,11 +1469,87 @@ def run_training_loop(
         sp_cfg: dict[str, Any],
         pool_sel,
         cpo_follower_paths: list[str] | None = None,
+        *,
+        fused_cpo: bool = False,
     ):
         t_s = time.perf_counter()
         eff_pool_paths = [
             (inference_model(pv, use_cache=True), b) for pv, b in pool_sel.paths
         ]
+        if fused_cpo and cpo_cfg is not None:
+            n_leader, f_counts = split_cpo_episodes(episodes_per_step, cpo_cfg)
+            cpo_rng = random.Random(seed + target_step * 10000)
+            has_pool = bool(opponent_pool_enabled and eff_pool_paths)
+            cpo_aids: list[int] = [-1] * n_leader
+            cpo_omodes: list[int] = [
+                1 if (has_pool and cpo_rng.random() >= opponent_pool_self_ratio) else 0
+                for _ in range(n_leader)
+            ]
+            for fi, f_n in enumerate(f_counts):
+                if f_n <= 0:
+                    continue
+                cpo_aids.extend([fi] * f_n)
+                if cpo_cfg.matchup_mode == "mirror":
+                    cpo_omodes.extend([0] * f_n)
+                else:
+                    cpo_omodes.extend(
+                        2 if (cpo_rng.random() >= cpo_cfg.follower_self_ratio) else 0
+                        for _ in range(f_n)
+                    )
+            fused_heads = 1 + cpo_cfg.num_followers
+            total_n = len(cpo_aids)
+            sp_sc = sp_cfg.get("selfplay_concurrency") or {}
+            sp_ev = sp_sc.get("evaluator") or {}
+            sp_ev_devs = list(sp_ev.get("devices") or [])
+            if sp_sc.get("enabled", False) and len(sp_ev_devs) >= 2 and total_n >= 2:
+                n_sp_devs = min(len(sp_ev_devs), total_n)
+                dev_workers = max(1, max_workers // n_sp_devs)
+                orig_ith = int(sp_ev.get("num_inference_threads", 4))
+                dev_ith = max(1, orig_ith // n_sp_devs) if orig_ith > 4 else max(1, orig_ith)
+
+                def _fused_dev_worker(di: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+                    s0 = (di * total_n) // n_sp_devs
+                    s1 = ((di + 1) * total_n) // n_sp_devs
+                    dev_sp_cfg = copy.deepcopy(sp_cfg)
+                    dev_ev = dev_sp_cfg["selfplay_concurrency"]["evaluator"]
+                    dev_ev["devices"] = [sp_ev_devs[di]]
+                    dev_ev["num_inference_threads"] = dev_ith
+                    dev_ev["disable_cuda_graph"] = True
+                    return run_selfplay_batch(
+                        game_id, infer_path, s1 - s0, seed + target_step * 10000 + s0,
+                        dev_sp_cfg, dev_workers, pool_paths=eff_pool_paths,
+                        num_players=num_players, pool_enabled=opponent_pool_enabled,
+                        self_ratio=opponent_pool_self_ratio, pool=None,
+                        fused_num_heads=fused_heads,
+                        episode_cpo_agent_ids=cpo_aids[s0:s1],
+                        episode_cpo_opp_modes=cpo_omodes[s0:s1],
+                    )
+
+                with ThreadPoolExecutor(max_workers=n_sp_devs, thread_name_prefix="cpo_sp_gpu") as ex:
+                    shard_outs = [f.result() for f in [ex.submit(_fused_dev_worker, i) for i in range(n_sp_devs)]]
+                all_eps: list[dict[str, Any]] = []
+                stats = dict(shard_outs[0][1])
+                stats["n_self"] = sum(int(st["n_self"]) for _, st in shard_outs)
+                stats["n_pool"] = sum(int(st["n_pool"]) for _, st in shard_outs)
+                stats["dropped"] = sum(int(st["dropped"]) for _, st in shard_outs)
+                stats["n_self_workers"] = sum(int(st["n_self_workers"]) for _, st in shard_outs)
+                stats["n_pool_workers"] = sum(int(st["n_pool_workers"]) for _, st in shard_outs)
+                for eps_i, _ in shard_outs:
+                    all_eps.extend(eps_i)
+                return all_eps, stats, time.perf_counter() - t_s
+
+            eps, stats = run_selfplay_batch(
+                game_id, infer_path, total_n,
+                seed + target_step * 10000, sp_cfg, max_workers,
+                pool_paths=eff_pool_paths, num_players=num_players,
+                pool_enabled=opponent_pool_enabled,
+                self_ratio=opponent_pool_self_ratio,
+                pool=worker_pool,
+                fused_num_heads=fused_heads,
+                episode_cpo_agent_ids=cpo_aids,
+                episode_cpo_opp_modes=cpo_omodes,
+            )
+            return eps, stats, time.perf_counter() - t_s
         if cpo_cfg is not None and cpo_follower_paths:
             n_leader, f_counts = split_cpo_episodes(episodes_per_step, cpo_cfg)
             leader_opp_pool = [(infer_path, current_belief_model_path)]
@@ -1549,13 +1694,18 @@ def run_training_loop(
                 pool_selection = opponent_pool.select(
                     _collect_pool_paths(models_dir), step,
                     np.random.default_rng([seed, step, 0x9001]))
-                sp_infer_path = active_klent_infer_model_path if klent_step else active_infer_model_path
+                is_fused_step = bool(use_fused_klent_cpo and klent_step)
+                sp_infer_path = (
+                    active_cpo_fused_infer_path if is_fused_step
+                    else (active_klent_infer_model_path if klent_step else active_infer_model_path)
+                )
                 sp_cpo_paths = (
                     list(active_cpo_follower_infer_paths)
-                    if (cpo_cfg is not None and (ppo_step or klent_step)) else None
+                    if (not is_fused_step and cpo_cfg is not None and (ppo_step or klent_step)) else None
                 )
                 episodes, sp_stats, selfplay_elapsed = _run_sp_timed(
-                    sp_infer_path, step, selfplay_cfg, pool_selection, sp_cpo_paths)
+                    sp_infer_path, step, selfplay_cfg, pool_selection, sp_cpo_paths,
+                    fused_cpo=is_fused_step)
                 sp_wait_elapsed = selfplay_elapsed
 
             # Guided plies are the heuristic's play, not the latest model's.
@@ -1601,16 +1751,19 @@ def run_training_loop(
                     next_pool_sel = opponent_pool.select(
                         _collect_pool_paths(models_dir), next_step,
                         np.random.default_rng([seed, next_step, 0x9001]))
+                    next_is_fused = bool(use_fused_klent_cpo and next_is_klent)
                     next_infer_path = (
-                        active_klent_infer_model_path if next_is_klent else active_infer_model_path
+                        active_cpo_fused_infer_path if next_is_fused
+                        else (active_klent_infer_model_path if next_is_klent else active_infer_model_path)
                     )
                     next_cpo_paths = (
                         list(active_cpo_follower_infer_paths)
-                        if (cpo_cfg is not None and (next_is_ppo or next_is_klent)) else None
+                        if (not next_is_fused and cpo_cfg is not None and (next_is_ppo or next_is_klent)) else None
                     )
                     fut = async_sp_pool.submit(
                         _run_sp_timed, next_infer_path, next_step,
-                        next_sp_cfg, next_pool_sel, next_cpo_paths)
+                        next_sp_cfg, next_pool_sel, next_cpo_paths,
+                        fused_cpo=next_is_fused)
                     pending_sp = (
                         next_step, fut, next_pool_sel,
                         next_h, next_f, next_sims, next_is_ppo, next_is_klent,
@@ -1909,16 +2062,19 @@ def run_training_loop(
             # straight from state_dict without moving whole modules GPU<->CPU.
             _need_cpu_move = (
                 (need_latest_onnx and not latest_exporter._verified)
+                or (cpo_fused_exporter is not None and not cpo_fused_exporter._verified)
                 or (klent_exporter is not None and not klent_exporter._verified)
                 or any(not ex._verified for ex in cpo_exporters)
             )
             _export_mods: list[tuple[torch.nn.Module, torch.device]] = []
             if _need_cpu_move:
                 _seen_mod_ids: set[int] = set()
-                for _m in (export_net, export_klent_q_head, export_cpo_heads):
+                for _m in (export_net, export_klent_q_head, export_cpo_heads, cpo_fused_wrapper):
                     if _m is not None and id(_m) not in _seen_mod_ids:
                         _seen_mod_ids.add(id(_m))
                         _p = next(_m.parameters(), None)
+                        if _p is None:
+                            _p = next(_m.buffers(), None)
                         if _p is not None and _p.device.type != "cpu":
                             _export_mods.append((_m, _p.device))
                             _m.to("cpu")
@@ -1927,12 +2083,18 @@ def run_training_loop(
                     latest_exporter.export(
                         export_net, latest_onnx, feature_dim, _fp16_sidecar(latest_onnx))
                     current_model_path = str(latest_onnx)
+                if use_fused_klent_cpo:
+                    _export_cpo_fused_onnx(write_fp32=not make_fp16)
                 if klent_exporter is not None and klent_cfg is not None and export_klent_q_head is not None:
                     klent_exporter.export(
                         KlentSelfplayWrapper(export_net, export_klent_q_head, klent_cfg.alpha, klent_cfg.beta),
-                        klent_selfplay_onnx, feature_dim, _fp16_sidecar(klent_selfplay_onnx))
+                        klent_selfplay_onnx,
+                        feature_dim,
+                        _fp16_sidecar(klent_selfplay_onnx),
+                        write_fp32=not make_fp16,
+                    )
                 if cpo_cfg is not None and export_cpo_heads is not None:
-                    cpo_follower_onnx_paths = _export_cpo_followers_onnx()
+                    cpo_follower_onnx_paths = _export_cpo_followers_onnx(write_fp32=not make_fp16)
             finally:
                 for _m, _orig_dev in _export_mods:
                     _m.to(_orig_dev)
@@ -1940,9 +2102,11 @@ def run_training_loop(
             pub_items: list[tuple[str, str]] = []
             if need_latest_onnx:
                 pub_items.append((current_model_path, "slot"))
-            if klent_cfg is not None and export_klent_q_head is not None:
+            if use_fused_klent_cpo:
+                pub_items.append((str(cpo_fused_selfplay_onnx), "cpo_fused_slot"))
+            elif klent_cfg is not None and export_klent_q_head is not None:
                 pub_items.append((str(klent_selfplay_onnx), "klent_slot"))
-            if cpo_cfg is not None and export_cpo_heads is not None:
+            if not use_fused_klent_cpo and cpo_cfg is not None and export_cpo_heads is not None:
                 for fi, fp in enumerate(cpo_follower_onnx_paths):
                     pub_items.append((fp, f"cpo_f{fi}_slot"))
             pub_results = publish_infer_models_batch(pub_items)
@@ -1950,10 +2114,13 @@ def run_training_loop(
             if need_latest_onnx:
                 active_infer_model_path = pub_results[_pub_cursor]
                 _pub_cursor += 1
-            if klent_cfg is not None and export_klent_q_head is not None:
+            if use_fused_klent_cpo:
+                active_cpo_fused_infer_path = pub_results[_pub_cursor]
+                _pub_cursor += 1
+            elif klent_cfg is not None and export_klent_q_head is not None:
                 active_klent_infer_model_path = pub_results[_pub_cursor]
                 _pub_cursor += 1
-            if cpo_cfg is not None and export_cpo_heads is not None:
+            if not use_fused_klent_cpo and cpo_cfg is not None and export_cpo_heads is not None:
                 active_cpo_follower_infer_paths = pub_results[_pub_cursor:_pub_cursor + len(cpo_follower_onnx_paths)]
 
             if step % save_every == 0:
@@ -2004,11 +2171,6 @@ def run_training_loop(
                 if step % save_every == 0:
                     with atomic_write(models_dir / f"belief_step_{step:05d}.onnx") as tmp:
                         shutil.copy2(belief_latest, tmp)
-
-            if device.type == "cuda" and not devices_disjoint:
-                # The search's ONNX sessions share this GPU and their arenas only grow: hand back
-                # what training cached before the next selfplay asks for more.
-                torch.cuda.empty_cache()
 
             elapsed = time.perf_counter() - t0
             train_elapsed = time.perf_counter() - t_train_start
@@ -2072,10 +2234,16 @@ def run_training_loop(
                     f"ent1={klent_metrics['ent1']:.3f}, kl={klent_metrics['kl']:.4f}, "
                     f"q_ev={klent_metrics['q_ev']:.3f}, mb={klent_metrics['minibatches']:.0f}")
                 if "cpo_ess" in klent_metrics:
+                    gamma_part = (
+                        f", gamma={klent_metrics['cpo_gamma']:.4f}"
+                        if "cpo_gamma" in klent_metrics
+                        else ""
+                    )
                     log_parts.append(
                         f"cpo: ess={klent_metrics['cpo_ess']:.3f}, is_dev={klent_metrics['cpo_is_dev']:.3f}, "
                         f"kl_fl={klent_metrics['cpo_kl_fl']:.4f}, jsd={klent_metrics['cpo_jsd']:.4f}, "
-                        f"f_loss={klent_metrics['cpo_f_loss']:.4f}, f_wr={klent_metrics['cpo_f_winrate']:.3f}")
+                        f"f_loss={klent_metrics['cpo_f_loss']:.4f}, f_wr={klent_metrics['cpo_f_winrate']:.3f}"
+                        f"{gamma_part}")
             if opening_exploration is not None:
                 # Episodes that opened with a random prefix, and its mean length.
                 avg_prefix = sum(explored_plies) / max(1, len(explored_plies))
@@ -2231,39 +2399,49 @@ def run_training_loop(
                         f"{guidance_until['threshold']:.0%} at step {step}; decaying over "
                         f"{guidance_until['decay_steps']} steps")
 
-            checkpoint = {
-                "step": step,
-                "model_state_dict": net.state_dict(),
-                "optimizer_state_dict": optimizer.state_dict(),
-                "guidance_trigger_step": guidance_trigger_step,
-            }
-            if score_head is not None:
-                checkpoint["score_head_state_dict"] = score_head.state_dict()
-            if breakdown_head is not None:
-                checkpoint["score_breakdown_head_state_dict"] = breakdown_head.state_dict()
-            if ema_net is not None:
-                checkpoint["ema_state_dict"] = ema_net.state_dict()
-            if ppo_trainer is not None:
-                checkpoint["ppo_state"] = ppo_trainer.state_dict()
-            if klent_q_head is not None:
-                checkpoint["klent_q_head_state_dict"] = klent_q_head.state_dict()
-            if ema_klent_q_head is not None:
-                checkpoint["ema_klent_q_head_state_dict"] = ema_klent_q_head.state_dict()
-            if cpo_heads is not None:
-                checkpoint["cpo_heads_state_dict"] = cpo_heads.state_dict()
-            if ema_cpo_heads is not None:
-                checkpoint["ema_cpo_heads_state_dict"] = ema_cpo_heads.state_dict()
-            # Rewritten every step and required by --resume: never write in place.
-            with atomic_write(output_dir / "checkpoint.pt") as tmp:
-                torch.save(checkpoint, tmp)
-            if belief_enabled:
-                belief_checkpoint = {
+            need_checkpoint_save = (
+                (step % ckpt_every == 0)
+                or (step % save_every == 0)
+                or (eval_every > 0 and step % eval_every == 0)
+                or (step == steps)
+                or bool(stop_signal)
+            )
+            if need_checkpoint_save:
+                checkpoint = {
                     "step": step,
-                    "model_state_dict": belief_net.state_dict(),
-                    "optimizer_state_dict": belief_optimizer.state_dict(),
+                    "model_state_dict": net.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "guidance_trigger_step": guidance_trigger_step,
                 }
-                with atomic_write(output_dir / "belief_checkpoint.pt") as tmp:
-                    torch.save(belief_checkpoint, tmp)
+                if score_head is not None:
+                    checkpoint["score_head_state_dict"] = score_head.state_dict()
+                if breakdown_head is not None:
+                    checkpoint["score_breakdown_head_state_dict"] = breakdown_head.state_dict()
+                if ema_net is not None:
+                    checkpoint["ema_state_dict"] = ema_net.state_dict()
+                if ppo_trainer is not None:
+                    checkpoint["ppo_state"] = ppo_trainer.state_dict()
+                if klent_trainer is not None:
+                    checkpoint["klent_state"] = klent_trainer.state_dict()
+                if klent_q_head is not None:
+                    checkpoint["klent_q_head_state_dict"] = klent_q_head.state_dict()
+                if ema_klent_q_head is not None:
+                    checkpoint["ema_klent_q_head_state_dict"] = ema_klent_q_head.state_dict()
+                if cpo_heads is not None:
+                    checkpoint["cpo_heads_state_dict"] = cpo_heads.state_dict()
+                if ema_cpo_heads is not None:
+                    checkpoint["ema_cpo_heads_state_dict"] = ema_cpo_heads.state_dict()
+                # Atomic save required by --resume: never write in place.
+                with atomic_write(output_dir / "checkpoint.pt") as tmp:
+                    torch.save(checkpoint, tmp)
+                if belief_enabled:
+                    belief_checkpoint = {
+                        "step": step,
+                        "model_state_dict": belief_net.state_dict(),
+                        "optimizer_state_dict": belief_optimizer.state_dict(),
+                    }
+                    with atomic_write(output_dir / "belief_checkpoint.pt") as tmp:
+                        torch.save(belief_checkpoint, tmp)
             if stop_signal:
                 if not need_latest_onnx:
                     latest_exporter.export(

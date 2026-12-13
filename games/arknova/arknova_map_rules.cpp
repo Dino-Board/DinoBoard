@@ -126,6 +126,12 @@ int map_break_money(const Player& pl) {
   return 0;
 }
 
+int total_map_break_money(const Player& pl) {
+  constexpr int kStoredMoney = 2;
+  return map_break_money(pl) + (pl.zoo.def().rule == MapRule::kCaves ? kStoredMoney * pl.n_stored : 0) +
+         (pl.zoo.def().rule == MapRule::kDrawingBoard && (pl.quarters & 1) ? 3 : 0);
+}
+
 void map_break_income(State& s, int p) { gain(s, p, EffectKind::kEffMoney, map_break_money(s.players[p])); }
 
 bool harbor_active(const Player& pl) { return rule_is(pl, MapRule::kHarbor) && any_rule_cell_covered(pl); }
