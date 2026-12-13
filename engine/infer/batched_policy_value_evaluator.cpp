@@ -317,11 +317,19 @@ OrtSession* create_session(OrtEnv* env, const std::string& model_path,
 // seconds) whenever a batch falls outside it, so the profile must span every
 // batch the queue can produce: 1..max_batch. Engines and kernel timings are
 // cached next to the model so the per-thread sessions share one build.
+bool ort_verbose_enabled() {
+  const char* v = std::getenv("DINO_ORT_VERBOSE");
+  return v != nullptr && std::strcmp(v, "1") == 0;
+}
+
 void append_tensorrt(OrtEnv* env, OrtSessionOptions* opts,
                      const std::string& model_path, std::size_t max_batch, int device) {
   OrtSessionOptions* raw_probe_opts = nullptr;
   throw_on_ort_error_v2(ort_api_v2().CreateSessionOptions(&raw_probe_opts));
   OrtSessionOptionsPtr2 probe_opts(raw_probe_opts);
+  if (!ort_verbose_enabled()) {
+    throw_on_ort_error_v2(ort_api_v2().SetSessionLogSeverityLevel(probe_opts.get(), 3));
+  }
   OrtSessionPtr2 probe(create_session(env, model_path, probe_opts.get()));
   OrtAllocator* allocator = nullptr;
   throw_on_ort_error_v2(ort_api_v2().GetAllocatorWithDefaultOptions(&allocator));
@@ -394,6 +402,9 @@ OrtSessionOptionsPtr2 make_session_options(OrtEnv* env, const BatchedEvaluatorCo
   OrtSessionOptions* raw_opts = nullptr;
   throw_on_ort_error_v2(ort_api_v2().CreateSessionOptions(&raw_opts));
   OrtSessionOptionsPtr2 opts(raw_opts);
+  if (!ort_verbose_enabled()) {
+    throw_on_ort_error_v2(ort_api_v2().SetSessionLogSeverityLevel(opts.get(), 3));
+  }
   throw_on_ort_error_v2(ort_api_v2().SetIntraOpNumThreads(
       opts.get(), std::max(1, cfg.intra_op_num_threads)));
   throw_on_ort_error_v2(ort_api_v2().SetInterOpNumThreads(
@@ -646,6 +657,7 @@ struct BatchedPolicyValueEvaluator::Impl {
   std::string input_name;
   std::string policy_output_name;
   std::string value_output_name;
+  std::size_t static_policy_len = 0;
   std::size_t static_value_len = 0;
 
   ~Impl() {
@@ -711,7 +723,8 @@ BatchedPolicyValueEvaluator::BatchedPolicyValueEvaluator(
     auto impl = std::make_unique<Impl>();
     OrtEnv* raw_env = nullptr;
     throw_on_ort_error_v2(ort_api_v2().CreateEnv(
-        ORT_LOGGING_LEVEL_ERROR, "dino_batched_eval", &raw_env));
+        ort_verbose_enabled() ? ORT_LOGGING_LEVEL_WARNING : ORT_LOGGING_LEVEL_ERROR,
+        "dino_batched_eval", &raw_env));
     impl->env.reset(raw_env);
 
     const int n_inf = cfg_.num_inference_threads;
@@ -758,6 +771,17 @@ BatchedPolicyValueEvaluator::BatchedPolicyValueEvaluator(
     impl->input_name = get_io_name(first, 0, allocator, true);
     impl->policy_output_name = get_io_name(first, 0, allocator, false);
     impl->value_output_name = get_io_name(first, 1, allocator, false);
+    const int64_t probed_p = query_static_output_dim1(first, 0);
+    if (probed_p > 0) {
+      const std::size_t enc_as = static_cast<std::size_t>(encoder_->action_space());
+      if (enc_as == 0 || static_cast<std::size_t>(probed_p) % enc_as != 0) {
+        throw std::runtime_error(
+            "BatchedPolicyValueEvaluator: policy output dim " +
+            std::to_string(probed_p) + " is not a multiple of action_space " +
+            std::to_string(enc_as));
+      }
+      impl->static_policy_len = static_cast<std::size_t>(probed_p);
+    }
     const int64_t probed_v = query_static_output_dim1(first, 1);
     if (probed_v > 0) {
       impl->static_value_len = static_cast<std::size_t>(probed_v);
@@ -822,7 +846,32 @@ BatchedPolicyValueEvaluator::~BatchedPolicyValueEvaluator() {
 #endif
 }
 
+std::size_t BatchedPolicyValueEvaluator::policy_len() const {
+  const std::size_t enc_as = static_cast<std::size_t>(encoder_->action_space());
+#if defined(BOARD_AI_WITH_ONNX) && BOARD_AI_WITH_ONNX
+  if (impl_ && impl_->static_policy_len > 0) return impl_->static_policy_len;
+#endif
+  return enc_as;
+}
+
+int BatchedPolicyValueEvaluator::num_heads() const {
+  const std::size_t enc_as = static_cast<std::size_t>(encoder_->action_space());
+  return enc_as > 0 ? static_cast<int>(policy_len() / enc_as) : 1;
+}
+
 bool BatchedPolicyValueEvaluator::evaluate(
+    const IGameState& masked_state,
+    int perspective_player,
+    const IBeliefTracker* tracker,
+    const std::vector<ActionId>& legal_actions,
+    std::vector<float>* priors,
+    std::vector<float>* values) const {
+  return evaluate_for_head(
+      0, masked_state, perspective_player, tracker, legal_actions, priors, values);
+}
+
+bool BatchedPolicyValueEvaluator::evaluate_for_head(
+    int head_idx,
     const IGameState& masked_state,
     int perspective_player,
     const IBeliefTracker* tracker,
@@ -847,8 +896,8 @@ bool BatchedPolicyValueEvaluator::evaluate(
         "BatchedPolicyValueEvaluator::evaluate: encoder.encode_with_masked() failed");
   }
 
-  return evaluate_with_features(
-      features, num_players, perspective_player,
+  return evaluate_with_features_for_head(
+      head_idx, features, num_players, perspective_player,
       legal_actions, legal_mask, priors, values);
 }
 
@@ -860,9 +909,27 @@ bool BatchedPolicyValueEvaluator::evaluate_with_features(
     const std::vector<float>& legal_mask,
     std::vector<float>* priors,
     std::vector<float>* values) const {
+  return evaluate_with_features_for_head(
+      0, features, num_players, perspective_player,
+      legal_actions, legal_mask, priors, values);
+}
+
+bool BatchedPolicyValueEvaluator::evaluate_with_features_for_head(
+    int head_idx,
+    const std::vector<float>& features,
+    int num_players,
+    int perspective_player,
+    const std::vector<ActionId>& legal_actions,
+    const std::vector<float>& legal_mask,
+    std::vector<float>* priors,
+    std::vector<float>* values) const {
   if (!priors || !values) {
     throw std::runtime_error(
         "BatchedPolicyValueEvaluator::evaluate_with_features: out ptr null");
+  }
+  if (head_idx < 0 || head_idx >= num_heads()) {
+    throw std::runtime_error(
+        "BatchedPolicyValueEvaluator::evaluate_with_features: head_idx out of range");
   }
   if (!encoder_->valid_feature_length(features.size())) {
     throw std::runtime_error(
@@ -871,10 +938,11 @@ bool BatchedPolicyValueEvaluator::evaluate_with_features(
         std::to_string(encoder_->feature_dim()) + ")");
   }
   const std::size_t action_space = static_cast<std::size_t>(encoder_->action_space());
+  const std::size_t plen = policy_len();
   thread_local std::vector<float> logits;
   thread_local std::vector<float> raw_values;
   thread_local std::vector<Request> reqs;
-  logits.resize(action_space);
+  logits.resize(plen);
   raw_values.resize(static_cast<std::size_t>(num_players));
   reqs.clear();
   Request r{};
@@ -888,7 +956,8 @@ bool BatchedPolicyValueEvaluator::evaluate_with_features(
   reqs.push_back(r);
   group.remaining.store(1, std::memory_order_relaxed);
   submit_and_wait(reqs, group);
-  finalize_leaf(logits.data(), action_space, raw_values.data(), num_players,
+  finalize_leaf(logits.data() + static_cast<std::size_t>(head_idx) * action_space,
+                action_space, raw_values.data(), num_players,
                 perspective_player, legal_mask, legal_actions, priors, values);
   return true;
 }
@@ -1017,12 +1086,21 @@ struct ActiveCallerGuard {
 
 void BatchedPolicyValueEvaluator::evaluate_batch(
     const std::vector<BatchItem>& items) const {
+  evaluate_batch_for_head(0, items);
+}
+
+void BatchedPolicyValueEvaluator::evaluate_batch_for_head(
+    int head_idx, const std::vector<BatchItem>& items) const {
   if (items.empty()) return;
   if (!encoder_) {
     throw std::runtime_error("BatchedPolicyValueEvaluator::evaluate_batch: encoder is null");
   }
+  if (head_idx < 0 || head_idx >= num_heads()) {
+    throw std::runtime_error("BatchedPolicyValueEvaluator::evaluate_batch: head_idx out of range");
+  }
   const std::size_t n = items.size();
   const std::size_t action_space = static_cast<std::size_t>(encoder_->action_space());
+  const std::size_t plen = policy_len();
   // Reused across calls on this thread so a search allocates nothing per leaf.
   thread_local std::vector<std::vector<float>> features;
   thread_local std::vector<std::vector<float>> masks;
@@ -1069,7 +1147,7 @@ void BatchedPolicyValueEvaluator::evaluate_batch(
       encode_range(0, n);
     }
   }
-  logits.resize(n * action_space);
+  logits.resize(n * plen);
   raw_values.resize(total_values);
   Group group;
   reqs.clear();
@@ -1077,7 +1155,7 @@ void BatchedPolicyValueEvaluator::evaluate_batch(
     Request r{};
     r.features = features[i].data();
     r.num_features = features[i].size();
-    r.logits_out = logits.data() + i * action_space;
+    r.logits_out = logits.data() + i * plen;
     r.values_out = raw_values.data() + value_offsets[i];
     r.num_values = items[i].masked_state->num_players();
     r.group = &group;
@@ -1085,9 +1163,10 @@ void BatchedPolicyValueEvaluator::evaluate_batch(
   }
   group.remaining.store(n, std::memory_order_relaxed);
   submit_and_wait(reqs, group);
+  const std::size_t head_off = static_cast<std::size_t>(head_idx) * action_space;
   for (std::size_t i = 0; i < n; ++i) {
     const auto& it = items[i];
-    finalize_leaf(logits.data() + i * action_space, action_space,
+    finalize_leaf(logits.data() + i * plen + head_off, action_space,
                   raw_values.data() + value_offsets[i], it.masked_state->num_players(),
                   it.perspective_player, masks[i], *it.legal_actions,
                   it.priors, it.values);
@@ -1097,9 +1176,18 @@ void BatchedPolicyValueEvaluator::evaluate_batch(
 std::unique_ptr<search::IPolicyValueEvaluator::AsyncBatchToken>
 BatchedPolicyValueEvaluator::start_evaluate_batch(
     std::vector<BatchItem> items) const {
+  return start_evaluate_batch_for_head(0, std::move(items));
+}
+
+std::unique_ptr<search::IPolicyValueEvaluator::AsyncBatchToken>
+BatchedPolicyValueEvaluator::start_evaluate_batch_for_head(
+    int head_idx, std::vector<BatchItem> items) const {
   if (items.empty()) return nullptr;
   if (!encoder_) {
     throw std::runtime_error("BatchedPolicyValueEvaluator::start_evaluate_batch: encoder is null");
+  }
+  if (head_idx < 0 || head_idx >= num_heads()) {
+    throw std::runtime_error("BatchedPolicyValueEvaluator::start_evaluate_batch: head_idx out of range");
   }
   struct BatchedAsyncToken final : public AsyncBatchToken {
     const BatchedPolicyValueEvaluator* owner = nullptr;
@@ -1112,6 +1200,8 @@ BatchedPolicyValueEvaluator::start_evaluate_batch(
     std::vector<Request> reqs;
     Group group;
     std::size_t action_space = 0;
+    std::size_t policy_len = 0;
+    int head_idx = 0;
     bool enqueued = false;
     bool waited = false;
 
@@ -1132,9 +1222,10 @@ BatchedPolicyValueEvaluator::start_evaluate_batch(
       }
       if (group.error) std::rethrow_exception(group.error);
       const std::size_t n = items.size();
+      const std::size_t head_off = static_cast<std::size_t>(head_idx) * action_space;
       for (std::size_t i = 0; i < n; ++i) {
         const auto& it = items[i];
-        finalize_leaf(logits.data() + i * action_space, action_space,
+        finalize_leaf(logits.data() + i * policy_len + head_off, action_space,
                       raw_values.data() + value_offsets[i], it.masked_state->num_players(),
                       it.perspective_player, masks[i], *it.legal_actions,
                       it.priors, it.values);
@@ -1147,6 +1238,8 @@ BatchedPolicyValueEvaluator::start_evaluate_batch(
   tok->items = std::move(items);
   const std::size_t n = tok->items.size();
   tok->action_space = static_cast<std::size_t>(encoder_->action_space());
+  tok->policy_len = policy_len();
+  tok->head_idx = head_idx;
   tok->features.resize(n);
   tok->masks.resize(n);
   tok->value_offsets.resize(n);
@@ -1179,14 +1272,14 @@ BatchedPolicyValueEvaluator::start_evaluate_batch(
       encode_range(0, n);
     }
   }
-  tok->logits.resize(n * tok->action_space);
+  tok->logits.resize(n * tok->policy_len);
   tok->raw_values.resize(total_values);
   tok->reqs.reserve(n);
   for (std::size_t i = 0; i < n; ++i) {
     Request r{};
     r.features = tok->features[i].data();
     r.num_features = tok->features[i].size();
-    r.logits_out = tok->logits.data() + i * tok->action_space;
+    r.logits_out = tok->logits.data() + i * tok->policy_len;
     r.values_out = tok->raw_values.data() + tok->value_offsets[i];
     r.num_values = tok->items[i].masked_state->num_players();
     r.group = &tok->group;
@@ -1378,7 +1471,7 @@ void BatchedPolicyValueEvaluator::run_batch(
     const std::vector<Request>& batch, int session_index) {
   if (batch.empty()) return;
   SessionState& st = *impl_->sessions[static_cast<std::size_t>(session_index)];
-  const std::size_t action_space = static_cast<std::size_t>(encoder_->action_space());
+  const std::size_t action_space = policy_len();
   const std::size_t batch_n = batch.size();
   const bool variable_tokens = encoder_->variable_tokens();
 

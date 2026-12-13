@@ -55,6 +55,21 @@ HiddenHand hidden_hand(const ArknovaState& st, int observer);
 
 class ArknovaBeliefTracker final : public IBeliefTracker {
  public:
+  // Perspective-invariant public action history accumulated via observe_public_event.
+  struct PublicMemory {
+    std::array<int, kPlayers> active_discards{};
+    std::array<std::array<int, 3>, kPlayers> discard_type{};        // animal, sponsor, project
+    std::array<std::array<int, 5>, kPlayers> discard_animal_size{}; // size 1..5
+    std::array<std::array<int, kNumIcons>, kPlayers> discard_icons{};
+    std::array<int, kPlayers> discard_cost_sum{};
+    std::array<int, kPlayers> fresh_blind_draws{};
+    std::array<int, kPlayers> total_blind_draws{};
+    std::array<int, kPlayers> display_takes{};
+    std::array<int, kPlayers> animal_turns{};
+    std::array<int, kPlayers> sponsor_turns{};
+    std::array<int, kPlayers> assoc_turns{};
+  };
+
   // One world's opponent hand from the belief net: the maybe-tucked cards placed in the hand, and
   // the cards drawn from the regular pool for the rest (ascending).
   struct HandSample {
@@ -64,15 +79,18 @@ class ArknovaBeliefTracker final : public IBeliefTracker {
 
   void init(IGameState& state, int perspective, const AnyMap& payload) override;
   AnyMap pack_init_payload(const IGameState& gt_state, int perspective) const override;
-  void observe_public_event(int, ActionId, const std::vector<PublicEvent>&) override {}
+  void observe_public_event(int actor, ActionId action, const std::vector<PublicEvent>& events) override;
   void randomize_unseen(IGameState& state, int observer, std::mt19937_64& rng) const override;
   void prepare_for_root(const IGameState& root_state, int root_player, const IBeliefFeatureExtractor* extractor,
                         const IBeliefEvaluator* evaluator) override;
+  AnyMap serialize() const override;
   std::unique_ptr<IBeliefTracker> clone() const override { return std::make_unique<ArknovaBeliefTracker>(*this); }
+  const PublicMemory& memory() const { return mem_; }
 
  private:
   void sample_world(ArknovaState& st, int observer, const HandSample* sample, std::mt19937_64& rng) const;
 
+  PublicMemory mem_{};
   // The belief net's hands, the observer they were drawn for and that observer's hash of the
   // root position: only worlds of that very position use them. Shared: the search clones the
   // tracker for every world.
@@ -82,12 +100,12 @@ class ArknovaBeliefTracker final : public IBeliefTracker {
 };
 
 // Input: unseen regular pool, the opponent's known hand cards, its maybe-tucked cards (in the hand
-// or tucked), its zoo, the discard pile (kBeliefClasses each), then opponent / table scalars. The
-// net's input adds the prefix of belief_sequence.h; its output is the next card of the hand.
+// or tucked) (kBeliefClasses each), then compact semantic opponent / table / discard / tracker scalars.
+// The net's input adds the prefix of belief_sequence.h; its output is the next card of the hand.
 class ArknovaBeliefFeatureExtractor final : public IBeliefFeatureExtractor {
  public:
-  static constexpr int kScalars = 128;
-  static constexpr int kFeatureDim = 5 * kBeliefClasses + kScalars;  // 1648 (8-aligned for FP16)
+  static constexpr int kScalars = 232;
+  static constexpr int kFeatureDim = 3 * kBeliefClasses + kScalars;  // 1144 (8-aligned for FP16)
   int feature_dim() const override { return kFeatureDim; }
   int output_logit_count() const override { return kBeliefClasses; }
   BeliefSequenceLayout sequence_layout() const override { return {kBeliefClasses, kPlayers - 1}; }

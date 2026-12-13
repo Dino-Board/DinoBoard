@@ -1,1177 +1,658 @@
 #include "coup_net_adapter.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
-#include <limits>
-#include <numeric>
-
-#include "../../engine/core/viz_runtime.h"
+#include <cstddef>
 
 namespace board_ai::coup {
-
 namespace {
 
-// Maps a claim-bearing action to the character being claimed, or -1 if the
-// action itself is not a claim.
-int claim_role_for_action(ActionId action) {
-  if (action == kTaxAction) return kDuke;
-  if (action >= kAssassinateOffset && action < kAssassinateOffset + kAssassinateCount) return kAssassin;
-  if (action >= kStealOffset && action < kStealOffset + kStealCount) return kCaptain;
-  if (action == kExchangeAction) return kAmbassador;
-  if (action == kBlockDukeAction) return kDuke;
-  if (action == kBlockContessaAction) return kContessa;
-  if (action == kBlockCaptainAction) return kCaptain;
-  if (action == kBlockAmbassadorAction) return kAmbassador;
+int block_action_for_role(int role) {
+  switch (role) {
+    case kDuke: return kBlockDukeAction;
+    case kContessa: return kBlockContessaAction;
+    case kAmbassador: return kBlockAmbassadorAction;
+    case kCaptain: return kBlockCaptainAction;
+    default: return -1;
+  }
+}
+
+int action_to_type(ActionId a) {
+  if (a == kIncomeAction) return 0;
+  if (a == kForeignAidAction) return 1;
+  if (a >= kCoupOffset && a < kCoupOffset + kCoupCount) return 2;
+  if (a == kTaxAction) return 3;
+  if (a >= kAssassinateOffset && a < kAssassinateOffset + kAssassinateCount) return 4;
+  if (a >= kStealOffset && a < kStealOffset + kStealCount) return 5;
+  if (a == kExchangeAction) return 6;
   return -1;
+}
+
+float n_choose_k(int n, int k) {
+  if (k < 0 || k > n) return 0.0f;
+  if (k == 0 || k == n) return 1.0f;
+  k = std::min(k, n - k);
+  double res = 1.0;
+  for (int i = 1; i <= k; ++i) {
+    res = res * static_cast<double>(n - k + i) / static_cast<double>(i);
+  }
+  return static_cast<float>(res);
+}
+
+float hypergeom_ge1(int pool_total, int pool_c, int draw_k) {
+  if (pool_c <= 0 || draw_k <= 0 || pool_total <= 0) return 0.0f;
+  if (pool_c >= pool_total || draw_k > pool_total - pool_c) return 1.0f;
+  const float total_ways = n_choose_k(pool_total, draw_k);
+  if (total_ways <= 0.0f) return 0.0f;
+  const float zero_ways = n_choose_k(pool_total - pool_c, draw_k);
+  return std::clamp(1.0f - zero_ways / total_ways, 0.0f, 1.0f);
+}
+
+struct TokenWriter {
+  std::vector<float>* out = nullptr;
+  int base = 0;
+  int cursor = 0;
+
+  void begin(int entity_id, int anchor_id, int token_type, int rel_key) {
+    base = static_cast<int>(out->size());
+    out->resize(static_cast<std::size_t>(base + 80), 0.0f);
+    (*out)[base + 0] = 1.0f;
+    (*out)[base + 1] = static_cast<float>(entity_id);
+    (*out)[base + 2] = static_cast<float>(anchor_id);
+    (*out)[base + 3] = static_cast<float>(token_type);
+    (*out)[base + 74] = static_cast<float>(rel_key);
+    cursor = base + 4;
+  }
+
+  void push(float v) {
+    if (cursor < base + 74) (*out)[cursor++] = v;
+  }
+
+  void push_flag(bool b) { push(b ? 1.0f : 0.0f); }
+
+  void push_oh(int idx, int n) {
+    for (int i = 0; i < n; ++i) push(i == idx ? 1.0f : 0.0f);
+  }
+
+  void set_links(int l0, int l1 = 0, int l2 = 0, int l3 = 0, int l4 = 0) {
+    (*out)[base + 75] = static_cast<float>(l0);
+    (*out)[base + 76] = static_cast<float>(l1);
+    (*out)[base + 77] = static_cast<float>(l2);
+    (*out)[base + 78] = static_cast<float>(l3);
+    (*out)[base + 79] = static_cast<float>(l4);
+  }
+};
+
+void push_role_capabilities(TokenWriter& w, int role, int active_claim_role) {
+  w.push_flag(role == kDuke);
+  w.push_flag(role == kAssassin);
+  w.push_flag(role == kCaptain);
+  w.push_flag(role == kAmbassador);
+  w.push_flag(role == kContessa);
+  w.push_flag(role == kCaptain || role == kAmbassador);
+  w.push_flag(role >= 0 && role == active_claim_role);
 }
 
 template <int NPlayers>
-int influence_count(const CoupData<NPlayers>& d, int p) {
-  int n = 0;
-  if (!d.revealed[p][0]) ++n;
-  if (!d.revealed[p][1]) ++n;
-  return n;
-}
+struct EncoderCtx {
+  const CoupData<NPlayers>& d;
+  int persp = 0;
+  const CoupBeliefTracker<NPlayers>* bt = nullptr;
 
-int action_type_index(ActionId action) {
-  if (action == kIncomeAction) return 0;
-  if (action == kForeignAidAction) return 1;
-  if (action >= kCoupOffset && action < kCoupOffset + kCoupCount) return 2;
-  if (action == kTaxAction) return 3;
-  if (action >= kAssassinateOffset && action < kAssassinateOffset + kAssassinateCount) return 4;
-  if (action >= kStealOffset && action < kStealOffset + kStealCount) return 5;
-  if (action == kExchangeAction) return 6;
-  return -1;
-}
+  std::array<int, NPlayers> live{};
+  std::array<int, kCharacterCount> public_dead{};
+  std::array<int, kCharacterCount> own_live{};
+  std::array<int, kCharacterCount> ex_drawn{};
+  std::array<int, kCharacterCount> ex_pool{};
+  std::array<int, kCharacterCount> raw_deck_known{};
+  std::array<int, kCharacterCount> guaranteed_deck{};
+  std::array<int, kCharacterCount> max_opp_possible{};
+  std::array<int, NPlayers> tainted_slots{};
+  std::array<int, NPlayers> distinct_post{};
+  std::array<bool, NPlayers> pigeonhole{};
+  std::array<std::array<int, kCharacterCount>, NPlayers> dead_roles{};
 
-// Two-card multiset table (Plan §5.1). 15 entries; m=0..14 corresponds
-// to (R_a, R_b) with R_a ≤ R_b in role-id order:
-//   m=0  (D,D)         m=5  (As,As)        m=10 (Cap,Amb)
-//   m=1  (D,As)        m=6  (As,Cap)       m=11 (Cap,Con)
-//   m=2  (D,Cap)       m=7  (As,Amb)       m=12 (Amb,Amb)
-//   m=3  (D,Amb)       m=8  (As,Con)       m=13 (Amb,Con)
-//   m=4  (D,Con)       m=9  (Cap,Cap)      m=14 (Con,Con)
-struct TwoCardTable {
-  std::array<std::array<int, kCharacterCount>, 15> need;
-  std::array<std::array<int, kCharacterCount>, kCharacterCount> id;
-  TwoCardTable() {
-    for (auto& row : need) row.fill(0);
-    int m = 0;
-    for (int a = 0; a < kCharacterCount; ++a) {
-      for (int b = a; b < kCharacterCount; ++b) {
-        ++need[m][a];
-        ++need[m][b];
-        id[a][b] = m;
-        id[b][a] = m;
-        ++m;
+  int alive_count = 0;
+  int total_live = 0;
+  int opp_hidden_total = 0;
+  int pool_total = 0;
+  int tainted_opp_total = 0;
+  int max_coins = 0;
+  int max_live = 0;
+  int sole_live_leader = -1;
+  int pending_claimer = -1;
+  int pending_role = -1;
+  bool is_own_exchange = false;
+
+  int rel_seat(int abs_p) const {
+    if (abs_p < 0 || abs_p >= NPlayers) return -1;
+    return (abs_p - persp + NPlayers) % NPlayers;
+  }
+
+  int rel_player_key(int abs_p) const {
+    const int rs = rel_seat(abs_p);
+    return rs >= 0 ? (6 + rs) : 0;
+  }
+
+  int rel_role_key(int role) const {
+    return (role >= 0 && role < kCharacterCount) ? (1 + role) : 0;
+  }
+};
+
+template <int NPlayers>
+EncoderCtx<NPlayers> build_context(const CoupData<NPlayers>& d, int persp,
+                                   const CoupBeliefTracker<NPlayers>* bt) {
+  EncoderCtx<NPlayers> c{d, persp, bt};
+  c.is_own_exchange =
+      (d.stage == CoupStage::kExchangeReturn1 ||
+       d.stage == CoupStage::kExchangeReturn2) &&
+      d.active_player == persp;
+
+  for (int p = 0; p < NPlayers; ++p) {
+    if (d.alive[p]) ++c.alive_count;
+    for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
+      if (d.revealed[p][sl]) {
+        const int r = static_cast<int>(d.influence[p][sl]);
+        if (r >= 0 && r < kCharacterCount) {
+          ++c.public_dead[r];
+          ++c.dead_roles[p][r];
+        }
+      } else {
+        ++c.live[p];
+        if (p == persp) {
+          const int r = static_cast<int>(d.influence[p][sl]);
+          if (r >= 0 && r < kCharacterCount) ++c.own_live[r];
+        } else {
+          ++c.opp_hidden_total;
+        }
+      }
+      if (p != persp && !d.revealed[p][sl] &&
+          d.deck_known_taint[persp][p][sl] > 0) {
+        ++c.tainted_slots[p];
+        ++c.tainted_opp_total;
+      }
+    }
+    c.total_live += c.live[p];
+    if (d.alive[p]) {
+      c.max_coins = std::max(c.max_coins, d.coins[p]);
+      if (c.live[p] > c.max_live) {
+        c.max_live = c.live[p];
+        c.sole_live_leader = p;
+      } else if (c.live[p] == c.max_live) {
+        c.sole_live_leader = -1;
       }
     }
   }
-};
-const TwoCardTable& two_card_table() {
-  static const TwoCardTable t{};
-  return t;
+
+  if (c.is_own_exchange) {
+    for (int i = 0; i < kExchangeDrawSlots; ++i) {
+      const int r = static_cast<int>(d.exchange_drawn[i]);
+      if (r >= 0 && r < kCharacterCount) ++c.ex_drawn[r];
+    }
+  }
+  for (int r = 0; r < kCharacterCount; ++r) {
+    c.ex_pool[r] = c.own_live[r] + c.ex_drawn[r];
+    const int accounted = c.public_dead[r] + c.ex_pool[r];
+    c.raw_deck_known[r] =
+        std::max(0, static_cast<int>(d.deck_known[persp][r]));
+    c.guaranteed_deck[r] =
+        std::max(0, c.raw_deck_known[r] - c.tainted_opp_total);
+    c.max_opp_possible[r] =
+        std::max(0, kCardsPerCharacter - accounted - c.guaranteed_deck[r]);
+    c.pool_total += c.max_opp_possible[r];
+  }
+
+  if (bt) {
+    c.pending_claimer = bt->pending_claimer();
+    c.pending_role = bt->pending_claim_role();
+    for (int p = 0; p < NPlayers; ++p) {
+      for (int r = 0; r < kCharacterCount; ++r) {
+        if (bt->post_action_claims(p, r) + bt->post_block_claims(p, r) > 0) {
+          ++c.distinct_post[p];
+        }
+      }
+      c.pigeonhole[p] = c.distinct_post[p] > c.live[p];
+    }
+  }
+  if (c.pending_role < 0) {
+    c.pending_role = d.block_character >= 0 ? static_cast<int>(d.block_character)
+                                            : static_cast<int>(d.claimed_character);
+  }
+  if (c.pending_claimer < 0 && c.pending_role >= 0) {
+    c.pending_claimer = d.block_character >= 0 ? d.blocker : d.active_player;
+  }
+  return c;
 }
 
 }  // namespace
 
 template <int NPlayers>
-const std::array<std::array<int, kCharacterCount>, 15>&
-CoupBeliefTracker<NPlayers>::need_2card() {
-  return two_card_table().need;
+CoupFeatureEncoder<NPlayers>::CoupFeatureEncoder() {
+  layout_.variable_tokens = true;
+  layout_.token_positions = false;
+  layout_.token_dim = kTokenDim;
+  layout_.num_token_types = kNumTokenTypes;
+  layout_.num_entity_ids = kNumEntityIds;
+  layout_.num_anchor_ids = kNumAnchorIds;
+  layout_.num_pointer_heads = kNumPointerHeads;
+  layout_.relation_key_column = kRelKeyCol;
+  layout_.relation_link_column = kRelLinkCol;
+  layout_.relation_link_count = kRelLinkCount;
+  layout_.relation_max_id = kRelMaxId;
+  layout_.graph_sparse_mask = false;
+  layout_.action_token.assign(kActionSpace, -1);
+  layout_.action_head.assign(kActionSpace, -1);
+  layout_.anchor_action.assign(kNumAnchorIds * kNumPointerHeads, -1);
+
+  for (int abs_seat = 0; abs_seat < 4; ++abs_seat) {
+    const int base = abs_seat * kNumPointerHeads;
+    layout_.anchor_action[base + 0] = kCoupOffset + abs_seat;
+    layout_.anchor_action[base + 1] = kAssassinateOffset + abs_seat;
+    layout_.anchor_action[base + 2] = kStealOffset + abs_seat;
+  }
+  for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
+    const int base = (4 + sl) * kNumPointerHeads;
+    layout_.anchor_action[base + 3] = (sl == 0 ? kRevealSlot0 : kRevealSlot1);
+    layout_.anchor_action[base + 4] = (sl == 0 ? kLoseSlot0 : kLoseSlot1);
+  }
+  for (int role = 0; role < kCharacterCount; ++role) {
+    const int base = (6 + role) * kNumPointerHeads;
+    layout_.anchor_action[base + 5] = kReturnDuke + role;
+    layout_.anchor_action[base + 6] = block_action_for_role(role);
+  }
+}
+
+namespace {
+
+template <int NPlayers>
+void emit_global_token(const EncoderCtx<NPlayers>& c, std::vector<float>* out) {
+  const auto& d = c.d;
+  TokenWriter w{out};
+  w.begin(1, 0, CoupFeatureEncoder<NPlayers>::kTokGlobal, 0);
+
+  w.push_oh(static_cast<int>(d.stage), kStageCount);
+  const int act_type = action_to_type(d.declared_action);
+  w.push_oh(act_type, 7);
+  w.push_oh(static_cast<int>(d.claimed_character), kCharacterCount);
+  w.push_oh(static_cast<int>(d.block_character), kCharacterCount);
+
+  w.push(static_cast<float>(std::max<int>(0, d.deck_size)) / 11.0f);
+  w.push(std::min(1.5f, static_cast<float>(std::max(0, d.ply)) / 250.0f));
+  w.push(static_cast<float>(c.alive_count) / static_cast<float>(NPlayers));
+  w.push(static_cast<float>(c.total_live) / static_cast<float>(2 * NPlayers));
+
+  w.push_flag(NPlayers == 2);
+  w.push_flag(NPlayers == 3);
+  w.push_flag(NPlayers == 4);
+  w.push_flag(c.alive_count == 2);
+  w.push_flag(c.alive_count == 3 && c.total_live == 3);
+
+  const bool target_is_persp = (d.action_target == c.persp);
+  const int persp_lives = c.live[c.persp];
+  w.push_flag(d.stage == CoupStage::kChallengeAction && act_type == 4 &&
+              target_is_persp && persp_lives == 2);
+  w.push_flag(d.stage == CoupStage::kCounterAction && act_type == 4 &&
+              target_is_persp && persp_lives == 2);
+  w.push_flag(d.stage == CoupStage::kCounterAction && act_type == 4 &&
+              target_is_persp && persp_lives == 1);
+
+  bool claim_impossible = false;
+  if (c.pending_claimer >= 0 && c.pending_role >= 0 &&
+      c.pending_role < kCharacterCount) {
+    claim_impossible = (c.pending_claimer == c.persp)
+                           ? (c.own_live[c.pending_role] == 0)
+                           : (c.max_opp_possible[c.pending_role] == 0);
+  }
+  w.push_flag(claim_impossible);
+  w.push_flag(c.bt && c.pending_claimer >= 0 && c.pending_role >= 0 &&
+              c.bt->post_caught_bluffs(c.pending_claimer, c.pending_role) > 0);
+  w.push_flag(c.pending_claimer >= 0 && c.pending_claimer < NPlayers &&
+              c.pigeonhole[c.pending_claimer]);
+
+  int distinct_ex = 0;
+  for (int r = 0; r < kCharacterCount; ++r) {
+    if (c.ex_pool[r] > 0) ++distinct_ex;
+  }
+  w.push_flag(c.is_own_exchange);
+  w.push(c.is_own_exchange ? static_cast<float>(d.exchange_held_count) / 4.0f
+                           : 0.0f);
+  w.push(c.is_own_exchange ? static_cast<float>(distinct_ex) / 5.0f : 0.0f);
+
+  w.push_flag(d.stage == CoupStage::kChooseLoseInfluence &&
+              d.current_player == c.persp && act_type == 4 &&
+              target_is_persp && persp_lives == 2 &&
+              c.own_live[kContessa] == 1);
+
+  const bool is_polling =
+      d.stage == CoupStage::kChallengeAction ||
+      d.stage == CoupStage::kChallengeCounter ||
+      (d.stage == CoupStage::kCounterAction && act_type == 1);
+  int total_pollers = 0;
+  if (is_polling) {
+    const int poll_origin = (d.stage == CoupStage::kChallengeCounter)
+                                ? d.blocker
+                                : d.active_player;
+    for (int p = 0; p < NPlayers; ++p) {
+      if (p != poll_origin && d.alive[p]) ++total_pollers;
+    }
+  }
+  const int check_idx = is_polling ? std::max(0, d.challenge_check_index) : 0;
+  const int remaining_pollers =
+      (is_polling && total_pollers > 0)
+          ? std::max(0, total_pollers - 1 - check_idx)
+          : 0;
+  w.push(is_polling ? static_cast<float>(check_idx) / 3.0f : 0.0f);
+  w.push(is_polling ? static_cast<float>(remaining_pollers) / 3.0f : 0.0f);
+  w.push_flag(is_polling && total_pollers > 0 && remaining_pollers == 0);
+
+  w.set_links(c.rel_player_key(d.active_player),
+              c.rel_player_key(d.action_target),
+              c.rel_role_key(c.pending_role),
+              c.rel_player_key(d.challenger),
+              c.rel_player_key(d.blocker));
 }
 
 template <int NPlayers>
-int CoupBeliefTracker<NPlayers>::multiset_id_2card(int a, int b) {
-  return two_card_table().id[a][b];
+void emit_role_tokens(const EncoderCtx<NPlayers>& c, std::vector<float>* out) {
+  const auto& d = c.d;
+  const int claimer_lives =
+      (c.pending_claimer >= 0 && c.pending_claimer < NPlayers)
+          ? c.live[c.pending_claimer]
+          : 0;
+  for (int r = 0; r < kCharacterCount; ++r) {
+    TokenWriter w{out};
+    w.begin(2 + r, 7 + r, CoupFeatureEncoder<NPlayers>::kTokRolePool,
+            c.rel_role_key(r));
+    w.push_oh(r, kCharacterCount);
+    push_role_capabilities(w, r, c.pending_role);
+
+    w.push(static_cast<float>(c.public_dead[r]) / 3.0f);
+    w.push_oh(std::min(c.public_dead[r], 3), 4);
+    w.push(static_cast<float>(c.own_live[r]) / 2.0f);
+    w.push_oh(std::min(c.own_live[r], 2), 3);
+
+    w.push(static_cast<float>(c.ex_drawn[r]) / 2.0f);
+    w.push(static_cast<float>(c.ex_pool[r]) / 4.0f);
+    w.push(static_cast<float>(c.guaranteed_deck[r]) / 3.0f);
+    w.push(static_cast<float>(c.raw_deck_known[r]) / 3.0f);
+
+    w.push(static_cast<float>(c.max_opp_possible[r]) / 3.0f);
+    w.push_oh(std::min(c.max_opp_possible[r], 3), 4);
+
+    w.push(hypergeom_ge1(c.pool_total, c.max_opp_possible[r],
+                         c.opp_hidden_total));
+    const float p_claimer =
+        (c.pending_claimer >= 0 && c.pending_claimer != c.persp)
+            ? hypergeom_ge1(c.pool_total, c.max_opp_possible[r], claimer_lives)
+            : 0.0f;
+    w.push(p_claimer);
+
+    int opp_claims = 0;
+    int opp_caught = 0;
+    bool self_claimed = false;
+    if (c.bt) {
+      for (int p = 0; p < NPlayers; ++p) {
+        const int cl =
+            c.bt->post_action_claims(p, r) + c.bt->post_block_claims(p, r);
+        if (p == c.persp) {
+          self_claimed = cl > 0;
+        } else {
+          opp_claims += cl;
+          opp_caught += c.bt->post_caught_bluffs(p, r);
+        }
+      }
+    }
+    w.push_flag(opp_claims > 0);
+    w.push(std::min(1.0f, static_cast<float>(opp_claims) / 4.0f));
+    w.push(std::min(1.0f, static_cast<float>(opp_caught) / 3.0f));
+    w.push_flag(self_claimed);
+
+    const int claimer_for_r =
+        (c.pending_role == r) ? c.rel_player_key(c.pending_claimer) : 0;
+    w.set_links(claimer_for_r, c.rel_player_key(d.active_player),
+                c.rel_player_key(d.action_target), 0, 0);
+  }
 }
 
-// Masked-state read pattern (BUG-018 / encoder contract): the encoder
-// reads slots through the perspective-masked clone. viz=1 slots carry
-// truth, viz=0 slots carry placeholder sentinels (kPlaceholderInt8 =
-// INT8_MIN for CharId/std::int8_t fields). The placeholder never
-// equals any legitimate character id (0..4), so a `== c` test on a
-// placeholder is always false — char-OH naturally encodes as all-zero
-// for hidden slots without any explicit placeholder branch.
+template <int NPlayers>
+void emit_player_tokens(const EncoderCtx<NPlayers>& c,
+                        std::vector<float>* out) {
+  const auto& d = c.d;
+  for (int pi = 0; pi < NPlayers; ++pi) {
+    const int p = (c.persp + pi) % NPlayers;
+    TokenWriter w{out};
+    w.begin(pi == 0 ? 7 : 8, 1 + p, CoupFeatureEncoder<NPlayers>::kTokPlayer,
+            c.rel_player_key(p));
 
-// Belief-net plan §16. Encoder rewrite — one consolidated per-player
-// loop (no separate "private" pass), single global block, all
-// hand-craft signals removed in favor of belief-net tracker raw counts.
-// The masked clone handles privacy: viz=1 → truth, viz=0 → placeholder
-// (kPlaceholderInt8 = INT8_MIN); `card == c` on placeholder is always
-// false → char-OH zeros out. No `is_self` gate.
+    w.push_oh(pi, 4);
+    w.push_flag(d.alive[p]);
+    w.push_oh(c.live[p], 3);
+
+    const int coins = std::max(0, d.coins[p]);
+    w.push(static_cast<float>(coins) / 12.0f);
+    w.push_flag(coins == 0);
+    w.push_flag(coins >= 2);
+    w.push_flag(coins >= kAssassinateCost);
+    w.push_flag(coins >= kCoupCost);
+    w.push_flag(coins >= kForceCoupThreshold);
+
+    const int need = std::max(0, kCoupCost - coins);
+    w.push(static_cast<float>((need + 2) / 3) / 3.0f);
+    w.push(static_cast<float>(need) / 7.0f);
+    w.push(0.5f * (static_cast<float>(c.live[p]) / 2.0f) +
+           0.5f * std::min(1.0f, static_cast<float>(coins) / 10.0f));
+
+    w.push_flag(c.sole_live_leader == p);
+    w.push_flag(d.alive[p] && coins == c.max_coins && c.max_coins > 0);
+    int steps = 0;
+    if (d.alive[p] && d.active_player >= 0 && d.active_player < NPlayers &&
+        p != d.active_player) {
+      steps = 1;
+      for (int k = 1; k < NPlayers; ++k) {
+        const int q = (d.active_player + k) % NPlayers;
+        if (q == p) break;
+        if (d.alive[q]) ++steps;
+      }
+    }
+    w.push(static_cast<float>(steps) / 3.0f);
+
+    w.push_flag(d.current_player == p);
+    w.push_flag(d.active_player == p);
+    w.push_flag(d.action_target == p);
+    w.push_flag(d.blocker == p);
+    w.push_flag(d.challenger == p);
+
+    w.push(static_cast<float>(c.tainted_slots[p]) / 2.0f);
+    w.push(c.bt ? std::min(1.0f,
+                           static_cast<float>(c.bt->exchange_complete_count(p)) /
+                               4.0f)
+                : 0.0f);
+    w.push(static_cast<float>(c.distinct_post[p]) / 5.0f);
+    w.push_flag(c.pigeonhole[p]);
+
+    for (int r = 0; r < kCharacterCount; ++r) {
+      w.push(c.bt ? std::min(1.0f,
+                             static_cast<float>(c.bt->post_action_claims(p, r)) /
+                                 4.0f)
+                  : 0.0f);
+    }
+    for (int r = 0; r < kCharacterCount; ++r) {
+      w.push(c.bt ? std::min(1.0f,
+                             static_cast<float>(c.bt->post_block_claims(p, r)) /
+                                 4.0f)
+                  : 0.0f);
+    }
+    for (int r = 0; r < kCharacterCount; ++r) {
+      w.push(c.bt ? std::min(1.0f,
+                             static_cast<float>(c.bt->post_caught_bluffs(p, r)) /
+                                 2.0f)
+                  : 0.0f);
+    }
+    for (int r = 0; r < kCharacterCount; ++r) {
+      w.push(c.bt ? std::min(1.0f,
+                             static_cast<float>(c.bt->post_challenges(p, r)) /
+                                 4.0f)
+                  : 0.0f);
+    }
+    w.push(c.bt ? std::min(1.0f,
+                           static_cast<float>(c.bt->post_passed_block_fa(p)) /
+                               4.0f)
+                : 0.0f);
+    w.push(c.bt ? std::min(1.0f,
+                           static_cast<float>(c.bt->post_passed_block_steal(p)) /
+                               4.0f)
+                : 0.0f);
+    w.push(c.bt ? std::min(1.0f,
+                           static_cast<float>(
+                               c.bt->post_passed_block_assassinate(p)) /
+                               2.0f)
+                : 0.0f);
+    for (int r = 0; r < kCharacterCount; ++r) {
+      w.push(c.bt ? std::min(1.0f,
+                             static_cast<float>(c.bt->pre_claim_count(p, r)) /
+                                 4.0f)
+                  : 0.0f);
+    }
+    for (int r = 0; r < kCharacterCount; ++r) {
+      w.push(static_cast<float>(c.dead_roles[p][r]) / 2.0f);
+    }
+    const int rk = c.bt ? static_cast<int>(c.bt->last_reshuffle_kind(p)) : 0;
+    w.push_oh(rk, 3);
+    const int last_rev = c.bt ? c.bt->last_revealed_role(p) : -1;
+    w.push_oh(last_rev, kCharacterCount);
+
+    int next_alive = -1;
+    for (int k = 1; k < NPlayers; ++k) {
+      const int q = (p + k) % NPlayers;
+      if (d.alive[q]) {
+        next_alive = q;
+        break;
+      }
+    }
+    const int claim_link = (c.pending_claimer == p) ? c.pending_role : -1;
+    w.set_links(c.rel_player_key(next_alive), c.rel_player_key(d.action_target),
+                c.rel_role_key(claim_link), c.rel_role_key(last_rev), 0);
+  }
+}
+
+template <int NPlayers>
+void emit_slot_tokens(const EncoderCtx<NPlayers>& c, std::vector<float>* out) {
+  const auto& d = c.d;
+  const int act_type = action_to_type(d.declared_action);
+  const int card0 = static_cast<int>(d.influence[c.persp][0]);
+  const int card1 = static_cast<int>(d.influence[c.persp][1]);
+  const bool both_live = !d.revealed[c.persp][0] && !d.revealed[c.persp][1];
+  const bool dup_live = both_live && card0 >= 0 && card0 == card1;
+
+  for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
+    const bool rev = d.revealed[c.persp][sl];
+    const int card = static_cast<int>(d.influence[c.persp][sl]);
+    const bool valid_card = card >= 0 && card < kCharacterCount;
+
+    TokenWriter w{out};
+    w.begin(9, 5 + sl, CoupFeatureEncoder<NPlayers>::kTokMySlot, 0);
+    w.push_flag(rev);
+    w.push_flag(!rev);
+    w.push_oh(valid_card ? card : -1, kCharacterCount);
+    w.push_flag(!rev && dup_live);
+    w.push_flag(!rev && valid_card && c.pending_claimer == c.persp &&
+                c.pending_role == card);
+    w.push(valid_card ? static_cast<float>(c.public_dead[card]) / 3.0f : 0.0f);
+    w.push(valid_card ? static_cast<float>(c.guaranteed_deck[card]) / 3.0f
+                      : 0.0f);
+    w.push_flag(c.bt && valid_card &&
+                (c.bt->post_action_claims(c.persp, card) +
+                 c.bt->post_block_claims(c.persp, card)) > 0);
+
+    bool util_now = false;
+    if (!rev && valid_card) {
+      if (d.stage == CoupStage::kDeclareAction && d.current_player == c.persp) {
+        util_now = (card == kDuke || card == kAssassin || card == kCaptain ||
+                    card == kAmbassador);
+      } else if (d.stage == CoupStage::kCounterAction &&
+                 d.current_player == c.persp) {
+        util_now = (act_type == 1 && card == kDuke) ||
+                   (act_type == 4 && card == kContessa) ||
+                   (act_type == 5 && (card == kCaptain || card == kAmbassador));
+      } else if ((d.stage == CoupStage::kChallengeAction ||
+                  d.stage == CoupStage::kChallengeCounter) &&
+                 c.pending_claimer == c.persp) {
+        util_now = (card == c.pending_role);
+      } else if (d.stage == CoupStage::kChooseLoseInfluence &&
+                 d.current_player == c.persp && act_type == 4 &&
+                 d.action_target == c.persp && card == kContessa) {
+        util_now = true;
+      } else if (c.is_own_exchange) {
+        util_now = true;
+      }
+    }
+    w.push_flag(util_now);
+    push_role_capabilities(w, valid_card ? card : -1, c.pending_role);
+    const bool must_keep_contessa =
+        !rev && valid_card && card == kContessa &&
+        d.stage == CoupStage::kChooseLoseInfluence &&
+        d.current_player == c.persp && act_type == 4 &&
+        d.action_target == c.persp && c.own_live[kContessa] == 1;
+    w.push_flag(must_keep_contessa);
+
+    w.set_links(6, valid_card ? c.rel_role_key(card) : 0, 0, 0, 0);
+  }
+}
+
+template <int NPlayers>
+void emit_history_tokens(const EncoderCtx<NPlayers>& c,
+                         std::vector<float>* out) {
+  if (!c.bt) return;
+  const int n_hist = c.bt->history_size();
+  for (int k = 0; k < n_hist; ++k) {
+    const CoupHistoryEntry& e = c.bt->history_entry(n_hist - 1 - k);
+    TokenWriter w{out};
+    w.begin(10, 0, CoupFeatureEncoder<NPlayers>::kTokHistory, 0);
+    w.push_oh(k, CoupBeliefTracker<NPlayers>::kMaxHistoryEvents);
+    w.push(static_cast<float>(k) / 4.0f);
+    w.push_oh(static_cast<int>(e.kind), kCoupHistoryKindCount);
+    w.push_oh(c.rel_seat(e.actor), 4);
+    w.push_oh(c.rel_seat(e.target), 4);
+    w.push_oh(static_cast<int>(e.role), kCharacterCount);
+    w.push(static_cast<float>(e.coins) / 12.0f);
+    w.push(static_cast<float>(e.lives) / 2.0f);
+    const bool same_epoch = e.actor >= 0 && e.actor < NPlayers &&
+                            e.epoch == c.bt->reshuffle_epoch(e.actor);
+    w.push_flag(same_epoch);
+    w.push_oh(e.kind != 0 ? static_cast<int>(e.action_type) : -1, 7);
+    w.push_flag(e.kind != 0 && e.flag != 0);
+
+    w.set_links(c.rel_player_key(e.actor), c.rel_player_key(e.target),
+                c.rel_role_key(e.role), 0, 0);
+  }
+}
+
+}  // namespace
+
 template <int NPlayers>
 void CoupFeatureEncoder<NPlayers>::encode_features(
     const IGameState& masked_state,
     int perspective_player,
     const IBeliefTracker* tracker,
     std::vector<float>* out) const {
-  const auto* s = dynamic_cast<const CoupState<NPlayers>*>(&masked_state);
-  if (!s || !out || perspective_player < 0 ||
-      perspective_player >= NPlayers) {
-    return;
-  }
-  const auto& d = s->data;
-  const auto* bt =
-      dynamic_cast<const CoupBeliefTracker<NPlayers>*>(tracker);
-
-  auto clamp_norm = [](int x) -> float {
-    if (x < 0) return 0.0f;
-    if (x > 4) return 1.0f;
-    return static_cast<float>(x) * 0.25f;
-  };
-
-  // ---- Per-player block (46 each), rotated so perspective is index 0 ----
-  for (int pi = 0; pi < NPlayers; ++pi) {
-    const int pid = (perspective_player + pi) % NPlayers;
-
-    // alive(1), coins/12(1)
-    out->push_back(d.alive[pid] ? 1.0f : 0.0f);
-    out->push_back(static_cast<float>(d.coins[pid]) / 12.0f);
-
-    // 2 x { revealed?(1) + char-OH(5) } = 12.
-    // The masked clone makes this work uniformly: viz=1 (own unrevealed
-    // + any-perspective revealed) carries truth; viz=0 (other
-    // perspective unrevealed) carries placeholder → char-OH zeros.
-    // `revealed?` flag is always public.
-    for (int sl = 0; sl < 2; ++sl) {
-      const bool rev = d.revealed[pid][sl];
-      out->push_back(rev ? 1.0f : 0.0f);
-      const std::int8_t card = d.influence[pid][sl];
-      for (int c = 0; c < kCharacterCount; ++c) {
-        out->push_back(card == c ? 1.0f : 0.0f);
-      }
-    }
-
-    // role flags (4): active / target / blocker / challenger.
-    out->push_back(d.active_player == pid ? 1.0f : 0.0f);
-    out->push_back(d.action_target == pid ? 1.0f : 0.0f);
-    out->push_back(d.blocker == pid ? 1.0f : 0.0f);
-    out->push_back(d.challenger == pid ? 1.0f : 0.0f);
-
-    // 4 x belief-net raw counts (5 each = 20).
-    for (int c = 0; c < kCharacterCount; ++c) {
-      out->push_back(bt ? clamp_norm(bt->pre_claim_count(pid, c)) : 0.0f);
-    }
-    for (int c = 0; c < kCharacterCount; ++c) {
-      out->push_back(bt ? clamp_norm(bt->post_claim_count(pid, c)) : 0.0f);
-    }
-    for (int c = 0; c < kCharacterCount; ++c) {
-      out->push_back(
-          bt ? clamp_norm(bt->pre_challenge_initiated(pid, c)) : 0.0f);
-    }
-    for (int c = 0; c < kCharacterCount; ++c) {
-      out->push_back(
-          bt ? clamp_norm(bt->post_challenge_initiated(pid, c)) : 0.0f);
-    }
-
-    // last_reshuffle_kind OH (3): {None, Exchange, RevealTruthful}.
-    int kind = 0;
-    if (bt) kind = static_cast<int>(bt->last_reshuffle_kind(pid));
-    for (int j = 0; j < 3; ++j) {
-      out->push_back(kind == j ? 1.0f : 0.0f);
-    }
-    // last_revealed_role OH (5). -1 unless kind == RevealTruthful.
-    int rev_role = bt ? bt->last_revealed_role(pid) : -1;
-    for (int c = 0; c < kCharacterCount; ++c) {
-      out->push_back(rev_role == c ? 1.0f : 0.0f);
-    }
-
-    // exchange_complete_count / 4 clamped to [0, 1] (1). Counts the number
-    // of times this player has successfully completed an Exchange
-    // (Ambassador action, including the case where the claim was
-    // challenged but proven truthful) — i.e. exchange_complete events.
-    out->push_back(bt ? clamp_norm(bt->exchange_complete_count(pid)) : 0.0f);
-  }
-
-  // ---- Global block (47 + N) ----
-  // stage OH (11)
-  const int stage_idx = static_cast<int>(d.stage);
-  for (int i = 0; i < kStageCount; ++i) {
-    out->push_back(i == stage_idx ? 1.0f : 0.0f);
-  }
-
-  // declared_action_type OH (7).
-  const int action_type = action_type_index(d.declared_action);
-  constexpr int kActionTypeCount = 7;
-  for (int i = 0; i < kActionTypeCount; ++i) {
-    out->push_back(i == action_type ? 1.0f : 0.0f);
-  }
-
-  // claimed_character OH (5).
-  for (int c = 0; c < kCharacterCount; ++c) {
-    out->push_back(d.claimed_character == c ? 1.0f : 0.0f);
-  }
-
-  // block_character OH (5).
-  for (int c = 0; c < kCharacterCount; ++c) {
-    out->push_back(d.block_character == c ? 1.0f : 0.0f);
-  }
-
-  // pending_claimer relative-to-perspective OH (N). Tracker is
-  // authoritative; `randomize_unseen` does not use this field but the
-  // encoder does (see plan §16 table).
-  for (int pi = 0; pi < NPlayers; ++pi) {
-    const int pid = (perspective_player + pi) % NPlayers;
-    const bool match = bt && bt->pending_claimer() == pid;
-    out->push_back(match ? 1.0f : 0.0f);
-  }
-
-  // pending_challenged (1).
-  out->push_back((bt && bt->pending_challenged()) ? 1.0f : 0.0f);
-
-  // ply / 200 (1).
-  constexpr float kMaxPlies = 200.0f;
-  out->push_back(static_cast<float>(d.ply) / kMaxPlies);
-
-  // remaining[R] (5): observer-derived unseen pool. Total 3 per role
-  // minus publicly revealed minus observer's own unrevealed. Other
-  // players' unrevealed slots are viz=0 → placeholder, contribute
-  // nothing — exactly what the belief net is estimating.
-  std::array<int, kCharacterCount> revealed_count{};
-  for (int p = 0; p < NPlayers; ++p) {
-    for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
-      if (d.revealed[p][sl]) {
-        const int role = static_cast<int>(d.influence[p][sl]);
-        if (role >= 0 && role < kCharacterCount) {
-          ++revealed_count[role];
-        }
-      }
-    }
-  }
-  std::array<int, kCharacterCount> own_unrevealed{};
-  for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
-    if (!d.revealed[perspective_player][sl]) {
-      const int role = static_cast<int>(d.influence[perspective_player][sl]);
-      if (role >= 0 && role < kCharacterCount) {
-        ++own_unrevealed[role];
-      }
-    }
-  }
-  // remaining[R] normalized by kCardsPerCharacter → [0, 1].
-  constexpr float kInvCardsPerChar =
-      1.0f / static_cast<float>(kCardsPerCharacter);
-  for (int r = 0; r < kCharacterCount; ++r) {
-    const int rem =
-        kCardsPerCharacter - revealed_count[r] - own_unrevealed[r];
-    out->push_back(static_cast<float>(std::max(0, rem)) * kInvCardsPerChar);
-  }
-
-  // 2 x exchange_drawn { occupied?(1) + char-OH(5) } = 12. The masked
-  // clone's viz controlled by `reveal_slot_to(active)` — only during the two
-  // ExchangeReturn stages on the active player's perspective does this
-  // carry truth; otherwise placeholder → both `occupied?` and OH zero.
-  // `occupied = (xd != placeholder && xd >= 0)`. The first half of the
-  // condition catches viz=0 (placeholder = INT8_MIN, < 0); the second
-  // catches the `-1` in-bounds sentinel rules use after Return1.
-  for (int i = 0; i < kExchangeDrawSlots; ++i) {
-    const std::int8_t xd = d.exchange_drawn[i];
-    const bool occupied = xd >= 0;
-    out->push_back(occupied ? 1.0f : 0.0f);
-    for (int c = 0; c < kCharacterCount; ++c) {
-      out->push_back((occupied && xd == c) ? 1.0f : 0.0f);
-    }
-  }
-}
-
-template <int NPlayers>
-void CoupBeliefTracker<NPlayers>::init(
-    IGameState& /*state*/, int perspective,
-    const AnyMap& /*payload*/) {
-  // Walker-driven init: `viz::apply_public_snapshot` already wrote the
-  // public projection (every viz=1 slot's value, plus the perspective's
-  // full viz slice) into `state` before this call — including the
-  // perspective's owner_only influence slots, which ride directly on the
-  // wire's per-slot value pairs. The tracker has no perspective-private
-  // bootstrap to seed; just remember perspective for `randomize_unseen`
-  // and reset signal memory.
-  perspective_player_ = perspective;
-  for (auto& row : pre_claim_counts_) row.fill(0);
-  for (auto& row : post_claim_counts_) row.fill(0);
-  for (auto& row : pre_challenge_initiated_) row.fill(0);
-  for (auto& row : post_challenge_initiated_) row.fill(0);
-  last_reshuffle_kind_.fill(ReshuffleKind::kNone);
-  last_revealed_role_.fill(-1);
-  exchange_complete_counts_.fill(0);
-  pending_claimer_ = -1;
-  pending_claim_role_ = -1;
-  pending_challenged_ = false;
-}
-
-template <int NPlayers>
-void CoupBeliefTracker<NPlayers>::observe_public_event(
-    int actor,
-    ActionId action,
-    const std::vector<PublicEvent>& events) {
-  // Tracker fed by two inputs:
-  //   1. Action-level: claim openings (post_claim_counts_) and challenge
-  //      declarations (post_challenge_initiated_).
-  //   2. Event-level: stage-boundary events emitted by
-  //      `coup_events::extract_events_only`. Reshuffle events
-  //      (claim_resolved_truthful / block_resolved_truthful /
-  //      exchange_complete) promote post→pre so the belief feature
-  //      extractor can distinguish "evidence carried over a reshuffle"
-  //      from "evidence accrued since".
-
-  // ----- Action-level (claim opening + challenge declaration) -----
-  const int claimed = claim_role_for_action(action);
-  if (claimed >= 0) {
-    pending_claimer_ = actor;
-    pending_claim_role_ = claimed;
-    pending_challenged_ = false;
-    if (actor >= 0 && actor < NPlayers) {
-      post_claim_counts_[actor][claimed] += 1;
-    }
-  } else if (action == kChallengeAction) {
-    if (pending_claim_role_ >= 0 && actor >= 0 && actor < NPlayers) {
-      post_challenge_initiated_[actor][pending_claim_role_] += 1;
-    }
-    pending_challenged_ = true;
-  }
-
-  // ----- Event-level -----
-  for (const auto& evt : events) {
-    const auto& payload = evt.second;
-    if (evt.first == "claim_resolved_truthful") {
-      auto it_c = payload.find("claimer");
-      auto it_r = payload.find("role");
-      if (it_c == payload.end() || it_r == payload.end()) continue;
-      int c = std::any_cast<int>(it_c->second);
-      int r = std::any_cast<int>(it_r->second);
-      if (c < 0 || c >= NPlayers) continue;
-      if (r < 0 || r >= kCharacterCount) continue;
-      promote_post_to_pre(c);
-      last_reshuffle_kind_[c] = ReshuffleKind::kRevealTruthful;
-      last_revealed_role_[c] = static_cast<std::int8_t>(r);
-      if (pending_claimer_ == c && pending_claim_role_ == r) {
-        pending_claimer_ = -1;
-        pending_claim_role_ = -1;
-        pending_challenged_ = false;
-      }
-    } else if (evt.first == "block_resolved_truthful") {
-      auto it_b = payload.find("blocker");
-      auto it_r = payload.find("role");
-      if (it_b == payload.end() || it_r == payload.end()) continue;
-      int b = std::any_cast<int>(it_b->second);
-      int r = std::any_cast<int>(it_r->second);
-      if (b < 0 || b >= NPlayers) continue;
-      if (r < 0 || r >= kCharacterCount) continue;
-      promote_post_to_pre(b);
-      last_reshuffle_kind_[b] = ReshuffleKind::kRevealTruthful;
-      last_revealed_role_[b] = static_cast<std::int8_t>(r);
-      if (pending_claimer_ == b && pending_claim_role_ == r) {
-        pending_claimer_ = -1;
-        pending_claim_role_ = -1;
-        pending_challenged_ = false;
-      }
-    } else if (evt.first == "claim_unchallenged") {
-      auto it_c = payload.find("claimer");
-      auto it_r = payload.find("role");
-      if (it_c == payload.end() || it_r == payload.end()) continue;
-      int c = std::any_cast<int>(it_c->second);
-      int r = std::any_cast<int>(it_r->second);
-      if (c < 0 || c >= NPlayers) continue;
-      if (r < 0 || r >= kCharacterCount) continue;
-      if (pending_claimer_ == c && pending_claim_role_ == r) {
-        pending_claimer_ = -1;
-        pending_claim_role_ = -1;
-        pending_challenged_ = false;
-      }
-    } else if (evt.first == "block_unchallenged") {
-      auto it_b = payload.find("blocker");
-      auto it_r = payload.find("role");
-      if (it_b == payload.end() || it_r == payload.end()) continue;
-      int b = std::any_cast<int>(it_b->second);
-      int r = std::any_cast<int>(it_r->second);
-      if (b < 0 || b >= NPlayers) continue;
-      if (r < 0 || r >= kCharacterCount) continue;
-      if (pending_claimer_ == b && pending_claim_role_ == r) {
-        pending_claimer_ = -1;
-        pending_claim_role_ = -1;
-        pending_challenged_ = false;
-      }
-    } else if (evt.first == "exchange_complete") {
-      auto it_p = payload.find("player");
-      if (it_p == payload.end()) continue;
-      int p = std::any_cast<int>(it_p->second);
-      if (p < 0 || p >= NPlayers) continue;
-      promote_post_to_pre(p);
-      last_reshuffle_kind_[p] = ReshuffleKind::kExchange;
-      last_revealed_role_[p] = -1;
-      exchange_complete_counts_[p] += 1;
-    }
-  }
-}
-
-// randomize_unseen: viz-driven determinization. Reads which slots the
-// observer can legitimately see from `state.viz_` (rules are sole viz
-// writer), consumes those slots from the pool of remaining role counts,
-// and weighted-samples the rest into viz=0 slots.
-//
-// Slot inventory:
-//   - influence[p][s] (owner_only_first_axis): observer sees iff
-//       viz["influence"][p, s, observer] == 1. Base owner_only_first_axis
-//       gives viz[p, *, p] = 1 for the owner. Rules call reveal_slot on
-//       lose-influence and on successful challenge → viz[p, s, *] = 1.
-//   - exchange_drawn[i] (all_hidden base): observer sees iff
-//       viz["exchange_drawn"][i, observer] == 1. Rules call
-//       reveal_slot_to(active_player) during exchange.
-//   - deck_count[c] (all_hidden): never visible. The pool's residual
-//       distribution is written here; deck_size scalar is public and
-//       preserved.
-template <int NPlayers>
-void CoupBeliefTracker<NPlayers>::randomize_unseen(
-    IGameState& state, int observer, std::mt19937_64& rng) const {
-  auto* s = dynamic_cast<CoupState<NPlayers>*>(&state);
-  if (!s) return;
-  auto& d = s->data;
-  if (observer < 0 || observer >= NPlayers) return;
-
-  const auto& influence_viz = viz::viz_get(state, "influence");
-  const auto& exchange_viz = viz::viz_get(state, "exchange_drawn");
-  const int n_viewers = influence_viz.viewer_count();
-  if (observer >= n_viewers) return;
-
-  auto influence_visible = [&](int p, int sl) -> bool {
-    const std::size_t base = viz::flat_offset_data_only(
-        influence_viz.shape, std::vector<int>{p, sl});
-    return influence_viz.data[base + static_cast<std::size_t>(observer)] != 0;
-  };
-  auto exchange_visible = [&](int i) -> bool {
-    const std::size_t base = viz::flat_offset_data_only(
-        exchange_viz.shape, std::vector<int>{i});
-    return exchange_viz.data[base + static_cast<std::size_t>(observer)] != 0;
-  };
-
-  // ------------------------------------------------------------------
-  // Step 1: compute `remaining[role]` — copies of each role still
-  // unaccounted for from the observer's perspective. Visible influence
-  // and visible exchange_drawn slots consume from the pool; everything
-  // else (including the entire deck and any opp's hidden slots) must
-  // come out of the residual.
-  // ------------------------------------------------------------------
-  std::array<int, kCharacterCount> remaining{};
-  for (int c = 0; c < kCharacterCount; ++c) {
-    remaining[static_cast<size_t>(c)] = kCardsPerCharacter;
-  }
-  auto consume = [&](CharId card) {
-    if (card >= 0 && card < kCharacterCount &&
-        remaining[static_cast<size_t>(card)] > 0) {
-      remaining[static_cast<size_t>(card)]--;
-    }
-  };
-
-  for (int p = 0; p < NPlayers; ++p) {
-    for (int sl = 0; sl < 2; ++sl) {
-      if (influence_visible(p, sl)) consume(d.influence[p][sl]);
-    }
-  }
-  // Exchange in-flight count comes from the public fields `stage` +
-  // `exchange_held_count` rather than from `d.exchange_drawn[i]` itself.
-  // Per DEC-003, viz=0 slots hold semantically-undefined bytes (stale
-  // values left over from prior ply's apply_public_snapshot). Reading
-  // `d.exchange_drawn[i] >= 0` on a viz=0 slot to decide if it's
-  // "occupied" violates the contract: e.g. after kExchangeReturn1
-  // sets the truth slot to -1 and resets viz, the session's stored
-  // value (e.g. 0 = Duke from the prior ply) makes the slot look
-  // occupied to the next sim's randomize_unseen — pool inconsistent.
-  const bool exchange_active =
-      (d.stage == CoupStage::kExchangeReturn1 ||
-       d.stage == CoupStage::kExchangeReturn2);
-  int drawn_in_flight = 0;
-  if (exchange_active && d.active_player >= 0 && d.active_player < NPlayers) {
-    drawn_in_flight =
-        static_cast<int>(d.exchange_held_count) -
-        influence_count(d, d.active_player);
-    if (drawn_in_flight < 0) drawn_in_flight = 0;
-    if (drawn_in_flight > kExchangeDrawSlots) {
-      drawn_in_flight = kExchangeDrawSlots;
-    }
-  }
-  int visible_drawn_count = 0;
-  for (int i = 0; i < kExchangeDrawSlots; ++i) {
-    if (exchange_active && exchange_visible(i) && d.exchange_drawn[i] >= 0) {
-      consume(d.exchange_drawn[i]);
-      ++visible_drawn_count;
-    }
-  }
-
-  // ------------------------------------------------------------------
-  // Step 2: enumerate hidden slots, grouped by owner.
-  //   - For each opponent: the (≤ 2) viz=0 influence slots they hold +
-  //     any in-flight exchange-drawn slot owned by an active opponent.
-  //   - For the active player: their own in-flight exchange-drawn
-  //     slots when they're the observer's opponent (covered above) or
-  //     simply ignored when they're the observer themselves (observer-
-  //     owned exchange slots are viz=1 to observer, won't be hidden).
-  //   - Deck residual (deck_size copies, content unordered).
-  // ------------------------------------------------------------------
-  constexpr int kXBase = 100;
-  struct OwnerSlots {
-    int owner;
-    std::vector<int> slot_idx;  // 0/1 for influence, kXBase+i for exchange
-  };
-  std::array<OwnerSlots, NPlayers> per_owner{};
-  for (int p = 0; p < NPlayers; ++p) per_owner[p].owner = p;
-  for (int p = 0; p < NPlayers; ++p) {
-    for (int sl = 0; sl < 2; ++sl) {
-      if (!influence_visible(p, sl)) {
-        per_owner[p].slot_idx.push_back(sl);
-      }
-    }
-  }
-  // A drawn slot the observer cannot see holds an undefined value on a
-  // session state (e.g. the observer's own slot emptied by Return1 still
-  // carries the returned character). Reset it to the rules' "empty"
-  // marker; slots that do hold a hidden in-flight card are refilled below.
-  for (int i = 0; i < kExchangeDrawSlots; ++i) {
-    if (!exchange_visible(i)) d.exchange_drawn[i] = -1;
-  }
-  if (exchange_active && drawn_in_flight > visible_drawn_count) {
-    int hidden_to_assign = drawn_in_flight - visible_drawn_count;
-    const int active = d.active_player;
-    if (active >= 0 && active < NPlayers) {
-      // Rules treat a slot as occupied iff the exchanging player sees it
-      // (exchange_slot_live), so the hidden cards must go to exactly those
-      // slots. That column of `exchange_drawn` is not synced to other
-      // seats (VizSync::kReceiverOnly), which is fine: another seat's
-      // exchange is never in flight at a search root — only on a truth
-      // clone, where the column is exact.
-      for (int i = 0; i < kExchangeDrawSlots && hidden_to_assign > 0; ++i) {
-        const std::size_t base = viz::flat_offset_data_only(
-            exchange_viz.shape, std::vector<int>{i});
-        const bool live_for_active =
-            exchange_viz.data[base + static_cast<std::size_t>(active)] != 0;
-        if (!exchange_visible(i) && live_for_active) {
-          per_owner[active].slot_idx.push_back(kXBase + i);
-          --hidden_to_assign;
-        }
-      }
-    }
-    if (hidden_to_assign != 0) {
-      throw std::logic_error(
-          "CoupBeliefTracker::randomize_unseen: another seat's exchange is "
-          "in flight but its drawn slots are not marked visible to it "
-          "(observer=" + std::to_string(observer) + ")");
-    }
-  }
-
-  // Total hidden slots (excluding deck) — used for the pool sanity check.
-  int hidden_owner_slots = 0;
-  for (int p = 0; p < NPlayers; ++p) {
-    hidden_owner_slots += static_cast<int>(per_owner[p].slot_idx.size());
-  }
-  const int deck_size = static_cast<int>(d.deck_size);
-  const int total_hidden_slots = hidden_owner_slots + deck_size;
-
-  const int total_remaining =
-      std::accumulate(remaining.begin(), remaining.end(), 0);
-  if (total_remaining != total_hidden_slots) {
-    throw std::logic_error(
-        "CoupBeliefTracker::randomize_unseen: pool inconsistency "
-        "(remaining=" + std::to_string(total_remaining) +
-        ", hidden_slots=" + std::to_string(total_hidden_slots) +
-        ", observer=" + std::to_string(observer) + ")");
-  }
-
-  // Observer's own hidden slots cannot exist — observer's influence is
-  // viz=1 to themselves by construction.
-  if (!per_owner[observer].slot_idx.empty()) {
-    throw std::logic_error(
-        "CoupBeliefTracker::randomize_unseen: hidden slot owned by "
-        "observer (viz mis-tagged) — observer=" +
-        std::to_string(observer));
-  }
-
-  // ------------------------------------------------------------------
-  // Step 3: fill viz=0 slots from `remaining`.
-  //
-  // - Belief-net path (pi_valid_ && pi_observer_==observer): per-opp
-  //   multiset categorical, branch selected by alive count
-  //   (alive=2 → 15-way two-card, alive=1 → 5-way single), with
-  //   feasibility mask `need[m][R] ≤ remaining[R]`. Belief is per-opp,
-  //   not per-slot, so opps are processed independently.
-  //
-  // - Fallback (no belief net): just shuffle `remaining` over every
-  //   hidden slot uniformly without replacement. No per-opp aggregation,
-  //   no priors, no signals_ — every viz=0 slot draws from the same
-  //   residual pool with weight = remaining[R].
-  // ------------------------------------------------------------------
-  const bool use_belief_net = pi_valid_ && pi_observer_ == observer;
-  auto opp_index = [observer](int p) {
-    return (p - observer - 1 + NPlayers) % NPlayers;
-  };
-
-  auto write_owner_slots = [&](int owner,
-                               const std::array<int, kCharacterCount>& fills) {
-    int next_role = 0;
-    int remaining_copies = fills[next_role];
-    for (int slot_idx : per_owner[owner].slot_idx) {
-      while (remaining_copies == 0 && next_role + 1 < kCharacterCount) {
-        ++next_role;
-        remaining_copies = fills[next_role];
-      }
-      const CharId picked = static_cast<CharId>(next_role);
-      --remaining_copies;
-      if (slot_idx >= kXBase) {
-        d.exchange_drawn[slot_idx - kXBase] = picked;
-      } else {
-        d.influence[owner][slot_idx] = picked;
-      }
-    }
-  };
-
-  // ------------------------------------------------------------------
-  // Observer's certain knowledge of the court deck (CoupData::deck_known):
-  // `known[c]` copies of c lie in the deck or in one of the `tainted`
-  // slots. Every produced world must honor it — otherwise an opponent
-  // gets dealt a card the observer itself put back into the deck. The
-  // other seats' knowledge rows are hidden from the observer: clear them.
-  // ------------------------------------------------------------------
-  std::array<int, kCharacterCount> known{};
-  int known_total = 0;
-  for (int c = 0; c < kCharacterCount; ++c) {
-    known[c] = std::max(0, static_cast<int>(d.deck_known[observer][c]));
-    known_total += known[c];
-  }
-  std::vector<std::pair<int, int>> tainted;
-  for (int q = 0; q < NPlayers; ++q) {
-    if (q == observer) continue;
-    for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
-      if (d.deck_known_taint[observer][q][sl] > 0) tainted.emplace_back(q, sl);
-    }
-    d.deck_known[q].fill(0);
-    for (auto& row : d.deck_known_taint[q]) row.fill(0);
-  }
-
-  // One complete draw of all hidden owner slots plus the deck residual
-  // from the same pool. With `pin_known_in_deck` the known cards are
-  // placed in the deck first (exact when no slot is tainted: they are
-  // specific cards that never left the deck). (Body keeps the pre-existing
-  // indentation of steps 3 and 4.)
-  const std::array<int, kCharacterCount> pool = remaining;
-  std::array<int, kCharacterCount> deck_fill{};
-  auto sample_world = [&](bool pin_known_in_deck) {
-  remaining = pool;
-  deck_fill.fill(0);
-  int deck_remaining = deck_size;
-  if (pin_known_in_deck) {
-    for (int c = 0; c < kCharacterCount; ++c) {
-      if (known[c] > remaining[c]) {
-        throw std::logic_error(
-            "CoupBeliefTracker::randomize_unseen: deck_known exceeds the "
-            "unseen pool (observer=" + std::to_string(observer) + ")");
-      }
-      remaining[c] -= known[c];
-      deck_fill[c] = known[c];
-    }
-    if (known_total > deck_size) {
-      throw std::logic_error(
-          "CoupBeliefTracker::randomize_unseen: deck_known exceeds deck_size");
-    }
-    deck_remaining -= known_total;
-  }
-
-  if (use_belief_net) {
-    std::vector<int> opp_order;
-    opp_order.reserve(NPlayers - 1);
-    for (int p = 0; p < NPlayers; ++p) {
-      if (p == observer) continue;
-      if (per_owner[p].slot_idx.empty()) continue;
-      opp_order.push_back(p);
-    }
-    std::shuffle(opp_order.begin(), opp_order.end(), rng);
-
-    const auto& need_2 = two_card_table().need;
-
-    auto sample_branch = [&](const std::vector<double>& branch_logits,
-                             const std::vector<bool>& feasible) -> int {
-      double m = -std::numeric_limits<double>::infinity();
-      for (size_t h = 0; h < branch_logits.size(); ++h) {
-        if (feasible[h] && branch_logits[h] > m) m = branch_logits[h];
-      }
-      if (!std::isfinite(m)) return -1;
-      std::vector<double> w(branch_logits.size(), 0.0);
-      double total = 0.0;
-      for (size_t h = 0; h < branch_logits.size(); ++h) {
-        if (!feasible[h]) continue;
-        w[h] = std::exp(branch_logits[h] - m);
-        total += w[h];
-      }
-      if (!(total > 0.0)) return -1;
-      std::uniform_real_distribution<double> dist(0.0, total);
-      const double u = dist(rng);
-      double acc = 0.0;
-      for (size_t h = 0; h < branch_logits.size(); ++h) {
-        acc += w[h];
-        if (u < acc) return static_cast<int>(h);
-      }
-      for (int h = static_cast<int>(branch_logits.size()) - 1; h >= 0; --h) {
-        if (w[h] > 0.0) return h;
-      }
-      return -1;
-    };
-
-    for (int owner : opp_order) {
-      const int n_unknown = static_cast<int>(per_owner[owner].slot_idx.size());
-      std::array<int, kCharacterCount> fills{};
-
-      if (n_unknown == 2) {
-        std::vector<double> logits(15, 0.0);
-        std::vector<bool> feasible(15, true);
-        const int oi = opp_index(owner);
-        for (int h = 0; h < 15; ++h) {
-          const float p = pi_hand_[oi][CoupBeliefTracker<NPlayers>::
-                                          kBeliefBranch2 + h];
-          logits[h] = std::log(static_cast<double>(p) + 1e-30);
-        }
-        for (int h = 0; h < 15; ++h) {
-          for (int r = 0; r < kCharacterCount; ++r) {
-            if (need_2[h][r] > remaining[r]) { feasible[h] = false; break; }
-          }
-        }
-        const int picked = sample_branch(logits, feasible);
-        if (picked < 0) {
-          throw std::logic_error(
-              "CoupBeliefTracker::randomize_unseen: no feasible 2-card "
-              "multiset for owner=" + std::to_string(owner));
-        }
-        for (int r = 0; r < kCharacterCount; ++r) fills[r] = need_2[picked][r];
-      } else if (n_unknown == 1) {
-        std::vector<double> logits(kCharacterCount, 0.0);
-        std::vector<bool> feasible(kCharacterCount, true);
-        const int oi = opp_index(owner);
-        for (int r = 0; r < kCharacterCount; ++r) {
-          const float p = pi_hand_[oi][CoupBeliefTracker<NPlayers>::
-                                          kBeliefBranch1 + r];
-          logits[r] = std::log(static_cast<double>(p) + 1e-30);
-        }
-        for (int r = 0; r < kCharacterCount; ++r) {
-          if (remaining[r] <= 0) feasible[r] = false;
-        }
-        const int picked = sample_branch(logits, feasible);
-        if (picked < 0) {
-          throw std::logic_error(
-              "CoupBeliefTracker::randomize_unseen: no feasible single role "
-              "for owner=" + std::to_string(owner));
-        }
-        fills[picked] = 1;
-      } else {
-        // n_unknown ∈ {3, 4}: only mid-Exchange. Belief head is
-        // alive-conditioned at {1, 2}, so this branch falls through to
-        // pool-uniform per-slot.
-        for (int s = 0; s < n_unknown; ++s) {
-          int total = 0;
-          for (int r = 0; r < kCharacterCount; ++r) {
-            total += remaining[r] - fills[r];
-          }
-          if (total <= 0) {
-            throw std::logic_error(
-                "CoupBeliefTracker::randomize_unseen: pool exhausted "
-                "during n_unknown>2 fallback");
-          }
-          std::uniform_int_distribution<int> dist(0, total - 1);
-          int u = dist(rng);
-          int picked = 0;
-          for (int r = 0; r < kCharacterCount; ++r) {
-            const int avail = remaining[r] - fills[r];
-            if (u < avail) { picked = r; break; }
-            u -= avail;
-          }
-          fills[picked] += 1;
-        }
-      }
-
-      for (int r = 0; r < kCharacterCount; ++r) remaining[r] -= fills[r];
-      write_owner_slots(owner, fills);
-    }
-  } else {
-    // No belief net → shuffle remaining over every hidden owner slot
-    // uniformly without replacement. Per-opp aggregation is irrelevant
-    // here; we just need per-slot draws.
-    for (int p = 0; p < NPlayers; ++p) {
-      if (p == observer) continue;
-      std::array<int, kCharacterCount> fills{};
-      for (int s = 0, n = static_cast<int>(per_owner[p].slot_idx.size());
-           s < n; ++s) {
-        int total = 0;
-        for (int r = 0; r < kCharacterCount; ++r) total += remaining[r] - fills[r];
-        if (total <= 0) {
-          throw std::logic_error(
-              "CoupBeliefTracker::randomize_unseen: pool exhausted "
-              "during fallback shuffle (owner=" + std::to_string(p) + ")");
-        }
-        std::uniform_int_distribution<int> dist(0, total - 1);
-        int u = dist(rng);
-        int picked = 0;
-        for (int r = 0; r < kCharacterCount; ++r) {
-          const int avail = remaining[r] - fills[r];
-          if (u < avail) { picked = r; break; }
-          u -= avail;
-        }
-        fills[picked] += 1;
-      }
-      for (int r = 0; r < kCharacterCount; ++r) remaining[r] -= fills[r];
-      write_owner_slots(p, fills);
-    }
-  }
-
-  // ------------------------------------------------------------------
-  // Step 4: deck residual — uniform-without-replacement from `remaining`.
-  // We don't need per-position identity; deck is a multiset slot. Just
-  // dump the residual into deck_count.
-  // ------------------------------------------------------------------
-  while (deck_remaining > 0) {
-    int total = 0;
-    for (int r = 0; r < kCharacterCount; ++r) total += remaining[r];
-    if (total <= 0) {
-      throw std::logic_error(
-          "CoupBeliefTracker::randomize_unseen: deck residual underflow");
-    }
-    std::uniform_int_distribution<int> dist(0, total - 1);
-    int u = dist(rng);
-    int picked = 0;
-    for (int r = 0; r < kCharacterCount; ++r) {
-      if (u < remaining[r]) { picked = r; break; }
-      u -= remaining[r];
-    }
-    --remaining[picked];
-    ++deck_fill[picked];
-    --deck_remaining;
-  }
-  };  // sample_world
-
-  auto honors_known = [&]() {
-    std::array<int, kCharacterCount> have = deck_fill;
-    for (const auto& [q, sl] : tainted) {
-      const int c = d.influence[q][sl];
-      if (c >= 0 && c < kCharacterCount) ++have[c];
-    }
-    // Cards another seat has drawn for an exchange still in flight came
-    // straight from the deck (never a search root; truth clones only).
-    if (exchange_active && d.active_player != observer) {
-      for (int slot_idx : per_owner[d.active_player].slot_idx) {
-        if (slot_idx < kXBase) continue;
-        const int c = d.exchange_drawn[slot_idx - kXBase];
-        if (c >= 0 && c < kCharacterCount) ++have[c];
-      }
-    }
-    for (int c = 0; c < kCharacterCount; ++c) {
-      if (known[c] > have[c]) return false;
-    }
-    return true;
-  };
-
-  if (known_total == 0) {
-    sample_world(false);
-  } else if (tainted.empty()) {
-    sample_world(true);
-  } else {
-    // A known card may have moved into a tainted slot: sample freely and
-    // keep the first world that honors the claim. If none turns up, pin
-    // the known cards in the deck — always a consistent world.
-    constexpr int kMaxRejections = 64;
-    bool ok = false;
-    for (int attempt = 0; attempt < kMaxRejections && !ok; ++attempt) {
-      sample_world(false);
-      ok = honors_known();
-    }
-    if (!ok) sample_world(true);
-  }
-
-  for (int c = 0; c < kCharacterCount; ++c) {
-    d.deck_count[static_cast<size_t>(c)] =
-        static_cast<std::int8_t>(deck_fill[static_cast<size_t>(c)]);
-  }
-}
-
-template <int NPlayers>
-void CoupBeliefTracker<NPlayers>::prepare_for_root(
-    const IGameState& root_state,
-    int root_player,
-    const IBeliefFeatureExtractor* extractor,
-    const IBeliefEvaluator* evaluator) {
-  // Plan §2.1: extract per-perspective features, run the belief net,
-  // softmax(/T) per opp row, cache pi_ in this session-shared tracker.
-  // sim_tracker (clone) inherits pi_ by value — each sim reads it
-  // during `randomize_unseen` without re-evaluating the network.
-  pi_valid_ = false;
-  pi_observer_ = -1;
-  for (auto& row : pi_hand_) row.fill(0.0f);
-
-  if (!extractor || !evaluator) return;
-  if (root_player < 0 || root_player >= NPlayers) return;
-  if (NPlayers <= 1) return;
-
-  std::vector<float> features;
-  if (!extractor->extract_from_state(root_state, root_player, this,
-                                     &features)) {
-    return;
-  }
-  std::vector<float> logits;
-  if (!evaluator->evaluate(features, &logits)) return;
-  constexpr int kHandDim = kBeliefHandDim;
-  const int expected = (NPlayers - 1) * kHandDim;
-  if (static_cast<int>(logits.size()) != expected) return;
-
-  // Per-opp two independent branch softmaxes (multiset Plan §5):
-  // [0..14] is the two-card multiset head; [15..19] is the single-card
-  // head. Each branch is normalized along its own axis at fixed temperature 1.
-  // randomize_unseen reads only the branch matching that opp's current
-  // alive count, so the two normalizers don't need to be commensurate.
-  const float inv_T = 1.0f / board_ai::kBeliefTemperature;
-  auto softmax_branch = [&](int opp, int base, int len) -> bool {
-    float m = -std::numeric_limits<float>::infinity();
-    for (int k = 0; k < len; ++k) {
-      const float z = logits[opp * kHandDim + base + k] * inv_T;
-      if (z > m) m = z;
-    }
-    if (!std::isfinite(m)) return false;
-    float sum = 0.0f;
-    std::array<float, std::max(kBeliefBranch1Size, kBeliefBranch2Size)> ez{};
-    for (int k = 0; k < len; ++k) {
-      const float z = logits[opp * kHandDim + base + k] * inv_T;
-      ez[k] = std::exp(z - m);
-      sum += ez[k];
-    }
-    if (sum <= 0.0f || !std::isfinite(sum)) return false;
-    for (int k = 0; k < len; ++k) {
-      pi_hand_[opp][base + k] = ez[k] / sum;
-    }
-    return true;
-  };
-  for (int i = 0; i < NPlayers - 1; ++i) {
-    if (!softmax_branch(i, kBeliefBranch2, kBeliefBranch2Size)) return;
-    if (!softmax_branch(i, kBeliefBranch1, kBeliefBranch1Size)) return;
-  }
-  pi_valid_ = true;
-  pi_observer_ = root_player;
-}
-
-template <int NPlayers>
-AnyMap CoupBeliefTracker<NPlayers>::serialize() const {
-  // Canonical, perspective-agnostic dump used by sim_tracker /
-  // perspective-invariance tests. Tracker content is a public-event
-  // derivation, so two trackers fed the same observation stream from
-  // different seats must produce equal output.
-  AnyMap out;
-  auto flatten = [&](const auto& mat) {
-    std::vector<int> flat;
-    flat.reserve(static_cast<size_t>(NPlayers * kCharacterCount));
-    for (int p = 0; p < NPlayers; ++p) {
-      for (int c = 0; c < kCharacterCount; ++c) {
-        flat.push_back(mat[p][c]);
-      }
-    }
-    return flat;
-  };
-  out["pre_claim_counts"] = flatten(pre_claim_counts_);
-  out["post_claim_counts"] = flatten(post_claim_counts_);
-  out["pre_challenge_initiated"] = flatten(pre_challenge_initiated_);
-  out["post_challenge_initiated"] = flatten(post_challenge_initiated_);
-  std::vector<int> kinds;
-  kinds.reserve(NPlayers);
-  for (int p = 0; p < NPlayers; ++p) {
-    kinds.push_back(static_cast<int>(last_reshuffle_kind_[p]));
-  }
-  out["last_reshuffle_kind"] = kinds;
-  std::vector<int> roles;
-  roles.reserve(NPlayers);
-  for (int p = 0; p < NPlayers; ++p) {
-    roles.push_back(static_cast<int>(last_revealed_role_[p]));
-  }
-  out["last_revealed_role"] = roles;
-  std::vector<int> exch_counts;
-  exch_counts.reserve(NPlayers);
-  for (int p = 0; p < NPlayers; ++p) {
-    exch_counts.push_back(exchange_complete_counts_[p]);
-  }
-  out["exchange_complete_counts"] = exch_counts;
-  out["pending_claimer"] = pending_claimer_;
-  out["pending_claim_role"] = pending_claim_role_;
-  out["pending_challenged"] = pending_challenged_;
-  return out;
-}
-
-// CoupBeliefFeatureExtractor — Plan §1.3.
-//
-// Reads the perspective-masked state + CoupBeliefTracker and emits a
-// flat feature vector in the layout documented in coup_net_adapter.h.
-// All inputs are public derivations; viz=0 slots arrive as
-// kPlaceholderInt8 (never compared).
-template <int NPlayers>
-void CoupBeliefFeatureExtractor<NPlayers>::extract(
-    const IGameState& masked_state,
-    int perspective_player,
-    const IBeliefTracker* tracker,
-    std::vector<float>* out) const {
-  const auto* s = dynamic_cast<const CoupState<NPlayers>*>(&masked_state);
-  if (!s || !out || perspective_player < 0 ||
-      perspective_player >= NPlayers) {
-    return;
-  }
-  const auto& d = s->data;
-  const auto* bt =
-      dynamic_cast<const CoupBeliefTracker<NPlayers>*>(tracker);
   out->clear();
-  out->reserve(static_cast<size_t>(kFeatureDim));
+  const auto& cs = static_cast<const CoupState<NPlayers>&>(masked_state);
+  const auto* bt = dynamic_cast<const CoupBeliefTracker<NPlayers>*>(tracker);
+  const int persp = (perspective_player >= 0 && perspective_player < NPlayers)
+                        ? perspective_player
+                        : 0;
+  const auto ctx = build_context<NPlayers>(cs.data, persp, bt);
 
-  // --- Global block (6) ---
-  // remaining[R]: total(3) − publicly revealed R − observer's own
-  //              unrevealed R slots. All other slots are viz=0 to
-  //              observer and contribute nothing (would-be R cards in
-  //              opps' hands are exactly what the belief net is
-  //              estimating).
-  std::array<int, kCharacterCount> revealed_count{};
-  for (int p = 0; p < NPlayers; ++p) {
-    for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
-      if (d.revealed[p][sl]) {
-        const int role = static_cast<int>(d.influence[p][sl]);
-        if (role >= 0 && role < kCharacterCount) {
-          ++revealed_count[role];
-        }
-      }
-    }
-  }
-  std::array<int, kCharacterCount> own_unrevealed{};
-  for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
-    if (!d.revealed[perspective_player][sl]) {
-      const int role = static_cast<int>(d.influence[perspective_player][sl]);
-      if (role >= 0 && role < kCharacterCount) {
-        ++own_unrevealed[role];
-      }
-    }
-  }
-  for (int r = 0; r < kCharacterCount; ++r) {
-    const int remaining =
-        kCardsPerCharacter - revealed_count[r] - own_unrevealed[r];
-    out->push_back(static_cast<float>(std::max(0, remaining)));
-  }
-  out->push_back(static_cast<float>(d.ply) / 200.0f);
-
-  // --- Per-opp block (28 × (N-1)) ---
-  // Walk i ∈ [0, N-2]; opp = (perspective + 1 + i) mod N. Order matches
-  // the belief net's output rows (Plan §1.2.1 opp_to_player).
-  auto clamp_norm = [](int x) -> float {
-    if (x < 0) return 0.0f;
-    if (x > 4) return 1.0f;
-    return static_cast<float>(x) * 0.25f;  // /4
-  };
-  for (int i = 0; i < NPlayers - 1; ++i) {
-    const int opp = (perspective_player + 1 + i) % NPlayers;
-
-    // pre_claim_counts (5)
-    for (int r = 0; r < kCharacterCount; ++r) {
-      out->push_back(bt ? clamp_norm(bt->pre_claim_count(opp, r)) : 0.0f);
-    }
-    // post_claim_counts (5)
-    for (int r = 0; r < kCharacterCount; ++r) {
-      out->push_back(bt ? clamp_norm(bt->post_claim_count(opp, r)) : 0.0f);
-    }
-    // pre_challenge_initiated (5)
-    for (int r = 0; r < kCharacterCount; ++r) {
-      out->push_back(
-          bt ? clamp_norm(bt->pre_challenge_initiated(opp, r)) : 0.0f);
-    }
-    // post_challenge_initiated (5)
-    for (int r = 0; r < kCharacterCount; ++r) {
-      out->push_back(
-          bt ? clamp_norm(bt->post_challenge_initiated(opp, r)) : 0.0f);
-    }
-    // last_reshuffle_kind one-hot (3): {None, Exchange, RevealTruthful}
-    int kind = 0;
-    if (bt) {
-      const auto k = bt->last_reshuffle_kind(opp);
-      kind = static_cast<int>(k);
-    }
-    for (int j = 0; j < 3; ++j) {
-      out->push_back(kind == j ? 1.0f : 0.0f);
-    }
-    // last_revealed_role one-hot (5). Only valid when kind ==
-    // RevealTruthful; otherwise tracker stores -1 → all zero.
-    int rev_role = bt ? bt->last_revealed_role(opp) : -1;
-    for (int r = 0; r < kCharacterCount; ++r) {
-      out->push_back(rev_role == r ? 1.0f : 0.0f);
-    }
-  }
-}
-
-// CoupBeliefLabelExtractor — Plan §2.2.
-//
-// Reads truth CoupState and emits the per-observer label tuple. Runs
-// only on the GT runner (selfplay's emit path); never reachable from
-// the AI session.
-template <int NPlayers>
-void CoupBeliefLabelExtractor<NPlayers>::extract(
-    const IGameState& truth_state,
-    int observer,
-    std::vector<std::vector<int>>* out_hand_counts,
-    std::vector<int>* out_remaining,
-    std::vector<int>* out_alive) const {
-  const auto& s = board_ai::checked_cast<CoupState<NPlayers>>(truth_state);
-  const auto& d = s.data;
-
-  out_hand_counts->assign(NPlayers - 1,
-                          std::vector<int>(kCharacterCount, 0));
-  out_remaining->assign(kCharacterCount, 0);
-  out_alive->assign(NPlayers - 1, 0);
-
-  // Public reveals across every seat.
-  std::array<int, kCharacterCount> revealed_count{};
-  for (int p = 0; p < NPlayers; ++p) {
-    for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
-      if (d.revealed[p][sl]) {
-        const int role = static_cast<int>(d.influence[p][sl]);
-        if (role >= 0 && role < kCharacterCount) {
-          ++revealed_count[role];
-        }
-      }
-    }
-  }
-  // Observer's own unrevealed influence.
-  std::array<int, kCharacterCount> own_unrevealed{};
-  for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
-    if (!d.revealed[observer][sl]) {
-      const int role = static_cast<int>(d.influence[observer][sl]);
-      if (role >= 0 && role < kCharacterCount) {
-        ++own_unrevealed[role];
-      }
-    }
-  }
-  for (int r = 0; r < kCharacterCount; ++r) {
-    const int rem =
-        kCardsPerCharacter - revealed_count[r] - own_unrevealed[r];
-    (*out_remaining)[r] = std::max(0, rem);
-  }
-
-  // Per-opp hand_counts + alive flag. opp i = (observer + 1 + i) % N.
-  for (int i = 0; i < NPlayers - 1; ++i) {
-    const int opp = (observer + 1 + i) % NPlayers;
-    int alive_slots = 0;
-    for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
-      if (!d.revealed[opp][sl]) {
-        ++alive_slots;
-        const int role = static_cast<int>(d.influence[opp][sl]);
-        if (role >= 0 && role < kCharacterCount) {
-          ++(*out_hand_counts)[i][role];
-        }
-      }
-    }
-    (*out_alive)[i] = alive_slots;  // 0/1/2 — multiset-aware (Plan §7).
-  }
+  emit_global_token(ctx, out);
+  emit_role_tokens(ctx, out);
+  emit_player_tokens(ctx, out);
+  emit_slot_tokens(ctx, out);
+  emit_history_tokens(ctx, out);
 }
 
 template class CoupFeatureEncoder<2>;
 template class CoupFeatureEncoder<3>;
 template class CoupFeatureEncoder<4>;
-template class CoupBeliefTracker<2>;
-template class CoupBeliefTracker<3>;
-template class CoupBeliefTracker<4>;
-template class CoupBeliefFeatureExtractor<2>;
-template class CoupBeliefFeatureExtractor<3>;
-template class CoupBeliefFeatureExtractor<4>;
-template class CoupBeliefLabelExtractor<2>;
-template class CoupBeliefLabelExtractor<3>;
-template class CoupBeliefLabelExtractor<4>;
 
 }  // namespace board_ai::coup

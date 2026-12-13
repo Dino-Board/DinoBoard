@@ -65,13 +65,40 @@ void to_hand(State& s, int p, CardIdx c, bool is_public) {
   ++pl.hand_size;
 }
 
-void remove_from_hand(State& s, int p, CardIdx c) {
+void reconcile_hidden_cards(Player& pl) {
+  int shown_hand = 0, known_tuck_n = 0;
+  for (int c = 0; c < kCardSlots; ++c) {
+    if (pl.shown_in_hand(static_cast<CardIdx>(c))) ++shown_hand;
+    if (pl.known_tucked[c]) ++known_tuck_n;
+  }
+  const int hidden_hand = pl.hand_size - shown_hand;
+  const int unknown_tuck = pl.n_tucked - known_tuck_n;
+  if (hidden_hand == 0 && pl.n_stored == 0) {
+    for (int c = 0; c < kCardSlots; ++c) {
+      if (pl.maybe_tucked[c]) {
+        pl.known_tucked[c] = 1;
+        pl.maybe_tucked[c] = 0;
+      }
+    }
+  } else if (unknown_tuck == 0 && pl.n_stored == 0) {
+    for (int c = 0; c < kCardSlots; ++c) {
+      if (pl.maybe_tucked[c]) {
+        if (!pl.hand[c]) engine_error("reconcile_hidden_cards: maybe_tucked card not in hand");
+        pl.hand_known[c] = 1;
+        pl.maybe_tucked[c] = 0;
+      }
+    }
+  }
+}
+
+void remove_from_hand(State& s, int p, CardIdx c, bool face_down) {
   Player& pl = s.players[p];
   if (c < 0 || !pl.hand[c]) engine_error("remove_from_hand: card not in hand");
   pl.hand[c] = 0;
   pl.hand_known[c] = 0;
   pl.maybe_tucked[c] = 0;
   --pl.hand_size;
+  if (!face_down) reconcile_hidden_cards(pl);
 }
 
 std::vector<int> cards_in_range(const State& s, int p) {

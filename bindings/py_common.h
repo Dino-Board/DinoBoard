@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -234,13 +235,67 @@ py::array_t<T> to_ndarray(const std::vector<T>& v) {
   return py::array_t<T>(static_cast<py::ssize_t>(v.size()), v.data());
 }
 
-// `compact`: features as a float32 ndarray and legal_mask as a uint8
+inline std::uint16_t float32_to_float16_bits(float v) {
+  std::uint32_t bits = 0;
+  std::memcpy(&bits, &v, sizeof(bits));
+  const std::uint16_t sign = static_cast<std::uint16_t>((bits >> 16) & 0x8000u);
+  const std::uint32_t exp = (bits >> 23) & 0xFFu;
+  const std::uint32_t mant = bits & 0x7FFFFFu;
+
+  if (exp == 0xFFu) {
+    if (mant == 0) return static_cast<std::uint16_t>(sign | 0x7C00u);
+    return static_cast<std::uint16_t>(sign | 0x7E00u | (mant >> 13));
+  }
+
+  int e = static_cast<int>(exp) - 127 + 15;
+  if (e >= 31) {
+    return static_cast<std::uint16_t>(sign | 0x7C00u);
+  }
+  if (e <= 0) {
+    if (e < -10) return sign;
+    const std::uint32_t full_mant = mant | 0x800000u;
+    const int shift = 14 - e;
+    const std::uint32_t half_bit = 1u << (shift - 1);
+    const std::uint32_t rem_mask = half_bit - 1u;
+    std::uint32_t sub = full_mant >> shift;
+    if (((full_mant & half_bit) != 0) &&
+        (((full_mant & rem_mask) != 0) || ((sub & 1u) != 0))) {
+      ++sub;
+    }
+    return static_cast<std::uint16_t>(sign | sub);
+  }
+
+  std::uint32_t m16 = mant >> 13;
+  if (((mant & 0x1000u) != 0) && (((mant & 0x0FFFu) != 0) || ((m16 & 1u) != 0))) {
+    ++m16;
+    if (m16 == 0x0400u) {
+      m16 = 0;
+      ++e;
+      if (e >= 31) return static_cast<std::uint16_t>(sign | 0x7C00u);
+    }
+  }
+  return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(e) << 10) | m16);
+}
+
+inline py::array to_fp16_ndarray_from_f32(const std::vector<float>& v) {
+  py::array arr(py::dtype("e"),
+                py::array::ShapeContainer({static_cast<py::ssize_t>(v.size())}));
+  auto* dst = static_cast<std::uint16_t*>(arr.mutable_data());
+  for (std::size_t i = 0; i < v.size(); ++i) {
+    dst[i] = float32_to_float16_bits(v[i]);
+  }
+  return arr;
+}
+
+// `compact`: features as a float32 (or float16 when `compact_fp16`) ndarray
+// and legal_mask as a uint8
 // ndarray instead of Python lists (~8x less memory, no per-element
 // PyFloat allocation), for the training pipeline's compact replay. Fast
 // (playout-cap) samples carry no features / legal_mask in compact mode:
 // they never enter the replay buffer, and with long games they dominate
 // the per-step payload.
-inline py::dict sample_to_py(const runtime::SelfplaySample& s, bool compact = false) {
+inline py::dict sample_to_py(const runtime::SelfplaySample& s, bool compact = false,
+                             bool compact_fp16 = false) {
   py::dict d;
   d["ply"] = s.ply;
   d["player"] = s.player;
@@ -257,7 +312,11 @@ inline py::dict sample_to_py(const runtime::SelfplaySample& s, bool compact = fa
       d["policy_action_visits"] = s.policy_action_visits;
     }
     if (s.full_search) {
-      d["features"] = to_ndarray(s.features);
+      if (compact_fp16) {
+        d["features"] = to_fp16_ndarray_from_f32(s.features);
+      } else {
+        d["features"] = to_ndarray(s.features);
+      }
       py::array_t<std::uint8_t> mask(static_cast<py::ssize_t>(s.legal_mask.size()));
       auto* m = mask.mutable_data();
       for (std::size_t i = 0; i < s.legal_mask.size(); ++i) m[i] = s.legal_mask[i] != 0.0f ? 1 : 0;
@@ -323,10 +382,11 @@ inline py::dict belief_sample_to_py(const runtime::BeliefSample& s, bool compact
 }
 
 inline py::dict result_to_py(const runtime::SelfplayEpisodeResult& result,
-                      const GameBundle& bundle, bool compact_samples = false) {
+                      const GameBundle& bundle, bool compact_samples = false,
+                      bool compact_fp16 = false) {
   py::list samples;
   for (const auto& s : result.samples)
-    samples.append(sample_to_py(s, compact_samples));
+    samples.append(sample_to_py(s, compact_samples, compact_fp16));
 
   py::dict out;
   if (bundle.final_score_extractor && result.final_state) {

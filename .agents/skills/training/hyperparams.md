@@ -10,8 +10,8 @@ How to pick training hyperparameters by game type. All values go in config files
 |------|----------|---------------|
 | Deterministic, perfect info | tictactoe, quoridor | No randomness, no hidden state, tail-solvable |
 | Public stochastic / tile & bag draw | azul, carcassonne, harmonies, burgundy | Public randomness (bag/dice/tile stack), no opponent hand deduction; often multi-action deterministic turns (`harmonies`, `burgundy`) |
-| Card market + partial hidden info | splendor, jaipur, arknova, brass, forestshuffle | Deck draws + private hands/reserves; heavy entity interaction (`token_transformer` + autoregressive belief net when hands matter) |
-| Bluff / mixed strategy | coup, liarsdice, loveletter, maskmen, werewolf | Requires approximate mixed strategies; learned belief net when action-conditioned, plus opponent pool to prevent strategy collapse |
+| Card market + partial hidden info | splendor, jaipur, arknova, brass, forestshuffle | Deck draws + private hands/reserves; heavy entity interaction (`token_transformer` + Autoregressive Transformer belief net when hidden hands/objectives are action-conditioned) |
+| Bluff / mixed strategy | coup, liarsdice, loveletter, maskmen, werewolf | Requires approximate mixed strategies; Autoregressive Transformer belief net when hidden state is action-conditioned, plus opponent pool to prevent strategy collapse |
 | Simultaneous action | 6nimmit | All players commit before reveal; see `games/6nimmit/` for the canonical implementation |
 
 ---
@@ -258,15 +258,8 @@ Opponents are the run's `model_step_*.onnx` checkpoints (`training/opponent_pool
 
 ## Belief Network (belief.json)
 
-Choose the belief head type by hidden-state structure (see `/game-ai` → `belief-net.md`):
-- **Hand / multi-card-set deduction (`6nimmit`, `arknova`, `brass`)**: prefer **`type: "autoregressive"`** with `"loss": "sequence_nll"` (samples whole deals card by card; e.g. 4×256 trunk + 2×256 head for `6nimmit`, 4×512 trunk + 2×256 head for `arknova` — keep the per-card head small since it runs for every sampled prefix).
-- **Per-entity independent logits**: prefer `type: "per_entity"` (one shared scorer per entity).
-- **Fixed small categorical / marginal bluff posteriors (`coup`, `liarsdice`, `maskmen`)**: use `type: "mlp"` matching the PV trunk scale (`"loss": "ce"` for categorical roles/hands, `"bce"` for per-face marginals).
+All new games and V2 upgrades requiring a learned belief network **uniformly adopt the Autoregressive Transformer Belief Network** trained with `"loss": "sequence_nll"` (see `/game-ai` → `belief-net.md`):
+- **Unified architecture**: a Token Transformer context trunk encodes perspective-masked public entities and tracker-derived public behavioral/event tokens once per root position (`d_model: 128–256`, `num_layers: 2–4`, aligned to multiples of 8 for FP16 Tensor Cores), while a compact autoregressive step head (`128–256` width) scores the next hidden element conditioned on `[context, prefix]` over the exact uniform-deal log-prior (`engine/core/belief_sequence.h`).
+- **Deprecated legacy types (do NOT use for new games or V2)**: `"type": "mlp"` (`"ce"`, `"bce"`, `"mse"` + categorical/IPF post-processing in `coup`/`liarsdice`/`maskmen`), `"type": "per_entity"`, and flat-feature MLP trunks exist strictly for legacy backward compatibility.
 
-| Field | Recommendation |
-|-------|---------------|
-| `type` | `"autoregressive"` (card hands), `"per_entity"`, or `"mlp"` (small categorical/bluff) |
-| `training.loss` | `"sequence_nll"` (autoregressive), `"ce"` (categorical, e.g. Coup), `"bce"` (per-face marginals, e.g. Liar's Dice) |
-| `architecture` | `mlp`: match PV hidden_layers; `autoregressive`: medium trunk (4×256–4×512) + compact head (2×256) |
-
-Belief logit temperature is framework-fixed at `1.0` and must not appear in `belief.json`; loaders reject it. Belief net trains alongside PV net — one SGD step per selfplay step, using belief samples emitted by the same episodes. No separate training run needed.
+Belief logit temperature is framework-fixed at `1.0` and must not appear in `belief.json`; loaders reject it. Belief net trains alongside PV net — one update cycle per selfplay step using belief samples emitted by the same episodes. No separate training run needed.

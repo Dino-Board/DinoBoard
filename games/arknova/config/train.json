@@ -54,7 +54,7 @@
     },
     "score_head": {
       "loss_weight": 0.5,
-      "scale": 30.0
+      "scale": 50.0
     },
     "score_breakdown_head": {
       "loss_weight": 0.25,
@@ -85,6 +85,7 @@
   },
   "mcts": {
     "selfplay": {
+      "world_cap": 32,
       "dirichlet_alpha": 0.0,
       "dirichlet_total_alpha": 10.83,
       "dirichlet_shaped": true,
@@ -104,14 +105,15 @@
       }
     },
     "eval": {
-      "simulations": 400
+      "simulations": 400,
+      "world_cap": 32
     }
   },
   "heuristic_guidance": {
     "name": "beam_2x3",
-    "initial_ratio": 1.0,
-    "hold_steps": 100,
-    "steps": 400,
+    "initial_ratio": 0.85,
+    "hold_steps": 15,
+    "steps": 60,
     "temperature": 0.0
   },
   "runtime": {

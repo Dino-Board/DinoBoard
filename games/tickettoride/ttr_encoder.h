@@ -8,20 +8,20 @@
 
 namespace board_ai::tickettoride {
 
-// Graph-sparse Token + RelationBias encoder for Ticket to Ride (USA Base, 2p).
+// Full-dense Token + RelationBias encoder for Ticket to Ride (USA Base, 2p).
 //
-// Token types (6 types; types 0..3 are Star-Global Hubs with global_token_types = 4):
-//   0: Global  (1 token)     - phase, turn order, deck/discard sizes, face-up summary, pending state
-//   1: Player  (2 tokens)    - perspective first, opponent second (trains, VP, hand/ticket counts, longest path)
-//   2: Color   (9 tokens)    - 8 colors + wild (hand, face-up, discard, unseen scarcity, opp known, demand)
-//   3: Ticket  (0..30)       - observer's own held + offered destination tickets (shortest path, synergy, risk)
-//   4: City    (36 tokens)   - USA cities (x,y coords, degrees, my/opp network, ticket endpoints)
-//   5: Route   (90 tokens)   - 2p distinguishable routes (length, color, owner, affordance, bottleneck criticality)
+// Token types (6 types, ~142 tokens -> full dense self-attention + soft RelationBias):
+//   0: Global  (1 token)     - phase, turn order, decks, stand-pat/projected VP, tempo race, 7 KeepMask scores
+//   1: Player  (2 tokens)    - symmetric self & opponent (trains, VP, unrealized VP, longest path, hoarding/ticket tells)
+//   2: Color   (9 tokens)    - 8 colors + wild (hand, market, exact blind/reshuffle probs, card-counted opp hand, demand)
+//   3: Ticket  (0..30)       - observer's held + offered tickets (all-shortest slack, turn deficit, coalesced synergy)
+//   4: City    (36 tokens)   - USA cities (x,y coords, degrees, my/opp network, loose ends, ticket endpoints)
+//   5: Route   (90 tokens)   - 2p routes (length, color, owner, affordance, my/opp longest Δ, symmetric path/block scores)
 //
 // Relations (rel_key in [1..45]):
 //   1..36  City tokens
 //   37..45 Color tokens (0..7 colors + 8 wild)
-//   Route -> [city_a, city_b, color_or_wild]; Ticket -> [city_a, city_b, 0].
+//   Route -> [city_a, city_b, specific_color_or_0 (gray -> 0, never wild!)]; Ticket -> [city_a, city_b, 0].
 //
 // All 158 actions are bound 1-to-1 to semantic token pointer heads.
 class TicketToRideTokenEncoder final : public IFeatureEncoder {
@@ -41,7 +41,7 @@ class TicketToRideTokenEncoder final : public IFeatureEncoder {
   static constexpr int kTypeCity = 4;
   static constexpr int kTypeRoute = 5;
   static constexpr int kNumTokenTypes = 6;
-  static constexpr int kGlobalTokenTypes = 4;
+  static constexpr int kGlobalTokenTypes = 0;
 
   // Entity IDs (0 = pad):
   //   1..36    Cities (36)

@@ -11,7 +11,12 @@ import pytest
 import torch
 
 import dinoboard_engine as eng
-from training.model import create_model_from_config, export_onnx
+from training.model import (
+    create_belief_model_from_config,
+    create_model_from_config,
+    export_belief_onnx,
+    export_onnx,
+)
 from training.optimizer import build_optimizer, parse_optimizer_config
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -235,7 +240,7 @@ def test_05_belief_tracker_and_192d_features() -> None:
     assert res["belief_snapshot"]["public_event_count"] == 80
 
     max_abs = np.zeros(192, dtype=np.float32)
-    for seed in range(1, 20):
+    for seed in range(1, 90):
         sess = eng.GameSession(GAME_ID, seed=seed, model_path="", use_filter=False)
         rng = np.random.default_rng(seed + 1000)
         for _ in range(180):
@@ -249,8 +254,79 @@ def test_05_belief_tracker_and_192d_features() -> None:
             sess.apply_action(int(legal[int(rng.integers(0, len(legal)))]))
 
     active_dims = int(np.sum(max_abs > 0.0))
-    print(f"\n[Belief 192d audit] active dims across 19 random games: {active_dims}/192")
-    # Ensure tail tracker channels [168..191] and live score channels [124..143] are genuinely active
+    print(f"\n[Belief 192d audit] active dims across 89 random games: {active_dims}/192, max={float(np.max(max_abs)):.4f}")
     assert np.any(max_abs[124:144] > 0.0), "Expected live score breakdown channels to be active"
     assert np.any(max_abs[168:192] > 0.0), "Expected tracker behavioral tell channels to be active"
-    assert active_dims >= 150, f"Too many inactive belief channels: {active_dims}/192"
+    assert int(np.sum(max_abs > 0)) == 192
+    assert float(np.max(max_abs)) <= 1.6
+
+
+def test_06_p0_regressions_and_strategy_features(tmp_path: Path) -> None:
+    """Explicit P0 regression & strategy-feature assertions (decrees, tokens, foundations, OOD-free belief)."""
+    meta = eng.game_metadata(GAME_ID)
+    d_tok = meta["token_layout"]["token_dim"]
+    ch_dec_max = np.zeros(18, dtype=np.float32)
+    dc_tok_max = np.zeros(6, dtype=np.float32)
+    dc_geo_max = np.zeros(6, dtype=np.float32)
+    saw_wonder_fnd, saw_consp_fnd, saw_age1_myth = False, False, False
+
+    for seed in range(301, 316):
+        sess = eng.GameSession(GAME_ID, seed=seed, model_path="", use_filter=False)
+        rng = np.random.default_rng(seed)
+        for _ in range(190):
+            if sess.is_terminal:
+                break
+            st = sess.get_state_dict()
+            if st.get("age") == 1 and st.get("pyramid"):
+                if any(int(c.get("myth_type", 0)) > 0 for c in st["pyramid"]):
+                    saw_age1_myth = True
+            toks = np.asarray(sess._encode(sess.current_player)["features"], dtype=np.float32).reshape(-1, d_tok)
+            tt = np.round(toks[:, 3]).astype(np.int32)
+            if np.any(tt == 3):
+                ch_dec_max = np.maximum(ch_dec_max, np.max(np.abs(toks[tt == 3][:, 7 + 10 : 7 + 28]), axis=0))
+            if np.any(tt == 5):
+                dc_tok_max = np.maximum(dc_tok_max, np.max(np.abs(toks[tt == 5][:, 7 + 15 : 7 + 21]), axis=0))
+                dc_geo_max = np.maximum(dc_geo_max, np.max(np.abs(toks[tt == 5][:, 7 + 63 : 7 + 69]), axis=0))
+            if np.any(tt == 9):
+                assert np.all(toks[tt == 9][:, 7 + 22] == 0.0)
+            if np.any(tt == 10):
+                bc = toks[tt == 10]
+                fnd_mask = (bc[:, 7 + 66] == 1.0) | (bc[:, 7 + 67] == 1.0)
+                if np.any(fnd_mask):
+                    assert np.all(bc[fnd_mask, 2] == 0.0), "Foundation BuiltCard tokens must have anchor == 0"
+                    saw_wonder_fnd = saw_wonder_fnd or bool(np.any(bc[:, 7 + 66] == 1.0))
+                    saw_consp_fnd = saw_consp_fnd or bool(np.any(bc[:, 7 + 67] == 1.0))
+            legal = sess.get_legal_actions()
+            sess.apply_action(int(legal[int(rng.integers(0, len(legal)))]))
+
+    assert saw_age1_myth, "Expected serialize_state() pyramid myth_type > 0 in Age 1"
+    assert np.any(ch_dec_max[:2] > 0.0) and np.any(ch_dec_max[2:] > 0.0), "Expected kTokChamber decree channels active"
+    assert np.any(dc_tok_max[:5] > 0.0) and dc_tok_max[5] > 0.0, "Expected kTokDraftCard myth & offering channels active"
+    assert np.all(dc_geo_max > 0.0), f"Expected all kTokDraftCard geometry/sole-unlock channels active: {dc_geo_max}"
+    assert saw_wonder_fnd and saw_consp_fnd, "Expected WonderFoundation and ConspiracyFoundation BuiltCard tokens"
+
+    cfg = json.loads((ROOT / f"games/{GAME_ID}/config/train.json").read_text())
+    b_cfg = json.loads((ROOT / f"games/{GAME_ID}/config/belief.json").read_text())
+    model = create_model_from_config(
+        cfg["network"],
+        input_dim=0,
+        policy_dim=meta["action_space"],
+        num_players=meta["num_players"],
+        token_layout=meta["token_layout"],
+    )
+    b_net = create_belief_model_from_config(b_cfg, input_dim=meta["belief_feature_dim"], output_dim=meta["belief_logit_count"], sequence_layout=meta["belief_sequence_layout"])
+    main_onnx, belief_onnx = tmp_path / "main.onnx", tmp_path / "belief.onnx"
+    export_onnx(model, main_onnx, 0)
+    export_belief_onnx(b_net, belief_onnx, meta["belief_feature_dim"])
+    ep = eng.run_selfplay_episode(GAME_ID, seed=202, model_path=str(main_onnx), belief_model_path=str(belief_onnx), simulations=8, world_cap=4, temperature=1.0, max_game_plies=220)
+    assert len(ep["samples"]) >= 40
+    for s in ep["samples"]:
+        stoks = np.asarray(s["features"], dtype=np.float32).reshape(-1, d_tok)
+        consp = stoks[np.round(stoks[:, 3]).astype(np.int32) == 9]
+        if len(consp) > 0:
+            assert np.all(consp[:, 7 + 22] == 0.0)
+    bsess = eng.GameSession(GAME_ID, seed=202, model_path=str(main_onnx), use_filter=False, belief_model_path=str(belief_onnx))
+    btoks = np.asarray(bsess._encode(bsess.current_player)["features"], dtype=np.float32).reshape(-1, d_tok)
+    bconsp = btoks[np.round(btoks[:, 3]).astype(np.int32) == 9]
+    if len(bconsp) > 0:
+        assert np.all(bconsp[:, 7 + 22] == 0.0)

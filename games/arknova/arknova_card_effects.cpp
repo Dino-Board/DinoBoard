@@ -1082,6 +1082,9 @@ int break_income(const State& s, int p) {
     if (has_income(pl.zoo_cards[i])) income_effect(x, pl.zoo_cards[i], p);
   }
   map_break_income(x, p);
+  if (const int pack_money = total_map_break_money(pl) - map_break_money(pl); pack_money > 0) {
+    gain(x, p, EffectKind::kEffMoney, pack_money);
+  }
   return pl.money - before;
 }
 

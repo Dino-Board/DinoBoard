@@ -49,18 +49,20 @@
 
 ---
 
-## Step 3 — 策略驱动的信念网络设计
+## Step 3 — 策略驱动的自回归 Transformer 信念网络设计
 
-参照 `/home/administrator/DinoBoard/.claude/skills/game-ai/belief-net.md`、`belief-sampling.md` 与 `history-chain-encoding.md`。
+参照 `/home/administrator/DinoBoard/.claude/skills/game-ai/belief-net.md` 与 `tracker.md`。
 
 1. **判断是否需要神经信念网**：
    - **需要**：对手暗手牌、身份、隐藏目标与公开行动强相关（选秀、让牌、叫价、诈唬、绕色出牌）。
    - **不需要**：隐藏信息仅来自公开均匀随机（如盲抽袋/洗牌堆且无玩家私密筛选），faithful `IBeliefTracker::randomize_unseen` 即可。
-2. **提取人类推理线索**：按高阶攻略编码公开信息（定长倒序填充历史链、已翻计数、资源/花色枯竭、对手节奏线索）。
-3. **主仓参照**：
-   - **分类 / 联合后验（诈唬推理）**：`games/coup/`、`games/liarsdice/`、`games/maskmen/`。
-   - **自回归手牌集合后验**：`games/6nimmit/`、`games/arknova/`、`games/brass/`（`config/belief.json` 设 `"type": "autoregressive"`、`"loss": "sequence_nll"`）。
-4. **硬性隔离不变量**：`IBeliefFeatureExtractor` 仅可读视角掩码后状态 + 公开追踪统计；`IBeliefLabelExtractor` 仅限训练期读真值，AI 推理会话绝对不可访问。
+2. **统一架构范式（自回归 Transformer 信念网络）**：
+   - 凡需神经信念网的新游戏或 V2 升级（含手牌/目标卡推断与诈唬博弈），**一律采用自回归 Transformer 信念网络 + `sequence_nll` 序列极大似然**（基于 `engine/core/belief_sequence.h`，在均匀合法发牌对数先验上预测残差 logits，根节点 `prepare_for_root` 一次性联合采样整批合法世界并经 `shared_ptr` 缓存）。
+   - **彻底淘汰旧范式**：不再使用 `coup`/`liarsdice`/`maskmen` 的 `mlp` 分类头、逐牌独立边际 / `per_entity` 或 IPF 后验拟合，亦不再使用扁平 MLP 主干。
+3. **结构化 Token 信念编码（替代定长倒序填充扁平向量）**：
+   - 按高阶攻略将公开推理线索编码为结构化实体与事件 Token（未知池中的候选牌/实体 Token、双方公开面板与未兑现潜在分 Token、公开选秀/弃牌/叫价/过牌事件与正负向手牌线索 Token，席位统一按观察者视角轮转），严禁沿用旧式定长倒序填充（reverse+pad）扁平历史链喂给前馈 MLP。
+   - 自回归序列生成过程参考 `games/6nimmit/`、`games/arknova/`、`games/brass/`、`games/forestshuffle/` 的 `belief_sequence` 接入方式，但主干与输入表征统一采用 Token Transformer。
+4. **硬性隔离不变量**：`IBeliefFeatureExtractor` 仅可读视角掩码后状态（`viz=0` 为 placeholder）+ `IBeliefTracker` 公开事件统计；`IBeliefLabelExtractor` 仅限训练期读真值，AI 推理会话绝对不可访问；信念 logit 温度框架固定为 `1.0`，严禁配置。
 
 ---
 

@@ -329,6 +329,10 @@ class MaskBuilder(nn.Module):
 class DenseValidMaskBuilder(MaskBuilder):
     """Standard full self-attention mask that only blocks padded invalid keys."""
 
+    def __init__(self, *, all_tokens_valid: bool = False):
+        super().__init__()
+        self.all_tokens_valid = bool(all_tokens_valid)
+
     def forward(
         self,
         tok: torch.Tensor,
@@ -337,8 +341,11 @@ class DenseValidMaskBuilder(MaskBuilder):
         *,
         rel_count: torch.Tensor | None = None,
         attn_dtype: torch.dtype | None = None,
-    ) -> torch.Tensor:
-        mask = ((1.0 - key_valid) * -1e4)[:, None, None, :]
+    ) -> torch.Tensor | None:
+        if self.all_tokens_valid and not torch.onnx.is_in_onnx_export():
+            return None
+        kv = key_valid.to(attn_dtype) if (attn_dtype is not None and not torch.onnx.is_in_onnx_export()) else key_valid
+        mask = ((1.0 - kv) * -1e4)[:, None, None, :]
         return mask.to(attn_dtype) if attn_dtype is not None else mask
 
 
@@ -960,9 +967,52 @@ class TokenTransformerPVNet(nn.Module):
             feats = rel_module.mask_features(feats, tok.dtype)
         kinds: torch.Tensor | None = None
         if self.variable_tokens:
-            kinds = self.type_onehot.to(tok.dtype)[tok[:, :, 3].long()]
-            h = ((feats.unsqueeze(2) * kinds.unsqueeze(3)).flatten(2) @ self.type_weight.flatten(0, 1)
-                 + kinds @ self.type_bias)
+            kind_idx = tok[:, :, 3].long()
+            kinds = self.type_onehot.to(tok.dtype)[kind_idx]
+            if torch.onnx.is_in_onnx_export():
+                h = ((feats.unsqueeze(2) * kinds.unsqueeze(3)).flatten(2) @ self.type_weight.flatten(0, 1)
+                     + kinds @ self.type_bias)
+            else:
+                bs, seq_len, feat_dim = feats.shape
+                d_model = self.type_weight.shape[2]
+                w_dtype = (
+                    torch.get_autocast_dtype("cuda")
+                    if (feats.is_cuda and torch.is_autocast_enabled("cuda"))
+                    else self.type_weight.dtype
+                )
+                flat_feats = feats.reshape(bs * seq_len, feat_dim).to(w_dtype)
+                flat_kinds = kind_idx.reshape(bs * seq_len)
+                if (
+                    feats.is_cuda
+                    and w_dtype == torch.bfloat16
+                    and hasattr(torch, "_grouped_mm")
+                    and (d_model % 8 == 0)
+                    and bs * seq_len > 0
+                ):
+                    w_grp = self.type_weight.to(w_dtype)
+                    pad_f = (-feat_dim) % 8
+                    if pad_f:
+                        flat_feats = F.pad(flat_feats, (0, pad_f))
+                        w_grp = F.pad(w_grp, (0, 0, 0, pad_f))
+                    perm = torch.argsort(flat_kinds)
+                    offs = torch.bincount(flat_kinds, minlength=self.num_types).cumsum(0).to(torch.int32)
+                    sorted_out = torch._grouped_mm(flat_feats.index_select(0, perm), w_grp, offs=offs)
+                    h_flat = sorted_out.new_empty(sorted_out.shape).index_copy(0, perm, sorted_out)
+                    h = (h_flat + self.type_bias.to(w_dtype).index_select(0, flat_kinds)).reshape(
+                        bs, seq_len, d_model
+                    )
+                else:
+                    h_flat = flat_feats.new_zeros(bs * seq_len, d_model)
+                    for k in range(self.num_types):
+                        mask_k = flat_kinds == k
+                        if not mask_k.any():
+                            continue
+                        h_flat[mask_k] = torch.addmm(
+                            self.type_bias[k].to(w_dtype),
+                            flat_feats[mask_k],
+                            self.type_weight[k].to(w_dtype),
+                        )
+                    h = h_flat.reshape(bs, seq_len, d_model)
         else:
             h = torch.cat([
                 feats.index_select(1, getattr(self, f"type_slots_{k}")) @ self.type_weight[k] + self.type_bias[k]
@@ -990,9 +1040,11 @@ class TokenTransformerPVNet(nn.Module):
         # (contiguous() avoids ~10x SDPA slowdown on non-contiguous biases).
         if attn_bias is not None:
             block_mask: torch.Tensor | None = None
-            block_bias: torch.Tensor | None = (attn_bias + attn_mask).contiguous()
+            block_bias: torch.Tensor | None = (
+                (attn_bias + attn_mask).contiguous() if attn_mask is not None else attn_bias.contiguous()
+            )
         else:
-            block_mask = attn_mask.contiguous()
+            block_mask = attn_mask.contiguous() if attn_mask is not None else None
             block_bias = None
         bias_expanded = False
         if torch.onnx.is_in_onnx_export() and self.attention == "fused":

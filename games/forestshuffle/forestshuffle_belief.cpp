@@ -88,6 +88,8 @@ void ForestShuffleBeliefTracker::init(IGameState& state, int perspective, const 
   samples_.reset();
   samples_observer_ = -1;
   samples_state_ = 0;
+  samples_stamp_ = {};
+  sampled_unknown_kind_exp_.fill(0.0f);
 
   if (auto it = payload.find("clearing_takes"); it != payload.end()) {
     const auto v = any_int_list(it->second, "forestshuffle clearing_takes");
@@ -156,6 +158,16 @@ void ForestShuffleBeliefTracker::init(IGameState& state, int perspective, const 
   if (auto it = payload.find("own_raccoon_min_kind"); it != payload.end() && it->second.type() == typeid(int)) {
     d.raccoon_min_kind[at(perspective)] = static_cast<std::int16_t>(std::any_cast<int>(it->second));
   }
+
+  // Safeguard: if an external snapshot caller omitted the 4-category score breakdown
+  // while trees or cave cards are already on the board, recompute public scores at root
+  // so root features never mismatch post-action rollout nodes.
+  const bool breakdown_all_zero =
+      d.score_tree[0] == 0 && d.score_top_bot[0] == 0 && d.score_left_right[0] == 0 && d.score_cave[0] == 0 &&
+      d.score_tree[1] == 0 && d.score_top_bot[1] == 0 && d.score_left_right[1] == 0 && d.score_cave[1] == 0;
+  if (breakdown_all_zero && (d.tree_count[0] + d.tree_count[1] + d.cave_count[0] + d.cave_count[1] > 0)) {
+    recompute_scores(d);
+  }
 }
 
 AnyMap ForestShuffleBeliefTracker::pack_init_payload(const IGameState& gt_state, int perspective) const {
@@ -203,6 +215,8 @@ void ForestShuffleBeliefTracker::observe_public_event(int /*actor*/, ActionId /*
   samples_.reset();
   samples_observer_ = -1;
   samples_state_ = 0;
+  samples_stamp_ = {};
+  sampled_unknown_kind_exp_.fill(0.0f);
 
   auto accum_kind = [](int k, std::array<int, kNumTags>& tag_arr,
                        std::array<int, kNumTreeSyms>& sym_arr) {
@@ -279,21 +293,163 @@ ForestShuffleBeliefSummary ForestShuffleBeliefTracker::summarize(const ForestShu
   s.winter_revealed = d.winter_revealed;
   s.unseen_kind_count = u.pool_kind_counts;
 
+  for (int c : u.pool_non_winter) {
+    if (d.hand_maybe_facedown[at(opp)][at(c)] == 1) {
+      s.maybe_facedown_opp_count++;
+      const int k = kPhysicalCards[at(c)].kind;
+      if (k >= 0) s.maybe_kind_count[at(k)]++;
+    }
+  }
+  s.pure_unknown_opp_count = std::max(0, s.unknown_opp_count - s.maybe_facedown_opp_count);
+
   for (int c : u.known_opp_cards) {
     const int k = kPhysicalCards[at(c)].kind;
     if (k >= 0) s.opp_kind_expected[at(k)] += 1.0f;
   }
 
-  if (s.unseen_non_winter > 0) {
-    const float p_in_opp = static_cast<float>(s.unknown_opp_count) / static_cast<float>(s.unseen_non_winter);
-    const int rem_winters = std::max(0, kNumWinterCards - d.winter_revealed);
-    const int non_winter_in_deck = std::max(0, d.deck_size - rem_winters);
-    const float p_in_deck = static_cast<float>(non_winter_in_deck) / static_cast<float>(s.unseen_non_winter);
-    for (int k = 0; k < kNumCardKinds; ++k) {
-      if (u.pool_kind_counts[at(k)] > 0) {
-        s.opp_kind_expected[at(k)] += static_cast<float>(u.pool_kind_counts[at(k)]) * p_in_opp;
-        s.deck_kind_expected[at(k)] = static_cast<float>(u.pool_kind_counts[at(k)]) * p_in_deck;
+  const bool stamp_match =
+      samples_ && !samples_->empty() && samples_observer_ == perspective && samples_stamp_.valid &&
+      samples_stamp_.ply == d.ply && samples_stamp_.turn_number == d.turn_number &&
+      samples_stamp_.phase == d.phase && samples_stamp_.current_player == d.current_player &&
+      samples_stamp_.deck_size == d.deck_size && samples_stamp_.winter_revealed == d.winter_revealed &&
+      samples_stamp_.clearing_count == d.clearing_count &&
+      samples_stamp_.hand_count[0] == d.hand_count[0] && samples_stamp_.hand_count[1] == d.hand_count[1] &&
+      samples_stamp_.tree_count[0] == d.tree_count[0] && samples_stamp_.tree_count[1] == d.tree_count[1] &&
+      samples_stamp_.cave_count[0] == d.cave_count[0] && samples_stamp_.cave_count[1] == d.cave_count[1];
+
+  const int rem_winters = std::max(0, kNumWinterCards - d.winter_revealed);
+  const int non_winter_in_deck = std::max(0, d.deck_size - rem_winters);
+  std::array<float, kNumCardKinds> unknown_in_opp{};
+
+  if (stamp_match && s.unknown_opp_count > 0 && s.unseen_non_winter > 0) {
+    int valid_samples = 0;
+    float maybe_hit_sum = 0.0f;
+    for (const auto& entry : *samples_) {
+      if (entry.empty() || static_cast<int>(entry[0].size()) != s.unknown_opp_count) continue;
+      bool ok = true;
+      for (int c : entry[0]) {
+        if (c < 0 || c >= kNumCards || !u.in_pool[at(c)]) { ok = false; break; }
       }
+      if (!ok) continue;
+      ++valid_samples;
+      for (int c : entry[0]) {
+        const int k = kPhysicalCards[at(c)].kind;
+        if (k < 0) continue;
+        if (d.hand_maybe_facedown[at(opp)][at(c)] == 1) {
+          s.maybe_opp_kind_expected[at(k)] += 1.0f;
+          maybe_hit_sum += 1.0f;
+        } else {
+          s.pure_unknown_opp_kind_expected[at(k)] += 1.0f;
+        }
+      }
+    }
+    if (valid_samples > 0) {
+      const float inv = 1.0f / static_cast<float>(valid_samples);
+      for (int k = 0; k < kNumCardKinds; ++k) {
+        s.maybe_opp_kind_expected[at(k)] *= inv;
+        s.pure_unknown_opp_kind_expected[at(k)] *= inv;
+        unknown_in_opp[at(k)] = s.maybe_opp_kind_expected[at(k)] + s.pure_unknown_opp_kind_expected[at(k)];
+        s.opp_kind_expected[at(k)] += unknown_in_opp[at(k)];
+      }
+      if (s.maybe_facedown_opp_count > 0) {
+        s.maybe_alive_prob = std::clamp((maybe_hit_sum * inv) / static_cast<float>(s.maybe_facedown_opp_count), 0.0f, 1.0f);
+      }
+      s.used_neural_posterior = true;
+    }
+  }
+
+  if (!s.used_neural_posterior && s.unseen_non_winter > 0 && s.unknown_opp_count > 0) {
+    const int need_u = std::min(s.unknown_opp_count, s.unseen_non_winter);
+    const int facedown_cnt = std::max<int>(facedown_plays_[at(opp)],
+                                           d.sapling_count[at(opp)] + d.secret_cave_count[at(opp)]);
+    const float q_maybe = (s.maybe_facedown_opp_count > 0)
+        ? std::clamp((static_cast<float>(s.maybe_facedown_opp_count) -
+                      std::min(static_cast<float>(s.maybe_facedown_opp_count),
+                               static_cast<float>(facedown_cnt) * 0.7f)) /
+                         static_cast<float>(s.maybe_facedown_opp_count),
+                     0.25f, 0.90f)
+        : 0.0f;
+    const float base_p0 = std::max(0.01f, static_cast<float>(need_u) / static_cast<float>(s.unseen_non_winter));
+    const float maybe_boost = (s.maybe_facedown_opp_count > 0) ? std::max(2.5f, q_maybe / base_p0) : 1.0f;
+
+    std::vector<float> w(u.pool_non_winter.size(), 1.0f);
+    for (std::size_t i = 0; i < u.pool_non_winter.size(); ++i) {
+      const int c = u.pool_non_winter[i];
+      const int k = kPhysicalCards[at(c)].kind;
+      float tilt = 1.0f;
+      if (k >= 0) {
+        const auto& ks = kCardKindSpecs[at(k)];
+        const int ns = (ks.type == kCardTree) ? 1 : 2;
+        int t_pos = 0, t_neg = 0;
+        for (int side = 0; side < ns; ++side) {
+          const int sym = ks.tree_sym[side];
+          if (sym >= 0 && sym < kNumTreeSyms) {
+            t_pos += taken_syms_[at(opp)][at(sym)];
+            t_neg += paid_syms_[at(opp)][at(sym)];
+          }
+          const std::uint16_t tm = kSpeciesSpecs[at(ks.species[side])].tags;
+          for (int tg = 0; tg < kNumTags; ++tg) {
+            if (tm & (1u << tg)) {
+              t_pos += taken_tags_[at(opp)][at(tg)];
+              t_neg += paid_tags_[at(opp)][at(tg)];
+            }
+          }
+        }
+        tilt = std::clamp(1.0f + 0.04f * static_cast<float>(t_pos) - 0.03f * static_cast<float>(t_neg), 0.5f, 1.8f);
+      }
+      w[i] = ((d.hand_maybe_facedown[at(opp)][at(c)] == 1) ? maybe_boost : 1.0f) * tilt;
+    }
+
+    std::vector<float> p_card(w.size(), 0.0f);
+    std::vector<std::uint8_t> capped(w.size(), 0);
+    float rem_target = static_cast<float>(need_u);
+    for (int iter = 0; iter < 4; ++iter) {
+      float w_sum = 0.0f;
+      for (std::size_t i = 0; i < w.size(); ++i) if (!capped[i]) w_sum += w[i];
+      if (w_sum <= 1e-8f) break;
+      const float scale = rem_target / w_sum;
+      bool any_new_cap = false;
+      for (std::size_t i = 0; i < w.size(); ++i) {
+        if (capped[i]) continue;
+        if (w[i] * scale >= 1.0f) {
+          p_card[i] = 1.0f;
+          capped[i] = 1;
+          rem_target = std::max(0.0f, rem_target - 1.0f);
+          any_new_cap = true;
+        } else {
+          p_card[i] = w[i] * scale;
+        }
+      }
+      if (!any_new_cap) break;
+    }
+
+    float maybe_sum = 0.0f;
+    for (std::size_t i = 0; i < u.pool_non_winter.size(); ++i) {
+      const int c = u.pool_non_winter[i];
+      const int k = kPhysicalCards[at(c)].kind;
+      if (k < 0) continue;
+      if (d.hand_maybe_facedown[at(opp)][at(c)] == 1) {
+        s.maybe_opp_kind_expected[at(k)] += p_card[i];
+        maybe_sum += p_card[i];
+      } else {
+        s.pure_unknown_opp_kind_expected[at(k)] += p_card[i];
+      }
+      unknown_in_opp[at(k)] += p_card[i];
+      s.opp_kind_expected[at(k)] += p_card[i];
+    }
+    if (s.maybe_facedown_opp_count > 0) {
+      s.maybe_alive_prob = std::clamp(maybe_sum / static_cast<float>(s.maybe_facedown_opp_count), 0.0f, 1.0f);
+    }
+  }
+
+  if (s.unseen_non_winter > 0) {
+    const int rem_non_opp = std::max(0, s.unseen_non_winter - std::min(s.unknown_opp_count, s.unseen_non_winter));
+    const float deck_ratio = (rem_non_opp > 0)
+        ? std::clamp(static_cast<float>(non_winter_in_deck) / static_cast<float>(rem_non_opp), 0.0f, 1.0f)
+        : 0.0f;
+    for (int k = 0; k < kNumCardKinds; ++k) {
+      const float rem_k = std::max(0.0f, static_cast<float>(u.pool_kind_counts[at(k)]) - unknown_in_opp[at(k)]);
+      s.deck_kind_expected[at(k)] = rem_k * deck_ratio;
     }
   }
 
@@ -316,6 +472,8 @@ void ForestShuffleBeliefTracker::prepare_for_root(const IGameState& root_state, 
   samples_.reset();
   samples_observer_ = -1;
   samples_state_ = 0;
+  samples_stamp_ = {};
+  sampled_unknown_kind_exp_.fill(0.0f);
   if (!extractor || !evaluator) return;
 
   const BeliefSequenceLayout layout = extractor->sequence_layout();
@@ -345,6 +503,31 @@ void ForestShuffleBeliefTracker::prepare_for_root(const IGameState& root_state, 
       belief_sequence::sample(layout, problem, features, *evaluator, kBeliefSamples, rng));
   samples_observer_ = root_player;
   samples_state_ = hash;
+  samples_stamp_.valid = true;
+  samples_stamp_.ply = d.ply;
+  samples_stamp_.turn_number = d.turn_number;
+  samples_stamp_.phase = d.phase;
+  samples_stamp_.current_player = d.current_player;
+  samples_stamp_.deck_size = d.deck_size;
+  samples_stamp_.winter_revealed = d.winter_revealed;
+  samples_stamp_.clearing_count = d.clearing_count;
+  for (int p = 0; p < kNumPlayers; ++p) {
+    samples_stamp_.hand_count[at(p)] = d.hand_count[at(p)];
+    samples_stamp_.tree_count[at(p)] = d.tree_count[at(p)];
+    samples_stamp_.cave_count[at(p)] = d.cave_count[at(p)];
+  }
+  sampled_unknown_kind_exp_.fill(0.0f);
+  if (samples_ && !samples_->empty()) {
+    const float inv_n = 1.0f / static_cast<float>(samples_->size());
+    for (const auto& sample_Entry : *samples_) {
+      if (sample_Entry.empty()) continue;
+      for (int c : sample_Entry[0]) {
+        if (c >= 0 && c < kNumCards && kPhysicalCards[at(c)].kind >= 0) {
+          sampled_unknown_kind_exp_[at(kPhysicalCards[at(c)].kind)] += inv_n;
+        }
+      }
+    }
+  }
 }
 
 void ForestShuffleBeliefTracker::randomize_unseen(IGameState& state, int observer,

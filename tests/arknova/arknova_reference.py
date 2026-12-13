@@ -652,6 +652,10 @@ class Layout:
         self.features = {t["name"]: {n: (o, w) for n, o, w in t["features"]} for t in self.raw["types"]}
         self.anchors = {n: (base, count) for n, base, count in self.raw["anchors"]}
         self.entities = {n: (base, count) for n, base, count in self.raw["entities"]}
+        self.rel_key = self.raw.get("relation_key_column", -1)
+        self.rel_link = self.raw.get("relation_link_column", -1)
+        self.rel_count = self.raw.get("relation_link_count", 0)
+        self.rel_max_id = self.raw.get("relation_max_id", 0)
 
     def anchor_name(self, anchor_id: int):
         for name, (base, count) in self.anchors.items():
@@ -672,12 +676,25 @@ class Token:
         assert row[0] == 1.0
         self.entity, self.anchor, self.type_id = int(row[1]), int(row[2]), int(row[3])
         self.type = lay.type_names[self.type_id]
-        self.pos = (int(row[5]), int(row[6])) if row[4] == 1.0 else None
-        assert row[4] in (0.0, 1.0) and (row[4] == 1.0 or (row[5] == 0 and row[6] == 0))
+        self.board_group = int(row[4])
+        self.pos = (int(row[5]), int(row[6])) if row[4] in (1.0, 2.0) else None
+        assert row[4] in (0.0, 1.0, 2.0) and (row[4] != 0.0 or (row[5] == 0 and row[6] == 0))
         self.f = row[lay.header:]
         self._features = lay.features[self.type]
+        self.rel_key = int(row[lay.rel_key]) if lay.rel_key >= 0 else 0
+        self.rel_links = (
+            tuple(int(v) for v in row[lay.rel_link:lay.rel_link + lay.rel_count] if v != 0)
+            if lay.rel_link >= 0 else ()
+        )
         used = max(o + w for o, w in self._features.values())
-        assert not self.f[used:].any(), f"{self.type} token has values beyond its {used} features"
+        if lay.rel_key >= 0:
+            rel_start = lay.rel_key - lay.header
+            rel_end = lay.rel_link - lay.header + lay.rel_count
+            assert not self.f[used:rel_start].any() and not self.f[rel_end:].any(), (
+                f"{self.type} token has values beyond its {used} features"
+            )
+        else:
+            assert not self.f[used:].any(), f"{self.type} token has values beyond its {used} features"
 
     def __getitem__(self, name: str):
         o, w = self._features[name]
@@ -707,14 +724,15 @@ def atom_index() -> dict:
 
 def own_slots(gs, p: int) -> dict:
     """Player p's private cards (hand, final cards, tucked, private frame lists, final cards it put
-    back under the final deck, Caves' stored cards), as card indices."""
+    back under the final deck, Caves' stored cards, and MW setup_draft slots), as card indices."""
     v = gs.extract_initial_observation(p)["tracker_init"]["own_slots"]
     n = len(cards())
-    assert len(v) == 378
+    assert len(v) == 389
     return dict(hand={c for c in range(n) if v[c] == 1}, final=[c for c in v[304:310] if c >= 0],
                 tucked=[c for c in v[310:334] if c >= 0],
                 private=[[c for c in v[334 + 6 * k:340 + 6 * k] if c >= 0] for k in range(4)],
-                final_known=[c for c in v[358:375] if c >= 0], stored=[c for c in v[375:378] if c >= 0])
+                final_known=[c for c in v[358:375] if c >= 0], stored=[c for c in v[375:378] if c >= 0],
+                draft_pool=[c for c in v[378:381] if c >= 0], draft_kept=[c for c in v[381:384] if c >= 0])
 
 
 # ---- card pools: the discard pile and the cards a player has not seen -----------------------------

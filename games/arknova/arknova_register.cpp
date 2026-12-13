@@ -34,6 +34,10 @@ AnyMap serialize_arknova(const IGameState& state) {
     }
     std::fill(pl.final_cards, pl.final_cards + kMaxFinalCards, kNoCard);
     std::fill(pl.tucked, pl.tucked + kMaxTucked, kNoCard);
+    std::fill(pl.stored, pl.stored + kMapPackSlots, kNoCard);
+    std::fill(pl.draft_pool, pl.draft_pool + kDraftSlots, std::int8_t{-1});
+    std::fill(pl.draft_kept, pl.draft_kept + kDraftSlots, std::int8_t{-1});
+    std::fill(pl.draft_seen, pl.draft_seen + 4, std::int8_t{-1});
   }
   for (int i = 0; i < pub.stack_n; ++i) {
     int n_off, list_off;
@@ -51,7 +55,10 @@ AnyMap serialize_arknova(const IGameState& state) {
   m["num_players"] = std::any(kPlayers);
   m["scores"] = std::any(std::vector<int>{st.core.scores[0], st.core.scores[1]});
   std::string prefix;
-  for (ActionId a : st.prefix) prefix += (prefix.empty() ? "" : " ") + atom_name(a);
+  for (ActionId a : st.prefix) {
+    const ActionId pub_a = (a >= atom::kDraftCard && a < atom::kDraftCard + kDraftCards) ? atom::kHiddenHandCard : a;
+    prefix += (prefix.empty() ? "" : " ") + atom_name(pub_a);
+  }
   m["prefix"] = std::any(prefix);
   m["core_json"] = std::any(state_to_json(pub));
   // Static: the token encoder's feature layout, for tests and documentation.
@@ -197,7 +204,25 @@ board_ai::GameBundle make_arknova(const std::string& game_id, std::uint64_t seed
   b.external_host_factory = [is_mw](std::uint64_t seed, const std::string& map_key) -> std::unique_ptr<board_ai::IExternalHost> {
     return std::make_unique<ArknovaHost>(seed, map_key, is_mw);
   };
-  b.external_rules_query = rules_answer;
+  b.external_rules_query = [](const std::string& state_json, const std::string& question_json) -> std::string {
+    if (question_json.find("\"sample_opp_final\"") != std::string::npos) {
+      ArknovaState st;
+      st.reset_from_json(state_json);
+      ArknovaBeliefTracker bt;
+      bt.init(st, 0, bt.pack_init_payload(st, 0));
+      std::mt19937_64 rng(777);
+      std::string out = "[";
+      for (int t = 0; t < 200; ++t) {
+        ArknovaState world = st;
+        bt.randomize_unseen(world, 0, rng);
+        const CardIdx fc = world.final_cards[1][0];
+        if (t > 0) out += ",";
+        out += "\"" + card_id_string(fc) + "\"";
+      }
+      return out + "]";
+    }
+    return rules_answer(state_json, question_json);
+  };
   return b;
 }
 

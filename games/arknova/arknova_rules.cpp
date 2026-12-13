@@ -69,6 +69,10 @@ void apply_atom(ArknovaState& st, ActionId a, std::mt19937_64& rng) {
   if (static_cast<int>(st.prefix.size()) >= kMaxPrefix) throw std::logic_error("arknova: prefix overflow");
   st.prefix.push_back(a);
   advance_forced(st, rng);
+  for (int p = 0; p < kPlayers; ++p) st.draft_seen[p][4] = kEmptySlot;
+  if (!st.prefix.empty() && st.prefix[0] >= atom::kDraftCard && st.prefix[0] < atom::kDraftCard + kDraftCards) {
+    st.draft_seen[st.current_player()][4] = static_cast<std::int16_t>(st.prefix[0] - atom::kDraftCard);
+  }
 }
 
 std::vector<ActionId> ArknovaRules::legal_actions(const IGameState& state) const {
@@ -81,6 +85,10 @@ std::vector<ActionId> ArknovaRules::legal_actions(const IGameState& state) const
 ActionId ArknovaRules::public_action(const IGameState& state_before, ActionId action) const {
   const auto& st = checked_cast<ArknovaState>(state_before);
   const State& s = st.core;
+  if (action >= atom::kDraftCard && action < atom::kDraftCard + kDraftCards && s.stack_n &&
+      s.top().kind == FrameKind::setup_draft) {
+    return atom::kHiddenHandCard;
+  }
   const bool tuck_atom = action >= atom::kHandDiscard && action < atom::kHandDiscard + kCardSlots;
   // After `harbor` the card goes face up to the discard pile, whatever decision is pending.
   const bool harbor = !st.prefix.empty() && st.prefix.back() == atom::kHarbor;

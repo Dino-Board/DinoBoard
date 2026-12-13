@@ -784,6 +784,9 @@ void read_player(Player& pl, const J& v, int map) {
     card_tokens_set(pl, c, n);
   }
   pl.n_tucked = fill_list(pl.tucked, parse_cards(v.at("tucked")), "tucked cards");
+  if (const J* kt = v.find("known_tucked")) {
+    for (CardIdx c : parse_cards(*kt)) pl.known_tucked[c] = 1;
+  }
   // The Zoo Map Packs' fields: required on their maps, optional elsewhere (all at their defaults).
   const J* pack = v.find("map_pack");
   if (!pack && map_def(map).rule >= MapRule::kGeographical) throw std::runtime_error("arknova json: player without map_pack");
@@ -842,6 +845,11 @@ void read_player(Player& pl, const J& v, int map) {
       for (int i = 0; i < 3 && i < static_cast<int>(dk->list().size()); ++i) {
         pl.draft_kept[i] = static_cast<std::int8_t>(dk->list()[i].i());
       }
+    }
+    pl.n_draft_pool = pl.n_draft_kept = 0;
+    for (int i = 0; i < 3; ++i) {
+      if (pl.draft_pool[i] >= 0) ++pl.n_draft_pool;
+      if (pl.draft_kept[i] >= 0) ++pl.n_draft_kept;
     }
     if (const J* hl = mwj->find("housing_list")) {
       pl.n_housing = 0;

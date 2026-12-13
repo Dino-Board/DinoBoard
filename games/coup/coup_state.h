@@ -85,22 +85,8 @@ template <int NPlayers>
 struct CoupConfig {
   static_assert(NPlayers >= 2 && NPlayers <= 4);
   static constexpr int kPlayers = NPlayers;
-  // Belief-net plan §16. Per-player block (47/player):
-  //   alive(1) + coins/12(1) + 2 x {revealed?(1)+char-OH(5)}(12) +
-  //   role flags active/target/blocker/challenger(4) +
-  //   pre_claim_counts/4(5) + post_claim_counts/4(5) +
-  //   pre_challenge_initiated/4(5) + post_challenge_initiated/4(5) +
-  //   last_reshuffle_kind OH None/Exchange/RevealTruthful(3) +
-  //   last_revealed_role OH(5) +
-  //   exchange_complete_count/4 (clamp [0,1])(1) = 47.
-  static constexpr int kPerPlayerFeatures = 47;
-  // Global block (47 + N):
-  //   stage OH(11) + declared_action_type OH(7) + claimed_character OH(5) +
-  //   block_character OH(5) + pending_claimer relative OH(N) +
-  //   pending_challenged(1) + ply/200(1) + remaining[R](5) +
-  //   2 x {occupied?(1)+OH(5)} exchange_drawn(12) = 47 + N.
-  static constexpr int kGlobalFeatures = 47 + NPlayers;
-  static constexpr int kFeatureDim = kPerPlayerFeatures * NPlayers + kGlobalFeatures;
+  // V2 variable-length Token Transformer encoder (spec §3): feature_dim == 0.
+  static constexpr int kFeatureDim = 0;
 };
 
 template <int NPlayers>

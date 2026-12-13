@@ -133,8 +133,15 @@ void store_apply(State& s, int fi, const Option& o, Chance&) {
   if (o.head != Head::store) return;
   Player& pl = s.players[p];
   if (pl.n_stored >= kMapPackSlots) engine_error("store: no free storage slot");
-  remove_from_hand(s, p, o.a[0]);
+  const bool was_seen = pl.shown_in_hand(o.a[0]) || pl.maybe_tucked[o.a[0]];
+  remove_from_hand(s, p, o.a[0], /*face_down=*/true);
   pl.stored[pl.n_stored++] = o.a[0];
+  // Face down: the opponent cannot tell which of the cards it saw in the hand went.
+  for (int c = 0; c < kCardSlots; ++c) {
+    if (pl.hand[c] && pl.hand_known[c]) pl.maybe_tucked[c] = 1;
+  }
+  if (was_seen) pl.maybe_tucked[o.a[0]] = 1;
+  reconcile_hidden_cards(pl);
 }
 
 // ---- Geographical Zoo: continent markers ------------------------------------------------------
@@ -450,6 +457,7 @@ void map_pack_turn_apply(State& s, const Option& o) {
   std::copy(pl.stored + i + 1, pl.stored + pl.n_stored, pl.stored + i);
   pl.stored[--pl.n_stored] = kNoCard;
   to_hand(s, p, c, false);
+  reconcile_hidden_cards(pl);
 }
 
 int ai_strength(const Player& pl, int slot) {

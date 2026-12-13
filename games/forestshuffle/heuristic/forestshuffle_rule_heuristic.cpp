@@ -82,8 +82,14 @@ float fast_marginal_vp(const ForestShuffleData& d, int p,
     case kSpBirch: v = 1.0f; break;
     case kSpDouglasFir: v = 5.0f; break;
     case kSpHorseChestnut: {
-      const int n = std::min(7, me.eff_tree_species[at(kSpHorseChestnut)] + 1);
-      v = static_cast<float>(n * n - (n - 1) * (n - 1));
+      const int eff = me.eff_tree_species[at(kSpHorseChestnut)];
+      if (eff >= 7) {
+        v = 0.0f;
+      } else {
+        const int old_pts = (me.species_counts[at(kSpHorseChestnut)] > 0) ? (eff * eff) : 0;
+        const int n = eff + 1;
+        v = static_cast<float>(n * n - old_pts);
+      }
       break;
     }
     case kSpLinden:
@@ -91,9 +97,9 @@ float fast_marginal_vp(const ForestShuffleData& d, int p,
       break;
     case kSpOak: v = (me.distinct_real_trees >= 7) ? 10.0f : 3.0f; break;
     case kSpSilverFir: v = 4.0f; break;
-    case kSpSycamore: v = static_cast<float>(me.tree_total + 1 + me.species_counts[at(kSpSycamore)]); break;
+    case kSpSycamore: v = static_cast<float>(me.tag_counts[at(kTagIdxTree)] + 1 + me.species_counts[at(kSpSycamore)]); break;
     case kSpLarixDecidua: v = 3.0f; break;
-    case kSpPinusCembra: v = static_cast<float>(me.tag_counts[11] + 1); break;
+    case kSpPinusCembra: v = static_cast<float>(me.tag_counts[at(kTagIdxMountain)] + 1); break;
     case kSpCamberwellBeauty: case kSpLargeTortoiseshell: case kSpPeacockButterfly:
     case kSpPurpleEmperor: case kSpSilverWashedFritillary:
     case kSpParnassiusPhoebus: case kSpMapButterfly: {
@@ -103,30 +109,30 @@ float fast_marginal_vp(const ForestShuffleData& d, int p,
            2.0f * static_cast<float>(me.species_counts[at(kSpHedgehog)] + me.species_counts[at(kSpUrtica)]);
       break;
     }
-    case kSpBullfinch: v = 2.0f * static_cast<float>(me.tag_counts[3]); break;
+    case kSpBullfinch: v = 2.0f * static_cast<float>(me.tag_counts[at(kTagIdxInsect)]); break;
     case kSpChaffinch: v = (parent_tsp == kSpBeech || (parent_tsp < 0 && me.eff_tree_species[at(kSpBeech)] > 0)) ? 5.0f : 0.0f; break;
     case kSpCommonNightingale: v = (is_shrub_species(parent_tsp) || (parent_tsp < 0 && me.shrub_total > 0)) ? 5.0f : 0.0f; break;
     case kSpCorvusCorax: v = 5.0f; break;
     case kSpEurasianJay: case kSpEurasianMagpie: v = 3.0f; break;
-    case kSpGoshawk: v = 3.0f * static_cast<float>(me.tag_counts[1] + 1); break;
+    case kSpGoshawk: v = 3.0f * static_cast<float>(me.tag_counts[at(kTagIdxBird)] + 1); break;
     case kSpGreatSpottedWoodpecker: v = (me.effective_trees >= opp.effective_trees) ? 10.0f : 1.0f; break;
     case kSpGypaetusBarbatus: v = static_cast<float>(d.cave_count[at(p)] + 2); break;
-    case kSpAquilaChrysaetos: v = static_cast<float>(me.tag_counts[6] + me.tag_counts[5]); break;
-    case kSpBarnOwl: v = 3.0f * static_cast<float>(me.tag_counts[7]); break;
+    case kSpAquilaChrysaetos: v = static_cast<float>(me.tag_counts[at(kTagIdxAmphibian)] + me.tag_counts[at(kTagIdxPaw)]); break;
+    case kSpBarnOwl: v = 3.0f * static_cast<float>(me.tag_counts[at(kTagIdxBat)]); break;
     case kSpRedSquirrel: v = (parent_tsp == kSpOak || (parent_tsp < 0 && me.eff_tree_species[at(kSpOak)] > 0)) ? 5.0f : 0.0f; break;
     case kSpTawnyOwl: case kSpPondTurtle: v = 5.0f; break;
-    case kSpBlackberries: v = 2.0f * static_cast<float>(me.tag_counts[4] + 1); break;
+    case kSpBlackberries: v = 2.0f * static_cast<float>(me.tag_counts[at(kTagIdxPlant)] + 1); break;
     case kSpCommonToad: v = 2.5f; break;
     case kSpDigitalis: v = static_cast<float>(std::min(5, me.distinct_plants + 1) * 3); break;
     case kSpFireSalamander: v = (me.species_counts[at(kSpFireSalamander)] < 3) ? 9.0f : 0.0f; break;
     case kSpFireflies: v = (me.species_counts[at(kSpFireflies)] < 4) ? 6.0f : 0.0f; break;
-    case kSpGentiana: v = 3.0f * static_cast<float>(me.tag_counts[2]); break;
-    case kSpHedgehog: case kSpUrtica: v = 2.0f * static_cast<float>(me.tag_counts[2]); break;
-    case kSpIchthyosauraAlpestris: v = 2.0f * static_cast<float>(me.tag_counts[3]); break;
+    case kSpGentiana: v = 3.0f * static_cast<float>(me.tag_counts[at(kTagIdxButterfly)]); break;
+    case kSpHedgehog: case kSpUrtica: v = 2.0f * static_cast<float>(me.tag_counts[at(kTagIdxButterfly)]); break;
+    case kSpIchthyosauraAlpestris: v = 2.0f * static_cast<float>(me.tag_counts[at(kTagIdxInsect)]); break;
     case kSpLeontopodiumNivale: v = 3.0f; break;
     case kSpMoss: v = (me.effective_trees >= 9) ? 10.0f : 1.5f; break;
-    case kSpStagBeetle: v = static_cast<float>(me.tag_counts[6]); break;
-    case kSpTreeFerns: v = 6.0f * static_cast<float>(me.tag_counts[5]); break;
+    case kSpStagBeetle: v = static_cast<float>(me.tag_counts[at(kTagIdxPaw)]); break;
+    case kSpTreeFerns: v = 6.0f * static_cast<float>(me.tag_counts[at(kTagIdxAmphibian)]); break;
     case kSpTreeFrog: v = 5.0f * static_cast<float>(me.species_counts[at(kSpGnat)]); break;
     case kSpVacciniummyrtillus: v = 2.0f * static_cast<float>(me.distinct_birds); break;
     case kSpWildStrawberries: v = (me.distinct_real_trees >= 7) ? 10.0f : 1.5f; break;
@@ -137,13 +143,13 @@ float fast_marginal_vp(const ForestShuffleData& d, int p,
       v += 3.0f * static_cast<float>(me.species_counts[at(kSpBarnOwl)]);
       break;
     case kSpBeechMarten: v = 5.0f * static_cast<float>(me.full_4side_real_trees); break;
-    case kSpBeehive: case kSpTetraoUrogallus: v = static_cast<float>(me.tag_counts[4]); break;
+    case kSpBeehive: case kSpTetraoUrogallus: v = static_cast<float>(me.tag_counts[at(kTagIdxPlant)]); break;
     case kSpCapraIbex: v = 10.0f; break;
     case kSpEuropeanBadger: v = 2.0f; break;
     case kSpEuropeanBison: v = 2.0f * static_cast<float>(me.tree_sym_counts[at(kSymOak)] + me.tree_sym_counts[at(kSymBeech)]); break;
     case kSpEuropeanFatDormouse:
       v = ((parent_tsp >= 0 && is_real_tree_species(parent_tsp) && parent_has_bat) ||
-           (parent_tsp < 0 && me.tag_counts[7] > 0)) ? 15.0f : 1.0f;
+           (parent_tsp < 0 && me.tag_counts[at(kTagIdxBat)] > 0)) ? 15.0f : 1.0f;
       break;
     case kSpEuropeanHare: case kSpLepusTimidus:
       v = static_cast<float>(2 * me.hares_total + 1 + 2 * me.species_counts[at(kSpRedFox)]);
@@ -151,13 +157,13 @@ float fast_marginal_vp(const ForestShuffleData& d, int p,
     case kSpEuropeanPolecat:
       v = (parent_tsp >= 0 ? (parent_attached == 0 ? 10.0f : 0.0f) : 8.0f);
       break;
-    case kSpEuropeanWildcat: v = static_cast<float>(me.tag_counts[12] + 1); break;
-    case kSpFallowDeer: v = 3.0f * static_cast<float>(me.tag_counts[8] + 1); break;
-    case kSpGnat: case kSpMosquito: v = static_cast<float>(me.tag_counts[7]); break;
-    case kSpGreatGreenBushCricket: v = static_cast<float>(me.tag_counts[3] + 1); break;
+    case kSpEuropeanWildcat: v = static_cast<float>(me.tag_counts[at(kTagIdxWoodland)] + 1); break;
+    case kSpFallowDeer: v = 3.0f * static_cast<float>(me.tag_counts[at(kTagIdxCloven)] + 1); break;
+    case kSpGnat: case kSpMosquito: v = static_cast<float>(me.tag_counts[at(kTagIdxBat)]); break;
+    case kSpGreatGreenBushCricket: v = static_cast<float>(me.tag_counts[at(kTagIdxInsect)] + 1); break;
     case kSpLynx: v = (me.species_counts[at(kSpRoeDeer)] > 0) ? 10.0f : 1.5f; break;
     case kSpMarmotaMarmota: v = 3.0f * static_cast<float>(me.distinct_plants); break;
-    case kSpRedDeer: v = static_cast<float>(me.tag_counts[0] + me.tag_counts[4]); break;
+    case kSpRedDeer: v = static_cast<float>(me.tag_counts[at(kTagIdxTree)] + me.tag_counts[at(kTagIdxPlant)]); break;
     case kSpRedFox: v = 2.0f * static_cast<float>(me.hares_total); break;
     case kSpRoeDeer: case kSpRupicapraRupicapra:
       v = (sym >= 0 && sym < kNumTreeSyms) ? 3.0f * static_cast<float>(me.tree_sym_counts[at(sym)] + 1) : 3.0f;
@@ -168,7 +174,7 @@ float fast_marginal_vp(const ForestShuffleData& d, int p,
       break;
     case kSpWildBoar: v = (me.squeakers_total > 0) ? 10.0f : 1.0f; break;
     case kSpWildBoarFemale: v = 10.0f * static_cast<float>(me.squeakers_total); break;
-    case kSpWolf: v = 5.0f * static_cast<float>(me.tag_counts[9]); break;
+    case kSpWolf: v = 5.0f * static_cast<float>(me.tag_counts[at(kTagIdxDeer)]); break;
     case kSpVioletCarpenterBee: v = 4.0f; break;
     default: break;
   }

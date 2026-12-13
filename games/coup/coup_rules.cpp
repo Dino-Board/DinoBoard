@@ -218,11 +218,18 @@ void advance_turn(CoupData<NPlayers>& d) {
   d.exchange_held_count = 0;
 }
 
-bool is_challengeable_action(ActionId action) {
-  return action == kTaxAction ||
-         (action >= kAssassinateOffset && action < kAssassinateOffset + kAssassinateCount) ||
-         (action >= kStealOffset && action < kStealOffset + kStealCount) ||
-         action == kExchangeAction;
+bool is_assassinate_action(ActionId action) {
+  return action >= kAssassinateOffset &&
+         action < kAssassinateOffset + kAssassinateCount;
+}
+
+template <int NPlayers>
+void finish_successful_block(CoupData<NPlayers>& d) {
+  if (is_assassinate_action(d.declared_action)) {
+    d.coins[d.active_player] =
+        std::max(0, d.coins[d.active_player] - kAssassinateCost);
+  }
+  advance_turn(d);
 }
 
 bool is_blockable_after_challenge(ActionId action) {
@@ -289,7 +296,8 @@ void resolve_action_effects(CoupState<NPlayers>& s, std::mt19937_64& rng) {
       d.coins[actor] += steal_amount;
     }
     advance_turn(d);
-  } else if (action >= kAssassinateOffset && action < kAssassinateOffset + kAssassinateCount) {
+  } else if (is_assassinate_action(action)) {
+    d.coins[actor] = std::max(0, d.coins[actor] - kAssassinateCost);
     if (target >= 0 && target < NPlayers && d.alive[target] && influence_count(d, target) > 0) {
       d.stage = CoupStage::kLoseInfluenceFromAction;
       d.current_player = target;
@@ -460,7 +468,7 @@ std::vector<ActionId> CoupRules<NPlayers>::legal_actions(const IGameState& state
         }
       }
       for (int t = 0; t < NPlayers; ++t) {
-        if (t != me && d.alive[t]) {
+        if (t != me && d.alive[t] && d.coins[t] > 0) {
           actions.push_back(kStealOffset + t);
         }
       }
@@ -566,9 +574,8 @@ void CoupRules<NPlayers>::do_action_fast_impl(IGameState& state, ActionId action
                  (action >= kStealOffset && action < kStealOffset + kStealCount) ||
                  action == kExchangeAction) {
         d.claimed_character = claimed_character_for_action(action);
-        if (action >= kAssassinateOffset && action < kAssassinateOffset + kAssassinateCount) {
+        if (is_assassinate_action(action)) {
           d.action_target = action - kAssassinateOffset;
-          d.coins[d.active_player] -= kAssassinateCost;
         } else if (action >= kStealOffset && action < kStealOffset + kStealCount) {
           d.action_target = action - kStealOffset;
         }
@@ -666,7 +673,7 @@ void CoupRules<NPlayers>::do_action_fast_impl(IGameState& state, ActionId action
         if (first >= 0) {
           d.current_player = first;
         } else {
-          advance_turn(d);
+          finish_successful_block(d);
         }
       }
       break;
@@ -684,7 +691,7 @@ void CoupRules<NPlayers>::do_action_fast_impl(IGameState& state, ActionId action
         if (next >= 0) {
           d.current_player = next;
         } else {
-          advance_turn(d);
+          finish_successful_block(d);
         }
       }
       break;
@@ -708,7 +715,7 @@ void CoupRules<NPlayers>::do_action_fast_impl(IGameState& state, ActionId action
           d.stage = CoupStage::kChooseLoseInfluenceCounter;
           d.current_player = d.challenger;
         } else {
-          if (!check_game_end(d)) advance_turn(d);
+          if (!check_game_end(d)) finish_successful_block(d);
         }
       } else {
         lose_influence_at_slot(s, d.blocker, slot);
@@ -723,7 +730,7 @@ void CoupRules<NPlayers>::do_action_fast_impl(IGameState& state, ActionId action
       int slot = (action == kLoseSlot0) ? 0 : 1;
       lose_influence_at_slot(s, d.challenge_loser, slot);
       if (check_game_end(d)) break;
-      advance_turn(d);
+      finish_successful_block(d);
       break;
     }
 

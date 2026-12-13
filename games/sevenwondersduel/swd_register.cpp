@@ -388,19 +388,20 @@ AnyMap serialize_swd(const IGameState& state) {
           cm["pos"] = std::any(static_cast<int>(pl.position));
           cm["row"] = std::any(static_cast<int>(dp->row));
           cm["col"] = std::any(static_cast<int>(dp->column));
-          cm["slot_idx"] = std::any(pyramid_slot_index(display_age, pl.position));
+          const int sidx = pyramid_slot_index(display_age, pl.position);
+          cm["slot_idx"] = std::any(sidx);
           cm["face_up"] = std::any(face_up);
           cm["exposed"] = std::any(is_exposed[mi]);
           cm["id"] = std::any(vis ? static_cast<int>(ref->id) : 0);
           cm["back_age"] = std::any(static_cast<int>(kBuildings[static_cast<std::size_t>(ref->id - 1)].age));
-          cm["myth_type"] = std::any(pos_myth_type.count(pl.position) ? pos_myth_type[pl.position] : 0);
-          cm["has_offering"] = std::any(pos_has_offering.count(pl.position) ? pos_has_offering[pl.position] : false);
-          cm["offering_discount"] = std::any(pos_offering_disc.count(pl.position) ? pos_offering_disc[pl.position] : 0);
+          cm["myth_type"] = std::any((display_age == 1 && pos_myth_type.count(sidx)) ? pos_myth_type[sidx] : 0);
+          cm["has_offering"] = std::any((display_age == 2 && pos_has_offering.count(sidx)) ? pos_has_offering[sidx] : false);
+          cm["offering_discount"] = std::any((display_age == 2 && pos_offering_disc.count(sidx)) ? pos_offering_disc[sidx] : 0);
           if (vis && face_up) {
             const auto p0 = rules::MinimumPayment(d, 0, mi);
             const auto p1 = rules::MinimumPayment(d, 1, mi);
-            cm["cost_p0"] = std::any(p0.coin_cost + p0.trade_cost);
-            cm["cost_p1"] = std::any(p1.coin_cost + p1.trade_cost);
+            cm["cost_p0"] = std::any(p0.coin_cost);
+            cm["cost_p1"] = std::any(p1.coin_cost);
             cm["chain_p0"] = std::any(p0.chain_free);
             cm["chain_p1"] = std::any(p1.chain_free);
           } else {
@@ -491,7 +492,7 @@ AnyMap serialize_swd(const IGameState& state) {
         wm["id"] = std::any(static_cast<int>(ref->id));
         wm["constructed"] = std::any(constructed);
         const auto plan = rules::MinimumPayment(d, pl.owner, mi);
-        wm["cost"] = std::any(plan.coin_cost + plan.trade_cost);
+        wm["cost"] = std::any(plan.coin_cost);
         wm["foundation_age"] = std::any(
             wonder_foundation_age.count(ref->id) ? wonder_foundation_age[ref->id] : 0);
         pl_wonders[p].push_back(std::move(wm));

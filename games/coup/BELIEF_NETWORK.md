@@ -1,427 +1,72 @@
-# Coup 信念网络（Learned Belief Posterior）
+# Coup V2 架构、信念网络与规则对齐（Belief Network & Token Transformer）
 
-本文档介绍 Coup 上启用的网络化 belief 实现。框架级接口/调用流见
-[ALGORITHM_OVERVIEW §4](../../ALGORITHM_OVERVIEW.md#4-tracker-与-belief)；
-配置字段见 [game-config/reference.md (`belief.json`)](../../.agents/skills/game-config/reference.md)。
-本文只讲 Coup 自己的特征 / 输出 / tracker 状态机 / 采样公式。
+本文档说明 Coup（`games/coup`）V2 的核心实现：BGA 对齐规则、`CoupBeliefTracker` 事件记忆、自回归信念网络（`belief_sequence`）以及策略驱动 Token Transformer 编码器。框架级接口见 [ALGORITHM_OVERVIEW.md](../../ALGORITHM_OVERVIEW.md)。
 
 ---
 
-## 1. 为什么 Coup 需要它
+## 1. BGA 对齐规则与物理不变量
 
-Coup 的 root determinization 必须给每个对手抽一组具体的影响牌。最朴素
-的 `randomize_unseen` 是从 `remaining[R]`（公开池子里 R 角色还剩几张）
-按 R 的张数 weighted 抽：
+为消除早期局部规则偏差并经受 ≥1,500 局 BGA 差分测试（[test_bga_differential.py](../../tests/coup/test_bga_differential.py)），`CoupRules` / `CoupState` 严格对齐官方与 BGA（`bga-coupcitystate`）语义：
 
-```
-weight[R] = remaining[R]    // uniform-by-pool
-```
-
-这条在 Splendor 这种"袋里有什么我都看得到"的游戏里没问题。**Coup 上
-有结构性 bug**：
-
-1. **诈唬游戏的纳什均衡是混合策略**——但 ISMCTS 训练的是确定性策略。
-   均衡上"该 claim Duke 的频率"是一条软概率；网络只能拟合 argmax。
-2. **如果 belief 也 uniform**，对手早期 claim Tax 的信号在 sim 里完全
-   消失——sim 入口随手把对手抽成 Captain / Ambassador 都和"实际 claim
-   过 Duke"一样。结果：网络收敛到**永远 Challenge**——因为它在 sim
-   世界里看到的对手手牌跟 claim 无关，挑战的胜率被 inflate。
-
-**Coup 实际想要的后验**：
-
-```
-P(opp 持有手牌 H | 公开历史)        // H 是 multiset，alive=2 时 |H|=2，alive=1 时 |H|=1
-```
-
-**网络化 belief 的解法**：训练一个独立的小网络，输入 perspective 视角
-下的 claim/challenge 公开历史，**直接输出对手完整手牌 multiset 的后
-验**——不是 5 维 marginal、不是边缘分布的拼凑，而是 `15 + 5 = 20` 维
-categorical：
-
-- 15 维 = `C(5,2) + 5 = 10 + 5` 个**二张 multiset**（包含同名对子如
-  `(Duke, Duke)`），用于 `alive=2` 的对手；
-- 5 维 = 5 个**单张** R，用于 `alive=1` 的对手（一张已被 reveal）。
-
-每个对手按当前 `alive` 切到 15 维或 5 维分支，分支内是普通
-categorical。**label 空间 = 采样空间 = multiset，一次 categorical 就
-到位，没有任何无放回组合的概念。**
-
-对 deck 槽位（无 belief 网络 row）保留 uniform—— deck 是公开剩余池
-本身，slot 间无顺序差别，剩余 `remaining[R]` 直接填入即可。
-
-**没有 belief 网络时的 fallback**：直接把所有 viz=0 槽位（不分 opp /
-deck）当作从 `remaining[R]` 计数加权的 multinomial without
-replacement——逐 slot 抽一张、抽到的角色 `remaining` 减一。语义上等价
-"把剩余池洗一次然后顺序发给所有 viz=0 卡牌"。
-
----
-
-## 2. 整体数据流
-
-```
-                  GT (truth)                          AI session
-                  ────────                            ──────────
-                                                      tracker
-                                                      ├── observe_public_event(...)  ← claim/challenge 事件流
-                                                      └── prepare_for_root(masked_root, root_player,
-                                                                            extractor, evaluator)
-                                                            │
-                                                            ▼
-                                          ┌─── extractor.extract_from_state ───┐
-                                          │   (输入 6 + 28×(N-1) 维 features)    │
-                                          └────────────┬───────────────────────┘
-                                                       ▼
-                                         ┌── OnnxBeliefEvaluator.evaluate ──┐
-                                         │      (N-1) × 20 logits           │
-                                         │   per opp = [15 multiset | 5 单张]│
-                                         └────────────┬─────────────────────┘
-                                                      ▼
-                                 按 alive 切分支 → softmax(logits / T) 单分支内
-                                                      ▼
-                                       tracker.pi_hand_[opp] 缓存（20 维）
-                                                      ▼
-       ┌─ MCTS sim 入口 ───────────────────────────────┐
-       │ sim_tracker = session.tracker.clone()         │ ← pi_hand_ 一起 clone
-       │ sim_tracker.randomize_unseen(sim_state, ...)  │
-       │   ↳ 对每 opp：取 alive 对应分支               │
-       │      → feasibility mask (need[h][R] ≤         │
-       │         remaining_after_alloc[R]) → renorm    │
-       │      → 一次 categorical 抽完整手牌            │
-       │   ↳ deck slot：从公开剩余池均匀抽             │
-       └───────────────────────────────────────────────┘
-
-  selfplay 训练时另一条 GT-side label 流：
-  ────────────────────────────────────────
-  GT runner 每 ply 调 belief_label_extractor.extract(truth, observer)
-    → (hand_multiset_id[opp], remaining[R], alive[opp])
-  连同 observer 视角 features 一起 emit 成 BeliefSample
-  下一个 PV-step 训练循环里：
-    target = one-hot at hand_multiset_id（按 alive 选 15 维或 5 维分支）
-    loss   = CE(softmax(logits[opp][branch] / T), target)，dead opp 不算
-```
-
-四条物理屏障保证决策侧不读真值（详见
-[ALGORITHM_OVERVIEW §8.4](../../ALGORITHM_OVERVIEW.md#84-可选网络化-belieflearned-posterior)
-"关键性质"）：
-
-1. `extract_from_state` 入参锁 `const IGameState& masked_state`，非虚
-   入口先 `make_masked_state` 再 forward，viz=0 永远是 placeholder；
-2. `belief_label_extractor` 物理上只在 GT runner 持有，`AI session /
-   tracker / wire / 训练循环之外` 都拿不到；
-3. `randomize_unseen` 在 sim_tracker（clone）上调，session tracker 永远
-   不被 sim 改写；
-4. `pi_observer_` 校验：sim 里要用网络化路径必须 `pi_valid_ == true` 且
-   `pi_observer_ == observer`，否则走 §6 的 uniform-from-pool fallback。
-   多 multiset 分布 `pi_hand_` 与 `pi_observer_` 共生命周期，clone 一并
-   复制。
-
----
-
-## 3. Tracker 维护的状态机
-
-Tracker 的 raw 字段（`coup_net_adapter.h:`）：
-
-| 字段 | 形状 | 含义 |
+| 规则项 | V2 对齐语义 | 实现位置 |
 |---|---|---|
-| `pre_claim_counts_[p][r]` | `N × 5` | **跨过最近一次洗牌**累计的 claim 次数 |
-| `post_claim_counts_[p][r]` | `N × 5` | 自最近一次洗牌**之后**新的 claim 次数 |
-| `pre_challenge_initiated_[p][r]` | `N × 5` | 同上，发起挑战的次数 |
-| `post_challenge_initiated_[p][r]` | `N × 5` | 同上 |
-| `last_reshuffle_kind_[p]` | `N` | `{None, Exchange, RevealTruthful}` 之一 |
-| `last_revealed_role_[p]` | `N` | 上次洗牌对应被亮出的 role（Exchange 时 -1） |
-| `pending_claimer_` / `pending_claim_role_` / `pending_challenged_` | scalars | 正在解决的 claim cycle 状态 |
-
-Tracker 不维护任何"分数"或加权和——只累加纯公共事件计数。
-
-### 3.1 claim/challenge 事件如何累加
-
-每收到一个 public event，处理在 `observe_public_event`
-（`coup_net_adapter.cpp:264-393`）：
-
-- **Action-level（claim opening）**：`actor` 出 Tax / Steal / Assassinate
-  / Exchange / Block 之一 → `post_claim_counts_[actor][claimed_role] += 1`，
-  并把 `(pending_claimer_, pending_claim_role_)` 设到这个 actor。
-- **Action-level（challenge declared）**：`actor` 出 Challenge →
-  `post_challenge_initiated_[actor][pending_claim_role_] += 1`。
-- **Event `claim_unchallenged` / `block_unchallenged`**：通过 → 清
-  pending 状态。**不动 pre/post**——没洗牌。
-- **Event `claim_resolved_truthful` / `block_resolved_truthful`**：
-  挑战失败、claimer 把那张牌洗回牌堆（Coup 规则）→
-  `promote_post_to_pre(c)` +
-  `last_reshuffle_kind_[c] = RevealTruthful` + `last_revealed_role_[c] = r`。
-- **Event `card_revealed`**：lose-influence / 挑战成功导致那张影响牌
-  公开亮出。**不 promote**——那张牌物理离场而非回牌堆，pre/post 不动。
-- **Event `exchange_complete`**：Ambassador 换完牌 →
-  `promote_post_to_pre(p)` + `last_reshuffle_kind_[p] = Exchange`。
-
-### 3.2 promote_post_to_pre：累加，不替换
-
-关键的洗牌处理（`coup_net_adapter.h:114`）：
-
-```cpp
-void promote_post_to_pre(int player) {
-  for (int r = 0; r < kCharacterCount; ++r) {
-    pre_claim_counts_[player][r] += post_claim_counts_[player][r];   // 加上
-    post_claim_counts_[player][r] = 0;                                // post 清零
-    pre_challenge_initiated_[player][r] +=
-        post_challenge_initiated_[player][r];
-    post_challenge_initiated_[player][r] = 0;
-  }
-}
-```
-
-语义上 `pre + post = 这个玩家全游戏累计 claim 次数`。**洗牌前的
-claim 不会被丢弃**，只是被打上"已经经过一次洗牌、信息含金量降低"的
-标记——下一轮 claim 落到 fresh `post`，belief 网络可以根据这两个数
-组的 split 学到"刚 claim 的更可信" vs "claim 过但已经洗过牌、可能不
-持有了"的区别。
-
-### 3.3 pending claim cycle
-
-Coup 一个 claim 跨多个 ply（claim → 对手 challenge / 对手 allow → 揭
-牌 / 跳过）。tracker 用 `pending_claimer_ / pending_claim_role_ /
-pending_challenged_` 三个 scalar 跟踪这个 cycle：
-
-- 出牌阶段（任一 claim-bearing action） → 设 pending；
-- Challenge → 设 `pending_challenged_ = true`；
-- claim_resolved_truthful / block_resolved_truthful / card_revealed
-  对上 pending → 清 pending；
-- claim_unchallenged / block_unchallenged 对上 pending → 清 pending。
-
-pending 三元组直接进 §4 的特征向量——通过 raw 计数的 pre/post 切分以及
-`last_reshuffle_kind` / `last_revealed_role` one-hot，belief 网络可以
-学到"刚 claim 还没 resolve 的角色更可信"这类时序结构。fallback 路径
-（§6.2）不读 pending。
+| **2P 首家起始金币** | 2P 局 `first_player` 仅得 `1` 金币（其余玩家 `2` 金币）；3P/4P 全员 `2` 金币 | `coup_rules.cpp` |
+| **0 金币禁止 Steal** | `coins[target] > 0` 才生成 `kStealOffset + target` | `coup_rules.cpp` |
+| **Assassinate 扣费时机** | 宣言时不先扣费；行动被挑战且证明撒谎时退回/不扣（`0` 费），进入执行或被 Contessa 成功阻挡时扣除 `3` 金币（`finish_successful_block` / `resolve_unblocked_action`） | `coup_rules.cpp` |
+| **回合上限** | `max_game_plies: 250`（防止双方僵持无限循环） | `config/game.json` |
+| **牌库确定知识与 taint** | `deck_known[p][r]` 记录 `p` 确定在牌库或 `deck_known_taint[p][q][sl]==1` 槽位中的牌数；任何对手抽未知牌（Exchange / 挑战自证重抽）都会对其未知槽位标 taint | `coup_state.h`, `coup_rules.cpp` |
 
 ---
 
-## 4. Feature 输入（28×(N-1) + 6 维）
+## 2. V2 事件协议与 `CoupBeliefTracker` 行为记忆
 
-由 `CoupBeliefFeatureExtractor::extract`（`coup_net_adapter.cpp:748` 起）
-emit。布局：
+`coup_events::extract_events_only`（`coup_register.cpp`）将每步公开动作/状态变化转为类型化公共事件，`CoupBeliefTracker<NPlayers>`（`games/coup/coup_belief.{h,cpp}`）仅消费公共事件，保证跨视角完全一致：
 
-### 4.1 Global block（6 维）
-
-| 维度 | 含义 |
-|---|---|
-| 5 | `remaining[R]` for `R in {Duke, Assassin, Captain, Ambassador, Contessa}`，observer 视角公开剩余池 |
-| 1 | `ply_count / 200`，进度 |
-
-`remaining[R]` 的算法是：3（每角色总数）− 公开 revealed 的 R 张数 −
-observer 自己未 reveal 的 R 张数。其它玩家未 reveal 的槽位是 viz=0
-→ kPlaceholder，**结构性贡献为 0**——这正是 belief 网络要估算的部分。
-
-### 4.2 Per-opp block（28 × (N-1) 维）
-
-按 `opp_to_player(observer, i, N) = (observer + 1 + i) % N` 的 i 顺序
-排列——这与 belief net 输出的 `(N-1) × 5` 行索引对齐。每个对手 28 维：
-
-| 维度 | 含义 |
-|---|---|
-| 5 | `pre_claim_counts[R] / 4` clamp [0, 1] |
-| 5 | `post_claim_counts[R] / 4` clamp [0, 1] |
-| 5 | `pre_challenge_initiated[R] / 4` clamp [0, 1] |
-| 5 | `post_challenge_initiated[R] / 4` clamp [0, 1] |
-| 3 | `last_reshuffle_kind` one-hot ∈ {None, Exchange, RevealTruthful} |
-| 5 | `last_revealed_role` one-hot（kind != RevealTruthful 时全 0） |
-
-**所有维度都来自 tracker 的公开事件累积**——没有任何字段读 truth state
-的 `influence[]`。这是网络无法泄漏的物理保证。
+- **Pending 生命周期（无悬挂 bug）**：`action_declared` / `block_declared` 设置 `pending_claimer_`, `pending_claim_role_`, `pending_is_block_`；`challenge_declared` 设置 `pending_challenged_`, `pending_challenger_`；**所有**结算事件（`*_unchallenged`、`*_resolved_truthful`、以及 `claim_refuted` / `block_refuted`）一律调用 `clear_pending()`。
+- **Post / Pre 洗牌双层计数器**：`reshuffle_epoch_[p]` 在 `exchange_complete` 或 `*_resolved_truthful`（被挑战证明有牌并洗回重抽）时递增，调用 `on_reshuffle` 将 `post` 层累加进 `pre` 层并清零 `post`：
+  - `RoleCounter`（`N × 5`）：`action_claims`、`block_claims`、`caught_bluffs`（`claim_refuted` / `block_refuted`）、`challenges`。
+  - `ScalarCounter`（`N`）：`desperation_contessa`（`1` 命时声明 Contessa 挡刺杀）、`passed_block_fa`（跳过阻挡外援）、`passed_block_steal`（持币 `> 0` 时未挡偷窃）、`passed_block_assassinate`（`2` 命时未挡刺杀）、`income_taken`。
+- **5 条有界历史环缓冲（`kMaxHistoryEvents = 5`）**：每条 `CoupHistoryEntry` 记录 `kind`（8 类）、`actor`、`target`、`role`、`action_type`（`0..6` 对应 Income/FA/Coup/Tax/Assassinate/Steal/Exchange）、`coins`、`lives`、`flag`、`epoch`（用于计算 `same_epoch`）。
+- **中途接入（Mid-game Bootstrap）**：`pack_init_payload(gt_state, perspective)` 与 `init(state, perspective, payload)` 无损序列化并恢复全套 V2 `pre`/`post` 计数、`reshuffle_epoch`、`pending_*`、5 条历史及 `own_deck_known` / `own_deck_known_taint`。
 
 ---
 
-## 5. 网络结构与输出
+## 3. V2 自回归信念网络（`belief_sequence`）
 
-| 项 | 值 |
-|---|---|
-| 输入维度 | 6 + 28 × (N-1) = `34/62/90`（2p/3p/4p） |
-| 输出 | `(N-1) × 20` logits per opp，分两段：`[0..14]` 二张 multiset、`[15..19]` 单张 |
-| 网络 | MLP `[256, 256, 128]`（默认）+ ReLU + BatchNorm |
-| 温度 | 框架固定 `board_ai::kBeliefTemperature = 1.0f` |
-| 后处理 | 按 `alive` 切分支，分支内 softmax(logits) → `pi_hand_[opp]` |
+V2 彻底废弃 V1 的 `(N-1) × 20` 独立两分支 MLP，改为框架原生 **Autoregressive Belief Network**（`config/belief.json`: `type: "autoregressive"`, `loss: "sequence_nll"`），在 15 张物理卡牌空间上按对手逐段自回归采样联合手牌。
 
-### 5.1 二张 multiset 枚举（15 维）
+### 3.1 15 卡空间、`deck_known` 约束与无偏标签
 
-按字典序固定下标 `m = 0..14`，对应 `(R_a, R_b)`，`R_a ≤ R_b`，
-角色编号 `D=0, As=1, Cap=2, Amb=3, Con=4`：
+- **物理卡牌 ID**：`cid = 3 * role + copy`（`role ∈ 0..4`，`copy ∈ 0..2`，共 `kTotalCards = 15`）。
+- **对手可用池（`compute_opponent_eligible_pool`）**：
+  - `accounted[r] = public_revealed[r] + observer_unrevealed[r] + observer_exchange_drawn[r]`
+  - `guaranteed_in_deck[r] = max(0, raw_deck_known[r] - tainted_opp_slots)`
+  - `m_pool[r] = max(0, 3 - accounted[r] - guaranteed_in_deck[r])`
+  - 当 `known_total > deck_size` 且存在 taint 槽位时，`randomize_unseen` 先将 `deck_size` 张已知牌钉入牌库、其余溢出分配至随机选择的 taint 槽位，再补充剩余未知槽位，保证不抛出池耗尽异常。
+- **Copy-Permutation 无偏标签**：`CoupBeliefLabelExtractor` 对每个角色 `r` 的 `m_pool[r]` 个副本索引 `{3r .. 3r + m_pool[r] - 1}`，使用 `(truth.state_hash() ^ observer ^ r)` 确定性随机洗牌后再分配给真实持牌对手，消除物理 copy 下标偏差，使未训练网络在均匀先验下 `b_gain == 0`。
 
-```
-m=0  (D, D)        m=5  (As, As)      m=10 (Cap, Amb)
-m=1  (D, As)       m=6  (As, Cap)     m=11 (Cap, Con)
-m=2  (D, Cap)      m=7  (As, Amb)     m=12 (Amb, Amb)
-m=3  (D, Amb)      m=8  (As, Con)     m=13 (Amb, Con)
-m=4  (D, Con)      m=9  (Cap, Cap)    m=14 (Con, Con)
-```
+### 3.2 8-对齐输入特征（304 / 392 / 480 维）
 
-`C(5+2-1, 2) = 15`。编号由 `coup_net_adapter.cpp` 中的
-`enumerate_two_card_multisets()` 表静态生成。`need[m][R]` =
-multiset m 中 R 的张数（0/1/2），是 deck feasibility mask 的查表。
+`CoupBeliefFeatureExtractor<NPlayers>`（`sequence_layout = {classes: 15, segments: NPlayers - 1}`）输出 `216 + 88 × (NPlayers - 1)` 维特征（2P=`304`，3P=`392`，4P=`480`，全为 8 的倍数）：
 
-### 5.2 单张分支（5 维）
+1. **Global 块（56 维）**：`raw_unseen[5]`、`guaranteed_in_deck[5]`、`raw_deck_known[5]`、`max_possible[5]`、`zero[5]`、牌库/回合/存活与 1v1v1 标量（7 维）、`stage` one-hot（11 维）、`declared_action` 类型 one-hot（7 维）、`pending_role` one-hot（5 维）与 `pending_is_block`（1 维）。
+2. **Per-Opponent 块（`88 × (NPlayers - 1)` 维）**：存活/生命/金币阈值/taint 槽位/已亮出牌（16 维）、超几何先验 `p_ge1[5]` 与 `p_2[5]`（10 维）、`post` 行为计数（21 维：`action_claims[5]`, `block_claims[5]`, `desperation_contessa`, `caught_bluffs[5]`, `challenges[5]`）、`post` 负信号告诉（4 维：`passed_block_fa/steal/assassinate`, `income_taken`）、鸽笼矛盾摘要（2 维）、`pre` 计数与 `last_reshuffle_kind` / `last_revealed_role`（26 维）、`pending_claimer` 标志（1 维）、当前回合/轮询顺序与相对座位步数（8 维）。
+3. **逆序历史链（`5 × 32 = 160` 维）**：最近 5 条 `CoupHistoryEntry`，每条 32 维（`kind` 8 + `actor_rel` 4 + `target_rel` 4 + `role` 5 + `coins` + `lives` + `same_epoch` + `action_type` 7 + `flag`）。
 
-下标 `r = 0..4` 对应 `{Duke, Assassin, Captain, Ambassador, Contessa}`，
-`alive=1` 的对手用此分支。
+### 3.3 采样与 MCTS 隔离
 
-### 5.3 温度
-
-Belief logit temperature 不可配置，框架固定为 1.0。网络输出什么分布，
-tracker 就按原始 logits 做分支内 softmax；如果需要更尖锐或更平滑的后验，
-应该通过训练校准模型，而不是在运行时加隐藏温度变换。
+`prepare_for_root` 在 root 处调用 `belief_sequence::sample(..., kBeliefSampleBatch=128)` 并通过 `std::shared_ptr` 缓存联合样本；MCTS 每次世界抽样时 `sim_tracker = tracker.clone()`（O(1) 共享样本），`randomize_unseen` 从缓存抽取一致联合手牌并强制满足 `deck_known` 与剩余池守恒；若无信念模型或无有效样本则自动回退到带 `deck_known` 约束的均匀无放回采样。
 
 ---
 
-## 6. Multiset categorical 采样
+## 4. V2 Token Transformer 编码器（`CoupFeatureEncoder`）
 
-`randomize_unseen`（`coup_net_adapter.cpp:411-...`）在 sim 入口被
-clone 后的 sim_tracker 调用一次，把 viz=0 槽位填上具体 role。两条路径：
+策略/价值网络在 `config/game.json` 中声明 `feature_dim: 0`，由 `CoupFeatureEncoder<NPlayers>`（`coup_net_adapter.{h,cpp}`）输出变长结构化 Token（`kTokenDim = 80`，FP16 Tensor Core 8-对齐）：
 
-### 6.1 Belief-net 路径（`pi_valid_ && pi_observer_ == observer`）
-
-**Per-opp 一发抽完整手牌 + deck 兜底**：
-
-```
-1. 收集所有 viz=0 slot；按 owner 分组：opp slots[oi] / deck slots
-2. 全局 pool 起点：global_remaining[R] = remaining[R]   // observer 视角公开剩余池
-3. 用 sim_rng `std::shuffle` opp 顺序，遍历每个还有 viz=0 slot 的 opp：
-     a = alive[opp(oi)]                          // 1 或 2，由 viz=0 slot 数量推出
-     if a == 2: prob = pi_hand_[oi][0..14];  need_table = need_2card[m]
-     else:      prob = pi_hand_[oi][15..19]; need_table = need_1card[r] (one-hot)
-     # feasibility mask：need[h][R] ≤ global_remaining[R] 才合法
-     for h in branch:
-         prob[h] *= 1 if all_R need[h][R] <= global_remaining[R] else 0
-     renormalize prob; if sum==0 → throw（pool 与 alive 矛盾，coup 规则不应出现）
-     h* = categorical_sample(prob, sim_rng)
-     # 把抽到的 multiset 落到 opp 的 viz=0 slot 上（slot 内顺序无所谓，二张多元集对称）
-     for R in need_table[h*]:
-         take one viz=0 slot of this opp, write R; global_remaining[R] -= 1
-4. deck slot：直接按剩下的 global_remaining 公平抽（uniform without replacement）。
-```
-
-注意点：
-
-1. **池一致性硬约束**——开始时若 `sum(remaining) != viz=0 slot 总数` 直接
-   throw `std::logic_error`，按 CLAUDE.md "No Fallbacks"。
-2. **observer 自己的槽位**结构性 viz=1，不应进 `slots`；如果走到这里
-   说明 viz mis-tagged，throw。
-3. **label 空间 = 采样空间 = multiset**——单次 categorical 即得到完整
-   手牌，没有 marginal 拼装也没有无放回组合。
-4. **遍历顺序由 sim_rng 随机化**——多个 opp 的采样通过 `global_remaining`
-   feasibility mask 耦合（前一个 opp 抽掉某 role 后，后面的 opp 在该 role
-   上的 candidate 可能被 mask 掉），固定 oi 升序会让 sim 之间产生系统性
-   偏置。`std::shuffle(opp_order, sim_rng)` 让顺序成为 sim 噪声的一部分，
-   每个 sim 的耦合方向独立，整体期望就是真后验。
-5. **softmax 在根上做一次**：`pi_hand_[opp][...]` 在 `prepare_for_root`
-   阶段按固定温度 1.0 做了分支内归一化（branch 2 [0..14] 与
-   branch 1 [15..19] 各自独立 softmax），sim 里直接读概率、做掩码、
-   重归一化即可，无需再调网络。
-
-### 6.2 No-belief fallback：uniform-from-pool
-
-belief.onnx 没加载（训练初期）/ 没 `prepare_for_root` / `pi_observer_
-!= observer` 时走这条降级路径。把所有 viz=0 槽位（不分 opp / deck）
-当成"剩余池洗一次后顺序发牌"：
-
-```
-remaining[R] = observer 视角剩余池
-for slot in 所有 viz=0 槽位（按 owner 升序、slot index 升序）:
-    total = sum(remaining)
-    if total <= 0: throw std::logic_error（池耗尽，必为 bug）
-    u = uniform_int(0, total - 1, sim_rng)
-    R = the role whose cumulative count covers u
-    write R to slot
-    remaining[R] -= 1
-```
-
-这等价于 multinomial without replacement——每张抽到的概率正比于剩余张
-数。语义上和 §1 那条"如果 belief 也 uniform" 一致——MCTS 会退化到
-"永远 Challenge"，所以 belief.onnx 训出后必须接管。fallback 的作用是
-让 belief.onnx 缺位时 selfplay / 测试不 crash。
-
----
-
-## 7. 训练数据与损失
-
-`CoupBeliefLabelExtractor`（`coup_net_adapter.cpp:850`）在 selfplay
-runner 的 emit 路径调用，**只在 GT 端**：
-
-```cpp
-struct BeliefSample {
-  std::vector<float> features;          // 6 + 28×(N-1)
-  // 二选一：alive==2 时填 hand_multiset_2card_id（0..14），否则 hand_single_id（0..4）
-  std::vector<int> hand_multiset_id;     // (N-1)，对应 alive 分支内的下标
-  std::vector<int> remaining;            // 5
-  std::vector<int> alive_per_opp;        // (N-1)，0/1/2
-};
-```
-
-label 来自 truth：
-- `hand_multiset_id[i]` = `enumerate_two_card_multisets` 索引（alive=2）或
-  单张 R 索引（alive=1）；alive=0 的 opp 标 `-1` 表示无 label。
-- `remaining[R]` 同 §4.1 公式但走真值。
-- `alive_per_opp[i]` ∈ {0, 1, 2} = opp i 当前未 reveal 的影响牌张数。
-
-**Loss = cross-entropy on multiset one-hot**（`coup/config/belief.json
-::training.loss = "ce"`，per-opp branch 内 CE）：
-
-```python
-for opp in opps:
-    a = alive[opp]
-    if a == 0:                              # 全 reveal 完了，无 belief 可学
-        continue
-    branch = logits[opp][0..14] if a == 2 else logits[opp][15..19]
-    target = one_hot(hand_multiset_id[opp], depth=15 if a == 2 else 5)
-    loss += cross_entropy(softmax(branch / T), target)
-loss /= num_opps_with_alive_gt_0
-```
-
-target 天然在概率单纯形上（peak=1.0），无需除以 alive，没有
-"marginal/multiset 不一致"的拼装。dead opps 不贡献 loss。
-
-训练循环（`training/pipeline.py`）：每 PV step 跑 `belief.training.
-steps_per_pv_step` 次 belief mini-batch（默认 1）；独立 cosine LR
-schedule（默认 `lr_max=3e-4 → lr_min=3e-5`）；独立 replay buffer
-`b_buf=200000`。日志里 `b_loss` 是此项 CE。完全 uniform 起点下：
-- alive=2 分支理论上限 `log(15) ≈ 2.71`
-- alive=1 分支理论上限 `log(5)  ≈ 1.61`
-
----
-
-## 8. Config 参考
-
-`games/coup/config/belief.json`（独立文件，不写在 train.json 顶层）：
-
-```json
-{
-  "architecture": [256, 256, 128],
-  "activation": "relu",
-  "batch_norm": true,
-  "training": {
-    "lr_schedule": {"type": "cosine", "lr_max": 3e-4, "lr_min": 3e-5},
-    "batch_size": 1024,
-    "steps_per_pv_step": 1,
-    "loss": "ce"
-  }
-}
-```
-
-Belief temperature 不写入配置，框架固定为 1.0。
-
-详见 [game-config/reference.md (`belief.json`)](../../.agents/skills/game-config/reference.md)。
-
----
-
-## 9. 文件索引
-
-| 文件 | 内容 |
-|---|---|
-| `coup_net_adapter.h:85-170` | tracker 字段 + `promote_post_to_pre` |
-| `coup_net_adapter.h:171-220` | `CoupBeliefFeatureExtractor` 接口 |
-| `coup_net_adapter.cpp:264-393` | `observe_public_event` 状态机 |
-| `coup_net_adapter.cpp:411-646` | `randomize_unseen` multiset categorical 采样 |
-| `coup_net_adapter.cpp:649-700` | `prepare_for_root`（softmax + cache） |
-| `coup_net_adapter.cpp:741-840` | `extract`（28×(N-1)+6 维 features） |
-| `coup_net_adapter.cpp:850-908` | `CoupBeliefLabelExtractor::extract` |
-| `coup_register.cpp` | GameBundle 三字段注册 |
-| `model/coup_belief_2p.onnx` 等 | ship 出去的 ONNX |
-
-新人接手时，按 §3 → §4 → §5 → §6 → §7 顺序读这些文件即可。
+- **5 类 Token**：
+  - `0: Global`（1 个，含阶段、行动、声明/阻挡角色、2-life/1-life 被刺杀标志、`must_keep_contessa_second_chance`、轮询进度等）；
+  - `1: RolePool`（5 个，含角色能力、可见/自身/交换池、精确 `guaranteed_deck` / `raw_deck_known`、`max_opp_possible`、超几何持有率及各对手 `post`/`pre` 行为）；
+  - `2: Player`（`N` 个，按相对座位顺序编码自身与对手生命、金币阈值、Exchange/Reshuffle 次数、鸽笼矛盾及被动未挡牌次数）；
+  - `3: MyInfluenceSlot`（2 个，仅编码自己两个影响牌槽位的存活状态与角色 one-hot，保证槽位 0/1 置换等变）；
+  - `4: HistoryEvent`（`0..5` 个，逆序公开事件流并经 `RelationBias` 链接到参与者与角色）。
+- **等变性与关系偏置**：`train.json` 启用 `attention: "transformer"`、`RelationBias`（`relation_key_column = 74`, `relation_link_column = 75..79`, `relation_max_id = 16`）与 **`anchor_embedding: false`**（7 个等变指针头路由 `Coup/Assassinate/Steal` 目标座位及 `RevealSlot0/1` / `LoseSlot0/1`），从结构上消除 3P/4P 目标座位盲区与双槽位顺序偏差。

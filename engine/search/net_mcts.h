@@ -18,21 +18,28 @@ namespace board_ai::search {
 
 // Opponent-node selection mode (Smooth-UCT-style toggle).
 //
-// kPuct (default): every node — root and opponents — uses UCT2 + PUCT to
-// pick the next edge. Backwards-compatible.
+// kPuct (default): every node — root and opponents — uses the active search
+// algorithm's interior selection policy (UCT2 + PUCT for puct/turn_puct, or
+// deterministic completed-Q policy improvement for gumbel/turn_gumbel).
 //
 // kFrozenPrior: descent on opponent nodes (cur_idx != 0 AND
-// to_play != root acting player) bypasses bandit and samples directly
-// from the policy head's prior, which was set at the node's expansion
-// and never updated. Mitigates ISMCTS strategy fusion / opponent
-// omniscience: with bandit on opponent nodes, the descent's repeated
-// visits accumulate Q toward "best response to this sim's sampled
-// truth" — leaking the root-player certainty fixed by determinization.
-// Frozen-prior makes the opponent's behavior a fixed mixed strategy
-// across descent visits, with no per-sim feedback to exploit.
+// to_play != root acting player) bypasses bandit / completed-Q optimization
+// and samples directly from the policy head's prior, which was set at the
+// node's expansion and never updated. Mitigates ISMCTS strategy fusion /
+// opponent omniscience: with bandit or completed-Q selection on opponent
+// nodes, repeated visits inside a determinized world optimize opponent Q
+// toward "best response to this sim's sampled truth" — leaking the
+// root-player certainty fixed by determinization. Frozen-prior turns opponent
+// moves into a fixed stochastic transition policy across descent visits, with
+// no per-sim feedback to exploit.
 //
-// Root is ALWAYS PUCT regardless of this setting. Backup, DAG sharing,
-// hash, encoder, tracker, dirichlet, cover_root_edges all unaffected.
+// Root (cur_idx == 0) and root-player interior continuation/future nodes
+// (to_play == root acting player) ALWAYS use the active search algorithm
+// (PUCT or Gumbel Sequential Halving / completed-Q interior selection).
+// Backup, DAG sharing, hash, encoder, tracker, dirichlet, cover_root_edges
+// are unaffected (and turn_max softmax-max backup is automatically suppressed
+// on frozen-prior opponent nodes since they sample from prior rather than
+// maximizing).
 enum class OpponentSelection {
   kPuct = 0,
   kFrozenPrior = 1,

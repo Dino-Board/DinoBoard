@@ -44,10 +44,13 @@ class SevenWondersDuelBeliefTracker final : public IBeliefTracker {
   const std::array<int, kPlayers>& trigger_counts() const { return trigger_counts_; }
   const std::array<int, kPlayers>& remnant_top_counts() const { return remnant_top_counts_; }
   const std::array<int, kPlayers>& remnant_bot_counts() const { return remnant_bot_counts_; }
+  const std::array<int, kPlayers>& self_topdeck_pickups() const { return self_topdeck_pickups_; }
+  const std::array<int, kPlayers>& passed_trigger_turns() const { return passed_trigger_turns_; }
   const std::array<std::array<int, 3>, kPlayers>& prepare_by_age() const { return prepare_by_age_; }
   const std::array<int, kPlayers>& last_prepare_step() const { return last_prepare_step_; }
   const std::array<int, kPlayers>& last_conspire_step() const { return last_conspire_step_; }
   const std::array<int, kPlayers>& last_top_deck_step() const { return last_top_deck_step_; }
+  int topdeck_pending_owner() const { return topdeck_pending_owner_; }
   // 0 = unknown/Gate, 1 = placed by P0, 2 = placed by P1 (indexed by Pantheon slot 0..5)
   const std::array<int, 6>& pantheon_placer() const { return pantheon_placer_; }
 
@@ -60,10 +63,17 @@ class SevenWondersDuelBeliefTracker final : public IBeliefTracker {
   std::array<int, kPlayers> trigger_counts_{};
   std::array<int, kPlayers> remnant_top_counts_{};
   std::array<int, kPlayers> remnant_bot_counts_{};
+  std::array<int, kPlayers> self_topdeck_pickups_{};
+  std::array<int, kPlayers> passed_trigger_turns_{};
+  std::array<int, kPlayers> active_prepared_est_{};
+  std::array<int, kPlayers> just_prepared_{};
   std::array<std::array<int, 3>, kPlayers> prepare_by_age_{};
   std::array<int, kPlayers> last_prepare_step_{{-1, -1}};
   std::array<int, kPlayers> last_conspire_step_{{-1, -1}};
   std::array<int, kPlayers> last_top_deck_step_{{-1, -1}};
+  int topdeck_pending_owner_ = -1;
+  bool curia_draft_seen_ = false;
+  bool prev_was_wonder_sac_ = false;
   std::array<int, 6> pantheon_placer_{};
 
   std::shared_ptr<const std::vector<std::vector<std::vector<int>>>> samples_;

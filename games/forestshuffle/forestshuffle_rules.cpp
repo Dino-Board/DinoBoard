@@ -800,12 +800,19 @@ PlayerSummary summarize_player(const ForestShuffleData& d, int p) {
     const int bc = d.slot_bot_count[at(p)][at(t)];
     const int lc = d.slot_left_count[at(p)][at(t)];
     const int rc = d.slot_right_count[at(p)][at(t)];
+    const int attached = tc + bc + lc + rc;
 
     if (tc == 0) s.open_top++;
     if (bc == 0) s.open_bot++;
     if (lc == 0) s.open_left++;
     if (rc == 0) s.open_right++;
+    if (attached == 0) s.empty_trees++;
     if (real_tree && tc > 0 && bc > 0 && lc > 0 && rc > 0) s.full_4side_real_trees++;
+
+    bool has_urtica = false;
+    bool top_is_bfly = false;
+    bool has_bat = false;
+    bool has_polecat = false;
 
     for (int i = 0; i < tc; ++i) {
       const int cid = d.slot_top_cards[at(p)][at(t)][at(i)];
@@ -813,6 +820,7 @@ PlayerSummary summarize_player(const ForestShuffleData& d, int p) {
       const int sym = played_tree_sym(cid, 0);
       add_tags(sp);
       if (sym >= 0 && sym < kNumTreeSyms) s.tree_sym_counts[at(sym)]++;
+      if (i == 0 && species_has_tag(sp, kTagButterfly)) top_is_bfly = true;
     }
     for (int i = 0; i < bc; ++i) {
       const int cid = d.slot_bot_cards[at(p)][at(t)][at(i)];
@@ -821,6 +829,8 @@ PlayerSummary summarize_player(const ForestShuffleData& d, int p) {
       add_tags(sp);
       if (sym >= 0 && sym < kNumTreeSyms) s.tree_sym_counts[at(sym)]++;
       if (real_tree) s.bottom_on_real_trees++;
+      if (sp == kSpUrtica) has_urtica = true;
+      if (bc == 1 && sp == kSpCommonToad) s.pairable_toad_slots++;
     }
     for (int i = 0; i < lc; ++i) {
       const int cid = d.slot_left_cards[at(p)][at(t)][at(i)];
@@ -828,6 +838,8 @@ PlayerSummary summarize_player(const ForestShuffleData& d, int p) {
       const int sym = played_tree_sym(cid, 0);
       add_tags(sp);
       if (sym >= 0 && sym < kNumTreeSyms) s.tree_sym_counts[at(sym)]++;
+      if (species_has_tag(sp, kTagBat)) has_bat = true;
+      if (sp == kSpEuropeanPolecat) has_polecat = true;
       if (sp == kSpVioletCarpenterBee && real_tree) {
         s.effective_trees++;
         if (tsp >= 0 && tsp < kNumRealTrees) s.eff_tree_species[at(tsp)]++;
@@ -839,15 +851,35 @@ PlayerSummary summarize_player(const ForestShuffleData& d, int p) {
       const int sym = played_tree_sym(cid, 1);
       add_tags(sp);
       if (sym >= 0 && sym < kNumTreeSyms) s.tree_sym_counts[at(sym)]++;
+      if (species_has_tag(sp, kTagBat)) has_bat = true;
+      if (sp == kSpEuropeanPolecat) has_polecat = true;
       if (sp == kSpVioletCarpenterBee && real_tree) {
         s.effective_trees++;
         if (tsp >= 0 && tsp < kNumRealTrees) s.eff_tree_species[at(tsp)]++;
       }
     }
+
+    const bool solo_polecat = (has_polecat && attached == 1);
+    if (solo_polecat) {
+      s.polecat_solo_trees++;
+    } else {
+      if (tc == 0) s.safe_open_top++;
+      if (bc == 0) s.safe_open_bot++;
+      if (lc == 0) s.safe_open_left++;
+      if (rc == 0) s.safe_open_right++;
+    }
+    if (real_tree && has_bat) {
+      if (lc == 0) s.bat_real_trees_open_l++;
+      if (rc == 0) s.bat_real_trees_open_r++;
+    }
+    if (has_urtica && tc > 0 && tc < kMaxTopStack && top_is_bfly) s.urtica_bfly_top_trees++;
   }
 
   for (int i = 0; i < kNumRealTrees; ++i) {
-    if (has_real_tree[at(i)]) s.distinct_real_trees++;
+    if (has_real_tree[at(i)]) {
+      s.distinct_real_trees++;
+      s.real_tree_mask |= static_cast<std::uint16_t>(1u << i);
+    }
   }
   for (int sp = 0; sp < kNumSpecies; ++sp) {
     if (s.species_counts[at(sp)] == 0) continue;
@@ -859,6 +891,19 @@ PlayerSummary summarize_player(const ForestShuffleData& d, int p) {
   s.hares_total = s.species_counts[at(kSpEuropeanHare)] + s.species_counts[at(kSpLepusTimidus)];
   s.squeakers_total = s.species_counts[at(kSpSqueaker)] + s.species_counts[at(kSpSqueakerEdge)];
   s.active_mushrooms = s.tag_counts[at(kTagIdxMushroom)];
+  s.safe_open_tb = s.safe_open_top + s.safe_open_bot;
+  s.safe_open_lr = s.safe_open_left + s.safe_open_right;
+  s.draw_engines = {
+      s.species_counts[at(kSpChanterelle)],
+      s.species_counts[at(kSpPennyBun)],
+      s.species_counts[at(kSpFlyAgaric)],
+      s.species_counts[at(kSpParasolMushroom)],
+      s.species_counts[at(kSpCraterellusCornucopiodes)],
+      s.species_counts[at(kSpSambucus)],
+      s.species_counts[at(kSpCommonHazel)],
+      s.species_counts[at(kSpBlackthorn)],
+  };
+  s.active_draw_engines = s.active_mushrooms + s.shrub_total;
   return s;
 }
 
@@ -1108,6 +1153,699 @@ int estimate_marginal_vp(const ForestShuffleData& d, int p, int sp, int sym, Slo
   recompute_scores(tmp);
   const int after_diff = tmp.scores[at(p)] - tmp.scores[at(1 - p)];
   return after_diff - before_diff;
+}
+
+float hypergeom_winter_end_prob(int deck_size, int winter_revealed, int num_draws) noexcept {
+  const int rem_w = kNumWinterCards - winter_revealed;
+  if (rem_w <= 0 || deck_size <= 0 || num_draws < rem_w) return 0.0f;
+  if (winter_revealed == 0) {
+    const int top_safe = std::max(0, deck_size - (kWinter1DeckIdx + 1));
+    const int k_bot = num_draws - top_safe - 1;
+    if (k_bot < 2) return 0.0f;
+    const int n_bot = std::min(kWinter1DeckIdx, std::max(2, deck_size - 1));
+    if (k_bot >= n_bot) return 1.0f;
+    return static_cast<float>(k_bot * (k_bot - 1)) / static_cast<float>(n_bot * (n_bot - 1));
+  }
+  if (num_draws >= deck_size) return 1.0f;
+  double p = 1.0;
+  for (int i = 0; i < rem_w; ++i) {
+    p *= static_cast<double>(num_draws - i) / static_cast<double>(deck_size - i);
+  }
+  return static_cast<float>(std::clamp(p, 0.0, 1.0));
+}
+
+int count_passive_engine_draws(const PlayerSummary& self_s, int sp, SlotPos slot, int /*sym*/,
+                               bool on_real_tree) noexcept {
+  int draws = 0;
+  if (slot == kSlotSapling || (sp >= 0 && species_has_tag(sp, kTagTree))) {
+    draws += self_s.species_counts[at(kSpChanterelle)];
+  }
+  if (slot == kSlotTop && on_real_tree) draws += self_s.species_counts[at(kSpPennyBun)];
+  if (slot == kSlotBottom && on_real_tree) draws += self_s.species_counts[at(kSpParasolMushroom)];
+  if (sp >= 0 && sp < kNumSpecies) {
+    if (species_has_tag(sp, kTagPaw)) draws += self_s.species_counts[at(kSpFlyAgaric)];
+    if (species_has_tag(sp, kTagMountain)) draws += self_s.species_counts[at(kSpCraterellusCornucopiodes)];
+    if (species_has_tag(sp, kTagPlant)) draws += self_s.species_counts[at(kSpSambucus)];
+    if (species_has_tag(sp, kTagBat)) draws += self_s.species_counts[at(kSpCommonHazel)];
+    if (species_has_tag(sp, kTagButterfly)) draws += self_s.species_counts[at(kSpBlackthorn)];
+  }
+  return draws;
+}
+
+int species_synergy_target_tag(int sp) noexcept {
+  switch (sp) {
+    case kSpSycamore: case kSpRedDeer: case kSpChanterelle: case kSpGreatSpottedWoodpecker:
+    case kSpMoss: return kTagIdxTree;
+    case kSpGoshawk: case kSpVacciniummyrtillus: return kTagIdxBird;
+    case kSpGentiana: case kSpHedgehog: case kSpUrtica: case kSpBlackthorn:
+    case kSpCamberwellBeauty: case kSpLargeTortoiseshell: case kSpPeacockButterfly:
+    case kSpPurpleEmperor: case kSpSilverWashedFritillary: case kSpParnassiusPhoebus:
+    case kSpMapButterfly: return kTagIdxButterfly;
+    case kSpBullfinch: case kSpIchthyosauraAlpestris: case kSpGreatGreenBushCricket: return kTagIdxInsect;
+    case kSpBlackberries: case kSpDigitalis: case kSpBeehive: case kSpMarmotaMarmota:
+    case kSpTetraoUrogallus: case kSpSambucus: return kTagIdxPlant;
+    case kSpTreeFerns: case kSpAquilaChrysaetos: return kTagIdxAmphibian;
+    case kSpStagBeetle: case kSpFlyAgaric: case kSpRedFox: return kTagIdxPaw;
+    case kSpBarnOwl: case kSpEuropeanFatDormouse: case kSpGnat: case kSpMosquito:
+    case kSpCommonHazel: case kSpBarbastelleBat: case kSpBechstein: case kSpBrownLongEaredBat:
+    case kSpGreaterHorseshoeBat: case kSpHypsugoSavii: case kSpCommonPipistrelle: return kTagIdxBat;
+    case kSpFallowDeer: case kSpWildBoar: case kSpWildBoarFemale: case kSpEuropeanBison: return kTagIdxCloven;
+    case kSpWolf: case kSpLynx: return kTagIdxDeer;
+    case kSpPinusCembra: case kSpCraterellusCornucopiodes: return kTagIdxMountain;
+    case kSpEuropeanWildcat: return kTagIdxWoodland;
+    case kSpCommonNightingale: return kTagIdxShrub;
+    default: return -1;
+  }
+}
+
+int realized_tree_card_on_board_vp(const ForestShuffleData& d, int p,
+                                   const PlayerSummary& self_s, const PlayerSummary& other_s,
+                                   int tr_i) noexcept {
+  if (tr_i < 0 || tr_i >= d.tree_count[at(p)]) return 0;
+  const int tsp = d.tree_species[at(p)][at(tr_i)];
+  switch (tsp) {
+    case kSpBeech: return (self_s.eff_tree_species[at(kSpBeech)] >= 4) ? 5 : 0;
+    case kSpBirch: return 1;
+    case kSpDouglasFir: return 5;
+    case kSpHorseChestnut: {
+      const int n = std::min(7, self_s.eff_tree_species[at(kSpHorseChestnut)]);
+      const int cnt = std::max(1, self_s.species_counts[at(kSpHorseChestnut)]);
+      return (n * n) / cnt;
+    }
+    case kSpLinden:
+      return (self_s.eff_tree_species[at(kSpLinden)] >= other_s.eff_tree_species[at(kSpLinden)]) ? 3 : 1;
+    case kSpOak: return (self_s.distinct_real_trees >= 8) ? 10 : 0;
+    case kSpSilverFir:
+      return 2 * (d.slot_top_count[at(p)][at(tr_i)] + d.slot_bot_count[at(p)][at(tr_i)] +
+                  d.slot_left_count[at(p)][at(tr_i)] + d.slot_right_count[at(p)][at(tr_i)]);
+    case kSpSycamore: return self_s.tag_counts[at(kTagIdxTree)];
+    case kSpLarixDecidua: return 3;
+    case kSpPinusCembra: return self_s.tag_counts[at(kTagIdxMountain)];
+    default: return 0;
+  }
+}
+
+float actual_dweller_on_board_vp(const ForestShuffleData& d, int p,
+                                 const PlayerSummary& self_s, const PlayerSummary& other_s,
+                                 int tr_i, int sp, int sym) noexcept {
+  if (tr_i < 0 || tr_i >= d.tree_count[at(p)]) return 0.0f;
+  const int tsp = d.tree_species[at(p)][at(tr_i)];
+  const bool real_tree = is_real_tree_species(tsp);
+  const int tc = d.slot_top_count[at(p)][at(tr_i)];
+  const int bc = d.slot_bot_count[at(p)][at(tr_i)];
+  const int lc = d.slot_left_count[at(p)][at(tr_i)];
+  const int rc = d.slot_right_count[at(p)][at(tr_i)];
+  const int attached = tc + bc + lc + rc;
+  switch (sp) {
+    case kSpAquilaChrysaetos:
+      return static_cast<float>(self_s.tag_counts[at(kTagIdxPaw)] + self_s.tag_counts[at(kTagIdxAmphibian)]);
+    case kSpBarnOwl: return 3.0f * static_cast<float>(self_s.tag_counts[at(kTagIdxBat)]);
+    case kSpBullfinch: return 2.0f * static_cast<float>(self_s.tag_counts[at(kTagIdxInsect)]);
+    case kSpChaffinch: return (tsp == kSpBeech) ? 5.0f : 0.0f;
+    case kSpCommonNightingale: return is_shrub_species(tsp) ? 5.0f : 0.0f;
+    case kSpCorvusCorax: case kSpTawnyOwl: case kSpPondTurtle: return 5.0f;
+    case kSpEurasianJay: case kSpEurasianMagpie: case kSpLeontopodiumNivale: return 3.0f;
+    case kSpGoshawk: return 3.0f * static_cast<float>(self_s.tag_counts[at(kTagIdxBird)]);
+    case kSpGreatSpottedWoodpecker:
+      return (self_s.effective_trees >= other_s.effective_trees) ? 10.0f : 0.0f;
+    case kSpGypaetusBarbatus: return static_cast<float>(d.cave_count[at(p)]);
+    case kSpRedSquirrel: return (tsp == kSpOak) ? 5.0f : 0.0f;
+    case kSpBlackberries: return 2.0f * static_cast<float>(self_s.tag_counts[at(kTagIdxPlant)]);
+    case kSpCommonToad: return (bc == 2) ? 5.0f : 0.0f;
+    case kSpDigitalis: {
+      static constexpr int kDig[6] = {0, 1, 3, 6, 10, 15};
+      return static_cast<float>(kDig[std::min(5, self_s.distinct_plants)]);
+    }
+    case kSpGentiana: return 3.0f * static_cast<float>(self_s.tag_counts[at(kTagIdxButterfly)]);
+    case kSpHedgehog: case kSpUrtica:
+      return 2.0f * static_cast<float>(self_s.tag_counts[at(kTagIdxButterfly)]);
+    case kSpIchthyosauraAlpestris: return 2.0f * static_cast<float>(self_s.tag_counts[at(kTagIdxInsect)]);
+    case kSpMoss: return (self_s.effective_trees >= 10) ? 10.0f : 0.0f;
+    case kSpStagBeetle: return static_cast<float>(self_s.tag_counts[at(kTagIdxPaw)]);
+    case kSpTreeFerns: return 6.0f * static_cast<float>(self_s.tag_counts[at(kTagIdxAmphibian)]);
+    case kSpTreeFrog: return 5.0f * static_cast<float>(self_s.species_counts[at(kSpGnat)]);
+    case kSpVacciniummyrtillus: return 2.0f * static_cast<float>(self_s.distinct_birds);
+    case kSpWildStrawberries: return (self_s.distinct_real_trees >= 8) ? 10.0f : 0.0f;
+    case kSpWoodAnt: return 2.0f * static_cast<float>(self_s.bottom_on_real_trees);
+    case kSpBarbastelleBat: case kSpBechstein: case kSpBrownLongEaredBat:
+    case kSpGreaterHorseshoeBat: case kSpHypsugoSavii: case kSpCommonPipistrelle:
+      return (self_s.distinct_bats >= 3) ? 5.0f : 0.0f;
+    case kSpBeechMarten: return 5.0f * static_cast<float>(self_s.full_4side_real_trees);
+    case kSpBeehive: case kSpTetraoUrogallus:
+      return static_cast<float>(self_s.tag_counts[at(kTagIdxPlant)]);
+    case kSpCapraIbex: return 10.0f;
+    case kSpEuropeanBadger: return 2.0f;
+    case kSpEuropeanBison:
+      return 2.0f * static_cast<float>(self_s.tree_sym_counts[at(kSymOak)] + self_s.tree_sym_counts[at(kSymBeech)]);
+    case kSpEuropeanFatDormouse: {
+      if (!real_tree) return 0.0f;
+      for (int i = 0; i < lc; ++i) {
+        if (species_has_tag(played_species(d.slot_left_cards[at(p)][at(tr_i)][at(i)], 0), kTagBat)) return 15.0f;
+      }
+      for (int i = 0; i < rc; ++i) {
+        if (species_has_tag(played_species(d.slot_right_cards[at(p)][at(tr_i)][at(i)], 1), kTagBat)) return 15.0f;
+      }
+      return 0.0f;
+    }
+    case kSpEuropeanHare: case kSpLepusTimidus: return static_cast<float>(self_s.hares_total);
+    case kSpEuropeanPolecat: return (attached == 1) ? 10.0f : 0.0f;
+    case kSpEuropeanWildcat: return static_cast<float>(self_s.tag_counts[at(kTagIdxWoodland)]);
+    case kSpFallowDeer: return 3.0f * static_cast<float>(self_s.tag_counts[at(kTagIdxCloven)]);
+    case kSpGnat: case kSpMosquito: return static_cast<float>(self_s.tag_counts[at(kTagIdxBat)]);
+    case kSpGreatGreenBushCricket: return static_cast<float>(self_s.tag_counts[at(kTagIdxInsect)]);
+    case kSpLynx: return (self_s.species_counts[at(kSpRoeDeer)] > 0) ? 10.0f : 0.0f;
+    case kSpMarmotaMarmota: return 3.0f * static_cast<float>(self_s.distinct_plants);
+    case kSpRedDeer:
+      return static_cast<float>(self_s.tag_counts[at(kTagIdxTree)] + self_s.tag_counts[at(kTagIdxPlant)]);
+    case kSpRedFox: return 2.0f * static_cast<float>(self_s.hares_total);
+    case kSpRoeDeer: case kSpRupicapraRupicapra:
+      return (sym >= 0 && sym < kNumTreeSyms) ? 3.0f * static_cast<float>(self_s.tree_sym_counts[at(sym)]) : 0.0f;
+    case kSpSqueaker: case kSpSqueakerEdge: return 1.0f;
+    case kSpWildBoar: return (self_s.squeakers_total > 0) ? 10.0f : 0.0f;
+    case kSpWildBoarFemale: return 10.0f * static_cast<float>(self_s.squeakers_total);
+    case kSpWolf: return 5.0f * static_cast<float>(self_s.tag_counts[at(kTagIdxDeer)]);
+    case kSpFireSalamander: {
+      static constexpr float kSal[4] = {0.0f, 5.0f, 15.0f, 25.0f};
+      const int c = self_s.species_counts[at(kSpFireSalamander)];
+      return (c > 0) ? kSal[std::min(3, c)] / static_cast<float>(c) : 0.0f;
+    }
+    case kSpFireflies: {
+      static constexpr float kFf[5] = {0.0f, 0.0f, 10.0f, 15.0f, 20.0f};
+      const int c = self_s.species_counts[at(kSpFireflies)];
+      return (c > 0) ? kFf[std::min(4, c)] / static_cast<float>(c) : 0.0f;
+    }
+    case kSpCamberwellBeauty: case kSpLargeTortoiseshell: case kSpPeacockButterfly:
+    case kSpPurpleEmperor: case kSpSilverWashedFritillary: case kSpParnassiusPhoebus:
+    case kSpMapButterfly: {
+      static constexpr int kBflySp[7] = {
+          kSpCamberwellBeauty, kSpLargeTortoiseshell, kSpPeacockButterfly,
+          kSpPurpleEmperor, kSpSilverWashedFritillary, kSpParnassiusPhoebus, kSpMapButterfly};
+      static constexpr float kBflyPts[8] = {0.0f, 0.0f, 3.0f, 6.0f, 12.0f, 20.0f, 35.0f, 55.0f};
+      const int my_c = self_s.species_counts[at(sp)];
+      if (my_c <= 0) return 0.0f;
+      int d_layer = 0;
+      for (int b : kBflySp) if (self_s.species_counts[at(b)] >= my_c) d_layer++;
+      return (d_layer > 0) ? (kBflyPts[d_layer] / static_cast<float>(d_layer)) : 0.0f;
+    }
+    case kSpVioletCarpenterBee: {
+      if (!real_tree || tsp < 0 || tsp >= kNumRealTrees) return 0.0f;
+      float v = 0.0f;
+      if (tsp == kSpHorseChestnut && self_s.eff_tree_species[at(kSpHorseChestnut)] <= 7) {
+        const int n = self_s.eff_tree_species[at(kSpHorseChestnut)];
+        v += static_cast<float>(2 * n - 1);
+      } else if (tsp == kSpBeech && self_s.eff_tree_species[at(kSpBeech)] == 4) {
+        v += 5.0f * static_cast<float>(self_s.species_counts[at(kSpBeech)]);
+      } else if (tsp == kSpLinden && self_s.eff_tree_species[at(kSpLinden)] == other_s.eff_tree_species[at(kSpLinden)]) {
+        v += 2.0f * static_cast<float>(self_s.species_counts[at(kSpLinden)]);
+      }
+      return v;
+    }
+    default: return 0.0f;
+  }
+}
+
+namespace {
+
+inline float eff_trees_inc_swing(const PlayerSummary& me, const PlayerSummary& opp,
+                                 int extra_self_woodpecker = 0) noexcept {
+  float delta = 0.0f;
+  if (me.effective_trees == 9) {
+    delta += 10.0f * static_cast<float>(me.species_counts[at(kSpMoss)]);
+  }
+  if (me.effective_trees + 1 == opp.effective_trees) {
+    delta += 10.0f * static_cast<float>(me.species_counts[at(kSpGreatSpottedWoodpecker)] + extra_self_woodpecker);
+  }
+  if (me.effective_trees == opp.effective_trees) {
+    delta += 10.0f * static_cast<float>(opp.species_counts[at(kSpGreatSpottedWoodpecker)]);
+  }
+  return delta;
+}
+
+inline float eff_tree_species_inc_swing(const PlayerSummary& me, const PlayerSummary& opp,
+                                        int tsp, bool adding_card_itself) noexcept {
+  float delta = 0.0f;
+  if (tsp == kSpBeech) {
+    const int n = me.eff_tree_species[at(kSpBeech)];
+    if (n == 3) delta += 5.0f * static_cast<float>(me.species_counts[at(kSpBeech)] + (adding_card_itself ? 1 : 0));
+    else if (n >= 4 && adding_card_itself) delta += 5.0f;
+  } else if (tsp == kSpHorseChestnut) {
+    const int old_pts = (me.species_counts[at(kSpHorseChestnut)] > 0)
+                            ? (std::min(7, me.eff_tree_species[at(kSpHorseChestnut)]) *
+                               std::min(7, me.eff_tree_species[at(kSpHorseChestnut)]))
+                            : 0;
+    const int new_n = std::min(7, me.eff_tree_species[at(kSpHorseChestnut)] + 1);
+    if (me.species_counts[at(kSpHorseChestnut)] > 0 || adding_card_itself) {
+      delta += static_cast<float>(new_n * new_n - old_pts);
+    }
+  } else if (tsp == kSpLinden) {
+    const int my_l = me.eff_tree_species[at(kSpLinden)];
+    const int op_l = opp.eff_tree_species[at(kSpLinden)];
+    if (adding_card_itself) delta += (my_l + 1 >= op_l) ? 3.0f : 1.0f;
+    if (my_l + 1 == op_l) delta += 2.0f * static_cast<float>(me.species_counts[at(kSpLinden)]);
+    if (my_l == op_l) delta += 2.0f * static_cast<float>(opp.species_counts[at(kSpLinden)]);
+  }
+  return delta;
+}
+
+inline float tree_local_placement_swing(const ForestShuffleData& d, int p,
+                                        const PlayerSummary& me, const PlayerSummary& opp,
+                                        int t, int sp, SlotPos slot) noexcept {
+  const int tsp = d.tree_species[at(p)][at(t)];
+  const bool real_tree = is_real_tree_species(tsp);
+  const int tc = d.slot_top_count[at(p)][at(t)];
+  const int bc = d.slot_bot_count[at(p)][at(t)];
+  const int lc = d.slot_left_count[at(p)][at(t)];
+  const int rc = d.slot_right_count[at(p)][at(t)];
+  const int attached = tc + bc + lc + rc;
+  float loc = (tsp == kSpSilverFir) ? 2.0f : 0.0f;
+
+  bool has_bat = false;
+  bool has_polecat = false;
+  int dormice = 0;
+  for (int i = 0; i < lc; ++i) {
+    const int lsp = played_species(d.slot_left_cards[at(p)][at(t)][at(i)], 0);
+    if (species_has_tag(lsp, kTagBat)) has_bat = true;
+    if (lsp == kSpEuropeanPolecat) has_polecat = true;
+    if (lsp == kSpEuropeanFatDormouse) dormice++;
+  }
+  for (int i = 0; i < rc; ++i) {
+    const int rsp = played_species(d.slot_right_cards[at(p)][at(t)][at(i)], 1);
+    if (species_has_tag(rsp, kTagBat)) has_bat = true;
+    if (rsp == kSpEuropeanPolecat) has_polecat = true;
+    if (rsp == kSpEuropeanFatDormouse) dormice++;
+  }
+  if (has_polecat && attached == 1) loc -= 10.0f;
+  if (real_tree) {
+    const int ntc = tc + (slot == kSlotTop ? 1 : 0);
+    const int nbc = bc + (slot == kSlotBottom ? 1 : 0);
+    const int nlc = lc + (slot == kSlotLeft ? 1 : 0);
+    const int nrc = rc + (slot == kSlotRight ? 1 : 0);
+    if (!(tc > 0 && bc > 0 && lc > 0 && rc > 0) && (ntc > 0 && nbc > 0 && nlc > 0 && nrc > 0)) {
+      loc += 5.0f * static_cast<float>(me.species_counts[at(kSpBeechMarten)] + (sp == kSpBeechMarten ? 1 : 0));
+    }
+    if (slot == kSlotBottom) {
+      loc += 2.0f * static_cast<float>(me.species_counts[at(kSpWoodAnt)] + (sp == kSpWoodAnt ? 1 : 0));
+    }
+    if (species_has_tag(sp, kTagBat) && !has_bat && dormice > 0) {
+      loc += 15.0f * static_cast<float>(dormice);
+    }
+  }
+  if (sp == kSpChaffinch && tsp == kSpBeech) loc += 5.0f;
+  else if (sp == kSpRedSquirrel && tsp == kSpOak) loc += 5.0f;
+  else if (sp == kSpCommonNightingale && is_shrub_species(tsp)) loc += 5.0f;
+  else if (sp == kSpEuropeanFatDormouse && real_tree && has_bat) loc += 15.0f;
+  else if (sp == kSpEuropeanPolecat && attached == 0) loc += 10.0f;
+  else if (sp == kSpCommonToad && bc == 1 &&
+           played_species(d.slot_bot_cards[at(p)][at(t)][0], 1) == kSpCommonToad) {
+    loc += 10.0f;
+  } else if (sp == kSpVioletCarpenterBee && real_tree) {
+    loc += eff_trees_inc_swing(me, opp);
+    if (tsp >= 0 && tsp < kNumRealTrees) loc += eff_tree_species_inc_swing(me, opp, tsp, false);
+  }
+  return loc;
+}
+
+inline int count_roe_chamois_with_sym(const ForestShuffleData& d, int p,
+                                      const PlayerSummary& me, int eff_sym) noexcept {
+  if (eff_sym < 0 || eff_sym >= kNumTreeSyms) return 0;
+  if (me.species_counts[at(kSpRoeDeer)] + me.species_counts[at(kSpRupicapraRupicapra)] == 0) return 0;
+  int cnt = 0;
+  for (int t = 0; t < d.tree_count[at(p)]; ++t) {
+    for (int i = 0; i < d.slot_left_count[at(p)][at(t)]; ++i) {
+      const int cid = d.slot_left_cards[at(p)][at(t)][at(i)];
+      const int sp = played_species(cid, 0);
+      if ((sp == kSpRoeDeer || sp == kSpRupicapraRupicapra) && played_tree_sym(cid, 0) == eff_sym) cnt++;
+    }
+    for (int i = 0; i < d.slot_right_count[at(p)][at(t)]; ++i) {
+      const int cid = d.slot_right_cards[at(p)][at(t)][at(i)];
+      const int sp = played_species(cid, 1);
+      if ((sp == kSpRoeDeer || sp == kSpRupicapraRupicapra) && played_tree_sym(cid, 1) == eff_sym) cnt++;
+    }
+  }
+  return cnt;
+}
+
+inline SlotPos infer_default_slot(int sp, int sym) noexcept {
+  if (sp == kSpTreeSapling) return kSlotSapling;
+  if (is_real_tree_species(sp) || is_shrub_species(sp)) return kSlotTree;
+  for (int k = 0; k < kNumCardKinds; ++k) {
+    const auto& ks = kCardKindSpecs[at(k)];
+    for (int s = 0; s < 2; ++s) {
+      if (ks.species[s] == sp && (sym < 0 || ks.tree_sym[s] == sym)) return card_side_slot(ks.type, s);
+    }
+  }
+  return kSlotLeft;
+}
+}  // namespace
+
+namespace {
+float marginal_vp_swing_impl(const ForestShuffleData& d, int p,
+                             const PlayerSummary& me, const PlayerSummary& opp,
+                             int sp, int sym, SlotPos slot, int tree_idx,
+                             bool allow_unplaced_potential) noexcept {
+  if (sp < 0 || sp >= kNumSpecies) return 0.0f;
+  const bool is_dweller_slot = (slot != kSlotTree && slot != kSlotSapling);
+  if (!is_dweller_slot && d.tree_count[at(p)] >= kMaxTreesPerPlayer) return 0.0f;
+
+  float best_tree_loc = 0.0f;
+  if (is_dweller_slot) {
+    if (tree_idx >= 0) {
+      if (!can_place_on_tree(d, p, tree_idx, sp, slot)) return 0.0f;
+      best_tree_loc = tree_local_placement_swing(d, p, me, opp, tree_idx, sp, slot);
+    } else {
+      bool found = false;
+      float best = -1e9f;
+      for (int t = 0; t < d.tree_count[at(p)]; ++t) {
+        if (!can_place_on_tree(d, p, t, sp, slot)) continue;
+        found = true;
+        const float v = tree_local_placement_swing(d, p, me, opp, t, sp, slot);
+        if (v > best) best = v;
+      }
+      if (!found && !allow_unplaced_potential) return 0.0f;
+      if (found) best_tree_loc = best;
+    }
+  }
+
+  const int eff_sp = (slot == kSlotSapling) ? kSpTreeSapling : sp;
+  const int eff_sym = (slot == kSlotSapling) ? -1 : ((eff_sp >= 0 && eff_sp < kNumRealTrees) ? eff_sp : sym);
+  const std::uint16_t tm = kSpeciesSpecs[at(eff_sp)].tags;
+  const bool is_new = (me.species_counts[at(eff_sp)] == 0);
+  const int new_drt = me.distinct_real_trees + ((eff_sp >= 0 && eff_sp < kNumRealTrees && is_new) ? 1 : 0);
+  const int new_dp = me.distinct_plants + (((tm & kTagPlant) && is_new) ? 1 : 0);
+  const int new_dbats = me.distinct_bats + (((tm & kTagBat) && is_new) ? 1 : 0);
+  float delta = best_tree_loc;
+  if (tm & kTagTree) {
+    delta += static_cast<float>(me.species_counts[at(kSpSycamore)] + me.species_counts[at(kSpRedDeer)]);
+    delta += eff_trees_inc_swing(me, opp);
+    if (me.distinct_real_trees == 7 && new_drt == 8) {
+      delta += 10.0f * static_cast<float>(me.species_counts[at(kSpOak)] + me.species_counts[at(kSpWildStrawberries)]);
+    }
+  }
+  if (tm & kTagBird) {
+    delta += 3.0f * static_cast<float>(me.species_counts[at(kSpGoshawk)]);
+    if (is_new) delta += 2.0f * static_cast<float>(me.species_counts[at(kSpVacciniummyrtillus)]);
+  }
+  if (tm & kTagButterfly) {
+    delta += 3.0f * static_cast<float>(me.species_counts[at(kSpGentiana)]) +
+             2.0f * static_cast<float>(me.species_counts[at(kSpHedgehog)] + me.species_counts[at(kSpUrtica)]);
+  }
+  if (tm & kTagInsect) {
+    delta += 2.0f * static_cast<float>(me.species_counts[at(kSpBullfinch)] + me.species_counts[at(kSpIchthyosauraAlpestris)]) +
+             static_cast<float>(me.species_counts[at(kSpGreatGreenBushCricket)]);
+  }
+  if (tm & kTagPlant) {
+    delta += 2.0f * static_cast<float>(me.species_counts[at(kSpBlackberries)]) +
+             static_cast<float>(me.species_counts[at(kSpBeehive)] + me.species_counts[at(kSpRedDeer)] +
+                                me.species_counts[at(kSpTetraoUrogallus)]);
+    if (is_new) {
+      delta += 3.0f * static_cast<float>(me.species_counts[at(kSpMarmotaMarmota)]);
+      static constexpr int kDig[6] = {0, 1, 3, 6, 10, 15};
+      if (me.distinct_plants < 5) {
+        delta += static_cast<float>(kDig[me.distinct_plants + 1] - kDig[me.distinct_plants]) *
+                 static_cast<float>(me.species_counts[at(kSpDigitalis)]);
+      }
+    }
+  }
+  if (tm & kTagAmphibian) {
+    delta += 6.0f * static_cast<float>(me.species_counts[at(kSpTreeFerns)]) +
+             static_cast<float>(me.species_counts[at(kSpAquilaChrysaetos)]);
+  }
+  if (tm & kTagPaw) {
+    delta += static_cast<float>(me.species_counts[at(kSpAquilaChrysaetos)] + me.species_counts[at(kSpStagBeetle)]);
+  }
+  if (tm & kTagBat) {
+    delta += 3.0f * static_cast<float>(me.species_counts[at(kSpBarnOwl)]) +
+             static_cast<float>(me.species_counts[at(kSpGnat)] + me.species_counts[at(kSpMosquito)]);
+    if (me.distinct_bats == 2 && new_dbats == 3) {
+      delta += 5.0f * static_cast<float>(me.tag_counts[at(kTagIdxBat)]);
+    }
+  }
+  if (tm & kTagCloven) delta += 3.0f * static_cast<float>(me.species_counts[at(kSpFallowDeer)]);
+  if (tm & kTagDeer) delta += 5.0f * static_cast<float>(me.species_counts[at(kSpWolf)]);
+  if (tm & kTagMountain) delta += static_cast<float>(me.species_counts[at(kSpPinusCembra)]);
+  if (tm & kTagWoodland) delta += static_cast<float>(me.species_counts[at(kSpEuropeanWildcat)]);
+
+  if (eff_sym >= 0 && eff_sym < kNumTreeSyms) {
+    if (eff_sym == kSymOak || eff_sym == kSymBeech) {
+      delta += 2.0f * static_cast<float>(me.species_counts[at(kSpEuropeanBison)]);
+    }
+    delta += 3.0f * static_cast<float>(count_roe_chamois_with_sym(d, p, me, eff_sym));
+  }
+  if (eff_sp == kSpGnat) delta += 5.0f * static_cast<float>(me.species_counts[at(kSpTreeFrog)]);
+  if (eff_sp == kSpRoeDeer && is_new) delta += 10.0f * static_cast<float>(me.species_counts[at(kSpLynx)]);
+  if (is_hare_species(eff_sp)) {
+    delta += static_cast<float>(me.hares_total) + 2.0f * static_cast<float>(me.species_counts[at(kSpRedFox)]);
+  }
+  if (is_squeaker_species(eff_sp)) {
+    delta += 10.0f * static_cast<float>(me.species_counts[at(kSpWildBoarFemale)]);
+    if (me.squeakers_total == 0) delta += 10.0f * static_cast<float>(me.species_counts[at(kSpWildBoar)]);
+  }
+  switch (eff_sp) {
+    case kSpBeech:
+    case kSpHorseChestnut:
+    case kSpLinden:
+      delta += eff_tree_species_inc_swing(me, opp, eff_sp, true);
+      break;
+    case kSpBirch: delta += 1.0f; break;
+    case kSpDouglasFir: delta += 5.0f; break;
+    case kSpOak: if (new_drt >= 8) delta += 10.0f; break;
+    case kSpSycamore: delta += static_cast<float>(me.tag_counts[at(kTagIdxTree)] + 1); break;
+    case kSpLarixDecidua: delta += 3.0f; break;
+    case kSpPinusCembra: delta += static_cast<float>(me.tag_counts[at(kTagIdxMountain)] + 1); break;
+    case kSpAquilaChrysaetos:
+      delta += static_cast<float>(me.tag_counts[at(kTagIdxPaw)] + me.tag_counts[at(kTagIdxAmphibian)]);
+      break;
+    case kSpBarnOwl: delta += 3.0f * static_cast<float>(me.tag_counts[at(kTagIdxBat)]); break;
+    case kSpBullfinch: case kSpIchthyosauraAlpestris:
+      delta += 2.0f * static_cast<float>(me.tag_counts[at(kTagIdxInsect)]);
+      break;
+    case kSpCorvusCorax: case kSpTawnyOwl: case kSpPondTurtle: delta += 5.0f; break;
+    case kSpEurasianJay: case kSpEurasianMagpie: case kSpLeontopodiumNivale: delta += 3.0f; break;
+    case kSpGoshawk: delta += 3.0f * static_cast<float>(me.tag_counts[at(kTagIdxBird)] + 1); break;
+    case kSpGreatSpottedWoodpecker:
+      if (me.effective_trees >= opp.effective_trees) delta += 10.0f;
+      break;
+    case kSpGypaetusBarbatus: delta += static_cast<float>(d.cave_count[at(p)]); break;
+    case kSpBlackberries: delta += 2.0f * static_cast<float>(me.tag_counts[at(kTagIdxPlant)] + 1); break;
+    case kSpDigitalis: {
+      static constexpr int kDig[6] = {0, 1, 3, 6, 10, 15};
+      delta += static_cast<float>(kDig[std::min(5, new_dp)]);
+      break;
+    }
+    case kSpGentiana: delta += 3.0f * static_cast<float>(me.tag_counts[at(kTagIdxButterfly)]); break;
+    case kSpHedgehog: case kSpUrtica:
+      delta += 2.0f * static_cast<float>(me.tag_counts[at(kTagIdxButterfly)]);
+      break;
+    case kSpMoss: if (me.effective_trees >= 10) delta += 10.0f; break;
+    case kSpStagBeetle: delta += static_cast<float>(me.tag_counts[at(kTagIdxPaw)]); break;
+    case kSpTreeFerns: delta += 6.0f * static_cast<float>(me.tag_counts[at(kTagIdxAmphibian)]); break;
+    case kSpTreeFrog: delta += 5.0f * static_cast<float>(me.species_counts[at(kSpGnat)]); break;
+    case kSpVacciniummyrtillus:
+      delta += 2.0f * static_cast<float>(me.distinct_birds + (((tm & kTagBird) && is_new) ? 1 : 0));
+      break;
+    case kSpWildStrawberries: if (new_drt >= 8) delta += 10.0f; break;
+    case kSpWoodAnt: delta += 2.0f * static_cast<float>(me.bottom_on_real_trees); break;
+    case kSpBarbastelleBat: case kSpBechstein: case kSpBrownLongEaredBat:
+    case kSpGreaterHorseshoeBat: case kSpHypsugoSavii: case kSpCommonPipistrelle:
+      if (new_dbats >= 3) delta += 5.0f;
+      break;
+    case kSpBeechMarten: delta += 5.0f * static_cast<float>(me.full_4side_real_trees); break;
+    case kSpBeehive: case kSpTetraoUrogallus:
+      delta += static_cast<float>(me.tag_counts[at(kTagIdxPlant)]);
+      break;
+    case kSpCapraIbex: delta += 10.0f; break;
+    case kSpEuropeanBadger: delta += 2.0f; break;
+    case kSpEuropeanBison:
+      delta += 2.0f * static_cast<float>(me.tree_sym_counts[at(kSymOak)] + me.tree_sym_counts[at(kSymBeech)] +
+                                         ((eff_sym == kSymOak || eff_sym == kSymBeech) ? 1 : 0));
+      break;
+    case kSpEuropeanHare: case kSpLepusTimidus:
+      delta += static_cast<float>(me.hares_total + 1);
+      break;
+    case kSpEuropeanWildcat:
+      delta += static_cast<float>(me.tag_counts[at(kTagIdxWoodland)] + 1);
+      break;
+    case kSpFallowDeer:
+      delta += 3.0f * static_cast<float>(me.tag_counts[at(kTagIdxCloven)] + 1);
+      break;
+    case kSpGnat: case kSpMosquito:
+      delta += static_cast<float>(me.tag_counts[at(kTagIdxBat)]);
+      break;
+    case kSpGreatGreenBushCricket:
+      delta += static_cast<float>(me.tag_counts[at(kTagIdxInsect)] + 1);
+      break;
+    case kSpLynx:
+      if (me.species_counts[at(kSpRoeDeer)] > 0) delta += 10.0f;
+      break;
+    case kSpMarmotaMarmota: delta += 3.0f * static_cast<float>(new_dp); break;
+    case kSpRedDeer:
+      delta += static_cast<float>(me.tag_counts[at(kTagIdxTree)] + me.tag_counts[at(kTagIdxPlant)]);
+      break;
+    case kSpRedFox: delta += 2.0f * static_cast<float>(me.hares_total); break;
+    case kSpRoeDeer: case kSpRupicapraRupicapra:
+      if (eff_sym >= 0 && eff_sym < kNumTreeSyms) {
+        delta += 3.0f * static_cast<float>(me.tree_sym_counts[at(eff_sym)] + 1);
+      }
+      break;
+    case kSpSqueaker: case kSpSqueakerEdge: delta += 1.0f; break;
+    case kSpWildBoar: if (me.squeakers_total > 0) delta += 10.0f; break;
+    case kSpWildBoarFemale: delta += 10.0f * static_cast<float>(me.squeakers_total); break;
+    case kSpWolf: delta += 5.0f * static_cast<float>(me.tag_counts[at(kTagIdxDeer)]); break;
+    case kSpFireSalamander: {
+      static constexpr int kSal[4] = {0, 5, 15, 25};
+      const int c = me.species_counts[at(kSpFireSalamander)];
+      delta += static_cast<float>(kSal[std::min(3, c + 1)] - kSal[std::min(3, c)]);
+      break;
+    }
+    case kSpFireflies: {
+      static constexpr int kFf[5] = {0, 0, 10, 15, 20};
+      const int c = me.species_counts[at(kSpFireflies)];
+      delta += static_cast<float>(kFf[std::min(4, c + 1)] - kFf[std::min(4, c)]);
+      break;
+    }
+    case kSpCamberwellBeauty: case kSpLargeTortoiseshell: case kSpPeacockButterfly:
+    case kSpPurpleEmperor: case kSpSilverWashedFritillary: case kSpParnassiusPhoebus:
+    case kSpMapButterfly: {
+      static constexpr int kBflySp[7] = {
+          kSpCamberwellBeauty, kSpLargeTortoiseshell, kSpPeacockButterfly,
+          kSpPurpleEmperor, kSpSilverWashedFritillary, kSpParnassiusPhoebus, kSpMapButterfly};
+      static constexpr int kBflyPts[8] = {0, 0, 3, 6, 12, 20, 35, 55};
+      const int layer = me.species_counts[at(eff_sp)] + 1;
+      int d_before = 0;
+      for (int b : kBflySp) if (me.species_counts[at(b)] >= layer) d_before++;
+      delta += static_cast<float>(kBflyPts[d_before + 1] - kBflyPts[d_before]);
+      break;
+    }
+    default: break;
+  }
+  return delta;
+}
+
+}  // namespace
+
+float fast_exact_marginal_vp_swing(const ForestShuffleData& d, int p,
+                                   const PlayerSummary& me, const PlayerSummary& opp,
+                                   int sp, int sym, SlotPos slot, int tree_idx) noexcept {
+  return marginal_vp_swing_impl(d, p, me, opp, sp, sym, slot, tree_idx, false);
+}
+
+float bidirectional_marginal_vp(const ForestShuffleData& d, int p,
+                                const PlayerSummary& self_s, const PlayerSummary& other_s,
+                                int sp, int sym, int forced_tree_idx,
+                                SlotPos forced_slot) noexcept {
+  if (sp < 0 || sp >= kNumSpecies) return 0.0f;
+  const SlotPos slot = (static_cast<int>(forced_slot) >= 0) ? forced_slot : infer_default_slot(sp, sym);
+  const bool allow_unplaced = (forced_tree_idx < 0);
+  return marginal_vp_swing_impl(d, p, self_s, other_s, sp, sym, slot, forced_tree_idx, allow_unplaced);
+}
+
+float compute_budget_feasible_hand_vp(const ForestShuffleData& d, int p,
+                                      const PlayerSummary& self_s, const PlayerSummary& other_s) noexcept {
+  struct Cand {
+    float vp = 0.0f;
+    float eff = 0.0f;
+    int need = 1;
+    SlotPos slot = kSlotTree;
+    int sp = -1;
+  };
+  std::array<Cand, kHandLimit + 4> cands{};
+  int n_cands = 0;
+  for (int c = 0; c < kNumCards && n_cands < static_cast<int>(cands.size()); ++c) {
+    if (d.hand_cards[at(p)][at(c)] != 1) continue;
+    const int k = kPhysicalCards[at(c)].kind;
+    if (k < 0) continue;
+    const auto& ks = kCardKindSpecs[at(k)];
+    const int nsides = (ks.type == kCardTree) ? 1 : 2;
+    Cand best{};
+    for (int s = 0; s < nsides; ++s) {
+      const int sp = ks.species[s];
+      const int sym = ks.tree_sym[s];
+      const SlotPos slot = card_side_slot(ks.type, s);
+      const int need = static_cast<int>(kSpeciesSpecs[at(sp)].cost) + 1;
+      const float vp = bidirectional_marginal_vp(d, p, self_s, other_s, sp, sym, -1, slot);
+      const float eff = vp / static_cast<float>(need);
+      if (vp > 0.0f && eff > best.eff) best = {vp, eff, need, slot, sp};
+    }
+    if (best.vp > 0.0f) cands[at(n_cands++)] = best;
+  }
+  std::sort(cands.begin(), cands.begin() + n_cands,
+            [](const Cand& a, const Cand& b) { return a.eff > b.eff; });
+  int rem_cards = d.hand_count[at(p)];
+  int rem_tree_cap = std::max(0, kMaxTreesPerPlayer - static_cast<int>(d.tree_count[at(p)]));
+  int rem_top = self_s.safe_open_top;
+  int rem_bot = self_s.safe_open_bot;
+  int rem_left = self_s.safe_open_left;
+  int rem_right = self_s.safe_open_right;
+  int rem_toad = self_s.pairable_toad_slots;
+  int rem_urtica_bfly = self_s.urtica_bfly_top_trees * 3;
+  const bool has_hare = (self_s.species_counts[at(kSpEuropeanHare)] > 0);
+  float total_vp = 0.0f;
+  for (int i = 0; i < n_cands && rem_cards > 0; ++i) {
+    const auto& cd = cands[at(i)];
+    if (cd.need > rem_cards) continue;
+    if (cd.slot == kSlotTree) {
+      if (rem_tree_cap <= 0) continue;
+      rem_tree_cap--;
+      rem_cards -= cd.need;
+      rem_top++; rem_bot++; rem_left++; rem_right++;
+      total_vp += cd.vp;
+      continue;
+    }
+    int* slot_rem = (cd.slot == kSlotTop) ? &rem_top
+                    : (cd.slot == kSlotBottom ? &rem_bot
+                       : (cd.slot == kSlotLeft ? &rem_left : &rem_right));
+    bool placed = false;
+    if (cd.slot == kSlotTop && species_has_tag(cd.sp, kTagButterfly) && rem_urtica_bfly > 0) {
+      rem_urtica_bfly--; placed = true;
+    } else if (cd.slot == kSlotBottom && cd.sp == kSpCommonToad && rem_toad > 0) {
+      rem_toad--; placed = true;
+    } else if ((cd.slot == kSlotLeft || cd.slot == kSlotRight) && cd.sp == kSpEuropeanHare && has_hare) {
+      placed = true;
+    } else if (*slot_rem > 0) {
+      (*slot_rem)--; placed = true;
+    } else if (rem_tree_cap > 0 && rem_cards >= cd.need + 1) {
+      rem_tree_cap--; rem_cards--;
+      rem_top++; rem_bot++; rem_left++; rem_right--;
+      if (cd.slot != kSlotRight) { rem_right++; (*slot_rem)--; }
+      placed = true;
+    }
+    if (placed) {
+      rem_cards -= cd.need;
+      total_vp += cd.vp;
+    }
+  }
+  return total_vp;
+}
+float species_tempo_value(int sp, bool bonus_ok, int clearing_count, const PlayerSummary& me) noexcept {
+  float v = 0.0f;
+  switch (sp) {
+    case kSpChanterelle: case kSpFlyAgaric: case kSpParasolMushroom:
+    case kSpPennyBun: case kSpCraterellusCornucopiodes: v += 7.0f; break;
+    case kSpBlackthorn: case kSpCommonHazel: case kSpSambucus: v += 5.5f; break;
+    case kSpBrownBear: v += static_cast<float>(clearing_count) * 1.1f; break;
+    case kSpWolf: v += 1.8f * static_cast<float>(me.tag_counts[at(kTagIdxDeer)]); break;
+    case kSpRedFox: v += 1.8f * static_cast<float>(me.hares_total); break;
+    case kSpEurasianJay: case kSpCapraIbex: case kSpEuropeanBison: case kSpBarnOwl: v += 5.5f; break;
+    case kSpGnat: case kSpMosquito: case kSpMole: case kSpGentiana:
+    case kSpGreatGreenBushCricket: case kSpTetraoUrogallus: case kSpVacciniummyrtillus: v += 4.5f; break;
+    case kSpGypaetusBarbatus: case kSpEurasianMagpie: case kSpEuropeanWildcat: case kSpBeehive:
+      v += static_cast<float>(std::min(clearing_count, 3)) * 1.8f; break;
+    case kSpBeech: case kSpBirch: case kSpPinusCembra: case kSpBeechMarten:
+    case kSpCorvusCorax: case kSpGreatSpottedWoodpecker: case kSpLeontopodiumNivale:
+    case kSpPondTurtle: case kSpTawnyOwl: case kSpTreeFerns: v += 3.0f; break;
+    default: break;
+  }
+  if (bonus_ok && species_has_tree_bonus(sp)) {
+    if (sp == kSpDouglasFir || sp == kSpOak || sp == kSpWolf || sp == kSpBrownBear ||
+        sp == kSpCommonNightingale || sp == kSpEuropeanPolecat || sp == kSpEuropeanWaterVole) {
+      v += 6.5f;
+    } else if (sp == kSpIchthyosauraAlpestris) {
+      v += 8.0f;
+    } else {
+      v += 4.5f;
+    }
+  }
+  return v;
 }
 
 float evaluate_forestshuffle_position(const ForestShuffleData& d, int perspective) {
@@ -1642,7 +2380,16 @@ std::vector<PublicEvent> extract_events_forestshuffle(const IGameState& before, 
   const int actor = b.current_player;
   std::vector<PublicEvent> out;
 
-  if (b.phase == kPhaseMain || b.phase == kPhaseDrawSecond || b.phase == kPhaseTakeClearing) {
+  auto emit_pay = [&](int ck, int tk) {
+    AnyMap m;
+    m["actor"] = std::any(actor);
+    m["card_kind"] = std::any(ck);
+    m["target_kind"] = std::any(tk);
+    out.emplace_back("pay_card", std::move(m));
+  };
+
+  if (b.phase == kPhaseMain || b.phase == kPhaseDrawSecond ||
+      (b.phase == kPhaseTakeClearing && b.pending_take_dest == 0)) {
     if (action >= kActClearingBase && action < kActClearingBase + kNumCardKinds) {
       AnyMap m;
       m["actor"] = std::any(actor);
@@ -1655,11 +2402,25 @@ std::vector<PublicEvent> extract_events_forestshuffle(const IGameState& before, 
     }
   }
   if (b.phase == kPhasePay && action >= kActHandSide0Base && action < kActHandSide0Base + kNumCardKinds) {
-    AnyMap m;
-    m["actor"] = std::any(actor);
-    m["card_kind"] = std::any(static_cast<int>(action - kActHandSide0Base));
-    m["target_kind"] = std::any(static_cast<int>(b.pending_card_kind));
-    out.emplace_back("pay_card", std::move(m));
+    const int k = static_cast<int>(action - kActHandSide0Base);
+    const int tk = static_cast<int>(b.pending_card_kind);
+    emit_pay(k, tk);
+    if (b.pending_pay_left > 1 && a.phase != kPhasePay) {
+      const int cid0 = find_lowest_hand_card_of_kind(b, actor, k);
+      for (int c = 0; c < kNumCards; ++c) {
+        if (c != cid0 && b.hand_cards[at(actor)][at(c)] == 1 && kPhysicalCards[at(c)].kind >= k) {
+          emit_pay(static_cast<int>(kPhysicalCards[at(c)].kind), tk);
+        }
+      }
+    }
+  }
+  if (b.phase == kPhasePickTree && b.pending_pay_left > 0 && b.hand_count[at(actor)] == b.pending_pay_left) {
+    const int tk = static_cast<int>(b.pending_card_kind);
+    for (int c = 0; c < kNumCards; ++c) {
+      if (b.hand_cards[at(actor)][at(c)] == 1 && kPhysicalCards[at(c)].kind >= 0) {
+        emit_pay(static_cast<int>(kPhysicalCards[at(c)].kind), tk);
+      }
+    }
   }
   if ((b.phase == kPhaseMain || b.phase == kPhaseFreePlay || b.phase == kPhaseFreePlayAll || b.phase == kPhaseMole) &&
       action >= kActHandSide0Base && action < kActHandSide1Base + kNumCardKinds) {
@@ -1670,6 +2431,17 @@ std::vector<PublicEvent> extract_events_forestshuffle(const IGameState& before, 
     m["card_kind"] = std::any(k);
     m["side"] = std::any(side);
     out.emplace_back("play_card", std::move(m));
+    const bool is_free = (b.phase == kPhaseFreePlay || b.phase == kPhaseFreePlayAll);
+    const int sp = kCardKindSpecs[at(k)].species[side];
+    const int cost = is_free ? 0 : static_cast<int>(kSpeciesSpecs[at(sp)].cost);
+    if (cost > 0 && a.phase != kPhasePickTree && (b.hand_count[at(actor)] - 1) == cost) {
+      const int played_cid = find_lowest_hand_card_of_kind(b, actor, k);
+      for (int c = 0; c < kNumCards; ++c) {
+        if (c != played_cid && b.hand_cards[at(actor)][at(c)] == 1 && kPhysicalCards[at(c)].kind >= 0) {
+          emit_pay(static_cast<int>(kPhysicalCards[at(c)].kind), k);
+        }
+      }
+    }
   }
   if (a.sapling_count[at(actor)] > b.sapling_count[at(actor)] ||
       a.secret_cave_count[at(actor)] > b.secret_cave_count[at(actor)]) {

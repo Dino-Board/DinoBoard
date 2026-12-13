@@ -174,6 +174,8 @@ namespace fd {
 constexpr int left = 0;  // ab_sun, ab_dig, ab_pouch, ab_snap
 constexpr int snap_can_replenish = 1, snap_replenish_between = 2;
 constexpr int pick_count = 0, pick_n = 1, pick_cards = 2;  // ab_pick
+constexpr int pick_from_discard = pick_cards + 6;          // ab_pick: 1 when populated from s.discard (Scavenging)
+static_assert(pick_from_discard < kFrameData, "pick_from_discard must fit in Frame::d");
 constexpr int cards_n = 0, cards_list = 1;                   // ab_hunter, ab_resist
 constexpr int project_only = 0;                              // ab_project: kNull or a card
 constexpr int boost_action = 0;
@@ -182,7 +184,7 @@ constexpr int candidates_n = 0, candidates = 1, hypnosis_reach = 4;  // ab_pilfe
 }  // namespace fd
 
 // abilities_basic._offer_pick: keep `keep` of the drawn cards (kNoCard entries are dropped).
-void offer_pick(State& s, int p, const std::vector<CardIdx>& drawn, int keep);
+void offer_pick(State& s, int p, const std::vector<CardIdx>& drawn, int keep, bool from_discard = false);
 // abilities_basic.hunter: reveal `value` cards; an animal among them may be taken.
 void hunter(State& s, int p, int value, Chance& ch);
 
@@ -216,7 +218,8 @@ Option opt_skip();
 
 CardIdx draw_from_deck(State& s, Chance& ch);  // kNoCard when deck and discard are empty
 void to_hand(State& s, int p, CardIdx c, bool is_public);
-void remove_from_hand(State& s, int p, CardIdx c);
+void remove_from_hand(State& s, int p, CardIdx c, bool face_down = false);
+void reconcile_hidden_cards(Player& pl);
 std::vector<int> cards_in_range(const State& s, int p);
 CardIdx take_from_display(State& s, int index);
 void discard_from_display(State& s, int index);  // to the discard pile, or to the hand of its marker
@@ -262,6 +265,7 @@ void map_after_build(State& s, int p, int building, Chance& ch);  // Maps 8, 2 (
 void map_enclosure_filled(State& s, int p, int building);  // Map 1: an empty standard enclosure got an animal
 void map_break_income(State& s, int p);  // Maps 5, 7 (BREAK_INCOME_HOOKS)
 int map_break_money(const Player& pl);   // what map_break_income pays now
+int total_map_break_money(const Player& pl);  // includes Caves and Drawing Board break money
 // Map 4 harbour: the rule cell is covered; then once per turn, in any decision of the player's own
 // turn outside breaks, setup and final scoring, it may discard a hand card for 3 money.
 bool harbor_active(const Player& pl);

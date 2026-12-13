@@ -47,6 +47,8 @@ struct TicketToRideData {
   std::array<std::array<std::int8_t, kNumCardTypes>, kNumPlayers> hand_counts{};
   std::array<std::array<std::int8_t, 3>, kNumPlayers> offered_tickets{};
   std::array<std::array<std::int8_t, kNumTickets>, kNumPlayers> player_tickets{};
+  // Exact count of cards strictly above rejected ticket t in FIFO ticket_deck (-1 if not buried by p).
+  std::array<std::array<std::int8_t, kNumTickets>, kNumPlayers> buried_above{};
 
   // All-hidden physical decks (top of deck is index [size - 1]; bottom is index 0).
   std::array<std::int8_t, kTrainDeckSize> train_deck{};

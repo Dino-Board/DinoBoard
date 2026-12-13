@@ -41,6 +41,7 @@ enum : viz::FieldId {
   kFHandCounts,
   kFOfferedTickets,
   kFPlayerTickets,
+  kFBuriedAbove,
   kFTrainDeck,
   kFTicketDeck,
 };
@@ -145,7 +146,7 @@ const viz::VisibilitySchema& TicketToRideState::schema() {
     viz::declare_field(sc, "hand_count", viz::all_public({kNumPlayers}, kNumPlayers));
     viz::declare_field(sc, "ticket_count", viz::all_public({kNumPlayers}, kNumPlayers));
 
-    // 23..26: owner-only private state
+    // 23..27: owner-only private state
     viz::declare_field(sc, "pending_commits",
                        viz::owner_only_first_axis({kNumPlayers}, kNumPlayers));
     viz::declare_field(sc, "hand_counts",
@@ -154,8 +155,10 @@ const viz::VisibilitySchema& TicketToRideState::schema() {
                        viz::owner_only_first_axis({kNumPlayers, 3}, kNumPlayers));
     viz::declare_field(sc, "player_tickets",
                        viz::owner_only_first_axis({kNumPlayers, kNumTickets}, kNumPlayers));
+    viz::declare_field(sc, "buried_above",
+                       viz::owner_only_first_axis({kNumPlayers, kNumTickets}, kNumPlayers));
 
-    // 27..28: all-hidden decks
+    // 28..29: all-hidden decks
     viz::declare_field(sc, "train_deck", viz::all_hidden({kTrainDeckSize}, kNumPlayers));
     viz::declare_field(sc, "ticket_deck", viz::all_hidden({kNumTickets}, kNumPlayers));
 
@@ -197,6 +200,7 @@ void TicketToRideState::reset_from_setup(
     d.hand_counts[at(p)].fill(0);
     d.offered_tickets[at(p)].fill(-1);
     d.player_tickets[at(p)].fill(0);
+    d.buried_above[at(p)].fill(-1);
   }
   d.train_deck = train_deck_order;
   d.train_deck_size = kTrainDeckSize;
@@ -302,6 +306,7 @@ void TicketToRideState::hash_field_slot(Hasher& h, viz::FieldId fid,
     case kFHandCounts: h.add(static_cast<int>(d.hand_counts[at(idx[0])][at(idx[1])])); return;
     case kFOfferedTickets: h.add(static_cast<int>(d.offered_tickets[at(idx[0])][at(idx[1])]) + 2); return;
     case kFPlayerTickets: h.add(static_cast<int>(d.player_tickets[at(idx[0])][at(idx[1])])); return;
+    case kFBuriedAbove: h.add(static_cast<int>(d.buried_above[at(idx[0])][at(idx[1])]) + 2); return;
     case kFTrainDeck: h.add(static_cast<int>(d.train_deck[at(idx[0])]) + 2); return;
     case kFTicketDeck: h.add(static_cast<int>(d.ticket_deck[at(idx[0])]) + 2); return;
   }
@@ -358,6 +363,22 @@ void TicketToRideState::hash_field_bulk(Hasher& h, viz::FieldId fid, const viz::
       }
       return;
     }
+    case kFBuriedAbove: {
+      for (int p = 0; p < kNumPlayers; ++p) {
+        for (int t = 0; t < kNumTickets; ++t) {
+          const std::size_t slot = static_cast<std::size_t>(p * kNumTickets + t);
+          h.add(static_cast<std::size_t>(fid));
+          h.add(p);
+          h.add(t);
+          if (v.data[slot * nv + p_off]) {
+            h.add(static_cast<int>(d.buried_above[at(p)][at(t)]) + 2);
+          } else {
+            h.combine(kHiddenHashSentinel);
+          }
+        }
+      }
+      return;
+    }
     case kFTrainDeck: {
       for (int i = 0; i < kTrainDeckSize; ++i) {
         h.add(static_cast<std::size_t>(fid));
@@ -403,6 +424,9 @@ void TicketToRideState::mask_field_slot(viz::FieldId fid, const std::vector<int>
     case kFPlayerTickets:
       d.player_tickets[at(idx[0])][at(idx[1])] = kPlaceholderInt8;
       return;
+    case kFBuriedAbove:
+      d.buried_above[at(idx[0])][at(idx[1])] = kPlaceholderInt8;
+      return;
     case kFTrainDeck:
       d.train_deck[at(idx[0])] = kPlaceholderInt8;
       return;
@@ -438,6 +462,15 @@ void TicketToRideState::mask_field_bulk(viz::FieldId fid, const viz::VizTensor& 
         for (int t = 0; t < kNumTickets; ++t) {
           const std::size_t slot = static_cast<std::size_t>(p * kNumTickets + t);
           if (!v.data[slot * nv + p_off]) d.player_tickets[at(p)][at(t)] = kPlaceholderInt8;
+        }
+      }
+      return;
+    }
+    case kFBuriedAbove: {
+      for (int p = 0; p < kNumPlayers; ++p) {
+        for (int t = 0; t < kNumTickets; ++t) {
+          const std::size_t slot = static_cast<std::size_t>(p * kNumTickets + t);
+          if (!v.data[slot * nv + p_off]) d.buried_above[at(p)][at(t)] = kPlaceholderInt8;
         }
       }
       return;
@@ -487,6 +520,7 @@ std::any TicketToRideState::read_field_slot(viz::FieldId fid, const std::vector<
     case kFHandCounts: return std::any(static_cast<int>(d.hand_counts[at(idx[0])][at(idx[1])]));
     case kFOfferedTickets: return std::any(static_cast<int>(d.offered_tickets[at(idx[0])][at(idx[1])]));
     case kFPlayerTickets: return std::any(static_cast<int>(d.player_tickets[at(idx[0])][at(idx[1])]));
+    case kFBuriedAbove: return std::any(static_cast<int>(d.buried_above[at(idx[0])][at(idx[1])]));
     case kFTrainDeck: return std::any(static_cast<int>(d.train_deck[at(idx[0])]));
     case kFTicketDeck: return std::any(static_cast<int>(d.ticket_deck[at(idx[0])]));
   }
@@ -525,6 +559,7 @@ void TicketToRideState::write_field_slot(viz::FieldId fid, const std::vector<int
     case kFHandCounts: d.hand_counts[at(idx[0])][at(idx[1])] = static_cast<std::int8_t>(v); return;
     case kFOfferedTickets: d.offered_tickets[at(idx[0])][at(idx[1])] = static_cast<std::int8_t>(v); return;
     case kFPlayerTickets: d.player_tickets[at(idx[0])][at(idx[1])] = static_cast<std::int8_t>(v); return;
+    case kFBuriedAbove: d.buried_above[at(idx[0])][at(idx[1])] = static_cast<std::int8_t>(v); return;
     case kFTrainDeck: d.train_deck[at(idx[0])] = static_cast<std::int8_t>(v); return;
     case kFTicketDeck: d.ticket_deck[at(idx[0])] = static_cast<std::int8_t>(v); return;
   }

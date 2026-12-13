@@ -8,8 +8,8 @@ Before implementing a game mechanic (bag draw, hidden deck, endgame solving,
 viz reveals, intra-turn phases), check the **mechanic recipes** below for
 which existing game to mirror — each recipe states the pattern, the worked
 example, and the invariants. Do not re-derive a pattern an existing game
-already solved. (Belief-sampling precision — Coup/Maskmen/Liar's Dice — is a
-tracker concern; see the `game-ai` skill.)
+already solved. (Learned belief networks and `randomize_unseen` posterior
+sampling are a `game-ai` concern; see `game-ai/belief-net.md`.)
 
 ## Mechanic recipes (which game to mirror)
 

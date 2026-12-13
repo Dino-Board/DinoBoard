@@ -227,4 +227,18 @@ class TestStageBoundaryEventsFromSelfplay:
             "pending_claimer",
             "pending_claim_role",
             "pending_challenged",
+            # V2 memory (Stage 3A-1).
+            "pre_action_claims", "post_action_claims",
+            "pre_block_claims", "post_block_claims",
+            "pre_caught_bluffs", "post_caught_bluffs",
+            "pre_challenges", "post_challenges",
+            "pre_desperation_contessa", "post_desperation_contessa",
+            "pre_passed_block_fa", "post_passed_block_fa",
+            "pre_passed_block_steal", "post_passed_block_steal",
+            "pre_passed_block_assassinate", "post_passed_block_assassinate",
+            "pre_income_taken", "post_income_taken",
+            "reshuffle_epoch",
+            "pending_is_block",
+            "pending_challenger",
+            "history_flat",
         }

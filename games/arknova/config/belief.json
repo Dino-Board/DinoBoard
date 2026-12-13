@@ -1,17 +1,17 @@
 {
   "type": "autoregressive",
   "architecture": [
-    512,
-    512,
-    512,
-    512
+    384,
+    384,
+    384,
+    384
   ],
   "head": [
     256,
     256
   ],
   "activation": "relu",
-  "batch_norm": true,
+  "batch_norm": false,
   "residual": true,
   "block_size": 2,
   "training": {

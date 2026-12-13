@@ -1,0 +1,31 @@
+{
+  "web_expert": {
+    "simulations": 38000,
+    "world_cap": 128,
+    "search": {
+      "algorithm": "gumbel",
+      "gumbel_batch_slices": true,
+      "gumbel_c_visit": 50.0,
+      "gumbel_c_scale": 1.0,
+      "gumbel_num_considered": 16,
+      "gumbel_rescale_values": false
+    }
+  },
+  "web_casual": {
+    "simulations": 1000,
+    "world_cap": 32,
+    "search": {
+      "algorithm": "gumbel",
+      "gumbel_batch_slices": true,
+      "gumbel_c_visit": 50.0,
+      "gumbel_c_scale": 1.0,
+      "gumbel_num_considered": 16,
+      "gumbel_rescale_values": false
+    }
+  },
+  "analysis": {
+    "simulations": 1000,
+    "world_cap": 32,
+    "search": {}
+  }
+}

@@ -1,6 +1,7 @@
 """Optimizers (AdamW / MuonAdamW), learning-rate schedules, and EMA updates."""
 from __future__ import annotations
 
+from collections import defaultdict
 import logging
 import math
 from typing import Any
@@ -41,6 +42,117 @@ _LEGACY_GROUP_NAMES = ("pv", "score_head")
 
 _OPTIMIZER_KEYS = {"type", "momentum", "ns_steps"}
 
+_NO_WD_SUBSTRINGS = (
+    "embed",
+    "rel_bias",
+    "relation_bias",
+    "type_bias",
+    "film_scale",
+    "film_shift",
+)
+
+
+def is_no_weight_decay_param(
+    name: str,
+    param: torch.Tensor,
+    embedding_param_ids: set[int] | None = None,
+) -> bool:
+    """True for parameters excluded from decoupled weight decay:
+    1D/scalar tensors, nn.Embedding weights / *embed*, bias tables
+    (*rel_bias*, *relation_bias*, *type_bias*), and CPO FiLM (*film_scale*, *film_shift*)."""
+    if param.ndim < 2:
+        return True
+    if embedding_param_ids is not None and id(param) in embedding_param_ids:
+        return True
+    low = name.lower()
+    return any(tok in low for tok in _NO_WD_SUBSTRINGS)
+
+
+def collect_no_weight_decay_param_ids(modules: dict[str, torch.nn.Module]) -> set[int]:
+    """Return `id(p)` for every parameter across `modules` that must use zero weight decay."""
+    embedding_param_ids = {
+        id(p)
+        for mod in modules.values()
+        for sub in mod.modules()
+        if isinstance(sub, torch.nn.Embedding)
+        for p in sub.parameters(recurse=False)
+    }
+    no_decay_ids: set[int] = set()
+    for mod in modules.values():
+        for name, p in mod.named_parameters():
+            if is_no_weight_decay_param(name, p, embedding_param_ids):
+                no_decay_ids.add(id(p))
+    return no_decay_ids
+
+
+def is_fused_qkv_parameter(name: str, param: torch.Tensor) -> bool:
+    """True for 2-D transformer fused QKV weights (`*.qkv.weight` with shape `[3*D, D]`)."""
+    return (
+        param.ndim == 2
+        and name.endswith("qkv.weight")
+        and param.shape[1] > 0
+        and param.shape[0] == 3 * param.shape[1]
+    )
+
+
+class SelectiveAdamW(torch.optim.AdamW):
+    """AdamW that skips decoupled weight decay on `no_decay_ids` while preserving
+    a single named param_group per module (100% compatible with existing state_dicts,
+    checkpoint resume, and fused CUDA AdamW kernels)."""
+
+    def __init__(self, params, *, no_decay_ids: set[int] | None = None, **kwargs):
+        super().__init__(params, **kwargs)
+        self._no_decay_ids: set[int] = set(no_decay_ids) if no_decay_ids is not None else set()
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        saved_wds: list[float] = []
+        for group in self.param_groups:
+            wd = float(group["weight_decay"])
+            saved_wds.append(wd)
+            if wd != 0.0:
+                lr = float(group["lr"])
+                decay_ps = [
+                    p for p in group["params"]
+                    if p.grad is not None and not p.grad.is_sparse and id(p) not in self._no_decay_ids
+                ]
+                if decay_ps:
+                    first_dev = decay_ps[0].device
+                    if all(p.device == first_dev for p in decay_ps):
+                        torch._foreach_mul_(decay_ps, 1.0 - lr * wd)
+                    else:
+                        factor = 1.0 - lr * wd
+                        for p in decay_ps:
+                            p.mul_(factor)
+                group["weight_decay"] = 0.0
+        try:
+            return super().step(closure)
+        finally:
+            for group, wd in zip(self.param_groups, saved_wds):
+                group["weight_decay"] = wd
+
+    def load_state_dict(self, state_dict: dict[str, Any]) -> None:
+        saved_groups = state_dict.get("param_groups", [])
+        cur_sizes = [len(g["params"]) for g in self.param_groups]
+        saved_sizes = [len(g["params"]) for g in saved_groups]
+        if saved_sizes != cur_sizes:
+            flat_pids = [pid for g in saved_groups for pid in g["params"]]
+            if len(flat_pids) == sum(cur_sizes) and saved_groups:
+                template = saved_groups[0]
+                repacked_groups = []
+                offset = 0
+                for cur_g, sz in zip(self.param_groups, cur_sizes):
+                    merged = {k: v for k, v in template.items() if k != "params"}
+                    if "name" in cur_g:
+                        merged["name"] = cur_g["name"]
+                    merged["weight_decay"] = cur_g["weight_decay"]
+                    merged["lr"] = cur_g["lr"]
+                    merged["params"] = flat_pids[offset : offset + sz]
+                    repacked_groups.append(merged)
+                    offset += sz
+                state_dict = {"state": state_dict["state"], "param_groups": repacked_groups}
+        super().load_state_dict(state_dict)
+
 
 def parse_optimizer_config(train_cfg: dict) -> dict:
     """training.optimizer: {"type": "adamw"} (default when absent) or
@@ -76,21 +188,31 @@ def muon_parameter_names(net: torch.nn.Module) -> list[str]:
     return names
 
 
-class MuonAdamW:
-    """torch.optim.Muon on muon_parameter_names(net), AdamW on everything else
-    (the PV net's remaining parameters as group "pv", each auxiliary head as
-    its own group). Exposes the Optimizer surface the pipeline uses:
-    param_groups (lr is set on all of them), zero_grad, step, state_dict.
+_MuonGroupKey = tuple[torch.device, torch.dtype, int, int, bool]
 
-    On CUDA, runs Newton-Schulz orthogonalization batched by 2-D matrix shape
-    via `torch.bmm` (~3.5-4x faster than PyTorch's per-matrix eager loop) while
-    preserving 100% `state_dict` / checkpoint compatibility with `torch.optim.Muon`.
+
+class MuonAdamW:
+    """torch.optim.Muon on muon_parameter_names(net), SelectiveAdamW on everything
+    else (the PV net's remaining parameters as group "pv", each auxiliary head as
+    its own group). Exposes the Optimizer surface the pipeline uses:
+    param_groups (lr is set on all of them), state, zero_grad, step, state_dict.
+
+    Runs Newton-Schulz orthogonalization batched by 2-D matrix shape via `torch.bmm`.
+    Fused QKV matrices (`blocks.*.qkv.weight` with shape `[3*D, D]`) keep their
+    `[3*D, D]` momentum_buffer in `state_dict` for 100% checkpoint compatibility,
+    while splitting into 3 independent `[D, D]` heads for Newton-Schulz
+    orthogonalization and RMS/aspect LR scaling.
     """
 
     def __init__(self, net, aux_heads, learning_rate, weight_decay, cfg):
+        modules = {"pv": net, **aux_heads}
+        self._no_decay_ids = collect_no_weight_decay_param_ids(modules)
+
         muon_names = set(muon_parameter_names(net))
-        muon_params = [p for n, p in net.named_parameters() if n in muon_names]
+        muon_named_params = [(n, p) for n, p in net.named_parameters() if n in muon_names]
+        muon_params = [p for _, p in muon_named_params]
         adam_params = [p for n, p in net.named_parameters() if n not in muon_names]
+
         self.muon = torch.optim.Muon(
             [{"params": muon_params, "name": "pv_matrices"}], lr=learning_rate, weight_decay=weight_decay,
             momentum=cfg["momentum"], ns_steps=cfg["ns_steps"], adjust_lr_fn="match_rms_adamw")
@@ -98,32 +220,48 @@ class MuonAdamW:
             [{"params": adam_params, "name": "pv"}]
             + [{"params": list(m.parameters()), "name": n} for n, m in aux_heads.items()]
         )
-        self.adamw = torch.optim.AdamW(
+        self.adamw = SelectiveAdamW(
             adam_groups,
+            no_decay_ids=self._no_decay_ids,
             lr=learning_rate, weight_decay=weight_decay,
             fused=_supports_fused_adamw(adam_groups))
-        # Group CUDA float32 2-D Muon matrices by exact (rows, cols) shape for
-        # batched bmm Newton-Schulz.
+
+        # Group floating-point 2-D Muon matrices by (device, dtype, rows, cols, is_fused_qkv)
+        # for batched bmm Newton-Schulz (with [3D, D] -> 3x[D, D] split for fused QKV).
         self._batched_muon_enabled = (
             bool(muon_params)
-            and all(p.is_cuda and p.dtype == torch.float32 and p.ndim == 2 for p in muon_params)
+            and all(p.is_floating_point() and p.ndim == 2 for p in muon_params)
         )
-        self._shape_groups: list[tuple[tuple[int, int], list[torch.nn.Parameter]]] = []
-        self._batched_bufs: dict[tuple[int, int], torch.Tensor] = {}
-        self._bufs_dirty = False
+        self._shape_groups: list[tuple[_MuonGroupKey, list[torch.nn.Parameter]]] = []
+        self._batched_bufs: dict[_MuonGroupKey, torch.Tensor] = {}
         if self._batched_muon_enabled:
-            grouped: dict[tuple[int, int], list[torch.nn.Parameter]] = {}
-            for p in muon_params:
-                grouped.setdefault((int(p.shape[0]), int(p.shape[1])), []).append(p)
-            for shape, ps in grouped.items():
-                self._shape_groups.append((shape, ps))
-                self._batched_bufs[shape] = torch.zeros(
-                    (len(ps), shape[0], shape[1]), device=ps[0].device, dtype=torch.float32
+            grouped: dict[_MuonGroupKey, list[torch.nn.Parameter]] = {}
+            for name, p in muon_named_params:
+                key: _MuonGroupKey = (
+                    p.device,
+                    p.dtype,
+                    int(p.shape[0]),
+                    int(p.shape[1]),
+                    is_fused_qkv_parameter(name, p),
+                )
+                grouped.setdefault(key, []).append(p)
+            for key, ps in grouped.items():
+                dev, dt, rows, cols, _ = key
+                self._shape_groups.append((key, ps))
+                self._batched_bufs[key] = torch.zeros(
+                    (len(ps), rows, cols), device=dev, dtype=dt
                 )
 
     @property
     def param_groups(self):
         return self.muon.param_groups + self.adamw.param_groups
+
+    @property
+    def state(self):
+        out = defaultdict(dict)
+        out.update(self.muon.state)
+        out.update(self.adamw.state)
+        return out
 
     def zero_grad(self, set_to_none: bool = True):
         self.muon.zero_grad(set_to_none=set_to_none)
@@ -144,11 +282,12 @@ class MuonAdamW:
         all_active_ps: list[torch.nn.Parameter] = []
         per_group_updates: list[tuple[list[torch.nn.Parameter], list[torch.Tensor], float]] = []
 
-        for shape, ps in self._shape_groups:
+        for key, ps in self._shape_groups:
+            _, dt, rows, cols, is_qkv = key
             active_idx = [i for i, p in enumerate(ps) if p.grad is not None]
             if not active_idx:
                 continue
-            buf_full = self._batched_bufs[shape]
+            buf_full = self._batched_bufs[key]
             if len(active_idx) == len(ps):
                 active_ps = ps
                 grad_s = torch.stack([p.grad for p in ps], dim=0)
@@ -163,10 +302,23 @@ class MuonAdamW:
                 buf_full.index_copy_(0, idx_t, buf_sub)
                 u = grad_s.lerp(buf_sub, momentum) if nesterov else buf_sub
 
+            for i in active_idx:
+                st = self.muon.state[ps[i]]
+                if "momentum_buffer" not in st:
+                    st["momentum_buffer"] = buf_full[i]
+
             # Batched Newton-Schulz orthogonalization in bfloat16 (matches torch.optim.Muon).
+            # For fused QKV [3*D, D], split into 3 independent [D, D] heads for NS + LR scaling
+            # while keeping momentum_buffer stored as [3*D, D].
+            m_active = len(active_ps)
             x = u.to(torch.bfloat16)
-            rows, cols = shape
-            transposed = rows > cols
+            if is_qkv:
+                x = x.reshape(m_active * 3, cols, cols)
+                eff_rows, eff_cols = cols, cols
+            else:
+                eff_rows, eff_cols = rows, cols
+
+            transposed = eff_rows > eff_cols
             if transposed:
                 x = x.mT
             x = x / (x.norm(dim=(-2, -1), keepdim=True) + eps)
@@ -176,42 +328,57 @@ class MuonAdamW:
                 x = torch.baddbmm(x, b_mat, x, beta=a, alpha=1.0)
             if transposed:
                 x = x.mT
+
+            x_out = x.to(dt)
+            if is_qkv:
+                x_out = x_out.reshape(m_active, rows, cols)
+
             if adjust_lr_fn == "match_rms_adamw":
-                adj_lr = lr * 0.2 * math.sqrt(max(rows, cols))
-            elif adjust_lr_fn == "original":
-                adj_lr = lr * math.sqrt(max(1.0, rows / cols))
+                adj_lr = lr * 0.2 * math.sqrt(max(eff_rows, eff_cols))
+            elif adjust_lr_fn is None or adjust_lr_fn == "original":
+                adj_lr = lr * math.sqrt(max(1.0, eff_rows / eff_cols))
+            elif adjust_lr_fn == "spectral_unclamped":
+                adj_lr = lr * math.sqrt(eff_rows / eff_cols)
             else:
                 adj_lr = lr
             all_active_ps.extend(active_ps)
-            per_group_updates.append((active_ps, list(x.to(torch.float32).unbind(0)), adj_lr))
+            per_group_updates.append((active_ps, list(x_out.unbind(0)), adj_lr))
 
         if all_active_ps:
             if wd != 0.0:
-                torch._foreach_mul_(all_active_ps, 1.0 - lr * wd)
+                decay_ps = [p for p in all_active_ps if id(p) not in self._no_decay_ids]
+                if decay_ps:
+                    first_dev = decay_ps[0].device
+                    if all(p.device == first_dev for p in decay_ps):
+                        torch._foreach_mul_(decay_ps, 1.0 - lr * wd)
+                    else:
+                        factor = 1.0 - lr * wd
+                        for p in decay_ps:
+                            p.mul_(factor)
             for active_ps, upd_list, adj_lr in per_group_updates:
                 torch._foreach_add_(active_ps, upd_list, alpha=-adj_lr)
-            self._bufs_dirty = True
 
     def _sync_batched_bufs_to_muon_state(self) -> None:
-        if not (self._batched_muon_enabled and self._bufs_dirty):
+        if not self._batched_muon_enabled:
             return
-        for shape, ps in self._shape_groups:
-            buf_full = self._batched_bufs[shape]
+        for key, ps in self._shape_groups:
+            buf_full = self._batched_bufs[key]
             for i, p in enumerate(ps):
-                self.muon.state[p]["momentum_buffer"] = buf_full[i].clone()
-        self._bufs_dirty = False
+                st = self.muon.state.get(p)
+                if st and "momentum_buffer" in st and st["momentum_buffer"].data_ptr() != buf_full[i].data_ptr():
+                    st["momentum_buffer"] = buf_full[i].clone()
 
     def _sync_muon_state_to_batched_bufs(self) -> None:
         if not self._batched_muon_enabled:
             return
-        for shape, ps in self._shape_groups:
-            buf_full = self._batched_bufs[shape]
+        for key, ps in self._shape_groups:
+            buf_full = self._batched_bufs[key]
             buf_full.zero_()
             for i, p in enumerate(ps):
                 st = self.muon.state.get(p)
                 if st and "momentum_buffer" in st:
                     buf_full[i].copy_(st["momentum_buffer"])
-        self._bufs_dirty = False
+                    st["momentum_buffer"] = buf_full[i]
 
     def step(self):
         if self._batched_muon_enabled:
@@ -251,18 +418,20 @@ def build_optimizer(net: torch.nn.Module, aux_heads: dict[str, torch.nn.Module],
 def build_pv_optimizer(net: torch.nn.Module, aux_heads: dict[str, torch.nn.Module],
                        learning_rate: float, weight_decay: float,
                        saved_state: dict | None) -> torch.optim.Optimizer:
-    """AdamW with one named param group per module: "pv" for the PV net plus
-    one per enabled auxiliary head (keyed by its config name).
+    """SelectiveAdamW with one named param group per module: "pv" for the PV net
+    plus one per enabled auxiliary head (keyed by its config name).
 
     Saved groups are matched by name (unnamed groups from older checkpoints
     are positional: pv, score_head). A head enabled since the save starts
     with fresh moments, a head disabled since is dropped; any other mismatch
     raises in load_state_dict."""
     modules = {"pv": net, **aux_heads}
+    no_decay_ids = collect_no_weight_decay_param_ids(modules)
     if saved_state is None:
         groups = [{"params": list(m.parameters()), "name": n} for n, m in modules.items()]
-        return torch.optim.AdamW(
-            groups, lr=learning_rate, weight_decay=weight_decay,
+        return SelectiveAdamW(
+            groups, no_decay_ids=no_decay_ids,
+            lr=learning_rate, weight_decay=weight_decay,
             fused=_supports_fused_adamw(groups))
     saved_groups: dict[str, dict] = {}
     for i, g in enumerate(saved_state["param_groups"]):
@@ -283,8 +452,9 @@ def build_pv_optimizer(net: torch.nn.Module, aux_heads: dict[str, torch.nn.Modul
     all_cuda = _supports_fused_adamw(
         [{"params": list(m.parameters())} for m in modules.values()]
     )
-    optimizer = torch.optim.AdamW(
-        kept_groups, lr=learning_rate, weight_decay=weight_decay, fused=all_cuda)
+    optimizer = SelectiveAdamW(
+        kept_groups, no_decay_ids=no_decay_ids,
+        lr=learning_rate, weight_decay=weight_decay, fused=all_cuda)
     optimizer.load_state_dict({
         "state": {k: v for k, v in saved_state["state"].items() if k in kept_ids},
         "param_groups": [saved_groups[n] for n in kept],

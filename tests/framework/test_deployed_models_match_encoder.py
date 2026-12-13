@@ -63,6 +63,22 @@ def test_deployed_model_feature_dim_matches_encoder(game_id):
     assert len(shape) == 2, (
         f"{game_id}: deployed model input shape {shape} is not 2-D")
     actual_dim = shape[1]
-    assert actual_dim == expected_dim, (
-        f"{game_id}: deployed model at {model_path} has feature_dim={actual_dim} "
-        f"but current encoder produces {expected_dim}. Regenerate the model.")
+    token_layout = meta.get("token_layout")
+    if expected_dim == 0 and token_layout:
+        import numpy as np
+
+        assert isinstance(actual_dim, str), (
+            f"{game_id}: deployed variable-token model at {model_path} has "
+            f"static input dim={actual_dim!r}, expected dynamic axis string")
+        dummy = np.zeros((1, 7 * token_layout["token_dim"]), dtype=np.float32)
+        outputs = sess.run(None, {inputs[0].name: dummy})
+        assert len(outputs) >= 2, (
+            f"{game_id}: deployed model returned {len(outputs)} outputs, expected >= 2")
+        assert tuple(outputs[0].shape) == (1, meta["action_space"]), (
+            f"{game_id}: policy output shape {outputs[0].shape} != (1, {meta['action_space']})")
+        assert tuple(outputs[1].shape) == (1, meta["num_players"]), (
+            f"{game_id}: value output shape {outputs[1].shape} != (1, {meta['num_players']})")
+    else:
+        assert actual_dim == expected_dim, (
+            f"{game_id}: deployed model at {model_path} has feature_dim={actual_dim} "
+            f"but current encoder produces {expected_dim}. Regenerate the model.")

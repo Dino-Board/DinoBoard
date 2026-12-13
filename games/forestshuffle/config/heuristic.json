@@ -5,6 +5,14 @@
     },
     "random": {
       "type": "rule"
+    },
+    "v1_teacher_mcts": {
+      "type": "mcts_pv",
+      "model_path": "games/forestshuffle/model/forestshuffle_2p.onnx",
+      "simulations": 192,
+      "c_puct": 1.5,
+      "world_cap": 4,
+      "leaf_batch_size": 8
     }
   },
   "selectors": {

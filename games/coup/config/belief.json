@@ -1,10 +1,12 @@
 {
-  "type": "mlp",
+  "type": "autoregressive",
   "architecture": [
     256,
     256,
     256,
-    256,
+    256
+  ],
+  "head": [
     256,
     256
   ],
@@ -13,6 +15,6 @@
   "residual": true,
   "block_size": 2,
   "training": {
-    "loss": "ce"
+    "loss": "sequence_nll"
   }
 }

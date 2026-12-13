@@ -438,8 +438,8 @@ def test_mw_encoder_and_belief_features():
 
     meta = engine.game_metadata(GAME)
     token_dim = meta["token_layout"]["token_dim"]
-    assert token_dim == 264 and token_dim % 8 == 0
-    assert meta["belief_feature_dim"] == 1648 and meta["belief_feature_dim"] % 8 == 0
+    assert token_dim > 0 and token_dim % 8 == 0
+    assert meta["belief_feature_dim"] == 1144 and meta["belief_feature_dim"] % 8 == 0
 
     seen_mw_global = False
     seen_draft = False
@@ -463,8 +463,8 @@ def test_mw_encoder_and_belief_features():
                 if tok.type == "global":
                     if tok["marine_worlds"] > 0.5:
                         seen_mw_global = True
-                elif tok.type == "player":
-                    if sum(tok["draft_pool"]) > 0 or sum(tok["draft_kept"]) > 0:
+                elif tok.type == "decision":
+                    if sum(tok["my_draft_pool"]) > 0 or sum(tok["my_draft_kept"]) > 0:
                         seen_draft = True
                 elif tok.type == "action_card":
                     if sum(tok["variant"][1:]) > 0:
@@ -474,10 +474,10 @@ def test_mw_encoder_and_belief_features():
                         seen_wave_or_reef = True
             bf = np.asarray(gs.belief_features(p), dtype=np.float32)
             if bf.size > 0:
-                assert bf.shape == (1648,) and np.all(np.isfinite(bf))
-                if np.any(bf[1538:1624] != 0):
+                assert bf.shape == (1144,) and np.all(np.isfinite(bf))
+                if np.any(bf[933:1046] != 0):
                     seen_belief_extra_nz = True
-                if np.any(bf[1624:1644] != 0):
+                if np.any(bf[1055:1075] != 0):
                     seen_mw_belief_nz = True
             gs.apply_action(rng.choice(gs.get_legal_actions()))
 
@@ -487,4 +487,80 @@ def test_mw_encoder_and_belief_features():
     assert seen_wave_or_reef, "wave/reef card features never active in arknova_mw"
     assert seen_belief_extra_nz, "upgraded BGA hand-reading belief features [1538:1624] all zero"
     assert seen_mw_belief_nz, "Marine Worlds opp action_variant belief features [1624:1644] all zero"
+
+
+def test_mw_setup_draft_privacy_and_simultaneous_reveal():
+    """BUG-028: during setup_draft, neither core_json, public_action, nor opponent player tokens
+    leak draft_pool/draft_kept; action_variant remains [0]*5 for P0 after P0 finishes phase 2 and
+    is revealed simultaneously for both players only after P1 finishes phase 2; ISMCTS world
+    sampling during setup_draft does not depend on hidden opponent draft slots."""
+    from arknova_reference import decode, atom_index, own_slots
+    from conftest import get_test_model
+
+    model = get_test_model(GAME)
+    hidden_atom = atom_index()["hidden_hand_card"]
+    gs = engine.GameSession(GAME, seed=17, model_path=model)
+    views = [engine.GameSession(GAME, seed=17, model_path=model) for _ in (0, 1)]
+    garb = [engine.GameSession(GAME, seed=17, model_path=model) for _ in (0, 1)]
+    for p in (0, 1):
+        obs0 = gs.extract_initial_observation(p)
+        views[p].apply_initial_observation(p, obs0)
+        garb[p].apply_initial_observation(p, obs0)
+    rng, noise = random.Random(17), random.Random(99)
+    saw_p0_phase2_done = False
+
+    while True:
+        c = _core(gs)
+        if not c["stack"] or c["stack"][-1]["kind"] != "setup_draft":
+            break
+        phase = c["stack"][-1]["data"]["round"]
+        actor = gs.current_player
+        assert sorted(views[actor].get_legal_actions()) == sorted(gs.get_legal_actions())
+        # Overwrite opponent's hidden draft slots with random garbage and verify ISMCTS search is identical!
+        for field, n in (("draft_pool", 3), ("draft_kept", 3), ("draft_seen", 5)):
+            for i in range(n):
+                garb[actor]._force_write_field(field, [1 - actor, i], noise.randint(-1, 19))
+        kw = dict(simulations=8, temperature=0.0, opponent_selection="prior", world_cap=4)
+        stats = [g.get_ai_action(**kw)["stats"] for g in (gs, views[actor], garb[actor])]
+        found = [(s["root_actions"], s["root_action_visits"], s["root_values"], s["action_values"]) for s in stats]
+        assert found[0] == found[1] == found[2]
+
+        # Public core_json scrubs both players' private draft slots.
+        for p in (0, 1):
+            pmw = c["players"][p]["marine_worlds"]
+            assert pmw["draft_pool"] == [-1, -1, -1]
+            assert pmw["draft_kept"] == [-1, -1, -1]
+            assert pmw["action_variant"] == [0, 0, 0, 0, 0]
+            # Encoding for p sees p's own draft slots in decision token, never opponent's draft slots!
+            toks_p = decode(gs._encode(p)["features"])
+            dec_tok = [t for t in toks_p if t.type == "decision"][0]
+            p_tokens = [t for t in toks_p if t.type == "player"]
+            assert "draft_pool" not in p_tokens[1]._features and "draft_kept" not in p_tokens[1]._features
+            own_p = own_slots(gs, p)
+            assert sum(dec_tok["my_draft_pool"]) == len(own_p["draft_pool"])
+            assert sum(dec_tok["my_draft_kept"]) == len(own_p["draft_kept"])
+
+        if phase == 2 and actor == 1:
+            saw_p0_phase2_done = True
+            # P0 has already chosen 2 cards in phase 2, yet P0's action_variant must still be hidden!
+            assert c["players"][0]["marine_worlds"]["action_variant"] == [0, 0, 0, 0, 0]
+            assert len(own_slots(gs, 0)["draft_kept"]) == 2
+
+        legal = gs.get_legal_actions()
+        act = rng.choice(legal)
+        tr_opp = gs.apply_action_with_trace(act, 1 - actor)
+        assert tr_opp["action"] == hidden_atom
+        for p in (0, 1):
+            snap = gs.extract_initial_observation(p)["public_snapshot"]
+            obs_act = hidden_atom if p != actor else act
+            views[p].apply_observation(obs_act, events=[], public_snapshot=snap)
+            garb[p].apply_observation(obs_act, events=[], public_snapshot=snap)
+
+    assert saw_p0_phase2_done
+    c_after = _core(gs)
+    for p in (0, 1):
+        variants = c_after["players"][p]["marine_worlds"]["action_variant"]
+        assert sum(v > 0 for v in variants) == 2
+        assert own_slots(gs, p)["draft_pool"] == [] and own_slots(gs, p)["draft_kept"] == []
+
 

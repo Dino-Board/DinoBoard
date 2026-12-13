@@ -35,6 +35,9 @@ namespace board_ai::arknova {
 constexpr int kPrivateFrames = 4;  // private frames of one player on the stack at once
 constexpr int kPrivateCards = 6;
 constexpr int kFinalKnown = 17;  // Adapt may put back any number of endgame cards (11 base + 6 MW)
+constexpr int kDraftCards = 20;
+constexpr int kDraftSlots = 3;
+constexpr int kDraftSeenSlots = 5;  // [0..3] Player::draft_seen, [4] mover's 1st chosen draft card in prefix
 constexpr int kMaxPrefix = 8;
 constexpr std::int16_t kEmptySlot = -1;
 // Placeholder written into masked hidden card slots (card ids are int16).
@@ -49,6 +52,9 @@ enum ArknovaField : viz::FieldId {
   kFieldPrivateCards,
   kFieldFinalKnown,
   kFieldStored,
+  kFieldDraftPool,
+  kFieldDraftKept,
+  kFieldDraftSeen,
 };
 
 class ArknovaState final : public CloneableState<ArknovaState> {
@@ -95,6 +101,9 @@ class ArknovaState final : public CloneableState<ArknovaState> {
   std::int16_t private_cards[kPlayers][kPrivateFrames][kPrivateCards];
   std::int16_t final_known[kPlayers][kFinalKnown];
   std::int16_t stored[kPlayers][kMapPackSlots];
+  std::int16_t draft_pool[kPlayers][kDraftSlots];
+  std::int16_t draft_kept[kPlayers][kDraftSlots];
+  std::int16_t draft_seen[kPlayers][kDraftSeenSlots];
   std::vector<ActionId> prefix;
   // The arknova_bga variant: reset_with_seed deals only Board Game Arena's maps.
   bool bga_maps_only = false;

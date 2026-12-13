@@ -71,7 +71,6 @@ class Mapper {
       case Head::pick: return {private_slot(o.a[0])};
       case Head::take:
         if (f_.kind == FrameKind::ab_snap) return {display(atom::kDisplayTake, o.a[0])};
-        if (f_.kind == FrameKind::ab_search_pet) return {search_pet_slot(o.a[0])};
         return {public_slot(o.a[0])};
       case Head::discard_final: return {final_slot(o.a[0])};
       case Head::move: return {zoo_card(atom::kZoo, o.a[0])};
@@ -215,8 +214,17 @@ class Mapper {
     } else if (f_.kind == FrameKind::ab_project) {
       auto it = std::find(s_.base_project_deck.begin(), s_.base_project_deck.end(), c);
       if (it != s_.base_project_deck.end()) j = static_cast<int>(it - s_.base_project_deck.begin());
+    } else if (f_.kind == FrameKind::ab_search_pet) {
+      std::vector<CardIdx> pets;
+      for (CardIdx d : s_.discard) {
+        if (is_animal(d) && card(d).tags[kIcon_pet] > 0 && std::find(pets.begin(), pets.end(), d) == pets.end()) {
+          pets.push_back(d);
+        }
+      }
+      auto it = std::find(pets.begin(), pets.end(), static_cast<CardIdx>(c));
+      if (it != pets.end()) j = static_cast<int>(it - pets.begin());
     } else {
-      action_error("public list choice outside ab_hunter / ab_scuba / ab_project");
+      action_error("public list choice outside ab_hunter / ab_scuba / ab_project / ab_search_pet");
     }
     if (j < 0) action_error("card not in the public list");
     // A Hunter reveal cannot be longer (it is a frame list); the base project pile has at most
@@ -257,20 +265,6 @@ class Mapper {
   AtomSequence project_atoms(ActionId first, const Option& o) const {
     ActionId extra = o.a[3] == kExtraNone ? atom::kNoExtra : zoo_card(atom::kZooGive, o.a[4]);
     return {first, atom::kPosition + o.a[1] - 1, atom::kMapToken + o.a[2], extra};
-  }
-
-  ActionId search_pet_slot(int c) const {
-    std::vector<CardIdx> pets;
-    for (CardIdx d : s_.discard) {
-      if (is_animal(d) && card(d).tags[kIcon_pet] && std::find(pets.begin(), pets.end(), d) == pets.end()) {
-        pets.push_back(d);
-      }
-    }
-    auto it = std::find(pets.begin(), pets.end(), static_cast<CardIdx>(c));
-    if (it == pets.end()) action_error("search_pet: card not in discard");
-    int idx = static_cast<int>(it - pets.begin());
-    if (idx >= atom::kSearchPetSlots) action_error("search_pet: too many pet cards in discard");
-    return atom::kSearchPet + idx;
   }
 
   AtomSequence placement(const Option& o) const {
@@ -372,7 +366,7 @@ std::string atom_name(ActionId a) {
   static const char* kSimpleNames[] = {"skip", "done", "no", "yes", "money", "deck", "donate",
                                        "reputation", "repeat", "worker", "replenish", "give_card", "break",
                                        "no_extra", "hidden_hand_card", "give_money", "harbor",
-                                       "rep_tile", "rep_appeal", "trade_x", "trade_m", "trade_rep_x",
+                                       "trade_x", "trade_m", "trade_rep_x",
                                        "trade_rep_m", "expedition_scuba", "pay_appeal", "hire_worker",
                                        "determination", "assoc_draw", "sponsor_disc_m", "sponsor_disc_lvl",
                                        "play_split"};
@@ -406,7 +400,6 @@ std::string atom_name(ActionId a) {
   if (in(kPosition, 3)) return "position:" + num(a - kPosition + 1);
   if (in(kMapToken, kNumMapTokens)) return "map_token:" + num(a - kMapToken);
   if (in(kTask, kNumTasks)) return std::string("task:") + kTaskNames[a - kTask];
-  if (in(kStored, kMapPackSlots)) return "stored:" + num(a - kStored);
   if (in(kContinent, kNumContinents)) return std::string("continent:") + kContinentNames[a - kContinent];
   if (in(kGeoBonus, kNumGeoBonuses)) return std::string("geo_bonus:") + kGeoBonusNames[a - kGeoBonus];
   if (in(kDraftCard, 20)) return "draft_card:" + num(a - kDraftCard);
@@ -414,7 +407,6 @@ std::string atom_name(ActionId a) {
   if (in(kGlideBonus, 3)) return "glide_bonus:" + num(a - kGlideBonus);
   if (in(kSymbiosisIdx, 2)) return "symbiosis_idx:" + num(a - kSymbiosisIdx);
   if (in(kSplitAmt, 5)) return "split_amt:" + num(a - kSplitAmt + 1);
-  if (in(kSearchPet, kSearchPetSlots)) return "search_pet:" + num(a - kSearchPet);
   if (in(kHand, kCardSlots)) return "hand:" + num(a - kHand);
   if (in(kHandDiscard, kCardSlots)) return "hand_discard:" + num(a - kHandDiscard);
   if (in(kDisplayTake, kDisplaySize)) return "display:" + num(a - kDisplayTake);
@@ -427,6 +419,7 @@ std::string atom_name(ActionId a) {
   if (in(kPublic, kPublicSlots)) return "list:" + num(a - kPublic);
   if (in(kPrivate, kPrivateCards)) return "private:" + num(a - kPrivate);
   if (in(kFinal, kMaxFinalCards)) return "final_discard:" + num(a - kFinal);
+  if (in(kStored, kMapPackSlots)) return "stored:" + num(a - kStored);
   if (in(kBuilding, kMaxBuildings)) return "enclosure:" + num(a - kBuilding);
   if (in(kCell, kMapCells * kCellHeads)) {
     int i = a - kCell;

@@ -433,6 +433,56 @@ py::dict run_selfplay_episodes_batch_py(
 // `latest_seat: -1` for mirror runs and `latest_seat >= 0` for pool runs
 // (matching run_selfplay_episodes_batch's labeling for downstream sample
 // filtering), and `pool_opponent`: the opponent's model path, "" for mirror.
+class HeadSlicePolicyValueEvaluator final : public search::IPolicyValueEvaluator {
+ public:
+  HeadSlicePolicyValueEvaluator(
+      const infer::BatchedPolicyValueEvaluator* base,
+      int head_idx)
+      : base_(base), head_idx_(head_idx) {}
+
+  bool evaluate(
+      const IGameState& masked_state,
+      int perspective_player,
+      const IBeliefTracker* tracker,
+      const std::vector<ActionId>& legal_actions,
+      std::vector<float>* priors,
+      std::vector<float>* values) const override {
+    return base_->evaluate_for_head(
+        head_idx_, masked_state, perspective_player, tracker,
+        legal_actions, priors, values);
+  }
+
+  bool supports_evaluate_with_features() const override {
+    return base_->supports_evaluate_with_features();
+  }
+
+  bool evaluate_with_features(
+      const std::vector<float>& features,
+      int num_players,
+      int perspective_player,
+      const std::vector<ActionId>& legal_actions,
+      const std::vector<float>& legal_mask,
+      std::vector<float>* priors,
+      std::vector<float>* values) const override {
+    return base_->evaluate_with_features_for_head(
+        head_idx_, features, num_players, perspective_player,
+        legal_actions, legal_mask, priors, values);
+  }
+
+  void evaluate_batch(const std::vector<BatchItem>& items) const override {
+    base_->evaluate_batch_for_head(head_idx_, items);
+  }
+
+  std::unique_ptr<AsyncBatchToken> start_evaluate_batch(
+      std::vector<BatchItem> items) const override {
+    return base_->start_evaluate_batch_for_head(head_idx_, std::move(items));
+  }
+
+ private:
+  const infer::BatchedPolicyValueEvaluator* base_;
+  int head_idx_;
+};
+
 py::dict run_concurrent_selfplay_step_py(
     const std::string& game_id,
     const std::vector<std::uint64_t>& seeds,
@@ -480,7 +530,11 @@ py::dict run_concurrent_selfplay_step_py(
     bool uct2_arrival_visits,
     const py::dict& exploration,
     const py::dict& search_options,
-    bool disable_cuda_graph) {
+    bool disable_cuda_graph,
+    bool compact_fp16 = false,
+    int fused_num_heads = 1,
+    const std::vector<int>& episode_cpo_agent_ids = {},
+    const std::vector<int>& episode_cpo_opp_modes = {}) {
   const auto opp_sel = parse_opponent_selection(opponent_selection);
   const auto exploration_args = parse_selfplay_exploration(exploration);
   const auto search_args = parse_selfplay_search(search_options);
@@ -516,7 +570,47 @@ py::dict run_concurrent_selfplay_step_py(
     throw std::invalid_argument(
         "run_concurrent_selfplay_step: latest_model_path must not be empty");
   }
-  if (num_pool_threads > 0 && pool_paths.empty()) {
+  if (fused_num_heads < 1) {
+    py::gil_scoped_acquire acquire;
+    throw std::invalid_argument(
+        "run_concurrent_selfplay_step: fused_num_heads must be >= 1");
+  }
+  if (fused_num_heads > 1) {
+    if (episode_cpo_agent_ids.size() != seeds.size() ||
+        episode_cpo_opp_modes.size() != seeds.size()) {
+      py::gil_scoped_acquire acquire;
+      throw std::invalid_argument(
+          "run_concurrent_selfplay_step: episode_cpo_agent_ids and "
+          "episode_cpo_opp_modes must match seeds.size() when fused_num_heads > 1");
+    }
+    for (std::size_t i = 0; i < seeds.size(); ++i) {
+      const int aid = episode_cpo_agent_ids[i];
+      if (aid < -1 || aid > fused_num_heads - 2) {
+        py::gil_scoped_acquire acquire;
+        throw std::invalid_argument(
+            "run_concurrent_selfplay_step: episode_cpo_agent_ids[" +
+            std::to_string(i) + "] = " + std::to_string(aid) +
+            " out of range [-1, " + std::to_string(fused_num_heads - 2) + "]");
+      }
+      const int om = episode_cpo_opp_modes[i];
+      if (om < 0 || om > 2) {
+        py::gil_scoped_acquire acquire;
+        throw std::invalid_argument(
+            "run_concurrent_selfplay_step: episode_cpo_opp_modes[" +
+            std::to_string(i) + "] = " + std::to_string(om) +
+            " out of range [0, 2]");
+      }
+    }
+  } else if (!episode_cpo_agent_ids.empty() || !episode_cpo_opp_modes.empty()) {
+    if (episode_cpo_agent_ids.size() != seeds.size() ||
+        episode_cpo_opp_modes.size() != seeds.size()) {
+      py::gil_scoped_acquire acquire;
+      throw std::invalid_argument(
+          "run_concurrent_selfplay_step: non-empty episode_cpo_agent_ids and "
+          "episode_cpo_opp_modes must match seeds.size()");
+    }
+  }
+  if (fused_num_heads <= 1 && num_pool_threads > 0 && pool_paths.empty()) {
     py::gil_scoped_acquire acquire;
     throw std::invalid_argument(
         "run_concurrent_selfplay_step: num_pool_threads > 0 but pool_paths empty");
@@ -606,6 +700,27 @@ py::dict run_concurrent_selfplay_step_py(
     py::gil_scoped_acquire acquire;
     throw std::runtime_error(
         std::string("run_concurrent_selfplay_step: evaluator creation failed: ") + e.what());
+  }
+
+  std::vector<std::unique_ptr<HeadSlicePolicyValueEvaluator>> head_eval_guards;
+  std::vector<const search::IPolicyValueEvaluator*> head_evals;
+  if (fused_num_heads > 1) {
+    if (latest_eval_guard->num_heads() > 1 &&
+        latest_eval_guard->num_heads() != fused_num_heads) {
+      py::gil_scoped_acquire acquire;
+      throw std::invalid_argument(
+          "run_concurrent_selfplay_step: latest model has num_heads=" +
+          std::to_string(latest_eval_guard->num_heads()) +
+          " != fused_num_heads=" + std::to_string(fused_num_heads));
+    }
+    head_eval_guards.reserve(static_cast<std::size_t>(fused_num_heads));
+    head_evals.reserve(static_cast<std::size_t>(fused_num_heads));
+    for (int h = 0; h < fused_num_heads; ++h) {
+      auto hs = std::make_unique<HeadSlicePolicyValueEvaluator>(
+          latest_eval_guard.get(), h);
+      head_evals.push_back(hs.get());
+      head_eval_guards.push_back(std::move(hs));
+    }
   }
 
   // mcts_pv guidance heuristic evaluator (Phase 2 follow-up): when the
@@ -789,7 +904,56 @@ py::dict run_concurrent_selfplay_step_py(
           static_cast<size_t>(num_players), belief_evaluator_ptr);
     }
 
-    if (is_pool && !opp_evals.empty()) {
+    if (fused_num_heads > 1) {
+      const int aid = episode_cpo_agent_ids[idx];
+      const auto* learner_eval = head_evals[static_cast<std::size_t>(aid + 1)];
+      const int opp_mode = episode_cpo_opp_modes[idx];
+      seat_eval_ptrs.assign(static_cast<size_t>(num_players), learner_eval);
+
+      if (opp_mode == 1 && !opp_evals.empty()) {
+        std::mt19937_64 thread_rng(
+            board_ai::rng::derive_subseed(
+                seeds[0], "concurrent_selfplay.pool_dispatch",
+                static_cast<std::uint64_t>(thread_id) * 1009ULL + idx));
+        std::uniform_int_distribution<int> seat_dist(0, num_players - 1);
+        std::uniform_int_distribution<size_t> opp_dist(0, opp_evals.size() - 1);
+        chosen_latest_seat = seat_dist(thread_rng);
+        const size_t chosen_opp_idx = opp_dist(thread_rng);
+        chosen_opponent = active_opp_paths[chosen_opp_idx];
+        auto* opp_eval = opp_evals[chosen_opp_idx];
+        for (int p = 0; p < num_players; ++p) {
+          seat_eval_ptrs[static_cast<size_t>(p)] =
+              (p == chosen_latest_seat) ? learner_eval : opp_eval;
+        }
+        const IBeliefEvaluator* opp_belief =
+            (chosen_opp_idx < opp_belief_eval_ptrs.size())
+                ? opp_belief_eval_ptrs[chosen_opp_idx]
+                : nullptr;
+        if (belief_evaluator_ptr || opp_belief) {
+          if (per_seat_belief_evals.empty()) {
+            per_seat_belief_evals.assign(
+                static_cast<size_t>(num_players), nullptr);
+          }
+          for (int p = 0; p < num_players; ++p) {
+            per_seat_belief_evals[static_cast<size_t>(p)] =
+                (p == chosen_latest_seat) ? belief_evaluator_ptr : opp_belief;
+          }
+        }
+      } else if (opp_mode == 2) {
+        std::mt19937_64 thread_rng(
+            board_ai::rng::derive_subseed(
+                seeds[0], "concurrent_selfplay.pool_dispatch",
+                static_cast<std::uint64_t>(thread_id) * 1009ULL + idx));
+        std::uniform_int_distribution<int> seat_dist(0, num_players - 1);
+        chosen_latest_seat = seat_dist(thread_rng);
+        chosen_opponent = latest_model_path;
+        const auto* leader_eval = head_evals[0];
+        for (int p = 0; p < num_players; ++p) {
+          seat_eval_ptrs[static_cast<size_t>(p)] =
+              (p == chosen_latest_seat) ? learner_eval : leader_eval;
+        }
+      }
+    } else if (is_pool && !opp_evals.empty()) {
       std::mt19937_64 thread_rng(
           board_ai::rng::derive_subseed(
               seeds[0], "concurrent_selfplay.pool_dispatch",
@@ -894,10 +1058,14 @@ py::dict run_concurrent_selfplay_step_py(
   py::gil_scoped_acquire acquire;
   py::list episodes;
   for (std::size_t i = 0; i < results.size(); ++i) {
-    py::dict ep = result_to_py(results[i], master, compact_samples);
+    py::dict ep = result_to_py(results[i], master, compact_samples, compact_fp16);
     results[i] = {};
     ep["latest_seat"] = result_latest_seat[i];
     ep["pool_opponent"] = result_opponent[i];
+    if (!episode_cpo_agent_ids.empty()) {
+      ep["cpo_agent_id"] = episode_cpo_agent_ids[i];
+      ep["cpo_opp_is_leader"] = (episode_cpo_opp_modes[i] == 2);
+    }
     episodes.append(ep);
   }
   py::dict out;
@@ -1027,7 +1195,11 @@ void register_selfplay_bindings(py::module_& m) {
       py::arg("uct2_arrival_visits").noconvert() = true,
       py::arg("exploration") = py::dict(),
       py::arg("search") = py::dict(),
-      py::arg("disable_cuda_graph") = false);
+      py::arg("disable_cuda_graph") = false,
+      py::arg("compact_fp16") = false,
+      py::arg("fused_num_heads") = 1,
+      py::arg("episode_cpo_agent_ids") = std::vector<int>{},
+      py::arg("episode_cpo_opp_modes") = std::vector<int>{});
 
   m.def("clear_evaluator_cache", []() {
     py::gil_scoped_release release;

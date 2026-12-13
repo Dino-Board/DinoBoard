@@ -1,10 +1,14 @@
+#include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
 #include "../../engine/core/game_registry.h"
+#include "../../engine/core/heuristic.h"
 #include "../../engine/core/snapshot_io.h"
 #include "../../heuristic/random_heuristic.h"
+#include "coup_belief.h"
 #include "coup_state.h"
 #include "coup_rules.h"
 #include "coup_net_adapter.h"
@@ -177,40 +181,81 @@ AnyMap describe_coup(ActionId action) {
 
 namespace coup_events {
 
+// Public-event action_type codes (shared with CoupBeliefTracker):
+//   0 Income, 1 Foreign Aid, 2 Coup, 3 Tax, 4 Assassinate, 5 Steal,
+//   6 Exchange, -1 not a declarable action.
+int action_type_code(ActionId action) {
+  using namespace board_ai::coup;
+  if (action == kIncomeAction) return 0;
+  if (action == kForeignAidAction) return 1;
+  if (action >= kCoupOffset && action < kCoupOffset + kCoupCount) return 2;
+  if (action == kTaxAction) return 3;
+  if (action >= kAssassinateOffset &&
+      action < kAssassinateOffset + kAssassinateCount) return 4;
+  if (action >= kStealOffset && action < kStealOffset + kStealCount) return 5;
+  if (action == kExchangeAction) return 6;
+  return -1;
+}
+
+int action_target_of(ActionId action) {
+  using namespace board_ai::coup;
+  if (action >= kCoupOffset && action < kCoupOffset + kCoupCount)
+    return action - kCoupOffset;
+  if (action >= kAssassinateOffset &&
+      action < kAssassinateOffset + kAssassinateCount)
+    return action - kAssassinateOffset;
+  if (action >= kStealOffset && action < kStealOffset + kStealCount)
+    return action - kStealOffset;
+  return -1;
+}
+
+int action_claimed_role(ActionId action) {
+  using namespace board_ai::coup;
+  if (action == kTaxAction) return kDuke;
+  if (action >= kAssassinateOffset &&
+      action < kAssassinateOffset + kAssassinateCount) return kAssassin;
+  if (action >= kStealOffset && action < kStealOffset + kStealCount)
+    return kCaptain;
+  if (action == kExchangeAction) return kAmbassador;
+  return -1;
+}
+
+int block_role_of(ActionId action) {
+  using namespace board_ai::coup;
+  if (action == kBlockDukeAction) return kDuke;
+  if (action == kBlockContessaAction) return kContessa;
+  if (action == kBlockAmbassadorAction) return kAmbassador;
+  if (action == kBlockCaptainAction) return kCaptain;
+  return -1;
+}
+
 // Events-only extractor — diffs (before, after) and emits a typed event
-// stream that CoupBeliefTracker consumes to maintain its claim/role
-// signals. Public-state replication on the wire is handled by the
-// framework's `viz::serialize_public_snapshot` (auto-derived inside
-// `GameBundle::install_event_protocol`); we never serialize a snapshot
-// here. Sim path consumes only this events vector — so it's the cheap
-// path that keeps sim_tracker in sync with descent.
+// stream that CoupBeliefTracker consumes. Public-state replication on the
+// wire is handled by the framework's `viz::serialize_public_snapshot`; we
+// never serialize a snapshot here. The sim path consumes only this events
+// vector, keeping sim_tracker in sync with descent.
 //
-// Events emitted (all payloads are int / bool only; no truth leak):
-//   - card_revealed { player, slot, role }
-//       Any slot whose `revealed` flag flipped false→true. Covers
-//       lose-influence (Coup / failed action / failed block / counter
-//       lost) and bluff-caught reveals.
-//   - claim_resolved_truthful { claimer, role }
-//       In kResolveChallengeAction the claimer revealed the claimed
-//       role, so they're holding it for real → card reshuffles back to
-//       deck. Detected by none of the claimer's slots turning face up.
-//   - block_resolved_truthful { blocker, role }
-//       In kResolveChallengeCounter the blocker revealed the block
-//       role; mirror of the above.
-//   - claim_unchallenged { claimer, role }
-//       Challenge phase ended without anyone challenging. Detected by
-//       transition out of kChallengeAction without entering
-//       kResolveChallengeAction.
-//   - block_unchallenged { blocker, role }
-//       Counter-challenge phase ended without anyone challenging.
-//   - exchange_complete { player }
-//       Transition out of kExchangeReturn2 (Ambassador draws done,
-//       hand reshuffled — all prior claim signals on this player
-//       are stale).
+// Every payload is pure public ints (no truth leak): hidden `influence`
+// is read ONLY for slots whose `after.revealed` flag is set.
+//   card_revealed           { player, slot, role }
+//   action_declared         { actor, action_type, target, claimed_role,
+//                             actor_coins, actor_lives }
+//   challenge_declared      { challenger, claimer, role, is_block }
+//   claim_resolved_truthful { claimer, role }
+//   claim_refuted           { claimer, role, revealed_role }
+//   claim_unchallenged      { claimer, role }
+//   block_declared          { blocker, actor, role, action_type,
+//                             blocker_lives }
+//   block_passed            { passer, actor, action_type, passer_lives,
+//                             passer_coins }
+//   block_resolved_truthful { blocker, role }
+//   block_refuted           { blocker, role, revealed_role }
+//   block_unchallenged      { blocker, role }
+//   exchange_complete       { player }
 template <int NPlayers>
 std::vector<board_ai::PublicEvent> extract_events_only(
     const IGameState& before,
-    ActionId /*action*/,
+    ActionId action,
     const IGameState& after,
     int /*perspective*/) {
   using namespace board_ai::coup;
@@ -220,9 +265,39 @@ std::vector<board_ai::PublicEvent> extract_events_only(
   const auto& da = sa.data;
   std::vector<board_ai::PublicEvent> events;
 
+  auto lives_before = [&](int p) {
+    if (p < 0 || p >= NPlayers) return 0;
+    int n = 0;
+    for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
+      if (!db.revealed[p][sl]) ++n;
+    }
+    return n;
+  };
+  auto coins_before = [&](int p) {
+    return (p >= 0 && p < NPlayers) ? db.coins[p] : 0;
+  };
+  // Role of the card `p` turned face up in this step (-1 if none). Reads
+  // influence only where after.revealed is set (public).
+  auto newly_revealed_role = [&](int p) {
+    if (p < 0 || p >= NPlayers) return -1;
+    for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
+      if (!db.revealed[p][sl] && da.revealed[p][sl]) {
+        return static_cast<int>(da.influence[p][sl]);
+      }
+    }
+    return -1;
+  };
+  auto lost_a_card = [&](int p) {
+    if (p < 0 || p >= NPlayers) return false;
+    for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
+      if (!db.revealed[p][sl] && da.revealed[p][sl]) return true;
+    }
+    return false;
+  };
+
   // 1. card_revealed: any (p, slot) whose `revealed` flipped false→true.
   for (int p = 0; p < NPlayers; ++p) {
-    for (int sl = 0; sl < 2; ++sl) {
+    for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
       if (!db.revealed[p][sl] && da.revealed[p][sl]) {
         AnyMap payload;
         payload["player"] = std::any(p);
@@ -233,79 +308,386 @@ std::vector<board_ai::PublicEvent> extract_events_only(
     }
   }
 
-  // A challenged player who did not hold the role loses the revealed card
-  // in the same step; one who did shows it and redraws, so none of their
-  // slots turns face up. The *_challenge_succeeded flags cannot be used:
-  // a caught bluff ends the turn and advance_turn clears them.
-  auto lost_a_card = [&](int p) {
-    for (int sl = 0; sl < 2; ++sl) {
-      if (!db.revealed[p][sl] && da.revealed[p][sl]) return true;
-    }
-    return false;
-  };
-
-  // 2. claim_resolved_truthful: kResolveChallengeAction → the claimer
-  //    showed the claimed role. before.claimed_character holds the role.
-  if (db.stage == CoupStage::kResolveChallengeAction &&
-      da.stage != CoupStage::kResolveChallengeAction) {
-    if (!lost_a_card(db.active_player) && db.claimed_character >= 0) {
+  switch (db.stage) {
+    // 2. action_declared (+ claim_unchallenged when nobody can challenge).
+    case CoupStage::kDeclareAction: {
+      const int type = action_type_code(action);
+      if (type < 0) break;
+      const int actor = db.active_player;
+      const int role = action_claimed_role(action);
       AnyMap payload;
-      payload["claimer"] = std::any(db.active_player);
+      payload["actor"] = std::any(actor);
+      payload["action_type"] = std::any(type);
+      payload["target"] = std::any(action_target_of(action));
+      payload["claimed_role"] = std::any(role);
+      payload["actor_coins"] = std::any(coins_before(actor));
+      payload["actor_lives"] = std::any(lives_before(actor));
+      events.emplace_back("action_declared", std::move(payload));
+      if (role >= 0 && da.stage != CoupStage::kChallengeAction) {
+        AnyMap u;
+        u["claimer"] = std::any(actor);
+        u["role"] = std::any(role);
+        events.emplace_back("claim_unchallenged", std::move(u));
+      }
+      break;
+    }
+
+    // 3. challenge_declared (action claim) / claim_unchallenged.
+    case CoupStage::kChallengeAction: {
+      if (action == kChallengeAction) {
+        AnyMap payload;
+        payload["challenger"] = std::any(db.current_player);
+        payload["claimer"] = std::any(db.active_player);
+        payload["role"] = std::any(static_cast<int>(db.claimed_character));
+        payload["is_block"] = std::any(0);
+        events.emplace_back("challenge_declared", std::move(payload));
+      } else if (da.stage != CoupStage::kChallengeAction &&
+                 da.stage != CoupStage::kResolveChallengeAction &&
+                 db.claimed_character >= 0) {
+        AnyMap payload;
+        payload["claimer"] = std::any(db.active_player);
+        payload["role"] = std::any(static_cast<int>(db.claimed_character));
+        events.emplace_back("claim_unchallenged", std::move(payload));
+      }
+      break;
+    }
+
+    // 4. claim_resolved_truthful / claim_refuted. Every action in this
+    //    stage resolves the challenge (even when the game ends on it).
+    case CoupStage::kResolveChallengeAction: {
+      if (db.claimed_character < 0) break;
+      const int claimer = db.active_player;
+      AnyMap payload;
+      payload["claimer"] = std::any(claimer);
       payload["role"] = std::any(static_cast<int>(db.claimed_character));
-      events.emplace_back("claim_resolved_truthful", std::move(payload));
+      if (lost_a_card(claimer)) {
+        payload["revealed_role"] = std::any(newly_revealed_role(claimer));
+        events.emplace_back("claim_refuted", std::move(payload));
+      } else {
+        events.emplace_back("claim_resolved_truthful", std::move(payload));
+      }
+      break;
     }
-  }
 
-  // 3. block_resolved_truthful: kResolveChallengeCounter → the blocker
-  //    showed the block role.
-  if (db.stage == CoupStage::kResolveChallengeCounter &&
-      da.stage != CoupStage::kResolveChallengeCounter) {
-    if (!lost_a_card(db.blocker) && db.block_character >= 0) {
+    // 5. block_declared (+ block_unchallenged when nobody can challenge)
+    //    / block_passed.
+    case CoupStage::kCounterAction: {
+      const int actor = db.active_player;
+      const int type = action_type_code(db.declared_action);
+      if (action == kAllowNoBlockAction) {
+        const int passer = db.current_player;
+        AnyMap payload;
+        payload["passer"] = std::any(passer);
+        payload["actor"] = std::any(actor);
+        payload["action_type"] = std::any(type);
+        payload["passer_lives"] = std::any(lives_before(passer));
+        payload["passer_coins"] = std::any(coins_before(passer));
+        events.emplace_back("block_passed", std::move(payload));
+        break;
+      }
+      const int role = block_role_of(action);
+      if (role < 0) break;
+      const int blocker = db.current_player;
       AnyMap payload;
-      payload["blocker"] = std::any(db.blocker);
+      payload["blocker"] = std::any(blocker);
+      payload["actor"] = std::any(actor);
+      payload["role"] = std::any(role);
+      payload["action_type"] = std::any(type);
+      payload["blocker_lives"] = std::any(lives_before(blocker));
+      events.emplace_back("block_declared", std::move(payload));
+      if (da.stage != CoupStage::kChallengeCounter) {
+        AnyMap u;
+        u["blocker"] = std::any(blocker);
+        u["role"] = std::any(role);
+        events.emplace_back("block_unchallenged", std::move(u));
+      }
+      break;
+    }
+
+    // 6. challenge_declared (block claim) / block_unchallenged.
+    case CoupStage::kChallengeCounter: {
+      if (action == kChallengeAction) {
+        AnyMap payload;
+        payload["challenger"] = std::any(db.current_player);
+        payload["claimer"] = std::any(db.blocker);
+        payload["role"] = std::any(static_cast<int>(db.block_character));
+        payload["is_block"] = std::any(1);
+        events.emplace_back("challenge_declared", std::move(payload));
+      } else if (da.stage != CoupStage::kChallengeCounter &&
+                 da.stage != CoupStage::kResolveChallengeCounter &&
+                 db.block_character >= 0) {
+        AnyMap payload;
+        payload["blocker"] = std::any(db.blocker);
+        payload["role"] = std::any(static_cast<int>(db.block_character));
+        events.emplace_back("block_unchallenged", std::move(payload));
+      }
+      break;
+    }
+
+    // 7. block_resolved_truthful / block_refuted.
+    case CoupStage::kResolveChallengeCounter: {
+      if (db.block_character < 0) break;
+      const int blocker = db.blocker;
+      AnyMap payload;
+      payload["blocker"] = std::any(blocker);
       payload["role"] = std::any(static_cast<int>(db.block_character));
-      events.emplace_back("block_resolved_truthful", std::move(payload));
+      if (lost_a_card(blocker)) {
+        payload["revealed_role"] = std::any(newly_revealed_role(blocker));
+        events.emplace_back("block_refuted", std::move(payload));
+      } else {
+        events.emplace_back("block_resolved_truthful", std::move(payload));
+      }
+      break;
     }
-  }
 
-  // 4. claim_unchallenged: kChallengeAction → out without entering
-  //    kResolveChallengeAction (everyone Allowed).
-  if (db.stage == CoupStage::kChallengeAction &&
-      da.stage != CoupStage::kChallengeAction &&
-      da.stage != CoupStage::kResolveChallengeAction) {
-    if (db.claimed_character >= 0) {
+    // 8. exchange_complete: every action in kExchangeReturn2 finishes the
+    //    exchange.
+    case CoupStage::kExchangeReturn2: {
       AnyMap payload;
-      payload["claimer"] = std::any(db.active_player);
-      payload["role"] = std::any(static_cast<int>(db.claimed_character));
-      events.emplace_back("claim_unchallenged", std::move(payload));
+      payload["player"] = std::any(db.active_player);
+      events.emplace_back("exchange_complete", std::move(payload));
+      break;
     }
-  }
 
-  // 5. block_unchallenged: kChallengeCounter → out without entering
-  //    kResolveChallengeCounter.
-  if (db.stage == CoupStage::kChallengeCounter &&
-      da.stage != CoupStage::kChallengeCounter &&
-      da.stage != CoupStage::kResolveChallengeCounter) {
-    if (db.block_character >= 0) {
-      AnyMap payload;
-      payload["blocker"] = std::any(db.blocker);
-      payload["role"] = std::any(static_cast<int>(db.block_character));
-      events.emplace_back("block_unchallenged", std::move(payload));
-    }
-  }
-
-  // 6. exchange_complete: kExchangeReturn2 → out.
-  if (db.stage == CoupStage::kExchangeReturn2 &&
-      da.stage != CoupStage::kExchangeReturn2) {
-    AnyMap payload;
-    payload["player"] = std::any(db.active_player);
-    events.emplace_back("exchange_complete", std::move(payload));
+    default:
+      break;
   }
 
   return events;
 }
 
 }  // namespace coup_events
+
+template <int NPlayers>
+class CoupRuleHeuristic final : public board_ai::IHeuristic {
+ public:
+  explicit CoupRuleHeuristic(std::string instance_name = "rule")
+      : name_(std::move(instance_name)) {}
+
+  std::string name() const override { return name_; }
+
+  board_ai::HeuristicResult pick(board_ai::IGameState& masked_state,
+                                 const board_ai::IBeliefTracker* tracker,
+                                 const board_ai::IGameRules& rules,
+                                 std::uint64_t /*rng_seed*/) const override {
+    using namespace board_ai::coup;
+    board_ai::HeuristicResult out;
+    out.actions = rules.legal_actions(masked_state);
+    out.scores.assign(out.actions.size(), 0.0);
+    if (out.actions.empty()) return out;
+
+    const auto& s = board_ai::checked_cast<CoupState<NPlayers>>(masked_state);
+    const auto& d = s.data;
+    const int me = masked_state.current_player();
+    const auto* bt = dynamic_cast<const CoupBeliefTracker<NPlayers>*>(tracker);
+
+    std::array<int, kCharacterCount> public_dead{}, own_live{}, ex_drawn{};
+    std::array<int, NPlayers> live_cnt{};
+    int tainted_opp = 0;
+    bool opp_can_assassinate = false;
+    for (int p = 0; p < NPlayers; ++p) {
+      if (p != me && d.alive[p] && d.coins[p] >= kAssassinateCost) {
+        opp_can_assassinate = true;
+      }
+      for (int sl = 0; sl < kInfluencePerPlayer; ++sl) {
+        if (d.revealed[p][sl]) {
+          const int r = static_cast<int>(d.influence[p][sl]);
+          if (r >= 0 && r < kCharacterCount) ++public_dead[r];
+        } else {
+          ++live_cnt[p];
+          if (p == me) {
+            const int r = static_cast<int>(d.influence[p][sl]);
+            if (r >= 0 && r < kCharacterCount) ++own_live[r];
+          } else if (d.deck_known_taint[me][p][sl] > 0) {
+            ++tainted_opp;
+          }
+        }
+      }
+    }
+    const bool in_own_exchange =
+        (d.stage == CoupStage::kExchangeReturn1 ||
+         d.stage == CoupStage::kExchangeReturn2) &&
+        d.active_player == me;
+    if (in_own_exchange) {
+      for (int i = 0; i < kExchangeDrawSlots; ++i) {
+        const int r = static_cast<int>(d.exchange_drawn[i]);
+        if (r >= 0 && r < kCharacterCount) ++ex_drawn[r];
+      }
+    }
+    std::array<int, kCharacterCount> max_opp_possible{};
+    for (int r = 0; r < kCharacterCount; ++r) {
+      const int raw_dk = std::max(0, static_cast<int>(d.deck_known[me][r]));
+      const int guar_deck = std::max(0, raw_dk - tainted_opp);
+      const int accounted = public_dead[r] + own_live[r] + ex_drawn[r] + guar_deck;
+      max_opp_possible[r] = std::max(0, kCardsPerCharacter - accounted);
+    }
+
+    auto role_value = [&](int r) -> double {
+      switch (r) {
+        case kDuke: return 5.0;
+        case kCaptain: return 4.8;
+        case kAssassin: return d.coins[me] >= 2 ? 4.4 : 3.4;
+        case kContessa: return opp_can_assassinate ? 4.2 : 1.5;
+        case kAmbassador: return 2.5;
+        default: return 0.0;
+      }
+    };
+
+    int best_t = -1;
+    int best_threat = -1;
+    int steal_t = -1;
+    int best_steal = -1;
+    for (int p = 0; p < NPlayers; ++p) {
+      if (p == me || !d.alive[p]) continue;
+      const int threat = live_cnt[p] * 100 + d.coins[p];
+      if (threat > best_threat) { best_threat = threat; best_t = p; }
+      if (d.coins[p] > 0) {
+        const int sv = std::min(2, d.coins[p]) * 1000 + threat;
+        if (sv > best_steal) { best_steal = sv; steal_t = p; }
+      }
+    }
+
+    for (std::size_t idx = 0; idx < out.actions.size(); ++idx) {
+      const ActionId a = out.actions[idx];
+      double sc = 1.0;
+      switch (d.stage) {
+        case CoupStage::kResolveChallengeAction:
+        case CoupStage::kResolveChallengeCounter: {
+          const int sl = (a == kRevealSlot0) ? 0 : 1;
+          const int r = static_cast<int>(d.influence[me][sl]);
+          const int need = (d.stage == CoupStage::kResolveChallengeAction)
+              ? static_cast<int>(d.claimed_character)
+              : static_cast<int>(d.block_character);
+          if (r == need) {
+            sc = 100.0;
+          } else {
+            sc = 10.0 - role_value(r) + (r >= 0 && own_live[r] > 1 ? 3.0 : 0.0);
+          }
+          break;
+        }
+        case CoupStage::kChooseLoseInfluence:
+        case CoupStage::kChooseLoseInfluenceCounter:
+        case CoupStage::kLoseInfluenceFromAction: {
+          const int sl = (a == kLoseSlot0) ? 0 : 1;
+          const int r = static_cast<int>(d.influence[me][sl]);
+          sc = 10.0 - role_value(r) + (r >= 0 && own_live[r] > 1 ? 3.0 : 0.0);
+          const bool action_is_assassinate =
+              d.declared_action >= kAssassinateOffset &&
+              d.declared_action < kAssassinateOffset + kAssassinateCount;
+          if (d.stage == CoupStage::kChooseLoseInfluence &&
+              action_is_assassinate && d.action_target == me &&
+              r == kContessa && own_live[kContessa] == 1) {
+            // Preserve sole Contessa for the immediate ST_SECOND_CHANCE block.
+            sc -= 100.0;
+          }
+          break;
+        }
+        case CoupStage::kExchangeReturn1:
+        case CoupStage::kExchangeReturn2: {
+          const int r = static_cast<int>(a - kReturnDuke);
+          const int cnt = (r >= 0 && r < kCharacterCount)
+              ? (own_live[r] + ex_drawn[r]) : 0;
+          sc = 10.0 - role_value(r) + (cnt > 1 ? 4.0 : 0.0);
+          break;
+        }
+        case CoupStage::kChallengeAction:
+        case CoupStage::kChallengeCounter: {
+          const bool is_act = (d.stage == CoupStage::kChallengeAction);
+          const int claimer = is_act ? d.active_player : d.blocker;
+          const int role = is_act ? static_cast<int>(d.claimed_character)
+                                  : static_cast<int>(d.block_character);
+          const bool zero_poss =
+              (role >= 0 && role < kCharacterCount && max_opp_possible[role] == 0);
+          bool caught = false, pigeonhole = false;
+          if (bt && claimer >= 0 && claimer < NPlayers) {
+            if (role >= 0 && role < kCharacterCount) {
+              caught = bt->post_caught_bluffs(claimer, role) > 0;
+            }
+            int distinct = 0;
+            for (int r = 0; r < kCharacterCount; ++r) {
+              if (bt->post_action_claims(claimer, r) +
+                      bt->post_block_claims(claimer, r) > 0) {
+                ++distinct;
+              }
+            }
+            pigeonhole = distinct > live_cnt[claimer];
+          }
+          const bool double_kill =
+              is_act && d.declared_action == kAssassinateOffset + me &&
+              live_cnt[me] == 2 && own_live[kContessa] == 0;
+          const bool one_life_assn =
+              is_act && d.declared_action == kAssassinateOffset + me &&
+              live_cnt[me] == 1 && own_live[kContessa] == 0;
+          const bool should_chall =
+              zero_poss || caught || (!double_kill && !one_life_assn && pigeonhole);
+          sc = (a == kChallengeAction) ? (should_chall ? 10.0 : 1.0)
+                                       : (should_chall ? 1.0 : 10.0);
+          break;
+        }
+        case CoupStage::kCounterAction: {
+          if (d.declared_action == kForeignAidAction) {
+            sc = (a == kBlockDukeAction)
+                ? (own_live[kDuke] > 0 ? 10.0 : 1.0) : 5.0;
+          } else if (d.declared_action >= kAssassinateOffset &&
+                     d.declared_action < kAssassinateOffset + kAssassinateCount) {
+            const bool blk = own_live[kContessa] > 0 ||
+                (live_cnt[me] == 1 && public_dead[kContessa] < kCardsPerCharacter);
+            sc = (a == kBlockContessaAction) ? (blk ? 10.0 : 1.0) : 5.0;
+          } else {
+            if (a == kBlockCaptainAction && own_live[kCaptain] > 0) sc = 10.0;
+            else if (a == kBlockAmbassadorAction && own_live[kAmbassador] > 0) sc = 9.5;
+            else if (a == kAllowNoBlockAction) sc = 5.0;
+          }
+          break;
+        }
+        case CoupStage::kDeclareAction: {
+          const bool has_dup = std::any_of(own_live.begin(), own_live.end(),
+                                           [](int x) { return x > 1; });
+          bool opp_duke_claim = false;
+          if (bt && max_opp_possible[kDuke] > 0) {
+            for (int p = 0; p < NPlayers; ++p) {
+              if (p != me && d.alive[p] &&
+                  (bt->post_action_claims(p, kDuke) +
+                   bt->post_block_claims(p, kDuke)) > 0) {
+                opp_duke_claim = true;
+              }
+            }
+          }
+          if (a >= kCoupOffset && a < kCoupOffset + kCoupCount) {
+            sc = ((a - kCoupOffset) == best_t) ? 90.0 : 50.0;
+          } else if (a >= kAssassinateOffset && a < kAssassinateOffset + kAssassinateCount) {
+            const int t = a - kAssassinateOffset;
+            if (own_live[kAssassin] > 0) sc = (t == best_t) ? 80.0 : 45.0;
+          } else if (a >= kStealOffset && a < kStealOffset + kStealCount) {
+            const int t = a - kStealOffset;
+            if (own_live[kCaptain] > 0) {
+              if (t == steal_t) sc = (d.coins[t] >= 2) ? 78.0 : 55.0;
+              else sc = 40.0;
+            }
+          } else if (a == kTaxAction) {
+            if (own_live[kDuke] > 0) sc = (NPlayers > 2 ? 79.0 : 72.0);
+          } else if (a == kExchangeAction) {
+            if (own_live[kAmbassador] > 0) {
+              const bool weak = (own_live[kDuke] == 0 && own_live[kCaptain] == 0 &&
+                                 own_live[kAssassin] == 0);
+              sc = (has_dup || weak) ? 60.0 : 25.0;
+            }
+          } else if (a == kForeignAidAction) {
+            sc = opp_duke_claim ? 20.0 : 45.0;
+          } else if (a == kIncomeAction) {
+            sc = 35.0;
+          }
+          break;
+        }
+      }
+      out.scores[idx] = sc;
+    }
+    return out;
+  }
+
+ private:
+  std::string name_;
+};
 
 template <int NPlayers>
 board_ai::GameBundle make_coup(const std::string& game_id, std::uint64_t seed) {
@@ -326,7 +708,11 @@ board_ai::GameBundle make_coup(const std::string& game_id, std::uint64_t seed) {
   b.state_serializer = serialize_coup<NPlayers>;
   b.action_descriptor = describe_coup;
   b.heuristics.register_named(
-      "rule", std::make_unique<board_ai::heuristic::RandomHeuristic>("rule"));
+      "rule", std::make_unique<CoupRuleHeuristic<NPlayers>>("rule"));
+  b.heuristics.register_named(
+      "rule_v1", std::make_unique<CoupRuleHeuristic<NPlayers>>("rule_v1"));
+  b.heuristics.register_named(
+      "random", std::make_unique<board_ai::heuristic::RandomHeuristic>("random"));
   b.install_event_protocol(
       coup_events::extract_events_only<NPlayers>,
       []() -> const board_ai::viz::VisibilitySchema& {

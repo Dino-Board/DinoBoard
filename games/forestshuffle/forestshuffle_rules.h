@@ -26,6 +26,21 @@ struct PlayerSummary {
   int hares_total = 0;           // European Hare + Lepus Timidus
   int squeakers_total = 0;       // Squeaker + Squeaker Edge
   int active_mushrooms = 0;      // Placed bottom mushrooms providing passive card draw
+  int active_draw_engines = 0;   // 5 bottom mushrooms + 3 woodland shrubs
+  std::uint16_t real_tree_mask = 0;
+  int polecat_solo_trees = 0;    // Trees where European Polecat is the ONLY dweller (attached == 1)
+  int empty_trees = 0;           // Trees/shrubs/saplings with attached == 0 (for Polecat +10)
+  int safe_open_top = 0;         // Open top slots excluding solo-polecat trees
+  int safe_open_bot = 0;         // Open bottom slots excluding solo-polecat trees
+  int safe_open_left = 0;        // Open left slots excluding solo-polecat trees
+  int safe_open_right = 0;       // Open right slots excluding solo-polecat trees
+  int safe_open_tb = 0;          // safe_open_top + safe_open_bot
+  int safe_open_lr = 0;          // safe_open_left + safe_open_right
+  int pairable_toad_slots = 0;   // Bottom slots with bc == 1 && CommonToad
+  int bat_real_trees_open_l = 0; // Real trees with a Bat and open left slot
+  int bat_real_trees_open_r = 0; // Real trees with a Bat and open right slot
+  int urtica_bfly_top_trees = 0; // Trees with Urtica on bottom and >=1 Butterfly on top (< kMaxTopStack)
+  std::array<int, 8> draw_engines{}; // [Chanterelle, PennyBun, FlyAgaric, Parasol, Craterellus, Sambucus, Hazel, Blackthorn]
   std::array<int, kNumTags> tag_counts{};
   std::array<int, kNumTreeSyms> tree_sym_counts{};
   std::array<int, kNumRealTrees> eff_tree_species{};
@@ -45,8 +60,24 @@ bool card_matches_take_filter(int cid, int filter_mode);
 int estimate_marginal_vp(const ForestShuffleData& d, int p, int sp, int sym, SlotPos slot, int tree_idx = -1);
 float fast_exact_marginal_vp_swing(const ForestShuffleData& d, int p,
                                    const PlayerSummary& me, const PlayerSummary& opp,
-                                   int sp, int sym, SlotPos slot, int tree_idx = -1);
-float species_tempo_value(int sp, bool bonus_ok, int clearing_count, const PlayerSummary& me);
+                                   int sp, int sym, SlotPos slot, int tree_idx = -1) noexcept;
+float bidirectional_marginal_vp(const ForestShuffleData& d, int p,
+                                const PlayerSummary& self_s, const PlayerSummary& other_s,
+                                int sp, int sym, int forced_tree_idx = -1,
+                                SlotPos forced_slot = static_cast<SlotPos>(-1)) noexcept;
+float actual_dweller_on_board_vp(const ForestShuffleData& d, int p,
+                                 const PlayerSummary& self_s, const PlayerSummary& other_s,
+                                 int tr_i, int sp, int sym) noexcept;
+int count_passive_engine_draws(const PlayerSummary& self_s, int sp, SlotPos slot, int sym,
+                               bool on_real_tree = true) noexcept;
+float hypergeom_winter_end_prob(int deck_size, int winter_revealed, int num_draws) noexcept;
+float compute_budget_feasible_hand_vp(const ForestShuffleData& d, int p,
+                                      const PlayerSummary& self_s, const PlayerSummary& other_s) noexcept;
+int species_synergy_target_tag(int sp) noexcept;
+int realized_tree_card_on_board_vp(const ForestShuffleData& d, int p,
+                                   const PlayerSummary& self_s, const PlayerSummary& other_s,
+                                   int tr_i) noexcept;
+float species_tempo_value(int sp, bool bonus_ok, int clearing_count, const PlayerSummary& me) noexcept;
 float evaluate_forestshuffle_position(const ForestShuffleData& d, int perspective);
 
 std::vector<PublicEvent> extract_events_forestshuffle(const IGameState& before, ActionId action,

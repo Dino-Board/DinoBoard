@@ -20,14 +20,21 @@ constexpr int kBeliefSamples = 128;
 struct ForestShuffleBeliefSummary {
   int opp_hand_count = 0;
   int known_opp_count = 0;
+  int maybe_facedown_opp_count = 0;
+  int pure_unknown_opp_count = 0;
   int unknown_opp_count = 0;
   int unseen_non_winter = 0;
   int deck_size = 0;
   int winter_revealed = 0;
   float prob_next_winter = 0.0f;
+  float maybe_alive_prob = 0.0f;
+  bool used_neural_posterior = false;
   std::array<float, kNumCardKinds> opp_kind_expected{};
+  std::array<float, kNumCardKinds> maybe_opp_kind_expected{};
+  std::array<float, kNumCardKinds> pure_unknown_opp_kind_expected{};
   std::array<float, kNumCardKinds> deck_kind_expected{};
   std::array<int, kNumCardKinds> unseen_kind_count{};
+  std::array<int, kNumCardKinds> maybe_kind_count{};
 };
 
 class ForestShuffleBeliefTracker final : public IBeliefTracker {
@@ -69,9 +76,25 @@ class ForestShuffleBeliefTracker final : public IBeliefTracker {
   std::array<std::array<int, kNumTags>, kNumPlayers> taken_tags_{};
   std::array<std::array<int, kNumTreeSyms>, kNumPlayers> taken_syms_{};
 
+  struct RootSampleStamp {
+    bool valid = false;
+    int ply = -1;
+    int turn_number = -1;
+    int phase = -1;
+    int current_player = -1;
+    int deck_size = -1;
+    int winter_revealed = -1;
+    int clearing_count = -1;
+    std::array<int, kNumPlayers> hand_count{};
+    std::array<int, kNumPlayers> tree_count{};
+    std::array<int, kNumPlayers> cave_count{};
+  };
+
   std::shared_ptr<const std::vector<std::vector<std::vector<int>>>> samples_;
   int samples_observer_ = -1;
   StateHash64 samples_state_ = 0;
+  RootSampleStamp samples_stamp_{};
+  std::array<float, kNumCardKinds> sampled_unknown_kind_exp_{};
 };
 
 // Autoregressive belief feature extractor over physical card IDs (kNumCards = 233, 1 opp).

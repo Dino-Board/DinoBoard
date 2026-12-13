@@ -77,6 +77,29 @@ SNAPSHOT_ONLY_KEYS: dict[str, set[str]] = {
     "arknova": {
         "__viz__",  # framework: per-field viz slice for perspective
     },
+    "forestshuffle": {
+        "__viz__",  # framework: per-field viz slice for perspective
+    },
+    "brass": {
+        "__viz__",  # framework: per-field viz slice for perspective
+    },
+    "burgundy": {
+        "__viz__",  # framework: per-field viz slice for perspective
+    },
+    "sevenwondersduel": {
+        "__viz__",  # framework: per-field viz slice for perspective
+    },
+    "tickettoride": {
+        "__viz__",  # framework: per-field viz slice for perspective
+    },
+    "seasalt": {
+        "__viz__",  # framework: per-field viz slice for perspective
+    },
+}
+
+GAME_FILE_PREFIX: dict[str, str] = {
+    "sevenwondersduel": "swd",
+    "tickettoride": "ttr",
 }
 
 
@@ -169,8 +192,9 @@ def test_every_snapshot_key_aligns_with_schema_or_is_whitelisted() -> None:
     per-game SNAPSHOT_ONLY_KEYS whitelist."""
     failures: list[str] = []
     for game in GAMES_WITH_SNAPSHOT:
-        state_text = _read(GAMES_DIR / game / f"{game}_state.cpp")
-        register_text = _read(GAMES_DIR / game / f"{game}_register.cpp")
+        pfx = GAME_FILE_PREFIX.get(game, game)
+        state_text = _read(GAMES_DIR / game / f"{pfx}_state.cpp")
+        register_text = _read(GAMES_DIR / game / f"{pfx}_register.cpp")
         schema_fields = _extract_all_public_fields(state_text)
         snap_keys = _extract_snapshot_keys(register_text, schema_fields)
         whitelist = SNAPSHOT_ONLY_KEYS.get(game, set())
@@ -201,8 +225,9 @@ def test_every_schema_field_appears_in_snapshot() -> None:
     extractor" failure mode."""
     failures: list[str] = []
     for game in GAMES_WITH_SNAPSHOT:
-        state_text = _read(GAMES_DIR / game / f"{game}_state.cpp")
-        register_text = _read(GAMES_DIR / game / f"{game}_register.cpp")
+        pfx = GAME_FILE_PREFIX.get(game, game)
+        state_text = _read(GAMES_DIR / game / f"{pfx}_state.cpp")
+        register_text = _read(GAMES_DIR / game / f"{pfx}_register.cpp")
         schema_fields = _extract_all_public_fields(state_text)
         snap_keys = _extract_snapshot_keys(register_text, schema_fields)
         skipped = SCHEMA_FIELDS_NOT_IN_SNAPSHOT.get(game, set())

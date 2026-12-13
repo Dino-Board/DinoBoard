@@ -1,19 +1,18 @@
 {
   "web_expert": {
-    "simulations": 100,
+    "simulations": 200,
     "world_cap": 32,
-    "temperature": 1.5,
-    "top_k": 5
+    "temperature": 0.1
   },
   "web_casual": {
-    "simulations": 100,
-    "world_cap": 32,
-    "temperature": 1.5,
-    "top_k": 5
+    "simulations": 64,
+    "world_cap": 16,
+    "temperature": 1.0,
+    "top_k": 4
   },
   "analysis": {
     "simulations": 100,
     "world_cap": 32,
-    "temperature": 1.0
+    "temperature": 0.2
   }
 }

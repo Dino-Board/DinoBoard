@@ -356,7 +356,8 @@ bool build_action_open(const State& s, int fi) {
 
 std::vector<KindSize> placeable_buildings(const State& s, int p) {
   const Player& pl = s.players[p];
-  const bool upgraded = pl.is_upgraded(kBuild);
+  const bool upgraded = is_upgraded(s, p, kBuild);
+  const bool allow_one_terrain = action_variant(s, p, kBuild) == 4 && !s.build4_terrain_used;
   std::vector<KindSize> out;
   auto visit = [&](const KindSize& ks) {
     PlacementQuery q;
@@ -364,6 +365,7 @@ std::vector<KindSize> placeable_buildings(const State& s, int p) {
     q.size = ks.size;
     q.build2 = upgraded;
     q.any_terrain = sr::ignores_terrain(pl);
+    q.allow_one_terrain = allow_one_terrain;
     if (!pl.zoo.legal_placements(q).empty()) out.push_back(ks);
   };
   for (const KindSize& ks : kSideI) visit(ks);

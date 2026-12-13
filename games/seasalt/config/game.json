@@ -1,0 +1,20 @@
+{
+  "game_id": "seasalt",
+  "display_name": "海盐折纸（加盐+特辣）",
+  "display_name_en": "Sea Salt & Paper (Extra Salt + Extra Pepper)",
+  "victory_mode": "winner_takes_all",
+  "players": {
+    "min": 2,
+    "max": 2
+  },
+  "max_game_plies": 400,
+  "variants": {
+    "seasalt": {
+      "feature_dim": 0,
+      "action_space": 554,
+      "num_players": 2,
+      "belief_feature_dim": 512,
+      "belief_logit_count": 66
+    }
+  }
+}

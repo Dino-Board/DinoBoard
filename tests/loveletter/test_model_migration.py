@@ -137,7 +137,11 @@ def test_checkpoint_migration_matches_onnx_migration(tmp_path):
 
 
 def test_unknown_models_are_rejected(tmp_path):
-    wrong_dim = Path(get_test_model("coup"))          # 143 features: not a Love Letter layout
+    from training.model import create_model_from_config, export_onnx
+
+    wrong_dim = tmp_path / "wrong_dim.onnx"
+    net = create_model_from_config({"feature_dim": 143, "action_space": 32, "num_players": 2})
+    export_onnx(net, wrong_dim, 143)
     with pytest.raises(ValueError, match="Love Letter encoder layout"):
         tool.migrate(wrong_dim, tmp_path / "x.onnx")
     junk = tmp_path / "model.bin"
