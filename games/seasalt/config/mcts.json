@@ -1,5 +1,5 @@
 {
-  "simulations": 38000,
+  "simulations": 32000,
   "world_cap": 128,
   "c_puct": 1.4,
   "fpu_reduction": 0.2,

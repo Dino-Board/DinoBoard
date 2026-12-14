@@ -1,7 +1,7 @@
 {
   "web_expert": {
     "simulations": 100,
-    "world_cap": 100,
+    "world_cap": 256,
     "tail_solve_depth_limit": 7,
     "tail_solve_node_budget": 1000000,
     "tail_solve_enabled": true,
@@ -15,7 +15,7 @@
   },
   "web_casual": {
     "simulations": 100,
-    "world_cap": 100,
+    "world_cap": 256,
     "tail_solve_depth_limit": 7,
     "tail_solve_node_budget": 1000000,
     "search": {
@@ -28,7 +28,7 @@
   },
   "analysis": {
     "simulations": 100,
-    "world_cap": 100,
+    "world_cap": 256,
     "tail_solve_depth_limit": 7,
     "tail_solve_node_budget": 1000000,
     "tail_solve_enabled": true
