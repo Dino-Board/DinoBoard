@@ -1,5 +1,5 @@
 {
   "c_puct": 0.75,
   "opponent_selection": "puct",
-  "world_cap": 32
+  "world_cap": 256
 }
