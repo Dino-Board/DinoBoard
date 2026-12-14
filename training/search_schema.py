@@ -223,6 +223,7 @@ register_search_schema(SearchAlgorithmSchema(
         "gumbel_c_visit": SearchParamSpec("float", required_in_selfplay=True, min_value=0.0),
         "gumbel_c_scale": SearchParamSpec("float", required_in_selfplay=True, min_value=0.0, strict_min=True),
         "gumbel_rescale_values": SearchParamSpec("bool", required_in_selfplay=False),
+        "gumbel_noise": SearchParamSpec("bool", required_in_selfplay=False),
         "gumbel_batch_slices": SearchParamSpec("bool", required_in_selfplay=False),
     },
 ))

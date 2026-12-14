@@ -7,10 +7,12 @@
     "tail_solve_enabled": true,
     "search": {
       "algorithm": "gumbel",
+      "gumbel_batch_slices": true,
       "gumbel_num_considered": 16,
       "gumbel_c_visit": 50.0,
-      "gumbel_c_scale": 0.1,
-      "gumbel_rescale_values": false
+      "gumbel_c_scale": 0.5,
+      "gumbel_rescale_values": false,
+      "gumbel_noise": false
     }
   },
   "web_casual": {
@@ -20,10 +22,12 @@
     "tail_solve_node_budget": 1000000,
     "search": {
       "algorithm": "gumbel",
+      "gumbel_batch_slices": true,
       "gumbel_num_considered": 16,
       "gumbel_c_visit": 50.0,
-      "gumbel_c_scale": 0.1,
-      "gumbel_rescale_values": false
+      "gumbel_c_scale": 0.5,
+      "gumbel_rescale_values": false,
+      "gumbel_noise": false
     }
   },
   "analysis": {
@@ -31,6 +35,7 @@
     "world_cap": 256,
     "tail_solve_depth_limit": 7,
     "tail_solve_node_budget": 1000000,
-    "tail_solve_enabled": true
+    "tail_solve_enabled": true,
+    "search": {}
   }
 }

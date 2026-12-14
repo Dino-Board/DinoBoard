@@ -66,12 +66,16 @@
         "initial": 0.8,
         "final": 0.1,
         "halflife_plies": 5
-      }
+      },
+      "world_cap": 0,
+      "search": {}
     },
     "eval": {
       "tail_solve_enabled": true,
       "simulations": 2000,
-      "fpu_reduction": 0.2
+      "fpu_reduction": 0.2,
+      "world_cap": 0,
+      "search": {}
     }
   },
   "heuristic_guidance": {

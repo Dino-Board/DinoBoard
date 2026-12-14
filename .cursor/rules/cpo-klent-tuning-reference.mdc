@@ -49,12 +49,17 @@ DinoBoard 全程采用纯终局胜负回报 $z \in [-1, +1]$（胜 $+1$、负 $-
 2. **有效分支数 $|\mathcal{A}_{\text{eff}}(s)|$ 的对数稀释**：当合法动作从 `6` 增至 `150` 时，分母 $2 + \ln|\mathcal{A}_{\text{eff}}|$ 从 `3.8` 膨胀至 `7.0`；相同 $\Delta Q$ 下大分支游戏必须把 `alpha` 额外压低约 `45%` 才能阻止概率质量被上百个平庸分支稀释。
 3. **发牌/骰子随机度 $\sigma_Q$**：强随机暗牌游戏单局结果信噪比低（$\sigma_Q$ 高），需以较高初值 `alpha`（`0.035~0.040`）配合大 `beta`（`1.0~1.5`）起步，待 $Q$ 头与 `score_head` 表征成熟后再退火至终值。
 
-### 2.3 CPO 压低 `alpha` 30% 的机制与下游搜索/SFT 衔接
+### 2.3 CPO 压低 `alpha` 30% 的机制、指数先验锐度真相与下游搜索衔接
 - **为何 CPO 允许更低 Leader `alpha`**：单策略 KLENT 中 $\pi_L$ 既要冲胜率又要自己维持高熵探索，压低 $\alpha_L$ 极易陷入局部套路锁死；CPO-KLENT 中高温 Follower（$s_i = 1.35, 2.2$）持续替 Leader 试探高熵变招，并通过 Off-Policy Retrace 更新 $Q_L$，使 Leader 可安全地将 `alpha` 比单策略基线压低 **~30%**。
-- **与三类推理/二阶段微调的精确衔接**：
-  1. **上线 `3.0s` 大预算裸 Gumbel 搜索**：Gumbel Sequential Halving 仅在根节点抽取 `gumbel_num_considered = m`（常取 `16`）个候选动作进树。若训练末期 $\alpha_L$ 过低（`< 0.006`），先验 $\log \pi_L$ 极端尖锐会把需要深搜才能看清的反直觉妙手直接挤出 top-$m$；保持末期 **`alpha ∈ [0.010, 0.015]`** 能提供恰到好处的先验候选宽度，配高模拟数搜索上限最高。
-  2. **裸网直出或网页小预算搜索（`~100` sims）**：此时搜索树不足以纠偏平缓先验，要求更锐利的策略分布（终值可压至 `0.007 ~ 0.010`）。
-  3. **Stage 2 高 `c_scale=1.0` Gumbel SFT 降熵**：若长局重策在 CPO-KLENT 收敛后仍受制于 $\alpha_L$ 的 QRE 熵地板，可在中小模拟预算（如 `200~400` sims）下锁死 **`gumbel_c_scale = 1.0`** 跑短程 Gumbel SFT——此时未压小的 $\sigma(\hat{Q}) = (c_{\text{visit}} + N_{\max}) \cdot 1.0 \cdot \hat{Q}$ 能强力击穿平缓先验地板，实现低成本策略锐化（切忌在 SFT 期套用推理期的低 `c_scale=0.1`）。
+- **指数玻尔兹曼先验 vs MCTS 多项式访问先验（实测反直觉避坑）**：
+  - 传统 AlphaZero / PUCT 网络蒸馏的是搜索访问计数 $N(s,a) \propto P(s,a) / (1 + \Delta Q)$（对价值差呈**多项式缓降**，外加根节点噪声/温度），先验熵实际上相当高；而 CPO-KLENT 的不动点 $\pi^*_L(a\mid s) \propto \exp(Q^*(s,a)/\alpha_L)$ 是**指数锐化**（$\alpha_L = 0.02 \implies \text{Logit}(a) \approx 50\, Q^*(s,a)$）！
+  - `splendor_tok` 2,383 个真实对局局面实测对比：MCTS 旧网全局平均熵 $H = 1.350$，$\Delta\text{Logit}_{1-2} = 1.31$，$\text{Logit}_{\max-\text{med}} = 4.78$；而 $\alpha_L = 0.02$ 的 CPO-KLENT 新网全局平均熵仅 **$H = 0.869$**（标准中盘中位熵低至 **`0.611`**，Top-1 概率达 **`74.0%`**，$\Delta\text{Logit}_{1-2} = 2.68$，$\text{Logit}_{\max-\text{med}} = 12.71$，次优候选先验概率被指数压至 $e^{-12.7} \approx 3\times 10^{-6}$）。注意训练日志里的 `ent0` 混入了开局/中盘随机探索前缀与高熵残局均值，标准中盘的真实先验比日志 `ent0` 还要尖锐约 `30%`。
+- **与不同推理预算及 Gumbel `c_scale` 的精确衔接**：
+  1. **裸网直出（`sims=1`）或中小搜索（`100 ~ 2,000` sims）**：浅树无法纠偏平缓先验，偏尖锐的 `alpha`（如中分支 `0.015~0.020`、大分支 `0.010~0.015`）能避免在平庸分支上浪费少量模拟数（实测 `alpha=0.02` 新网在 `2,000` sims 下对高熵 MCTS 旧网胜率达 `55%~60%`）。仅当高噪声游戏被迫用极高 `alpha`（`>0.035`）训练且最终需 `sims=1` 裸网部署时，才需考虑短程 Stage 2 Gumbel SFT（`c_scale=1.0`）锐化。
+  2. **上线 `3.0s` 大预算深树搜索（`3 万 ~ 12 万+` sims）——切忌过度压低 `alpha`**：
+     - **PUCT 锁死陷阱**：当 $\alpha_L \le 0.02$ 时，排名第 4~10 的深层战术妙手 softmax 概率仅 $10^{-4}\sim 10^{-6}$，哪怕给到 $N=120,000$（$\sqrt{N}\approx 346$），PUCT 探索项 $c_{\text{puct}} P \sqrt{N}$ 也跨不过 `fpu_reduction = 0.20` 的门槛，导致深树被过尖先验永久锁死（实测 `120k` PUCT 下新网反输高熵旧网 `-48.5 Elo`）。
+     - **裸 Gumbel 解锁与推荐温度**：上线大搜索**必须采用裸 `gumbel`**——其根节点直接对**原始 Logit**（未经 softmax 指数压零）加 Gumbel 噪声取 top-$m$（`m=16`）做 Sequential Halving 强制分摊访问，实测在 `111k` sims 下相对 PUCT 直接追回 **`+40 Elo`**！同时，若训练目标就是配 `3.0s` 大搜索冲上限，**训练期应保持略温和的 `alpha`（中分支 `0.022 ~ 0.030`，大分支重策 `0.015 ~ 0.022`，不要再往 `<0.015` 压）**；对已训好的过尖模型，亦可在推理期对先验 Logit 除轻度温度 $T \approx 1.3\text{--}1.8$ 拓宽深层树视野。
+  3. **`alpha` 与 Gumbel `c_scale` 的量纲恒等式（$\alpha_L \cdot c_{\text{visit}} \cdot c_{\text{scale}} \approx 1$）**：Gumbel 混合打分 $\text{logit}(a) + g(a) + (c_{\text{visit}} + N_{\max}) c_{\text{scale}} \hat{Q}(a)$ 要求价值项系数与网络 Logit 跨度 $1/\alpha_L$ 同量纲。在默认 $c_{\text{visit}}=50$ 下，$\alpha_L \approx 0.02$（$1/\alpha_L = 50$）天然与 **`gumbel_c_scale = 1.0`** 达成 1:1 量纲对齐（实测 `c ∈ [0.5, 2.0]` 呈极宽平顶）；而高熵 MCTS 训练网因 Logit 跨度仅约一半（$\Delta\text{Logit}_{1-2} = 1.31$ vs $2.68$，比值 `0.49`），上线裸 Gumbel 往往需配 **`gumbel_c_scale = 0.5`** 才不会让价值项淹没平缓先验。
 
 
 ---
