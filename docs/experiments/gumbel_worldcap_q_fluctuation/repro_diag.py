@@ -18,9 +18,9 @@ import numpy as np
 DEFAULT_B_MODEL = "/home/administrator/DinoBoard-service/games/burgundy/model/burgundy_2p.onnx"
 DEFAULT_H_MODEL = "/home/administrator/DinoBoard-service/games/harmonies/model/harmonies_tok_2p.onnx"
 
-G_C10 = {"algorithm": "gumbel", "gumbel_num_considered": 16, "gumbel_c_visit": 50.0, "gumbel_c_scale": 1.0, "gumbel_rescale_values": False}
-G_C025 = {"algorithm": "gumbel", "gumbel_num_considered": 16, "gumbel_c_visit": 50.0, "gumbel_c_scale": 0.25, "gumbel_rescale_values": False}
-G_C01 = {"algorithm": "gumbel", "gumbel_num_considered": 16, "gumbel_c_visit": 50.0, "gumbel_c_scale": 0.1, "gumbel_rescale_values": False}
+G_C10 = {"algorithm": "gumbel", "gumbel_num_considered": 16, "gumbel_c_visit": 50.0, "gumbel_c_scale": 1.0}
+G_C025 = {"algorithm": "gumbel", "gumbel_num_considered": 16, "gumbel_c_visit": 50.0, "gumbel_c_scale": 0.25}
+G_C01 = {"algorithm": "gumbel", "gumbel_num_considered": 16, "gumbel_c_visit": 50.0, "gumbel_c_scale": 0.1}
 
 
 def _play_one_game(args):

@@ -19,7 +19,7 @@
 
 1. **原版 Gumbel 调优结论**：
    - 在多步连续回合游戏里，把根候选数 **`gumbel_num_considered` 从默认 `16` 压窄到 `4`** 是最大收益杠杆（200 sims 下单步改窄即涨 **`+61.4 Elo`**），因为每条根分支从 ~12 sims 增至 ~50 sims，终于能穿透完整的 5–6 步己方回合。
-   - 在窄根（`m=4`）基础上适度提高 `c_scale` 至 `0.5`（200 sims），较默认 Gumbel（`m=16, cs=0.3`）稳定提升 **`+31.9 ~ +65.9 Elo`**；而 `gumbel_rescale_values=True` 在自然和弦上显著掉分（`-30.5 ~ -88.7 Elo`）。
+   - 在窄根（`m=4`）基础上适度提高 `c_scale` 至 `0.5`（200 sims），较默认 Gumbel（`m=16, cs=0.3`）稳定提升 **`+31.9 ~ +65.9 Elo`**。
    - **重要陷阱（\(\sigma(q)\) 随 sims 膨胀）**：原版 Gumbel 采用 \(\sigma(q)=(c_{\text{visit}}+\max_b N(b))\cdot c_{\text{scale}}\cdot q\)，固定 `c_scale=0.5` 增加模拟数会导致 \(\sigma(q)\) 过度压制策略先验；仅 50 sims 的 `g_50_m4_cs0.5`（单桌 18.9 ms）就比纯策略（1 sim）高 **`+79.5 Elo`**，且对默认 `g_def_200`（61.7 ms）不落下风（`51.25%`）。
 2. **`turn_gumbel`（Stage-Boundary GPU 批处理 + 同玩家 DAG 估值共享）全面优于直接 Gumbel**：
    - **单桌 GPU 速度提升 `3.4× – 4.2×`**：200 sims 单步耗时从 `78.6 ms` 降至 **`18.5 ms`**（吞吐 `2,531 → 9,040 evals/s`）；800 sims 从 `230.2 ms` 降至 **`68.6 ms`**（`3,419 → 10,720 evals/s`）。

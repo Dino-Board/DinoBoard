@@ -6,7 +6,7 @@ Agents are named seat configs in a JSON file:
                    "c_puct": 1.4, "fpu_reduction": 0.2, "leaf_batch_size": 128},
      "gumbel_3s": {"model_path": "m.onnx", "algorithm": "gumbel", "simulations": 60000,
                    "gumbel_num_considered": 16, "gumbel_c_visit": 50.0,
-                   "gumbel_c_scale": 1.0, "gumbel_rescale_values": false,
+                   "gumbel_c_scale": 1.0,
                    "gumbel_batch_slices": true, "leaf_batch_size": 128}}
 
 Any run_concurrent_arena_batch seat key is accepted (temperature defaults to 0).

@@ -112,7 +112,7 @@ def test_klent_variable_token_bucketing_exact_gradient_equivalence(tmp_path):
         })
 
     cfg = KlentConfig(
-        alpha=0.05, beta=0.3, tau=8.0, epochs=1, minibatch_size=8,
+        alpha=0.05, beta=0.3, epochs=1, minibatch_size=8,
         q_loss_weight=1.0, value_loss_weight=0.5, zero_init_q=False,
     )
 
@@ -164,11 +164,11 @@ def test_mcts_profile_search_block_and_game_session(tmp_path):
     gumbel_prof = mcts_profile.apply_profile_overrides(
         "tictactoe",
         base,
-        {"search": {"algorithm": "gumbel", "gumbel_num_considered": 4, "gumbel_c_scale": 0.5, "gumbel_rescale_values": False}},
+        {"search": {"algorithm": "gumbel", "gumbel_num_considered": 4, "gumbel_c_scale": 0.5, "gumbel_batch_slices": False}},
     )
     assert gumbel_prof.search["algorithm"] == "gumbel"
     assert gumbel_prof.search["gumbel_num_considered"] == 4
-    assert gumbel_prof.search["gumbel_rescale_values"] is False
+    assert gumbel_prof.search["gumbel_batch_slices"] is False
 
     seat = mcts_profile.profile_to_seat_config(gumbel_prof, model_path="dummy.onnx")
     assert seat["algorithm"] == "gumbel"
@@ -180,7 +180,7 @@ def test_mcts_profile_search_block_and_game_session(tmp_path):
     with pytest.raises(ValueError, match="unknown key"):
         mcts_profile.apply_profile_overrides("tictactoe", base, {"search": {"not_a_key": 1}})
     with pytest.raises(ValueError, match="must be bool"):
-        mcts_profile.apply_profile_overrides("tictactoe", base, {"search": {"gumbel_rescale_values": 1}})
+        mcts_profile.apply_profile_overrides("tictactoe", base, {"search": {"gumbel_noise": 1}})
 
     meta = dinoboard_engine.game_metadata("tictactoe")
     net = create_model_from_config(

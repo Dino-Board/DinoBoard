@@ -132,7 +132,6 @@ def _run_gumbel(game_id: str, model_path: str, seed: int, sims: int,
             "gumbel_num_considered": num_considered,
             "gumbel_c_visit": 50.0,
             "gumbel_c_scale": 1.0,
-            "gumbel_rescale_values": False,
         },
     )
 

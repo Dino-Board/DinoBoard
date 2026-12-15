@@ -33,7 +33,7 @@
 ### 1.2 勃艮第低预算 vs 高预算实测对比（同种子交换先后手配对）
 
 - **Phase 2 低预算筛查（21 组 × 100 局，~0.12s/步）**：
-  - `turn_beam`（`-130.9 Elo`）、关闭 `dag_share`（`-63.2 Elo`）、`fpu`（`-41.9 Elo`）、`c_visit=20`（`-27.9 Elo`）、`rescale_values=True`（`-34.9 Elo`）均显著负向。
+  - `turn_beam`（`-130.9 Elo`）、关闭 `dag_share`（`-63.2 Elo`）、`fpu`（`-41.9 Elo`）、`c_visit=20`（`-27.9 Elo`）均显著负向。
   - **关键误导信号**：低预算下 `tg_m4_cs0.3_dag` 表现最佳（`56.0%, +41.9 Elo`），`puct_c0.75_w0` 仅 `48.0%`。
 
 - **Phase 3 高预算单因素复验（9 组 × 100 局，等时间 ~0.48s/步：`old gumbel=1350` ≈ `turn_gumbel=4000` ≈ `puct=4750`）**：

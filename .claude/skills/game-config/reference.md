@@ -206,18 +206,18 @@ Example:
   "web_expert": {
     "simulations": 100,
     "world_cap": 0,
-    "search": { "algorithm": "gumbel", "gumbel_num_considered": 16, "gumbel_c_visit": 50.0, "gumbel_c_scale": 0.1, "gumbel_rescale_values": false }
+    "search": { "algorithm": "gumbel", "gumbel_num_considered": 16, "gumbel_c_visit": 50.0, "gumbel_c_scale": 1.0 }
   },
   "web_casual": {
     "simulations": 100,
     "world_cap": 0,
-    "search": { "algorithm": "gumbel", "gumbel_num_considered": 16, "gumbel_c_visit": 50.0, "gumbel_c_scale": 0.1, "gumbel_rescale_values": false }
+    "search": { "algorithm": "gumbel", "gumbel_num_considered": 16, "gumbel_c_visit": 50.0, "gumbel_c_scale": 1.0 }
   },
   "analysis": { "simulations": 100, "world_cap": 0 }
 }
 ```
 
-> Note: `gumbel_c_scale: 0.1–0.3` above is only for low-sim (`~100`) web play. For high-sim production / eval search (`>= 1k` sims), use plain `gumbel` with `gumbel_batch_slices: true`, `gumbel_rescale_values: false`, universal scale anchor `gumbel_c_scale ≈ 1.0`, and `turn_dag_share: false` (see `new-game-playbook` Step 7).
+> Note: `gumbel_c_scale: 1.0` is the engine default and universal scale anchor. For high-sim production / eval search (`>= 1k` sims), use plain `gumbel` with `gumbel_batch_slices: true`, `gumbel_c_scale ≈ 1.0`, and `turn_dag_share: false` (see `new-game-playbook` Step 7).
 
 ---
 

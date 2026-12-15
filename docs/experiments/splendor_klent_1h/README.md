@@ -72,7 +72,6 @@ KLENT 与 PPO/AlphaZero 的**策略熵特性不同**，评测时 Gumbel 参数�
 | `gumbel_num_considered` | `16` | `16` | 根节点候选动作数 $m$ |
 | `gumbel_c_visit` | `50.0` | `50.0` | `c_visit` |
 | **`gumbel_c_scale`** | **`1.0`** | `0.1` | **最关键**：KLENT 稳态熵高（~1.3），需要更大 `c_scale` 让搜索充分信任 Q 值 |
-| **`gumbel_rescale_values`** | **`false`** | **`false`** | **务必保持 `false`**（引擎默认），设为 `true` 会显著掉点 |
 | `leaf_batch_size` | **`64`** | `256` | KLENT 在 `leaf=64` 下单步搜索质量更高 |
 | `temperature` | `0.0` | `0.0` | 评测确定性落子 |
 
@@ -83,8 +82,7 @@ KLENT 与 PPO/AlphaZero 的**策略熵特性不同**，评测时 Gumbel 参数�
   "algorithm": "gumbel",
   "gumbel_num_considered": 16,
   "gumbel_c_visit": 50.0,
-  "gumbel_c_scale": 1.0,
-  "gumbel_rescale_values": false
+  "gumbel_c_scale": 1.0
 }
 ```
 
@@ -173,7 +171,6 @@ GUMBEL = {
     "gumbel_num_considered": 16,
     "gumbel_c_visit": 50.0,
     "gumbel_c_scale": 1.0,
-    "gumbel_rescale_values": False,
 }
 QUEUE = 1 << 20
 
@@ -213,7 +210,7 @@ PY
 ## 六、无法复现时的常见排查清单
 
 1. **核心超参不一致（最常见）**：KLENT 对 `beta`、学习率、epoch 和优化器非常敏感。若用了旧默认 `beta=0.1, epochs=1, lr=1e-4, AdamW`，代理 `vs_pv512` 仅 `0.075`；必须使用 `train_klent_1h.json` 中的 **`beta=0.3, alpha=0.03, tau=8.0, epochs=2, lr=3e-4, Muon`**（`vs_pv512` 跳至 `0.425`）。
-2. **Gumbel 参数错配**：评测 `klent` 时若沿用 `gumbel_c_scale=0.1` 或把 `gumbel_rescale_values` 设为 `true`，胜率会显著下滑；KLENT 评测必须用 **`gumbel_c_scale=1.0, gumbel_rescale_values=false, leaf_batch_size=64`**。
+2. **Gumbel 参数错配**：评测 `klent` 时若沿用 `gumbel_c_scale=0.1`，胜率会显著下滑；KLENT 评测必须用 **`gumbel_c_scale=1.0, leaf_batch_size=64`**。
 3. **误用自弈模型评测**：训练目录中有 `model_latest.onnx` 和 `model_klent_selfplay.onnx` 两个文件；评测必须用 **`model_latest.onnx`**（原始 logits + V 头），不要用 `model_klent_selfplay.onnx`（含 $(beta * logits + Q) / (alpha + beta)$ 混合 logits）。
 4. **未热启动或批次过小**：必须 `--init-from init_warmstart.pt`（或同等热启动），并保持 `episodes_per_step=2048`、`opponent_pool_enabled=true`、`opponent_pool_self_ratio=0.8`。
 5. **按时间而非步数对齐**：不同 GPU 1 小时跑出的步数不同；建议先固定 `--steps 323` 对齐样本总量验证是否能复现。

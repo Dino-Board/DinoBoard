@@ -108,7 +108,7 @@ def gumbel(mp, sims, m, cs, wc, lb, cv=50.0, rs=False):
     return {
         "model_path": mp, "algorithm": "gumbel", "simulations": sims,
         "gumbel_num_considered": m, "gumbel_c_visit": cv, "gumbel_c_scale": cs,
-        "gumbel_rescale_values": rs, "world_cap": wc, "leaf_batch_size": lb,
+        "world_cap": wc, "leaf_batch_size": lb,
         "temperature": 0.0,
     }
 

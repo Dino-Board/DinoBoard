@@ -89,7 +89,7 @@ timeout -s TERM -k 20m 12h python -m training.cli \
 | `klent_cs1_l64` | `1.0` | `64` | `16,000` | `954.2 ms` | `0.4925` |
 | **`klent_cs01_l256`** | **`0.1`** | **`256`** | **`21,128`** | **`982.0 ms`** | **`0.5075`（胜出）** |
 
-> 结论：12h 后 `klent_12h` 在标准 **`gumbel_c_scale=0.1, leaf_batch_size=256, gumbel_rescale_values=false`** 下即可拿到更高模拟吞吐（+32% sims/s）并微弱胜出，因此在 Stage 4 5.0s/步车轮战中三方统一使用 `c_scale=0.1, leaf=256`。
+> 结论：12h 后 `klent_12h` 在标准 **`gumbel_c_scale=0.1, leaf_batch_size=256`** 下即可拿到更高模拟吞吐（+32% sims/s）并微弱胜出，因此在 Stage 4 5.0s/步车轮战中三方统一使用 `c_scale=0.1, leaf=256`。
 
 ---
 
@@ -193,4 +193,4 @@ PYTHONPATH=. python scripts/search_arena.py match \
 
 1. **必须从相同热启动起点出发**：使用 `docs/experiments/splendor_klent_1h/init_warmstart.pt` 作为 `--init-from`，保证与原实验同起点。
 2. **`steps` 字段用于控制余弦学习率周期**：`train_klent_12h.json` 中 `training.steps = 6000` 决定了 cosine LR 衰减斜率（12h 在 Step 3896 时 `lr = 8.51e-5`）；若改用方式 A 固定 `--steps 3896` 复现，CLI `--steps` 会覆盖训练总步数从而略微改变后半段 cosine 曲线，如需逐比特复刻学习率调度，请保持 `steps=6000` 并在达到 Step 3896 后停止。
-3. **评测文件与 `gumbel_rescale_values`**：务必评测 `models/model_latest.onnx`（而非 `model_klent_selfplay.onnx`），并保持 `gumbel_rescale_values = false`。
+3. **评测模型文件**：务必评测 `models/model_latest.onnx`（而非 `model_klent_selfplay.onnx`）。

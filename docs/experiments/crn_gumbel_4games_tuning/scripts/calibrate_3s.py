@@ -65,7 +65,7 @@ for name, m, lb, wc in [
     add(run_cal("splendor_tok", name, {
         "model_path": mp_s, "algorithm": "gumbel", "simulations": 8000,
         "gumbel_num_considered": m, "gumbel_c_visit": 50.0, "gumbel_c_scale": 0.1,
-        "gumbel_rescale_values": False, "world_cap": wc, "leaf_batch_size": lb, "temperature": 0.0,
+        "world_cap": wc, "leaf_batch_size": lb, "temperature": 0.0,
     }, max_plies=160, games=1))
 
 # 2. Carcassonne calibration
@@ -90,5 +90,5 @@ for name, m, lb, wc in [
     add(run_cal("carcassonne_rtok_v2", name, {
         "model_path": mp_c, "algorithm": "gumbel", "simulations": 4000,
         "gumbel_num_considered": m, "gumbel_c_visit": 50.0, "gumbel_c_scale": 0.3,
-        "gumbel_rescale_values": False, "world_cap": wc, "leaf_batch_size": lb, "temperature": 0.0,
+        "world_cap": wc, "leaf_batch_size": lb, "temperature": 0.0,
     }, max_plies=200, games=1))

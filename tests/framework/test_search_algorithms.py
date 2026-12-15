@@ -15,9 +15,9 @@ import torch
 from conftest import get_test_model
 from training.cli import find_game_config, find_heuristic_config, find_train_config
 from training.pipeline import run_training_loop
-from training.ppo import gae_targets, magnet_coef, parse_ppo_config
+from training.ppo import magnet_coef, mc_targets, parse_ppo_config
 
-GUMBEL = {"algorithm": "gumbel", "gumbel_num_considered": 4, "gumbel_c_visit": 50.0, "gumbel_c_scale": 0.1}
+GUMBEL = {"algorithm": "gumbel", "gumbel_num_considered": 4, "gumbel_c_visit": 50.0, "gumbel_c_scale": 1.0}
 
 
 def _arena(game_id, seats, n_games=2, max_plies=60):
@@ -123,12 +123,15 @@ def test_gumbel_large_leaf_batch_avoids_excessive_leaf_collisions():
         assert ps["network_evaluations"] >= 180
 
 
-def test_gumbel_rescale_values_flag_accepted():
-    for flag in (False, True):
-        seat = _seat("tictactoe", algorithm="gumbel", simulations=32,
-                     gumbel_num_considered=4, gumbel_rescale_values=flag)
-        r = _arena("tictactoe", [seat, seat], n_games=1)[0]
-        assert r["ply_stats"]
+def test_gumbel_default_c_scale_is_one():
+    implicit = _seat("tictactoe", algorithm="gumbel", simulations=32, gumbel_num_considered=4)
+    explicit = _seat("tictactoe", algorithm="gumbel", simulations=32, gumbel_num_considered=4, gumbel_c_scale=1.0)
+    r_imp = _arena("tictactoe", [implicit, implicit], n_games=2)
+    r_exp = _arena("tictactoe", [explicit, explicit], n_games=2)
+    assert [g["terminal_z_values"] for g in r_imp] == [g["terminal_z_values"] for g in r_exp]
+    assert [[(p["simulations_done"], p["network_evaluations"]) for p in g["ply_stats"]] for g in r_imp] == [
+        [(p["simulations_done"], p["network_evaluations"]) for p in g["ply_stats"]] for g in r_exp
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -196,17 +199,15 @@ def test_policy_sampling_rejects_playout_cap():
         _selfplay("splendor", {"policy_sampling": True}, fast_simulations=4, full_search_prob=0.5)
 
 
-def test_gae_targets():
-    adv, ret = gae_targets([0.5, 0.2], 1.0, lam=1.0)
+def test_mc_targets():
+    adv, ret = mc_targets([0.5, 0.2], 1.0)
     assert adv == pytest.approx([0.5, 0.8]) and ret == pytest.approx([1.0, 1.0])
-    adv, ret = gae_targets([0.5, 0.2], 1.0, lam=0.0)
-    assert adv == pytest.approx([-0.3, 0.8]) and ret == pytest.approx([0.2, 1.0])
-    adv, ret = gae_targets([0.1], -1.0, lam=0.95)
+    adv, ret = mc_targets([0.1], -1.0)
     assert adv == pytest.approx([-1.1]) and ret == pytest.approx([-1.0])
 
 
 def _ppo_block(**kw):
-    block = {"clip": 0.2, "epochs": 2, "minibatch_size": 64, "gae_lambda": 0.95,
+    block = {"clip": 0.2, "epochs": 2, "minibatch_size": 64,
              "value_loss_weight": 1.0, "entropy_coef": 0.01,
              "magnet": {"policy": "init", "coef_initial": 0.1, "coef_final": 0.01},
              "policy_temperature": 1.0, "target_kl": 0.0}
@@ -324,7 +325,7 @@ def _transformer(cfg):
 
 def test_pipeline_muon_trains_and_resumes(tmp_path, caplog):
     caplog.set_level("INFO", logger="training.pipeline")
-    cfg = _transformer(_train_cfg(1, optimizer=MUON))
+    cfg = _transformer(_train_cfg(1, optimizer=MUON, mcts_selfplay_overrides={"simulations": 8}))
     run_training_loop(
         game_id="splendor_tok", game_config=find_game_config("splendor_tok"), train_config=cfg,
         output_dir=tmp_path, steps=2, episodes_per_step=4, eval_every=0, eval_games=2,
@@ -401,7 +402,6 @@ def test_pipeline_ppo_with_midgame_start(tmp_path, caplog):
 KLENT_CFG = {
     "alpha": 0.03,
     "beta": 0.1,
-    "tau": 8.0,
     "epochs": 1,
     "minibatch_size": 64,
     "q_loss_weight": 1.0,
@@ -410,33 +410,11 @@ KLENT_CFG = {
 }
 
 
-def test_klent_lambda_targets_exact():
-    from training.klent import klent_lambda_targets
+def test_klent_terminal_targets_exact():
+    from training.klent import klent_terminal_targets
 
-    # Alternating 2-player game: players [0, 1, 0], terminal_z = [+1, -1].
-    players = [0, 1, 0]
-    values = [0.2, -0.4, 0.5]
-    z = [1.0, -1.0]
-
-    # tau -> inf (lam -> 1): pure Monte Carlo returns [+1, -1, +1]
-    mc = klent_lambda_targets(players, values, z, tau=1e9, num_players=2)
-    assert np.allclose(mc, [1.0, -1.0, 1.0], atol=1e-5)
-
-    # tau -> 0 (lam -> 0): 1-step Expected SARSA with alternating sign
-    td0 = klent_lambda_targets(players, values, z, tau=1e-6, num_players=2)
-    assert np.allclose(td0, [0.4, -0.5, 1.0], atol=1e-5)
-
-    # Intermediate tau = 8.0
-    lam = math.exp(-1.0 / 8.0)
-    g2 = 1.0
-    g1 = -((1.0 - lam) * 0.5 + lam * g2)
-    g0 = -((1.0 - lam) * (-0.4) + lam * g1)
-    got = klent_lambda_targets(players, values, z, tau=8.0, num_players=2)
-    assert np.allclose(got, [g0, g1, g2], atol=1e-6)
-
-    # Consecutive same-player turn uses sign = +1
-    same = klent_lambda_targets([0, 0, 1], [0.1, 0.6, -0.2], [1.0, -1.0], tau=1e-6, num_players=2)
-    assert np.allclose(same, [0.6, 0.2, -1.0], atol=1e-5)
+    assert klent_terminal_targets([0, 1, 0], [1.0, -1.0]) == [1.0, -1.0, 1.0]
+    assert klent_terminal_targets([0, 0, 1], [0.5, -0.5]) == [0.5, 0.5, -0.5]
 
 
 @pytest.mark.parametrize("cfg, match", [
