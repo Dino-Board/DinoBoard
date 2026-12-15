@@ -222,7 +222,6 @@ register_search_schema(SearchAlgorithmSchema(
         "gumbel_num_considered": SearchParamSpec("int", required_in_selfplay=True, min_value=1),
         "gumbel_c_visit": SearchParamSpec("float", required_in_selfplay=True, min_value=0.0),
         "gumbel_c_scale": SearchParamSpec("float", required_in_selfplay=True, min_value=0.0, strict_min=True),
-        "gumbel_rescale_values": SearchParamSpec("bool", required_in_selfplay=False),
         "gumbel_noise": SearchParamSpec("bool", required_in_selfplay=False),
         "gumbel_batch_slices": SearchParamSpec("bool", required_in_selfplay=False),
     },
@@ -255,7 +254,6 @@ register_search_schema(SearchAlgorithmSchema(
         "exact_bag_reply_k": SearchParamSpec("int", min_value=1),
         "exact_bag_c_visit": SearchParamSpec("float", min_value=0.0),
         "exact_bag_c_scale": SearchParamSpec("float", min_value=0.0, strict_min=True),
-        "exact_bag_rescale_values": SearchParamSpec("bool"),
     },
 ))
 
@@ -266,7 +264,6 @@ register_search_schema(SearchAlgorithmSchema(
         "gumbel_num_considered": SearchParamSpec("int", required_in_selfplay=True, min_value=1),
         "gumbel_c_visit": SearchParamSpec("float", required_in_selfplay=True, min_value=0.0),
         "gumbel_c_scale": SearchParamSpec("float", required_in_selfplay=True, min_value=0.0, strict_min=True),
-        "gumbel_rescale_values": SearchParamSpec("bool", required_in_selfplay=False),
         "gumbel_noise": SearchParamSpec("bool", required_in_selfplay=False),
         "turn_max_tau": SearchParamSpec("float", required_in_selfplay=False, min_value=0.0),
         "turn_max_mix": SearchParamSpec("float", required_in_selfplay=False, min_value=0.0),

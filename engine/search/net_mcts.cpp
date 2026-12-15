@@ -400,8 +400,7 @@ static void validate_leaf_values(
 struct GumbelParams {
   int num_considered = 16;
   float c_visit = 50.0f;
-  float c_scale = 0.1f;
-  bool rescale_values = false;
+  float c_scale = 1.0f;
   bool noise = false;
   // Turn-aware / batching extensions. `turn_batch_slices` is also exposed on
   // plain "gumbel" via `gumbel_batch_slices` (default false for compatibility).
@@ -439,7 +438,6 @@ static const std::unordered_set<std::string>& gumbel_allowed_keys() {
       "gumbel_num_considered",
       "gumbel_c_visit",
       "gumbel_c_scale",
-      "gumbel_rescale_values",
       "gumbel_noise",
       "gumbel_batch_slices",
   };
@@ -451,7 +449,6 @@ static const std::unordered_set<std::string>& turn_gumbel_allowed_keys() {
       "gumbel_num_considered",
       "gumbel_c_visit",
       "gumbel_c_scale",
-      "gumbel_rescale_values",
       "gumbel_noise",
       "turn_max_tau",
       "turn_max_mix",
@@ -491,7 +488,6 @@ static GumbelParams parse_gumbel_params(const SearchAlgorithmSpec& spec, bool al
   g.num_considered = get_search_int(params, "gumbel_num_considered", g.num_considered);
   g.c_visit = get_search_float(params, "gumbel_c_visit", g.c_visit);
   g.c_scale = get_search_float(params, "gumbel_c_scale", g.c_scale);
-  g.rescale_values = get_search_bool(params, "gumbel_rescale_values", g.rescale_values);
   g.noise = spec.explore_noise || get_search_bool(params, "gumbel_noise", g.noise);
   if (allow_turn) {
     g.turn_max_tau = get_search_float(params, "turn_max_tau", g.turn_max_tau);
@@ -554,8 +550,7 @@ static inline double resolve_live_edge_q(const std::vector<Node>& nodes,
 // qtransform_completed_by_mix_value): visited edges keep their mean value,
 // unvisited ones take the mixed value
 //   (raw_value + sum_N * sum_{visited} p*q / sum_{visited} p) / (sum_N + 1),
-// the completed values are rescaled to [0, 1] over the node and scaled by
-// (c_visit + max N) * c_scale. Q reads backed-up visits only; `count_inflight`
+// completed values are scaled by (c_visit + max N) * c_scale / (2 * value_clip). Q reads backed-up visits only; `count_inflight`
 // adds in-flight descents to the max-N scale, matching the counts the caller
 // selects with. Uses caller-owned `completed_buf` to avoid per-call heap allocs.
 static void gumbel_sigma_q(const std::vector<Node>& nodes,
@@ -587,19 +582,15 @@ static void gumbel_sigma_q(const std::vector<Node>& nodes,
       ? (static_cast<double>(node.raw_value) + sum_n * (weighted_q / visited_prior)) / (sum_n + 1.0)
       : static_cast<double>(node.raw_value);
   double lo = std::numeric_limits<double>::infinity();
-  double hi = -std::numeric_limits<double>::infinity();
   for (size_t i = 0; i < n; ++i) {
     if (node.edges[i].visit_count <= 0) {
       (*completed_buf)[i] = v_mix;
     }
     const double ci = (*completed_buf)[i];
     if (ci < lo) lo = ci;
-    if (ci > hi) hi = ci;
   }
   const double scale = (static_cast<double>(g.c_visit) + max_n) * g.c_scale;
-  const double span = g.rescale_values
-      ? std::max(hi - lo, 1e-8)
-      : std::max(2.0 * value_clip, 1e-6);
+  const double span = std::max(2.0 * value_clip, 1e-6);
   const double factor = scale / span;
   for (size_t i = 0; i < n; ++i) {
     (*out)[i] = static_cast<float>(factor * ((*completed_buf)[i] - lo));

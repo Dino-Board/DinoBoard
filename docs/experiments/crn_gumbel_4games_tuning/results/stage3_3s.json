@@ -12,7 +12,6 @@
         "gumbel_num_considered": 16,
         "gumbel_c_visit": 50.0,
         "gumbel_c_scale": 0.1,
-        "gumbel_rescale_values": false,
         "world_cap": 0,
         "leaf_batch_size": 16,
         "temperature": 0.0
@@ -134,7 +133,6 @@
         "gumbel_num_considered": 8,
         "gumbel_c_visit": 50.0,
         "gumbel_c_scale": 0.3,
-        "gumbel_rescale_values": false,
         "world_cap": 100,
         "leaf_batch_size": 64,
         "temperature": 0.0
@@ -446,7 +444,6 @@
         "gumbel_num_considered": 16,
         "gumbel_c_visit": 50.0,
         "gumbel_c_scale": 0.1,
-        "gumbel_rescale_values": false,
         "world_cap": 100,
         "leaf_batch_size": 16,
         "temperature": 0.0
@@ -460,7 +457,6 @@
         "gumbel_num_considered": 16,
         "gumbel_c_visit": 50.0,
         "gumbel_c_scale": 0.1,
-        "gumbel_rescale_values": false,
         "world_cap": 0,
         "leaf_batch_size": 16,
         "temperature": 0.0
@@ -571,7 +567,6 @@
         "gumbel_num_considered": 32,
         "gumbel_c_visit": 50.0,
         "gumbel_c_scale": 0.05,
-        "gumbel_rescale_values": false,
         "world_cap": 0,
         "leaf_batch_size": 16,
         "temperature": 0.0
@@ -585,7 +580,6 @@
         "gumbel_num_considered": 16,
         "gumbel_c_visit": 50.0,
         "gumbel_c_scale": 0.1,
-        "gumbel_rescale_values": false,
         "world_cap": 0,
         "leaf_batch_size": 16,
         "temperature": 0.0
@@ -696,7 +690,6 @@
         "gumbel_num_considered": 16,
         "gumbel_c_visit": 50.0,
         "gumbel_c_scale": 0.1,
-        "gumbel_rescale_values": false,
         "world_cap": 0,
         "leaf_batch_size": 32,
         "temperature": 0.0
@@ -710,7 +703,6 @@
         "gumbel_num_considered": 8,
         "gumbel_c_visit": 50.0,
         "gumbel_c_scale": 0.3,
-        "gumbel_rescale_values": false,
         "world_cap": 100,
         "leaf_batch_size": 64,
         "temperature": 0.0

@@ -7,7 +7,6 @@
     "gumbel_num_considered": 16,
     "gumbel_c_visit": 50.0,
     "gumbel_c_scale": 1.0,
-    "gumbel_rescale_values": false,
     "leaf_batch_size": 64,
     "simulations": 15940
   },
@@ -19,7 +18,6 @@
     "gumbel_num_considered": 16,
     "gumbel_c_visit": 50.0,
     "gumbel_c_scale": 0.1,
-    "gumbel_rescale_values": false,
     "leaf_batch_size": 256,
     "simulations": 22669
   },
@@ -40,7 +38,6 @@
     "gumbel_num_considered": 16,
     "gumbel_c_visit": 50.0,
     "gumbel_c_scale": 0.1,
-    "gumbel_rescale_values": false,
     "leaf_batch_size": 256,
     "simulations": 22669
   },

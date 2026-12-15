@@ -543,8 +543,13 @@ def resolve_profile(game_id: str, profile_name: str) -> MctsProfile:
     delta_flat = _flatten_layer(delta)
     merged.update(base_flat)
     if isinstance(base_flat.get("search"), dict) and isinstance(delta_flat.get("search"), dict):
-        merged_search = dict(base_flat["search"])
-        merged_search.update(delta_flat["search"])
+        b_search = base_flat["search"]
+        d_search = delta_flat["search"]
+        if not d_search or ("algorithm" in d_search and d_search.get("algorithm") != b_search.get("algorithm")):
+            merged_search = dict(d_search)
+        else:
+            merged_search = dict(b_search)
+            merged_search.update(d_search)
         merged.update(delta_flat)
         merged["search"] = merged_search
     else:

@@ -7,8 +7,7 @@
       "gumbel_batch_slices": true,
       "gumbel_c_visit": 50.0,
       "gumbel_c_scale": 1.0,
-      "gumbel_num_considered": 16,
-      "gumbel_rescale_values": false
+      "gumbel_num_considered": 16
     }
   },
   "web_casual": {
@@ -19,8 +18,7 @@
       "gumbel_batch_slices": true,
       "gumbel_c_visit": 50.0,
       "gumbel_c_scale": 1.0,
-      "gumbel_num_considered": 16,
-      "gumbel_rescale_values": false
+      "gumbel_num_considered": 16
     }
   },
   "analysis": {

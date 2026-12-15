@@ -139,7 +139,7 @@
 | **`temperature_schedule`** | 快指数衰减（`initial: 0.85 → final: 0.1, halflife_plies ≈ 0.08 * avg_plies`） | 保持残局价值目标干净 |
 | **`opening_exploration` / `midgame_start`** | `ratio: 0.25` / `0.15` | 拓宽开局与中盘多样性 |
 | **`opponent_pool`** | `enabled: true, self_ratio: 0.75–0.8, max_distinct: 2–4, size: 20` | 防循环遗忘与自弈坍缩 |
-| **自弈搜索** | 按目标训练 sim 实测选型（`gumbel` / `puct + world_cap`） | 随机游戏严禁 `world_cap=1`；PUCT 开 `dirichlet_shaped: true` + `root_policy_temperature` + `fpu_reduction ~0.2`；Gumbel 保持 `gumbel_rescale_values: false` 且训练期 `gumbel_c_scale ≈ 1.0` 保住 `policy_kl` |
+| **自弈搜索** | 按目标训练 sim 实测选型（`gumbel` / `puct + world_cap`） | 随机游戏严禁 `world_cap=1`；PUCT 开 `dirichlet_shaped: true` + `root_policy_temperature` + `fpu_reduction ~0.2`；Gumbel 训练期保持 `gumbel_c_scale ≈ 1.0` 保住 `policy_kl` |
 
 ---
 
@@ -179,11 +179,11 @@
 
 准备把训练好的模型（或 V1/V2 候选）上线至大模拟预算时，用冻结 ONNX（FP32 + FP16 旁路文件）跑 `scripts/search_arena.py` 实测定参：
 
-> **默认锁定项（不调）**：采用 **裸 `gumbel`**，固定 `gumbel_batch_slices: true`、`gumbel_c_visit: 50.0`、`gumbel_rescale_values: false`、`gumbel_noise: false`。
+> **默认锁定项（不调）**：采用 **裸 `gumbel`**，固定 `gumbel_batch_slices: true`、`gumbel_c_visit: 50.0`、`gumbel_noise: false`。
 > （大预算下**禁止**开启 `turn_dag_share: true` — 换序扎堆与公私账本混用会稳定掉 ~`-25 Elo`。）
 >
 > **唯一需要调的 3 个算法符号**：
-> - **`c`**（`gumbel_c_scale`）：内部节点 Q 值相对先验的权重（关 `rescale_values` 且值头归一化在 `[-1, +1]` 时，**`c = 1.0`** 是全游戏通用标尺锚点）。
+> - **`c`**（`gumbel_c_scale`）：内部节点 Q 值相对先验的权重（值头归一化在 `[-1, +1]`、分母固定 `2 * value_clip = 2.0` 时，**`c = 1.0`** 是引擎默认与全游戏通用标尺锚点）。
 > - **`m`**（`gumbel_num_considered`）：根节点 Sequential Halving 淘汰赛入围候选招数（为控制扫参网格成本默认按 2 的整次幂档位扫；`net_mcts.cpp` 本身完全支持非 2 的幂如 `m=12`：`12→6→3→2`）。
 > - **`w`**（`world_cap`）：多世界决定化上限（纯确定性游戏固定 `0` 跳过）。
 
@@ -246,7 +246,7 @@ DINO_PREFER_FP16=1 CUDA_VISIBLE_DEVICES=0 python scripts/search_arena.py match \
 - **CUDA Graph 分桶浪费**：`evaluator.batch_size` 取非 2 的幂（如 `384`）会静默 padding 到 `512`，白丢 20–25% 吞吐。
 - **`score_head.scale` 过小**：导致 `s_loss` 压过 `v_loss`；务必按实测分差标准差定 `scale` 使初始 `s_loss ≈ 0.1`。
 - **大预算开启 `turn_dag_share: true` 或给 `gumbel` 传 `time_limit_ms > 0`**：高 sim 下 `turn_dag_share: true` 稳定亏 ~`-25 Elo`（改用裸 `gumbel` + `gumbel_batch_slices: true`）；`algorithm=gumbel` 传 `time_limit_ms > 0` 会直接抛异常，必须配固定 `simulations`。
-- **`turn_gumbel` 强 Softmax-Max（`turn_max_tau > 0`）与 `gumbel_rescale_values: true`**：两者均会放大神经估值噪声并造成严重掉分（`-52.5 Elo` 与 `-30 ~ -89 Elo`），保持 `turn_max_tau: 0.0` 与 `gumbel_rescale_values: false`。
+- **`turn_gumbel` 强 Softmax-Max（`turn_max_tau > 0`）**：会放大神经估值噪声并造成严重掉分（`-52.5 Elo`），务必保持 `turn_max_tau: 0.0`。
 
 ---
 
@@ -272,4 +272,4 @@ DINO_PREFER_FP16=1 CUDA_VISIBLE_DEVICES=0 python scripts/search_arena.py match \
    - PUCT 并发 128 个叶子靠 Virtual Loss 临时给在途边硬扣 `-1` 假分，并发越大 Q 失真越严重；
    - Gumbel 内部节点（`gumbel_interior_edge`）按 \(\pi' = \text{softmax}(\log P + \sigma(Q))\) 计算目标访问比例，直接挑「当前（含在途）占比缺口最大」的边派兵——**不污染 Q 值**，且一旦深算证实某条边是臭棋，`softmax` 会指数级瞬断供兵，不像 PUCT 的 \(\sqrt{N}/(1+N_a)\) 总忍不住回头摸死胡同。
 4. **为什么过去会有「高预算 PUCT 更强」的旧印象？**
-   - 纯属历史配置偏差：过去裸 Gumbel 既没开 `gumbel_batch_slices=true`（吞吐慢 3.7×），又在关掉 `rescale_values`（分母固定 `2.0`）后沿用了低预算的 `c_scale=0.1~0.3`（内部节点几乎翻不动先验）。一旦补齐合批并把 `c_scale` 放到通用标尺 `~1.0` 附近，裸 Gumbel 的上述结构优势在大预算下就会全面兑现。
+   - 纯属历史配置偏差：过去裸 Gumbel 既没开 `gumbel_batch_slices=true`（吞吐慢 3.7×），又在分母固定 `2.0` 的情况下沿用了过小的 `c_scale=0.1~0.3`（内部节点几乎翻不动先验）。一旦补齐合批并把默认 `c_scale` 放到通用标尺 `1.0` 附近，裸 Gumbel 的上述结构优势在大预算下就会全面兑现。

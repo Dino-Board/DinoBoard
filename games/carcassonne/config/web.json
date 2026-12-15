@@ -7,8 +7,7 @@
       "algorithm": "gumbel",
       "gumbel_num_considered": 16,
       "gumbel_c_visit": 50.0,
-      "gumbel_c_scale": 0.1,
-      "gumbel_rescale_values": false
+      "gumbel_c_scale": 0.1
     }
   },
   "web_casual": {
@@ -19,8 +18,7 @@
       "algorithm": "gumbel",
       "gumbel_num_considered": 16,
       "gumbel_c_visit": 50.0,
-      "gumbel_c_scale": 0.1,
-      "gumbel_rescale_values": false
+      "gumbel_c_scale": 0.1
     }
   },
   "analysis": {

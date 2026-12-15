@@ -40,7 +40,6 @@ struct ExactBagParams {
   int reply_k = 3;
   float c_visit = 16.0f;
   float c_scale = 1.0f;
-  bool rescale_values = false;
   bool noise = false;
   bool enable_deep = true;
 };
@@ -50,7 +49,7 @@ const std::unordered_set<std::string>& exact_bag_allowed_keys() {
       "exact_bag_tile_k", "exact_bag_bag_k", "exact_bag_meeple_k",
       "exact_bag_fast_bag_k", "exact_bag_fast_meeple_k",
       "exact_bag_deep_k", "exact_bag_reply_k",
-      "exact_bag_c_visit", "exact_bag_c_scale", "exact_bag_rescale_values",
+      "exact_bag_c_visit", "exact_bag_c_scale",
   };
   return k;
 }
@@ -68,7 +67,6 @@ ExactBagParams parse_exact_bag_params(const SearchAlgorithmSpec& spec) {
   eb.reply_k = get_search_int(p, "exact_bag_reply_k", eb.reply_k);
   eb.c_visit = get_search_float(p, "exact_bag_c_visit", eb.c_visit);
   eb.c_scale = get_search_float(p, "exact_bag_c_scale", eb.c_scale);
-  eb.rescale_values = get_search_bool(p, "exact_bag_rescale_values", eb.rescale_values);
   eb.noise = spec.explore_noise;
   eb.enable_deep = spec.allow_deep;
   return eb;
@@ -118,17 +116,13 @@ void compute_exact_bag_sigma(
             (sum_w + 1.0)
       : static_cast<double>(root_node.raw_value);
   double lo = std::numeric_limits<double>::infinity();
-  double hi = -std::numeric_limits<double>::infinity();
   std::vector<double> completed(n);
   for (size_t i = 0; i < n; ++i) {
     completed[i] = evaluated[i] ? q_vals[i] : v_mix;
     lo = std::min(lo, completed[i]);
-    hi = std::max(hi, completed[i]);
   }
   const double scale = static_cast<double>(eb.c_visit) * static_cast<double>(eb.c_scale);
-  const double span = eb.rescale_values
-      ? std::max(hi - lo, 1e-8)
-      : std::max(2.0 * value_clip, 1e-6);
+  const double span = std::max(2.0 * value_clip, 1e-6);
   for (size_t i = 0; i < n; ++i) {
     (*sigma_out)[i] = scale * (completed[i] - lo) / span;
   }

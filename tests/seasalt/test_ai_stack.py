@@ -136,7 +136,6 @@ def test_cuda_fp16_gamesession_get_ai_action_and_mcts_profile():
                     "gumbel_c_visit": 50.0,
                     "gumbel_c_scale": 1.0,
                     "gumbel_num_considered": 16,
-                    "gumbel_rescale_values": False,
                 },
             )
             act = res["action"] if isinstance(res, dict) else int(res)

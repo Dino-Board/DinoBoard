@@ -204,7 +204,6 @@ def test_cpp_unified_search_spec_params_json_and_validation():
             "gumbel_num_considered": 4,
             "gumbel_c_visit": 25.0,
             "gumbel_c_scale": 0.2,
-            "gumbel_rescale_values": False,
         }
         gumbel_json = {
             "algorithm": "gumbel",
@@ -212,7 +211,6 @@ def test_cpp_unified_search_spec_params_json_and_validation():
                 "gumbel_num_considered": 4,
                 "gumbel_c_visit": 25.0,
                 "gumbel_c_scale": 0.2,
-                "gumbel_rescale_values": False,
             }),
         }
 
