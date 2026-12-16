@@ -52,10 +52,14 @@
         "initial": 0.8,
         "final": 0.1,
         "halflife_plies": 10
-      }
+      },
+      "world_cap": 32,
+      "search": {}
     },
     "eval": {
-      "simulations": 1000
+      "simulations": 1000,
+      "world_cap": 32,
+      "search": {}
     }
   },
   "heuristic_guidance": {
