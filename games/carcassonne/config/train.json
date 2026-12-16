@@ -72,12 +72,14 @@
         "initial": 1.25,
         "final": 1.1,
         "halflife_plies": 11
-      }
+      },
+      "search": {}
     },
     "eval": {
       "simulations": 2000,
       "world_cap": 200,
-      "temperature": 0.0
+      "temperature": 0.0,
+      "search": {}
     }
   },
   "heuristic_guidance": {
