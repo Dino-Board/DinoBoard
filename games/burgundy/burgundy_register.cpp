@@ -385,7 +385,22 @@ board_ai::GameBundle make_burgundy(const std::string& game_id, std::uint64_t see
     const auto& d = board_ai::checked_cast<BurgundyState>(final_state).data;
     const auto& p0 = d.players[0];
     const auto& p1 = d.players[1];
-    return {
+    std::array<std::array<int, kNumBuildings>, kNumPlayers> bld{};
+    std::array<int, kNumPlayers> bld_tot{0, 0};
+    for (int s = 0; s < kNumPlayers; ++s) {
+      const auto& ps = d.players[at(s)];
+      uint64_t m = ps.filled_mask;
+      while (m != 0) {
+        const int h = __builtin_ctzll(m);
+        m &= (m - 1);
+        const int b_id = tile_building(ps.duchy[at(h)]);
+        if (b_id >= 0 && b_id < kNumBuildings) {
+          ++bld[at(s)][at(b_id)];
+          ++bld_tot[at(s)];
+        }
+      }
+    }
+    std::map<std::string, double> stats = {
         {"max_vp", static_cast<double>(std::max(p0.vp, p1.vp))},
         {"min_vp", static_cast<double>(std::min(p0.vp, p1.vp))},
         {"mean_vp", 0.5 * static_cast<double>(p0.vp + p1.vp)},
@@ -396,7 +411,14 @@ board_ai::GameBundle make_burgundy(const std::string& game_id, std::uint64_t see
         {"knowledge_vp", 0.5 * static_cast<double>(p0.score_cat[5] + p1.score_cat[5])},
         {"filled_hexes", 0.5 * static_cast<double>((kNumHexes - p0.empty_hex_count()) +
                                                     (kNumHexes - p1.empty_hex_count()))},
+        {"bldg_placed", 0.5 * static_cast<double>(bld_tot[0] + bld_tot[1])},
     };
+    for (int b_id = 0; b_id < kNumBuildings; ++b_id) {
+      const std::string suf = std::to_string(b_id);
+      stats["_s0_bld_" + suf] = static_cast<double>(bld[0][at(b_id)]);
+      stats["_s1_bld_" + suf] = static_cast<double>(bld[1][at(b_id)]);
+    }
+    return stats;
   };
 
   b.external_state_loader = load_burgundy_external;
