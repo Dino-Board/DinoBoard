@@ -1660,6 +1660,13 @@ def run_training_loop(
         return eps, stats, time.perf_counter() - t_s
 
     pending_sp: tuple[int, Any, Any, float, float, int, bool, bool] | None = None
+    is_burgundy = game_id.startswith("burgundy")
+    burgundy_telem_every = int(train_cfg.get("checkpoint_every", runtime_cfg.get("checkpoint_every", 0)) or 25)
+    prev_was_klent_step = bool(
+        start_step > 1
+        and klent_trainer is not None
+        and _compute_step_schedules(start_step - 1, guidance_trigger_step)[0] == 0.0
+    )
 
     try:
         for step in range(start_step, steps + 1):
@@ -2278,6 +2285,8 @@ def run_training_loop(
                 for k, v in cs.items():
                     custom_keys.setdefault(k, []).append(float(v))
             for k, vs in sorted(custom_keys.items()):
+                if k.startswith("_"):
+                    continue
                 avg = sum(vs) / len(vs)
                 # Rate-like keys (averages already in [0,1]) need more precision
                 # than count-like keys; the convention is `_rate` suffix.
@@ -2290,6 +2299,27 @@ def run_training_loop(
                 + ")"
             )
             logger.info(", ".join(log_parts))
+
+            if is_burgundy:
+                from .burgundy_telemetry import log_burgundy_building_telemetry, should_log_burgundy_telemetry
+                if should_log_burgundy_telemetry(step, steps, klent_step, prev_was_klent_step, burgundy_telem_every):
+                    log_burgundy_building_telemetry(
+                        step=step,
+                        episodes=episodes,
+                        output_dir=output_dir,
+                        logger=logger,
+                        token_dim=variable_token_dim,
+                        net=export_net,
+                        device=device,
+                        is_ppo_step=ppo_step,
+                        is_klent_step=klent_step,
+                        klent_cfg=klent_cfg,
+                        klent_q_head=export_klent_q_head,
+                        cpo_cfg=cpo_cfg,
+                        cpo_heads=export_cpo_heads,
+                        cpo_gamma=_active_cpo_gamma(),
+                    )
+            prev_was_klent_step = bool(klent_step)
 
             if eval_every > 0 and step % eval_every == 0:
                 eval_model = current_model_path
