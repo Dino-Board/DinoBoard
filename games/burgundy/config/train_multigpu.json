@@ -101,13 +101,15 @@
         "initial": 0.85,
         "final": 0.1,
         "halflife_plies": 12
-      }
+      },
+      "search": {}
     },
     "eval": {
       "simulations": 256,
       "world_cap": 64,
       "c_puct": 1.0,
-      "fpu_reduction": 0.2
+      "fpu_reduction": 0.2,
+      "search": {}
     }
   },
   "heuristic_guidance": {
