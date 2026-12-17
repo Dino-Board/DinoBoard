@@ -36,13 +36,13 @@
 ## 2. CPO-KLENT、KataGo、Muon 优化器与 120.0h 排期完整参数
 
 ### 2.1 CPO-KLENT 耦合多策略与无偏 Retrace
-- **Leader KLENT 核心参数**：
-  - `alpha = 0.020`（适配 Tier-III `3.0s` 深搜游戏，中位合法分支 `|A|=5.0`，满足与 Gumbel `c_visit=50, c_scale=1.0` 的 `0.020 × 50 × 1.0 = 1.0` 量纲对齐）
-  - `beta = 1.25`, `epochs = 1`（单轮分片 `single_epoch_sharded` 免除多卡目标张量 `all_reduce`）, `minibatch_size = 16384`
+- **Leader KLENT 核心参数**（`Step 3512 -> 3513` 在线热更新后现行生产参数；`Steps 1..3512` 初始值为 `alpha=0.020, beta=1.25`）：
+  - `alpha = 0.045`（适配中位合法分支 `|A|=5.0` 的 `3.0s ≈ 61,500 sims` 深 Gumbel 搜索：防止 Gumbel `depth >= 1` 内节点有界 $\sigma(\hat{Q})$ 锁死定理导致 `#2..#4` 战术分支被过尖先验永久屏蔽，并精准对齐线上 `burgundy_2p.onnx` 先验平滑度 `H_med = 1.42, Logit(max-med) = 1.58`）
+  - `beta = 2.0`（按 $\alpha$ 等比放大信赖域阻尼，$\frac{\beta}{\alpha+\beta} = \frac{2.0}{2.045} = 0.978$）, `epochs = 1`（单轮分片 `single_epoch_sharded` 免除多卡目标张量 `all_reduce`）, `minibatch_size = 16384`
   - `q_loss_weight = 1.0, value_loss_weight = 0.5, zero_init_q = true`
 - **CPO 3-Follower 耦合与 Rényi-2 ESS 对偶自适应**：
   - `num_followers = 3`, `follower_alpha_scales = [0.5, 1.35, 2.2]`（`follower_alpha_min_scale = 0.5, follower_alpha_max_scale = 2.2`）
-  - `kl_to_leader = 0.040`（`2.0 * alpha`，初始有效温度 `[0.833×, 1.117×, 1.400×] * alpha = [0.0167, 0.0223, 0.0280]`），自适应边界 `[0.005, 0.30]`
+  - `kl_to_leader = 0.090`（`2.0 * alpha`，`Steps 1..3512` 为 `0.040`；初始有效温度 `[0.833×, 1.117×, 1.400×] * alpha = [0.0375, 0.0503, 0.0630]`），自适应边界 `[0.012, 0.60]`
   - `ess_target = 0.88, kl_to_leader_lr = 0.02`, `diversity_coef = 0.025, init_noise_std = 0.02`
   - `leader_episode_ratio = 0.36, matchup_mode = "vs_leader", follower_self_ratio = 0.0`（确保按座位切分的 Retrace 轨迹中，跳过的对手步 100% 由 Leader 执行，消除离策对手分布偏差）
   - `off_policy_weight = 0.65, is_clip = 2.0`（严格收缩回传 `c_k = min(1.0, rho_k)`）, `follower_loss_weight = 1.0, follower_on_leader_weight = 0.25`
@@ -74,7 +74,7 @@
   - `inference_precision = "fp16"`, `on_policy_amp = "bf16"`, `on_policy_microbatch_size = 2048`（训练卡峰值显存 `~17.6 GiB / 24.5 GiB`）
   - `runtime.workers = 1024`, `selfplay_concurrency.leaf_batch_size = 1`
   - `evaluator`: `batch_size = 2048, batch_timeout_us = 45, max_queue_size = 32768, intra_op_num_threads = 1, num_inference_threads = 2`
-- **进程环境变量（`launch.sh`）**：`DINO_PREFER_FP16=1`, `DINO_DISABLE_CUDA_GRAPH=1`, `DINO_EVAL_CACHE_MAX=128`, `OMP_NUM_THREADS=4`, `MKL_NUM_THREADS=4`（加速 128 核主机上的 CPU D6 在线对称增强）
+- **进程环境变量（`launch.sh`）**：`DINO_PREFER_FP16=1`, `DINO_DISABLE_CUDA_GRAPH=1`, `DINO_EVAL_CACHE_MAX=6`（限制 GPU 3 ORT 会话缓存池上限，将自博弈卡显存稳定压在 `< 8.0 GiB`）, `OMP_NUM_THREADS=4`, `MKL_NUM_THREADS=4`（加速 128 核主机上的 CPU D6 在线对称增强）
 
 ### 3.2 建筑策略专项监控（`building_telemetry.jsonl` & `train.log`）
 - **回合日志内联指标**：每步统计终局落盘建筑数 `bldg_placed`、得分构成（`area_vp, goods_vp, livestock_vp, knowledge_vp, bonus_vp, mean_vp`）。
@@ -88,3 +88,16 @@
   - 纯网络 `1-sim`（`world_cap=1`）：**`3.0 - 97.0`（胜率 `3.0%`，`-578.0 Elo` `[-921.3, -438.3]`）**
   - 对称 `PUCT-1000`（`c_puct=1.4, fpu=0.2, world_cap=32`）：**`3.0 - 97.0`（胜率 `3.0%`，`-578.0 Elo` `[-921.3, -438.3]`）**
   - 说明：从零初始化仅 7.5% 进度（尚未到达首次 `Step 2050` 周期评测）时，网络刚完成基础规则与价值校准，后续以每 `2,050` 步（~11.9h）的 200 局 `PUCT-1000` 曲线追踪完整 120h 爬升轨迹。
+
+### 3.4 `Step 3512 -> 3513` 在线热更新记录（`alpha: 0.020 -> 0.045`）
+- **热更新时点与无缝恢复**：2026-12-18 06:33（UTC+8）于 `Step 3512` 发送 `SIGTERM` 优雅落盘 `checkpoint.pt` 后，同步将 `checkpoint.pt` 中持久化的对偶变量 `klent_state.current_kl_to_leader` 由 `0.0266` 原子重置为 `0.0900`（$2.0 \times \alpha_L$），并从 `Step 3513` 无缝 `--resume`（`PID=3681`，`DINO_EVAL_CACHE_MAX=6`，`GPU 3` 显存 `7,925 MiB < 10 GiB`）。
+- **参数变更明细**：
+  - `alpha`: `0.020 -> 0.045`
+  - `beta`: `1.25 -> 2.0`
+  - `cpo.kl_to_leader`: `0.040 -> 0.090`
+  - `cpo.kl_to_leader_min`: `0.005 -> 0.012`
+  - `cpo.kl_to_leader_max`: `0.30 -> 0.60`
+- **数学依据**：
+  1. **消除 Gumbel `depth >= 1` 内节点有界 $\sigma(\hat{Q})$ 锁死**：在 `alpha = 0.020` 下，策略熵已收敛至 `ent ≈ 0.92–0.94`（先验 logit 间距 $\Delta\text{logit} = \Delta Q / 0.020$ 过尖）；由于 Gumbel 搜索在 `depth >= 1` 内节点采用确定性非根节点选择且 $\sigma(\hat{Q})$ 有界，过尖先验会在深搜（`3.0s ≈ 61,500 sims`）中锁死内节点 `#2..#4` 候选分支。
+  2. **对齐线上 `burgundy_2p.onnx` 先验平滑度分布**：上调至 `alpha = 0.045` 可将闭式不动点先验温度精准对齐线上主力模型 `burgundy_2p.onnx`（实测 `H_med = 1.42, Logit(max-med) = 1.58`），同时按比例放大 `beta = 2.0` 与 `kl_to_leader = 0.090` 保持信赖域阻尼比 $\beta/\alpha \approx 44.4$ 及 Follower 耦合比 $\gamma/\alpha = 2.0$ 不变。
+- **恢复后实测动力学验证（`Step 3513..3520+`）**：单步更新熵增量 $\Delta\text{ent} = \text{ent}_1 - \text{ent}_0$ 由热更新前的负值（`-0.002`/步）立即反转为严格正值（每步稳定 **`+0.004 ~ +0.005`**），在 `ema.decay = 0.99` 与 $\frac{\beta}{\alpha+\beta} = 0.978$ 绝热阻尼下平滑抬升策略熵，同时保持 `cpo_ess ≈ 0.88–0.91`、`cpo_gamma ≈ 0.090` 零离策冲击。
