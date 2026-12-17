@@ -1133,13 +1133,7 @@ bool can_use_gray_tile(const State& s, int p, int bit);
 void award_bonus_tile(State& s, int p, BonusTile tile, Chance&) {
   Player& pl = s.players[p];
   switch (tile) {
-    case kTileSponsorGray:
-      pl.gray_tiles |= (1u << kGraySponsor);
-      if (!g_upstream_rules && can_use_gray_tile(s, p, kGraySponsor)) {
-        int fi = push(s, FrameKind::paid_sponsor, p);
-        frame(s, fi).d[0] = 1;  // optional immediate use of gray sponsor tile (skip keeps tile)
-      }
-      break;
+    case kTileSponsorGray: pl.gray_tiles |= (1u << kGraySponsor); break;
     case kTileIgnore3: pl.gray_tiles |= (1u << kGrayIgnore3); break;
     case kTileExtraShift: pl.gray_tiles |= (1u << kGrayExtraShift); break;
     case kTileWildIcon: pl.gray_tiles |= (1u << kGrayWildIcon); break;
@@ -1201,8 +1195,21 @@ bool can_use_gray_tile(const State& s, int p, int bit) {
     return false;
   }
   if (bit == kGrayIgnore3) {
-    FrameKind fk = s.top().kind;
-    return !s.ignore3_active && (fk == FrameKind::turn || fk == FrameKind::act_animals || fk == FrameKind::extra_action);
+    if (s.ignore3_active || s.top().kind != FrameKind::act_animals) return false;
+    const int fi = s.stack_n - 1;
+    if (s.stack[fi].d[fd::animals_phase] == fd::kAnimalsTake) return false;
+    OptionsFn fn = registry().options[static_cast<int>(FrameKind::act_animals)];
+    State tmp0 = s;
+    tmp0.stack[fi].d[fd::animals_can_a1] = 0;
+    std::vector<Option> opts0, opts1;
+    fn(tmp0, fi, opts0);
+    State tmp1 = tmp0;
+    tmp1.ignore3_active = true;
+    fn(tmp1, fi, opts1);
+    for (const Option& o : opts1) {
+      if (o.head != Head::done && std::find(opts0.begin(), opts0.end(), o) == opts0.end()) return true;
+    }
+    return false;
   }
   if (bit == kGrayExtraShift) {
     for (int t = 0; t < kNumTasks; ++t) {
@@ -1211,8 +1218,20 @@ bool can_use_gray_tile(const State& s, int p, int bit) {
     return false;
   }
   if (bit == kGrayWildIcon) {
-    FrameKind fk = s.top().kind;
-    return !s.wild_icon_active && (fk == FrameKind::turn || fk == FrameKind::act_association || fk == FrameKind::extra_action);
+    if (s.wild_icon_active || s.top().kind != FrameKind::act_association) return false;
+    const int fi = s.stack_n - 1;
+    if (s.stack[fi].d[fd::assoc_remaining] < 5) return false;
+    OptionsFn fn = registry().options[static_cast<int>(FrameKind::act_association)];
+    State tmp0 = s;
+    std::vector<Option> opts0, opts1;
+    fn(tmp0, fi, opts0);
+    State tmp1 = s;
+    tmp1.wild_icon_active = true;
+    fn(tmp1, fi, opts1);
+    for (const Option& o : opts1) {
+      if (o.head == Head::support && std::find(opts0.begin(), opts0.end(), o) == opts0.end()) return true;
+    }
+    return false;
   }
   return false;
 }

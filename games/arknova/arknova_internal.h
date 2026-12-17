@@ -82,6 +82,7 @@ int find_frame(const State& s, std::uint16_t uid);  // stack index, or -1 when n
 namespace fd {
 constexpr int phase = 0;  // turn_end, extra_end, final_scoring, break
 constexpr int extra_end_owner = 1;
+constexpr int no_multiplier = 2;  // 1 when action started without a Multiplier token
 constexpr int break_order_n = 1, break_order = 2;
 constexpr int extra_actions = 0, extra_optional = 1, extra_owner = 2;  // actions: bit mask
 constexpr int tile_space = 0;
@@ -141,6 +142,7 @@ void turn_options(State& s, std::vector<Option>& out);
 bool is_turn_option(const Option& o);
 void turn_apply(State& s, const Option& o, Chance& ch);
 void award_bonus_tile(State& s, int p, BonusTile tile, Chance& ch);
+bool can_use_gray_tile(const State& s, int p, int bit);
 bool card_in_game(const State& s, CardIdx c);
 IconCounts effective_card_icons(const State& s, CardIdx c);
 int effective_project_slot_req(const State& s, CardIdx project, int slot_idx);
@@ -205,6 +207,7 @@ bool sponsors_action_open(const State& s, int fi);
 bool association_action_open(const State& s, int fi);
 bool okapi_stable_open(const State& s, int p);
 bool person_sponsor_open(const State& s, int p);
+bool paid_sponsor_open(const State& s, int p);
 
 // ---- options -------------------------------------------------------------------------
 

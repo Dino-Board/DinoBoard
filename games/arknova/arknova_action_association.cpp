@@ -239,7 +239,15 @@ bool can_assoc4_draw(const State& s, int p, const Frame& f) {
 bool anything_possible(const State& s, int p, const Frame& f) {
   std::vector<Option> opts;
   task_options(s, p, f.d[fd::assoc_remaining], f.d[fd::assoc_used], f.d[fd::assoc_side2], opts);
-  return !opts.empty() || can_donate(s, p, f) || can_assoc4_draw(s, p, f);
+  if (!opts.empty() || can_donate(s, p, f) || can_assoc4_draw(s, p, f)) return true;
+  if (s.marine_worlds && !s.wild_icon_active && f.d[fd::assoc_remaining] >= 5 &&
+      (s.players[p].gray_tiles & (1u << kGrayWildIcon))) {
+    State tmp = s;
+    tmp.wild_icon_active = true;
+    task_options(tmp, p, f.d[fd::assoc_remaining], f.d[fd::assoc_used], f.d[fd::assoc_side2], opts);
+    return !opts.empty();
+  }
+  return false;
 }
 
 bool association_feasible(State& s, int p, int strength) {
@@ -247,7 +255,14 @@ bool association_feasible(State& s, int p, int strength) {
   if (s.marine_worlds && action_variant(s, p, kAssociation) == 4 && !upg && strength >= 5) return true;
   std::vector<Option> opts;
   task_options(s, p, strength, 0, upg, opts);
-  return !opts.empty();
+  if (!opts.empty()) return true;
+  if (s.marine_worlds && !s.wild_icon_active && strength >= 5 && (s.players[p].gray_tiles & (1u << kGrayWildIcon))) {
+    s.wild_icon_active = true;
+    task_options(s, p, strength, 0, upg, opts);
+    s.wild_icon_active = false;
+    return !opts.empty();
+  }
+  return false;
 }
 
 void association_start(State& s, int p, int strength) {
@@ -270,7 +285,7 @@ void association_options(State& s, int fi, std::vector<Option>& out) {
   }
   if (can_donate(s, p, f)) out.push_back(opt(Head::donate));
   if (can_assoc4_draw(s, p, f)) out.push_back(opt(Head::assoc_draw));
-  if (f.d[fd::assoc_used]) out.push_back(opt(Head::done));
+  if (f.d[fd::assoc_used] || out.empty()) out.push_back(opt(Head::done));
 }
 
 void put_project_in_play(State& s, CardIdx project) {

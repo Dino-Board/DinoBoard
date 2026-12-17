@@ -169,7 +169,7 @@ bool requirements_ok(const State& s, int p, CardIdx c) {
   int unmet = unmet_requirements(s, p, c);
   if (unmet == 0) return true;
   int allowance = has(pl, 263) && is_large(c) ? 1 : 0;
-  allowance += map_condition_allowance(pl);
+  if (is_animal(c)) allowance += map_condition_allowance(pl);
   if (s.marine_worlds && is_animal(c)) {
     if (pl.camouflage_left > 0) allowance += 1;
     if (s.ignore3_active) allowance += 3;
