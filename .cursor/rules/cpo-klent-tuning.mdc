@@ -1,5 +1,5 @@
 ---
-description: "DinoBoard 无搜索耦合多策略强化学习 CPO-KLENT 超参调优与数学理论手册 — 涵盖 KLENT 闭式不动点解耦、alpha 物理量纲与三档桌游标度律、CPO Follower 双 KL 有效温度坍缩陷阱与 Rényi-2 ESS 对偶自适应耦合、Off-Policy Retrace c_k<=1 收缩回传防 v_loss 爆炸、耦合 JSD/Muon/对手池/单波融合自弈协同及日志症状排障。凡涉及配置或调优 train_klent.json、设定 alpha/beta/kl_to_leader/ess_target、衔接 Gumbel SFT/3.0s 搜索或排查 KLENT/CPO 训练异常时使用。"
+description: "DinoBoard 无搜索耦合多策略强化学习 CPO-KLENT 超参调优与数学理论手册 — 涵盖 KLENT 闭式不动点解耦、Gumbel 内节点（depth>=1）有界 sigma(Q) 锁死定理与先验平滑度目标律、alpha 物理量纲与三档桌游标度表、CPO Follower 双 KL 有效温度坍缩陷阱与 Rényi-2 ESS 对偶自适应、Off-Policy Retrace c_k<=1 收缩回传防 v_loss 爆炸、耦合 JSD/Muon/对手池/单波融合自弈协同及日志排障。凡涉及配置或调优 train_klent.json、设定 alpha/beta/kl_to_leader/ess_target、衔接 Gumbel/MCTS 3.0s 搜索或排查 KLENT/CPO 训练异常时使用。"
 globs:
   - "games/**/config/train*.json"
   - "training/**/*.py"
@@ -19,10 +19,15 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
    - `alpha` 与动作价值差 $\Delta Q(s) = Q^*(s,a^*) - Q^*(s,a_2) \in [0, 2]$（**单步次优动作造成的终局胜率折损**，$z\in\{-1,+1\}$ 下 $1\%$ 胜率差对应 $\Delta Q = 0.02$）同量纲。要求最优动作在稳态中占优且早期不过拟合 MC 噪声 $\sigma_Q$，必须满足：
      $$\sigma_Q < \alpha_L \lesssim \frac{\Delta Q}{2 + \ln |\mathcal{A}_{\text{eff}}(s)|}$$
    - **CPO 降熵红利**：多 Follower 承担高温探索并通过 Off-Policy 喂给 Leader，Leader 无需靠自身高熵防锁死，其 `alpha` **可比单策略 KLENT 压低 ~30%**。
-   - **推理部署二分法与 Gumbel `c_scale` 量纲耦合（关键避坑）**：
-     - **指数锐化真相**：KLENT 不动点 $\pi^*_L \propto \exp(Q^*/\alpha_L)$ 是**指数玻尔兹曼分布**（$\alpha_L=0.02 \Rightarrow \text{Logit} \approx 50\,Q^*$），比蒸馏多项式访问计数 $N \propto P/(1+\Delta Q)$ 的传统 MCTS 网络**尖锐得多**（璀璨宝石 2,383 局面实测：$\alpha_L=0.02$ 新网中盘中位熵仅 `0.61`、Top-1 达 `74%`、`Logit(max-med)=12.7`，远尖于 MCTS 旧网的熵 `1.35`、`Logit(max-med)=4.8`；注意训练日志 `ent0` 混有探索步与残局，比实际标准中盘高 ~30%）。
-     - **按目标搜索预算定 `alpha`**：**① 裸网直出 (`sims=1`) 或中小搜索 (`100~2,000` sims)** 需偏锐利的 `alpha`（`0.012 ~ 0.020`）防浅树浪费模拟；**② 上线 `3.0s` 大预算深树搜索 (`3 万 ~ 12 万+` sims) 切忌把 `alpha` 压得过低（更无需做降熵锐化 SFT）**——过尖先验会把冷门妙手压至 $P \sim 10^{-6}$，导致大预算 `PUCT` 被 `fpu_reduction` 永久锁死（实测 `120k` PUCT 反亏 `-48 Elo`）。面向大搜索上线应**保持略温和的 `alpha`（中分支 `0.022 ~ 0.030`、大分支重策 `0.015 ~ 0.022`，或推理期对先验 Logit 除温度 $T \approx 1.3\text{--}1.8$）**，并**强制搭配裸 `gumbel`（top-$m=16$ 直接按原始 Logit 取候选强制分配访问，相对 PUCT 可追回 `+40 Elo`）**。
-     - **`c_scale` 自动对齐**：在 $c_{\text{visit}}=50$ 下，CPO-KLENT $\text{Logit} \approx Q^*/\alpha_L$ 使 $\alpha_L \approx 0.02$ 天然与 **`gumbel_c_scale = 1.0`** 满足 $\alpha_L \cdot c_{\text{visit}} \cdot c_{\text{scale}} \approx 1$ 的 1:1 量纲匹配（而高熵 MCTS 旧网 Logit 跨度减半，往往需配 `c_scale = 0.5`）。
+   - **Gumbel 内节点（`depth >= 1`）有界 $\sigma(\hat{Q})$ 锁死定理（`engine/search/net_mcts.cpp`: `gumbel_sigma_q`, `gumbel_interior_edge`）**：
+     - **指数锐化与根节点幻觉**：KLENT 不动点 $\pi^*_L \propto \exp(Q^*/\alpha_L)$ 是**指数玻尔兹曼分布**（比蒸馏多项式访问计数 $N \propto P/(1+\Delta Q)$ 的传统 MCTS 网络尖锐得多；且日志 `ent0` 混有探索前缀与残局，标准中盘实际比 `ent0` 再尖 ~30%）。裸 Gumbel 的 `top-m` Sequential Halving **仅在根节点（`depth = 0`）** 绕开了尖锐 softmax 先验！
+     - **内节点 $(1+N_1)$ 抵消与有界抬升**：在**所有内节点（`depth >= 1`，含对手反击与第 2 层起后续变化）**，`gumbel_interior_edge` 确定性追踪 $\pi' = \operatorname{softmax}(\log \pi_0 + \sigma(\hat{Q}))$（选 $\arg\max_a [\pi'(a) - N(a)/(1+\sum N)]$）。当仅主分支 $a_1$ 被访问 $N_1$ 次时，未访问分支的混合价值差 $v_{\text{mix}} - q(a_1) = \frac{V_{\text{raw}} - q(a_1)}{1 + N_1}$ 以 $1/(N_1+1)$ 衰减，与 $\sigma(\hat{Q})$ 的 $(c_{\text{visit}} + N_1)$ 放大因子**精确抵消**：
+       $$\lim_{N_1 \to \infty} \left[\sigma(\hat{Q}_{\text{unvisited}}) - \sigma(\hat{Q}_{a_1})\right] = \frac{c_{\text{scale}}}{2}\bigl(V_{\text{raw}} - q(a_1)\bigr) \in [-c_{\text{scale}}, +c_{\text{scale}}]$$
+       不同于 PUCT 无上界的 $\sqrt{N}$ 奖励，Gumbel 对内节点未访问防守/后续手段的抬升**渐近有界（$c_{\text{scale}}=1.0$ 时至多 `~0.5–1.0` logit）**！同时在自弈训练期，过低 `alpha`（$\le 0.020$）也会饿死 `#2..#5` 候选的在策采样（$\pi(a_{3..5}) < 10^{-3}$），导致次优分支 $Q(s,a)$ 欠校准。
+     - **实证铁证（Splendor & Burgundy）**：
+       - **璀璨宝石 `splendor`**：`alpha = 0.020` 收敛至 `Logit(max - med) = 12.71, Top-1 = 74.0%, H = 0.869`（MCTS 基准网为 `Logit(max - med) = 4.78, H = 1.350`）。在 A-B-B-A 对抗 MCTS 基准中，KLENT (`0.020`) 在 **`1 sim` 胜率 `52.5%`**、**`200 sims` 升至 `54.5%`**（根节点 `m=16` 主导），但 **`2,000 sims` 跌回 `50.0%`**、**`111,000 sims` 反跌至 `48.75%`**——因内节点需 $10^4+$ 次访问才能展开 `#3..#4` 战术反击（$\pi' \sim 10^{-4}$）！
+       - **勃艮第城堡 `burgundy`**（`N=1,060` 真实局面）：MCTS 基准 `burgundy_2p.onnx` 为 `H_med = 1.416, Top-1 = 48.0%, Logit(max - med) = 1.58`（内节点仅需 `5–15` 次访问即展开 `#2..#5` 应手）；而 `alpha = 0.020` 仅训至 `Step 1,500`（`7.5%` 进度）便已锐化 `2.0×`（`Logit(max - med) = 3.11, Top-1 = 62.2%`），`1 -> 1,000` PUCT sims 零增益！
+     - **目标先验平滑度铁律与 `c_scale` 对齐**：凡需挂载 MCTS/Gumbel 搜索（`1k ~ 120k` sims）部署的模型，设定 `alpha` 必须使收敛态满足 **`Logit(max - med) ∈ [1.8, 4.8]`** 且 **`Top-1` 均值 `∈ [45%, 60%]`**（对齐 MCTS 先验平滑度；若试训前中期发现 `Logit(max - med)` 已突破 `2.8 ~ 3.5`，立即按线性标度 $\alpha_{\text{new}} \approx \alpha_{\text{old}} \cdot \frac{\text{max-med}_{\text{cur}}}{\text{max-med}_{\text{target}}}$ 等比上调 `alpha` 并 `--resume`）。搜索期配裸 `gumbel`（`m=16`），按量纲式 $\alpha_L \cdot c_{\text{visit}} \cdot c_{\text{scale}} \approx 1$（$c_{\text{visit}}=50$）设置 `gumbel_c_scale ≈ 0.4 ~ 0.6`（`1-sim` 低 `alpha≈0.02` 模型则配 `c_scale = 1.0`）。
 3. **Follower 双 KL 有效温度坍缩陷阱与 ESS 对偶自适应**：
    - Follower $i$（温度 $\alpha_i = s_i \alpha_L$，向 Leader 耦合强度 $\gamma = \texttt{kl\_to\_leader}$）在 $Q^*_{F_i}=Q^*$ 下的稳态不动点满足 $\pi^*_{F_i}(a\mid s) \propto \exp(Q^*(s,a)/\alpha_{i,\text{eff}})$，其**真实有效温度**为：
      $$\alpha_{i,\text{eff}} = \alpha_L \cdot \frac{\alpha_i + \gamma}{\alpha_L + \gamma} = \alpha_L \cdot \frac{s_i + \gamma/\alpha_L}{1 + \gamma/\alpha_L}$$
@@ -36,13 +41,15 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
 
 按 **① 单局步数与单步容错 $\Delta Q$**、**② 有效分支数 $\ln|\mathcal{A}_{\text{eff}}|$**、**③ 随机发牌/骰子方差 $\sigma_Q$** 对号入座：
 
-| 桌游档位与典型代表 | 特征画像（步数 / 分支 / 随机度） | 裸网 / 中小搜索 (`≤2k` sims) `alpha`（退火 / 固定） | `3.0s` 大预算深搜 (`30k~120k` sims) 推荐 `alpha` | 推荐 `beta` / `epochs` | 推荐 `kl_to_leader` 初值（配 `ess_target`） |
+| 桌游档位与典型代表 | 特征画像（步数 / 分支 / 随机度） | `1-sim` 裸网直出专用 `alpha` | `3.0s` 大预算深搜部署推荐 `alpha`（目标 `Logit(max-med) ∈ [1.8, 4.8]`） | 推荐 `beta` / `epochs` | 推荐 `kl_to_leader` 初值（配 `ess_target`） |
 |---|---|---|---|---|---|
-| **I. 短局强随机小分支**<br>牛头王 `6nimmit` / 海盐折纸 `seasalt` / 政变 `coup` | `10~35` 步，战术暴击 $\Delta Q$ 大，分支 `3~12`，暗牌/盲抽方差高 | `0.040 → 0.015`<br>（固定 `0.022 ~ 0.028`） | **`0.028 ~ 0.035`** | `beta: 1.0 ~ 1.5`<br>`epochs: 1` | `0.06`（`ess_target: 0.88`） |
-| **II. 中局战术中分支**<br>璀璨宝石 `splendor` / 花砖物语 `azul` / 七大奇迹对决 `sevenwondersduel` | `40~70` 步，中度容错，分支 `15~45`，公开市场微随机 | `0.030 → 0.012`<br>（固定 `0.018 ~ 0.020`） | **`0.022 ~ 0.030`** | `beta: 0.3 ~ 0.6`<br>`epochs: 2` | `0.045`（`ess_target: 0.88`） |
-| **III. 长局大分支刷分重策**<br>勃艮第 `burgundy` / 森林混洗 `forestshuffle` / 工业革命 `brass` / 卡卡颂 `carcassonne` / 自然和弦 `harmonies` / 车票之旅 `tickettoride` / 方舟动物园 `arknova` | `80~200+` 步，单步微利累积 $\Delta Q \sim 0.02\text{--}0.05$，分支 `40~300+`（$\ln|\mathcal{A}|$ 稀释强） | `0.022 → 0.008`<br>（固定 `0.012 ~ 0.015`） | **`0.015 ~ 0.022`** | `beta: 0.5 ~ 1.5`<br>`epochs: 1 ~ 2` | `0.030`（`ess_target: 0.85`） |
+| **I. 短局强随机小分支**<br>牛头王 `6nimmit` / 海盐折纸 `seasalt` / 政变 `coup` | `10~35` 步，战术暴击 $\Delta Q$ 大，分支 `3~12`，暗牌/盲抽方差高 | `0.025 ~ 0.035` | **`0.045 ~ 0.060`** | `beta: 1.5 ~ 2.5`<br>`epochs: 1` | `0.10`（`~2.0× alpha`，`ess_target: 0.88`） |
+| **II. 中局战术中分支**<br>璀璨宝石 `splendor` / 花砖物语 `azul` / 七大奇迹对决 `sevenwondersduel` | `40~70` 步，中度容错，分支 `15~45`，公开市场微随机 | `0.020 ~ 0.028` | **`0.042 ~ 0.055`**<br>（如璀璨宝石推荐 `0.045 ~ 0.050`，压回 `Logit(max-med) ≈ 5.0`） | `beta: 1.0 ~ 2.0`<br>`epochs: 1 ~ 2` | `0.09`（`ess_target: 0.88`） |
+| **III. 长局重策刷分**<br>勃艮第 `burgundy` / 卡卡颂 `carcassonne` / 自然和弦 `harmonies` / 森林混洗 `forestshuffle` / 工业革命 `brass` / 方舟动物园 `arknova` | `80~200+` 步，单步微利累积 $\Delta Q \sim 0.02\text{--}0.05$，分支 `40~300+` | `0.018 ~ 0.025` | **`0.038 ~ 0.050`**<br>（如勃艮第生产锁定 **`0.045`**，`beta: 2.0`，`kl_to_leader: 0.090`） | `beta: 1.5 ~ 2.5`<br>`epochs: 1 ~ 2` | `0.08 ~ 0.10`（`ess_target: 0.86 ~ 0.88`） |
 
-> **工程注记**：当前 `KlentConfig` 为标量 `alpha` 时，优先取上表「固定单值 `alpha` 参考」，或在训练中后程通过 `--resume` 分两段按「初值 → 终值」阶梯退火（同步将 `kl_to_leader_min` 设为 `~0.25× alpha_final`）。启动前务必设环境变量 `export DINO_PREFER_FP16=1 DINO_EVAL_CACHE_MAX=128`。
+> **工程注记**：
+> 1. **`alpha` 在线校准**：优先按上表「`3.0s` 大预算深搜部署推荐 `alpha`」固定启动；若训练早期抽样评估真实局面发现 `Logit(max - med)` 已超 `2.8 ~ 3.5`（或 `Top-1 > 60%`），立即按 $\alpha_{\text{new}} \approx \alpha_{\text{old}} \cdot \frac{\text{max-med}_{\text{cur}}}{\text{max-med}_{\text{target}}}$ 上调 `alpha`（同步将 `kl_to_leader` 调至 `~2.0× alpha`、`kl_to_leader_min` 设为 `~0.25× alpha`）并 `--resume`。
+> 2. **显存与 ORT 缓存铁律（`DINO_EVAL_CACHE_MAX`）**：启动前设 `export DINO_PREFER_FP16=1`，但**切忌在 $T \ge 100$ tokens、带 2D `RelationBias` 且 `evaluator.batch_size >= 1024` 的重策大模型上盲目设 `DINO_EVAL_CACHE_MAX=128`**——每个缓存的 ORT Session 会独占 `~1.5–2.0 GiB` 的 `BFCArena` 显存池导致 OOM！应严格按 **`DINO_EVAL_CACHE_MAX = opponent_pool_max_distinct + 2`** 设置（例如 `6` 或保持默认 `8`）。
 
 ## 3. 标准 CPO-KLENT 生产配置模板（`train_klent.json`）
 
@@ -61,8 +68,8 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
   "training": {
     "algorithm": "klent",
     "klent": {
-      "alpha": 0.018,
-      "beta": 0.5,
+      "alpha": 0.045,
+      "beta": 2.0,
       "epochs": 2,
       "minibatch_size": 4096,
       "q_loss_weight": 1.0,
@@ -70,10 +77,10 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
       "zero_init_q": true,
       "cpo": {
         "num_followers": 3,
-        "kl_to_leader": 0.04,
+        "kl_to_leader": 0.09,
         "ess_target": 0.88,
         "kl_to_leader_lr": 0.02,
-        "kl_to_leader_min": 0.005,
+        "kl_to_leader_min": 0.01,
         "kl_to_leader_max": 0.5,
         "leader_episode_ratio": 0.34,
         "matchup_mode": "vs_leader",
@@ -124,14 +131,14 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
 
 | 日志症状（`klent:` / `cpo:` 段） | 核心数学/工程根因 | 立即处置方案 |
 |---|---|---|
-| `ent0/ent1` 高位横盘（`>1.8`），`PUCT` 评测 Elo 停滞，棋风软弱不封口 | **撞 QRE 熵地板**：$\alpha_L$ 相对单步胜率差 $\Delta Q / \ln|\mathcal{A}|$ 偏大，次优分支在 $\exp(Q/\alpha_L)$ 下持续分流概率 | 按第 2 节档位将 `alpha` 下调 `30%~50%`（如 `0.03 → 0.015`），或接短程 `c_scale=1.0` Gumbel SFT 破除熵地板 |
-| 前 200 步 `ent` 断崖跌破 `0.4`、开局套路锁死，`kl > 0.01` | **早熟坍缩**：热启动不足或 `alpha < \sigma_Q` 过拟合早期噪声，且 `beta` 过小导致单步策略剧变 | 提高初值 `alpha`、`beta` 提至 `0.5~1.5`（配 `epochs: 1`），确认开启 `zero_init_q: true`、`opening_exploration` 与 `midgame_start` |
-| `cpo: ess > 0.99`、`jsd < 0.002`、`is_dev < 0.03`，多 Follower 胜率几乎全等 | **Follower 克隆坍缩**：`kl_to_leader` ($\gamma$) 比 $\alpha_L$ 高一个数量级（如 `0.5 vs 0.03`），将 $\alpha_{i,\text{eff}}$ 全部压扁至 $\alpha_L$ | 将 `kl_to_leader` 降至 `1.5×~2.5× alpha`（`0.03~0.06`），开 `ess_target: 0.88` + 非对称 `follower_alpha_scales: [0.5, 1.35, 2.2]` + `diversity_coef: 0.02` |
+| `ent0/ent1` 持续虚高（`>2.2`）且真实局面 `Logit(max-med) < 1.5`、`Top-1 < 40%`，棋风软弱不封口 | **撞 QRE 熵地板**：$\alpha_L$ 偏大（如 `>0.07`），次优分支在 $\exp(Q/\alpha_L)$ 下过度分流概率 | 按第 2 节档位将 `alpha` 适度下调 `20%~35%` 至目标区间（锁定 `Logit(max-med) ∈ [1.8, 4.8]`），若仅需 `1-sim` 裸网部署可压至 `0.020~0.030` |
+| 前 200 步 `ent` 断崖跌破 `0.4`、开局套路锁死，`kl > 0.01` | **早熟坍缩**：热启动不足或 `alpha < \sigma_Q` 过拟合早期噪声，且 `beta` 过小导致单步策略剧变 | 提高 `alpha` 至第 2 节深搜档位（`0.04~0.05`）、`beta` 提至 `1.0~2.5`（配 `epochs: 1`），确认开启 `zero_init_q: true`、`opening_exploration` 与 `midgame_start` |
+| `cpo: ess > 0.99`、`jsd < 0.002`、`is_dev < 0.03`，多 Follower 胜率几乎全等 | **Follower 克隆坍缩**：`kl_to_leader` ($\gamma$) 比 $\alpha_L$ 高一个数量级（如 `0.5 vs 0.03`），将 $\alpha_{i,\text{eff}}$ 全部压扁至 $\alpha_L$ | 将 `kl_to_leader` 降至 `1.5×~2.5× alpha`（如 `0.08~0.10`），开 `ess_target: 0.88` + 非对称 `follower_alpha_scales: [0.5, 1.35, 2.2]` + `diversity_coef: 0.02` |
 | `cpo: ess < 0.55`、`f_wr < 0.35`、`is_dev > 0.6`，Leader `q_ev` 下滑 | **Follower 过度漂移**：高温倍率过大或 $\gamma$ 过小，Follower 沦为乱走喂招机器，污染 Off-Policy 分布 | 收紧 `ess_target` 至 `0.88~0.90`（或上调 `kl_to_leader_min`），将最高 `follower_alpha_scales` 从 `>2.5` 压回 `2.0~2.2`，`off_policy_weight` 降至 `0.5` |
 | `v_loss` / `q_loss` 突发 `> 2.0` 巨型尖峰，甚至梯度 NaN | **反向递推指数爆炸**：Off-Policy 回传误用了 `min(is_clip=2.0, rho_k)`（$\rho_k \in (1,2]$ 时 $(1-c_k)<0$ 导致 $2^m$ 震荡出界）或 `behavior_logp` 不一致 | 核查回传算子必须严格截断为 **Retrace $c_k = \min(1.0, \rho_k)$** 并对 $v_k \in [-1,1]$ 做凸组合裁剪；确保采样导出与训练使用同一 `behavior_logp` |
 | `cpo_gamma` 在 `[min, max]` 间呈数十步慢周期大幅正弦震荡 | **对偶步长超调**：Follower 策略滞后于 $\gamma$ 变化（需数步 SGD 才反映到自弈 `ess`），`kl_to_leader_lr >= 0.10` 在相位延迟下自激震荡 | 将 **`kl_to_leader_lr` 降至 `0.02`**（阻尼时间常数 ~50 步，彻底消除延迟反馈超调） |
 | 自弈胜率虚高但 `PUCT` 基准周期性回退，或总抽到远古弱快照虐菜 | **对手池循环遗忘 / 均匀采样低效**：池太小或均匀采样早期菜鸡快照，缺乏针对当前短板的质量配权 | 设 `opponent_pool_size: 20~24`、开启 **`opponent_pool_target_score: 0.55`**（优先抽取对当前 Leader 胜率接近 45% 的高质量难缠历史对手） |
-| `1k~2k` sims 评测大幅领先旧网，但 `10 万+` sims 大预算 `PUCT` 显著掉点 | **指数先验过尖锁死深层 PUCT**：$\exp(Q/\alpha_L)$ 将第 4~10 名妙手压至 $P \sim 10^{-6}$，跨不过 `fpu_reduction=0.2` | 上线搜索**必须切为裸 `gumbel`（`m=16, c_scale ≈ 1/(50·alpha)`）**绕开 softmax 压零；面向大搜索的新训任务将 `alpha` 适度放宽至第 2 节「`3.0s` 大预算深搜推荐 `alpha`」 |
+| `1~200` sims 胜率领先，但 `2k ~ 11 万+` sims 大搜索（含 Gumbel / PUCT）增益停滞甚至反输高熵旧网 | **内节点有界 $\sigma(\hat{Q})$ 锁死 & 过尖先验（$\alpha_L \le 0.02$）**：Gumbel `top-m` 仅解救根节点；`depth >= 1` 内节点 $\sigma(\hat{Q})$ 抬升渐近有界 $\le c_{\text{scale}}$（`~0.5–1.0` logit），`Logit(max-med) > 6` 时 `#3..#5` 战术反击需 $10^4+$ 访问才展开，且训练期次优分支 $Q$ 欠采样 | 按 $\alpha_{\text{new}} \approx \alpha_{\text{old}} \cdot \frac{\text{max-med}_{\text{cur}}}{\text{max-med}_{\text{target}}}$ 将 `alpha` 上调至第 2 节深搜档位（**`0.038 ~ 0.060`**，使收敛 `Logit(max-med) ∈ [1.8, 4.8]`、`Top-1 ∈ [45%, 60%]`）；对存量过尖模型推理期对先验 Logit 除温度 $T \approx 2.0\text{--}2.5$ 并配裸 `gumbel` |
 
 
 ## 5. 上线前关键工程协同检查清单
@@ -139,5 +146,5 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
 - [ ] **CPO 耦合防坍缩**：`kl_to_leader` 初值设为 `1.5×~2.5× alpha`，启用 `ess_target: 0.85~0.90` + `kl_to_leader_lr: 0.02`；`follower_alpha_scales` 采用非对称档位（如 `[0.5, 1.35, 2.2]`，严禁包含 `1.0`），`diversity_coef: 0.02`。
 - [ ] **Retrace 收缩与对称增强顺序**：轨迹反向价值回传严格使用 `c_k = min(1.0, rho_k)`（`is_clip: 2.0` 仅限策略/前向统计，禁入反向递推），且 `behavior_logp` 必须在对称增强（`symmetry_augmentation`）**之前**由采样策略精确记录或同步置换。
 - [ ] **Muon 优化器分组**：融合 QKV 投影拆分为 `3×[D, D]` 独立做 Newton-Schulz 正交化；所有 1D LayerNorm/bias 及 CPO `RoleConditionedFiLM` 条件调制层划归 **0 weight decay** 的 AdamW 组。
-- [ ] **对手池与单波融合吞吐**：`opponent_pool_size: 20~24` 配 `opponent_pool_target_score: 0.55` 及 `opponent_pool_max_distinct: 4`；自弈评估器启用单波融合 `cpo_PlayWave` ONNX（`evaluator.batch_size` 取 2 的整次幂 + `DINO_PREFER_FP16=1`）。
+- [ ] **对手池、单波融合吞吐与 ORT 缓存上限**：`opponent_pool_size: 20~24` 配 `opponent_pool_target_score: 0.55` 及 `opponent_pool_max_distinct: 4`；自弈评估器启用单波融合 `cpo_PlayWave` ONNX（`evaluator.batch_size` 取 2 的整次幂 + `DINO_PREFER_FP16=1`）；`$T \ge 100$` + 2D `RelationBias` 大模型严禁设 `DINO_EVAL_CACHE_MAX=128`，锁定 `DINO_EVAL_CACHE_MAX = opponent_pool_max_distinct + 2`（如 `6` 或默认 `8`）防 `BFCArena` 撑爆显存。
 - [ ] **完整数学推导与证明**：详见同目录 [reference.md](reference.md)（§1–§5）。

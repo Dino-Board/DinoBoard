@@ -36,22 +36,25 @@ DinoBoard 全程采用纯终局胜负回报 $z \in [-1, +1]$（胜 $+1$、负 $-
 2. **早期防噪锁死下界**：纯终局 MC 监督在训练前中期对动作价值的估计含不可约方差 $\sigma_Q(s,a)$。若 $\alpha_L \le \sigma_Q$，单次抽样幸运回报 $\varepsilon_Q \sim \sigma_Q$ 会被 $\exp(\varepsilon_Q/\alpha_L)$ 指数放大，引发自证预言式早熟坍缩。故可行窗口为：
    $$\sigma_Q < \alpha_L \lesssim \frac{\Delta Q}{2 + \ln |\mathcal{A}_{\text{eff}}(s)|}$$
 
-### 2.2 三大桌游特征对 `alpha` 的定量塑形
-1. **单局步数 $T$ 与单步容错率 $\Delta Q$**：短局战术博弈（牛头王/政变，$T \approx 15\text{--}30$）单步失误常直接暴毙（$\Delta Q \sim 0.15\text{--}0.40$），容许较大 $\alpha_L$（`0.025~0.040`）；而 `100~200` 步的刷分欧式重策（勃艮第/方舟/森林混洗/工业革命）胜负由几十次 $1\text{--}2$ 分微利累积而成，单步 $\Delta Q \sim 0.02\text{--}0.05$，若仍用 `0.03` 则 $\Delta Q / \alpha_L \approx 1$，模型永远学不会精细收官！
-2. **有效分支数 $|\mathcal{A}_{\text{eff}}(s)|$ 的对数稀释**：当合法动作从 `6` 增至 `150` 时，分母 $2 + \ln|\mathcal{A}_{\text{eff}}|$ 从 `3.8` 膨胀至 `7.0`；相同 $\Delta Q$ 下大分支游戏必须把 `alpha` 额外压低约 `45%` 才能阻止概率质量被上百个平庸分支稀释。
-3. **发牌/骰子随机度 $\sigma_Q$**：强随机暗牌游戏单局结果信噪比低（$\sigma_Q$ 高），需以较高初值 `alpha`（`0.035~0.040`）配合大 `beta`（`1.0~1.5`）起步，待 $Q$ 头与 `score_head` 表征成熟后再退火至终值。
+### 2.2 三大桌游特征与部署预算对 `alpha` 的定量塑形
+1. **单局步数 $T$ 与单步容错率 $\Delta Q$**：短局战术博弈（牛头王/政变，$T \approx 15\text{--}30$）单步失误常直接暴毙（$\Delta Q \sim 0.15\text{--}0.40$），容许较大 $\alpha_L$；而 `100~200` 步的刷分欧式重策（勃艮第/方舟/森林混洗/工业革命）胜负由几十次 $1\text{--}2$ 分微利累积而成，单步 $\Delta Q \sim 0.02\text{--}0.05$，`1-sim` 裸网直出需 `0.018~0.025`，而挂载 `3.0s` 大预算深搜则受制于内节点先验平滑度下界，需锁定 **`0.038~0.050`**（如勃艮第生产锁定 `0.045`）。
+2. **有效分支数 $|\mathcal{A}_{\text{eff}}(s)|$ 的对数稀释**：当合法动作从 `6` 增至 `150` 时，分母 $2 + \ln|\mathcal{A}_{\text{eff}}|$ 从 `3.8` 膨胀至 `7.0`；相同 $\Delta Q$ 下大分支游戏比小分支游戏的 `alpha` 低约 `20%~30%`（深搜档位从 Tier I `0.045~0.060` 缓降至 Tier III `0.038~0.050`）。
+3. **发牌/骰子随机度 $\sigma_Q$**：强随机暗牌游戏单局结果信噪比低（$\sigma_Q$ 高），需以较高 `alpha`（`0.045~0.060`）配合大 `beta`（`1.5~2.5`）稳住策略更新方差。
 
-### 2.3 CPO 压低 `alpha` 30% 的机制、指数先验锐度真相与下游搜索衔接
+### 2.3 CPO 降熵红利与 Gumbel 内节点（`depth >= 1`）有界 $\sigma(\hat{Q})$ 锁死定理
 - **为何 CPO 允许更低 Leader `alpha`**：单策略 KLENT 中 $\pi_L$ 既要冲胜率又要自己维持高熵探索，压低 $\alpha_L$ 极易陷入局部套路锁死；CPO-KLENT 中高温 Follower（$s_i = 1.35, 2.2$）持续替 Leader 试探高熵变招，并通过 Off-Policy Retrace 更新 $Q_L$，使 Leader 可安全地将 `alpha` 比单策略基线压低 **~30%**。
-- **指数玻尔兹曼先验 vs MCTS 多项式访问先验（实测反直觉避坑）**：
-  - 传统 AlphaZero / PUCT 网络蒸馏的是搜索访问计数 $N(s,a) \propto P(s,a) / (1 + \Delta Q)$（对价值差呈**多项式缓降**，外加根节点噪声/温度），先验熵实际上相当高；而 CPO-KLENT 的不动点 $\pi^*_L(a\mid s) \propto \exp(Q^*(s,a)/\alpha_L)$ 是**指数锐化**（$\alpha_L = 0.02 \implies \text{Logit}(a) \approx 50\, Q^*(s,a)$）！
-  - `splendor_tok` 2,383 个真实对局局面实测对比：MCTS 旧网全局平均熵 $H = 1.350$，$\Delta\text{Logit}_{1-2} = 1.31$，$\text{Logit}_{\max-\text{med}} = 4.78$；而 $\alpha_L = 0.02$ 的 CPO-KLENT 新网全局平均熵仅 **$H = 0.869$**（标准中盘中位熵低至 **`0.611`**，Top-1 概率达 **`74.0%`**，$\Delta\text{Logit}_{1-2} = 2.68$，$\text{Logit}_{\max-\text{med}} = 12.71$，次优候选先验概率被指数压至 $e^{-12.7} \approx 3\times 10^{-6}$）。注意训练日志里的 `ent0` 混入了开局/中盘随机探索前缀与高熵残局均值，标准中盘的真实先验比日志 `ent0` 还要尖锐约 `30%`。
-- **与不同推理预算及 Gumbel `c_scale` 的精确衔接**：
-  1. **裸网直出（`sims=1`）或中小搜索（`100 ~ 2,000` sims）**：浅树无法纠偏平缓先验，偏尖锐的 `alpha`（如中分支 `0.015~0.020`、大分支 `0.010~0.015`）能避免在平庸分支上浪费少量模拟数（实测 `alpha=0.02` 新网在 `2,000` sims 下对高熵 MCTS 旧网胜率达 `55%~60%`）。仅当高噪声游戏被迫用极高 `alpha`（`>0.035`）训练且最终需 `sims=1` 裸网部署时，才需考虑短程 Stage 2 Gumbel SFT（`c_scale=1.0`）锐化。
-  2. **上线 `3.0s` 大预算深树搜索（`3 万 ~ 12 万+` sims）——切忌过度压低 `alpha`**：
-     - **PUCT 锁死陷阱**：当 $\alpha_L \le 0.02$ 时，排名第 4~10 的深层战术妙手 softmax 概率仅 $10^{-4}\sim 10^{-6}$，哪怕给到 $N=120,000$（$\sqrt{N}\approx 346$），PUCT 探索项 $c_{\text{puct}} P \sqrt{N}$ 也跨不过 `fpu_reduction = 0.20` 的门槛，导致深树被过尖先验永久锁死（实测 `120k` PUCT 下新网反输高熵旧网 `-48.5 Elo`）。
-     - **裸 Gumbel 解锁与推荐温度**：上线大搜索**必须采用裸 `gumbel`**——其根节点直接对**原始 Logit**（未经 softmax 指数压零）加 Gumbel 噪声取 top-$m$（`m=16`）做 Sequential Halving 强制分摊访问，实测在 `111k` sims 下相对 PUCT 直接追回 **`+40 Elo`**！同时，若训练目标就是配 `3.0s` 大搜索冲上限，**训练期应保持略温和的 `alpha`（中分支 `0.022 ~ 0.030`，大分支重策 `0.015 ~ 0.022`，不要再往 `<0.015` 压）**；对已训好的过尖模型，亦可在推理期对先验 Logit 除轻度温度 $T \approx 1.3\text{--}1.8$ 拓宽深层树视野。
-  3. **`alpha` 与 Gumbel `c_scale` 的量纲恒等式（$\alpha_L \cdot c_{\text{visit}} \cdot c_{\text{scale}} \approx 1$）**：Gumbel 混合打分 $\text{logit}(a) + g(a) + (c_{\text{visit}} + N_{\max}) c_{\text{scale}} \hat{Q}(a)$ 要求价值项系数与网络 Logit 跨度 $1/\alpha_L$ 同量纲。在默认 $c_{\text{visit}}=50$ 下，$\alpha_L \approx 0.02$（$1/\alpha_L = 50$）天然与 **`gumbel_c_scale = 1.0`** 达成 1:1 量纲对齐（实测 `c ∈ [0.5, 2.0]` 呈极宽平顶）；而高熵 MCTS 训练网因 Logit 跨度仅约一半（$\Delta\text{Logit}_{1-2} = 1.31$ vs $2.68$，比值 `0.49`），上线裸 Gumbel 往往需配 **`gumbel_c_scale = 0.5`** 才不会让价值项淹没平缓先验。
+- **指数玻尔兹曼先验 vs MCTS 多项式访问先验**：传统 AlphaZero / PUCT 网络蒸馏的是搜索访问计数 $N(s,a) \propto P(s,a) / (1 + \Delta Q)$（对价值差呈**多项式缓降**，外加根节点噪声/温度），先验分布较平缓；而 CPO-KLENT 的不动点 $\pi^*_L(a\mid s) \propto \exp(Q^*(s,a)/\alpha_L)$ 是**指数锐化**（$\alpha_L = 0.02 \implies \text{Logit}(a) \approx 50\, Q^*(s,a)$）！且训练日志里的 `ent0` 混入了开局/中盘探索前缀与高熵残局均值，标准中盘的真实先验比日志 `ent0` 还要尖锐约 `30%`。
+- **Gumbel 内节点（`depth >= 1`）有界 $\sigma(\hat{Q})$ 锁死定理（`engine/search/net_mcts.cpp`: `gumbel_sigma_q`, `gumbel_interior_edge`）**：
+  1. **根节点幻觉与内节点确定性策略改进**：裸 Gumbel 的 `top-m` Sequential Halving **仅在根节点（`depth = 0`）** 对原始 Logit 加噪声强行分摊访问；在**所有内节点（`depth >= 1`）**，`gumbel_interior_edge` 确定性追踪改进策略 $\pi' = \operatorname{softmax}(\log \pi_0 + \sigma(\hat{Q}))$，每次选取 $\arg\max_a \big[\pi'(a) - N(a)/(1 + \sum_b N(b))\big]$。
+  2. **$(1+N_1)$ 精确抵消与渐近有界抬升证明**：当内节点仅主分支 $a_1$ 被访问 $N_1$ 次（$\sum N = N_1$，其余未访问分支取混合价值 $v_{\text{mix}} = \frac{V_{\text{raw}} + N_1 q(a_1)}{1 + N_1}$）时，未访问分支相对 $a_1$ 的价值差 $v_{\text{mix}} - q(a_1) = \frac{V_{\text{raw}} - q(a_1)}{1 + N_1}$ 以 $1/(1+N_1)$ 衰减，与 $\sigma(\hat{Q}) = c_{\text{scale}}(c_{\text{visit}} + N_{\max})\frac{\hat{Q}+1}{2}$ 的线性放大因子 $(c_{\text{visit}} + N_1)$ **精确抵消**：
+     $$\lim_{N_1 \to \infty} \left[\sigma(\hat{Q}_{\text{unvisited}}) - \sigma(\hat{Q}_{a_1})\right] = \frac{c_{\text{scale}}}{2}\bigl(V_{\text{raw}} - q(a_1)\bigr) \in [-c_{\text{scale}}, +c_{\text{scale}}]$$
+     不同于 PUCT 无上界的 $\sqrt{N}$ 探索项，Gumbel 对内节点未访问战术分支的 Logit 抬升**渐近有界（$c_{\text{scale}}=1.0$ 时至多 `0.5~1.0` logit）**！若 $\alpha_L \le 0.020$ 使内节点 `#3..#5` 战术反击落后 `8~12` logit（$\pi' \sim 10^{-4}\text{--}10^{-5}$），则必须耗尽 $10^4\text{--}10^5$ 次访问才能翻开第二候选，且自弈训练期次优分支也因 $\pi(a_{3..5}) < 10^{-3}$ 严重欠采样导致 $Q(s,a)$ 失准。
+  3. **双游戏实证铁证（Splendor & Burgundy）**：
+     - **璀璨宝石 `splendor`**（`N=2,383` 真实局面）：MCTS 基准网为 `H = 1.350, Logit(max-med) = 4.78`；而 `alpha = 0.020` 的 CPO-KLENT 收敛至 `H = 0.869, Top-1 = 74.0%, Logit(max-med) = 12.71`。在 A-B-B-A 对抗 MCTS 基准中，KLENT (`0.020`) 在 **`1-sim` 胜率 `52.5%` → `200-sim` `54.5%`**（根节点 `m=16` 主导），但 **`2k-sim` 跌回 `50.0%` → `111k-sim` 反跌至 `48.75%`**！
+     - **勃艮第城堡 `burgundy`**（`N=1,060` 真实局面）：MCTS 基准 `burgundy_2p` 为 `H_med = 1.416, Top-1 = 48.0%, Logit(max-med) = 1.58`（内节点 `5~15` 次访问即可展开 `#2..#5` 应手）；而 `alpha = 0.020` 仅训至 `Step 1,500`（`7.5%` 进度）即达 `Logit(max-med) = 3.11, Top-1 = 62.2%`（锐化 `2.0×`，`1 -> 1,000` sims 零增益），按线性标度上调锁定 `alpha = 0.045`。
+  4. **先验平滑度目标律与 `gumbel_c_scale` 量纲对齐**：
+     - **`1-sim` 裸网直出专用**：允许偏低 `alpha`（`0.018 ~ 0.035`），配 `gumbel_c_scale = 1.0`。
+     - **`3.0s` 大预算深搜部署（`1k ~ 120k+` sims）**：**必须按 Tier I–III 设定 `alpha ∈ [0.038, 0.060]`**（Tier I `0.045~0.060`、Tier II `0.042~0.055`、Tier III `0.038~0.050`），使收敛态满足 **`Logit(max-med) ∈ [1.8, 4.8]`** 且 **`Top-1 ∈ [45%, 60%]`**（若早中期监控超界，按 $\alpha_{\text{new}} \approx \alpha_{\text{old}} \cdot \frac{\text{max-med}_{\text{cur}}}{\text{max-med}_{\text{target}}}$ 在线热调）。由量纲恒等式 $\alpha_L \cdot c_{\text{visit}} \cdot c_{\text{scale}} \approx 1$（$c_{\text{visit}}=50$），$\alpha_L \in [0.038, 0.060]$ 线上搜索天然配裸 `gumbel`（`m=16`）与 **`gumbel_c_scale ≈ 0.4 ~ 0.6`**。
 
 
 ---
@@ -74,7 +77,7 @@ $$\alpha_{i,\text{eff}} = \alpha_L \cdot \frac{\alpha_i + \gamma}{\alpha_L + \ga
 - **错误配置（量纲失配）**：若 $\alpha_L = 0.03$ 而沿用 $\gamma = 0.5$，则 $r = \gamma / \alpha_L = 16.67$。名义上跨度达 4 倍的探索谱 $s_i \in [0.5, 2.0]$，其真实有效温度倍率被压扁至：
   $$\frac{\alpha_{\text{eff}}}{\alpha_L} \in \left[\frac{0.5 + 16.67}{1 + 16.67},\; \frac{2.0 + 16.67}{1 + 16.67}\right] = \mathbf{[0.972,\; 1.057]}$$
   所有 Follower 与 Leader 的有效温度差不足 $6\%$！在有限采样噪声下迅速坍缩为同一策略（实测日志 `jsd = 0.0007`、`ess = 0.998`，完全丧失多策略耦合探索能力）。
-- **正确配置（同量纲法则）**：**`kl_to_leader` 必须与 `alpha` 同量纲，初值设为 `1.5× ~ 2.5× alpha`（即 $r \approx 1.5\text{--}2.5$）**。例如 $\alpha_L = 0.02, \gamma = 0.04$（$r = 2.0$）时，配合非对称倍率 **`follower_alpha_scales = [0.5, 1.35, 2.2]`**（**严禁包含 `1.0`**，否则 $s_i=1$ 的 Follower 恒有 $\alpha_{i,\text{eff}} \equiv \alpha_L$ 纯浪费算力），真实有效倍率为 $[0.83\times, 1.12\times, 1.40\times]$，兼顾低温精算压榨与高温破局试探。
+- **正确配置（同量纲法则）**：**`kl_to_leader` 必须与 `alpha` 同量纲，初值设为 `1.5× ~ 2.5× alpha`（即 $r \approx 1.5\text{--}2.5$）**。例如 $\alpha_L = 0.045, \gamma = 0.090$（$r = 2.0$）时，配合非对称倍率 **`follower_alpha_scales = [0.5, 1.35, 2.2]`**（**严禁包含 `1.0`**，否则 $s_i=1$ 的 Follower 恒有 $\alpha_{i,\text{eff}} \equiv \alpha_L$ 纯浪费算力），真实有效倍率为 $[0.83\times, 1.12\times, 1.40\times]$，兼顾低温精算压榨与高温破局试探。
 
 ### 3.3 Rényi-2 散度、ESS 与慢阻尼对偶自适应（`kl_to_leader_lr = 0.02`）
 为在不同游戏和不同训练阶段自动锁定理想探索半径，考察 Follower 采样分布 $\pi_{F_i}$ 对 Leader 目标分布 $\pi_L$ 的重要性权重 $w(a\mid s) = \frac{\pi_L(a\mid s)}{\pi_{F_i}(a\mid s)}$。其归一化有效样本量（Effective Sample Size）与 **Rényi-2 散度** $D_2(\pi_L \,\|\, \pi_{F_i}) = \ln \mathbb{E}_{a \sim \pi_{F_i}}[w(a\mid s)^2]$ 存在精确恒等关系：
@@ -118,3 +121,4 @@ $$q^{\text{ret}}_k = \sigma_{k,k+1}\, v_{k+1}, \qquad v_k = \bar{V}_L(s_k) + c_k
 3. **单波融合 CPO ONNX 自弈吞吐（`cpo_PlayWave`）**：
    - 共享主干 + `RoleConditionedFiLM(role_id)` 架构允许将 Leader（`role_id=0`）与全部 $K$ 个 Follower（`role_id=1..K`）导出进**同一个融合 ONNX 图**（输入增加 `int64 role_id [B]`）。
    - C++ `BatchEvaluator` 在 `leaf_batch_size = 1`、`workers = 1024` 下将全桌不同角色的推理请求在**同一波 FP16 CUDA Graph 批次**（`evaluator.batch_size = 2048`，严格取 2 的整次幂，`DINO_PREFER_FP16=1`）内一次前向算完，避免切成 $K+1$ 个小 batch 串行调用 ORT，多角色耦合训练吞吐与单模型纯 KLENT 几乎持平；推理发版时固化 `role_id = 0` 折叠常量导出纯净 `model_latest.onnx`，实现**线上零参数、零延迟开销**。
+   - **ORT `BFCArena` 显存上限铁律（`DINO_EVAL_CACHE_MAX`）**：对于 $T \ge 100$ tokens、含 2D `RelationBias` 且 `evaluator.batch_size >= 1024` 的重策大模型，每个缓存的 ORT Session 会独占 `~1.5–2.0 GiB` 的 `BFCArena` 显存池；**严禁盲目设 `DINO_EVAL_CACHE_MAX=128`**（会导致对手池累积后撑爆 24 GiB 显存 OOM），必须严格按 **`DINO_EVAL_CACHE_MAX = opponent_pool_max_distinct + 2`** 设置（如 `6` 或默认 `8`）。
