@@ -31,7 +31,7 @@ description: DinoBoard 新游戏开发与 V2 迭代端到端手册 — 官方规
        1. **`alpha` 熵正则 + `beta` 信任域**（如 `alpha=0.03`，长训大模型用 `beta=1.5, epochs=1` 控单步 KL 温和稳定）；
        2. **CPO 多 Follower 耦合探索**（`num_followers=3, kl_to_leader=0.5, diversity_coef=0.05, is_clip=2.0`），推理仅导出 Leader（零开销）；
        3. **`opening_exploration` + `midgame_start`**（前缀步自动过滤不进梯度，专治无搜索模式坍缩）；
-       4. **`opponent_pool`**（`self_ratio=0.8, size=20`）防循环遗忘；
+       4. **`opponent_pool`**（`self_ratio=0.8, size=20~24, target_score=0.55, opponent_pool_max_distinct=4`）防循环遗忘；注意 C++ `SharedEvaluatorCache` 为每个对手快照独立维护 ORT `BFCArena`，`T >= 100` + 2D `RelationBias` + 大 `evaluator.batch_size`（`1024~2048`）模型单会话常驻 `~1.5–2.0 GiB`，严禁照搬 `DINO_EVAL_CACHE_MAX=128`（累积 10+ 快照即撑爆 24GB 显存），须设 **`DINO_EVAL_CACHE_MAX = opponent_pool_max_distinct + 2`**（如 `6` 或默认 `8`）；
        5. **`score_head`（`0.5`）+ `ema`（`0.99`）** 补足表征密度并平滑自弈权重。
      - **对称样本增强（已原生支持）**：棋盘类游戏开启 `symmetry_augmentation: true` 后，`KlentTrainer` 会对 `(state, legal_mask, action_id)` 同步施加随机群变换（支持静态表 `SymmetryAugmenter` 与样本相关 `SampleSymmetryAugmenter`，终局 `z` 不变）；`playout_cap` / `selfplay_search` / `replay_buffer` / `tail_solve_enabled` 等则属于搜索路线专有项，不用于无搜索训练。
    - **5.2 搜索训练路线（备选：`AlphaZero`，用于短热启动或强依赖树搜索/对称增强的游戏）**：

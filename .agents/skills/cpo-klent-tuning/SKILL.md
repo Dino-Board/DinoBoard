@@ -124,6 +124,11 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
 }
 ```
 
+> **对手池缓存防爆显存（`opponent_pool_max_distinct` × `evaluator.batch_size` × `DINO_EVAL_CACHE_MAX`）**：
+> - **爆显存机理**：C++ `SharedEvaluatorCache` 会为历史对手池中的每个快照缓存独立的 ONNX Runtime `InferenceSession` 及其 `BFCArena` 显存池（`opponent_pool_max_distinct` 仅限制**单步**抽样的不同对手数，跨步旧会话仍驻留于进程级 LRU 缓存）。
+> - **大模型单会话开销**：对于 `T >= 100` + 二维 `RelationBias` + 大 `evaluator.batch_size`（如 `1024~2048`，典型如勃艮第 `T=105, batch=2048`）的模型，**单个缓存会话即可常驻 `~1.5–2.0 GiB` 显存**；若照搬小模型的 `DINO_EVAL_CACHE_MAX=128`，当对手池快照累积到 10+ 个（`|P| >= 11`）时会直接撑爆 24GB 自博弈卡（`BFCArena::AllocateRawInternal Failed to allocate memory`）。
+> - **配置准则**：在 `selfplay_concurrency` 中设 `opponent_pool_max_distinct: 4`，并将启动环境变量设为 **`DINO_EVAL_CACHE_MAX = opponent_pool_max_distinct + 2`**（例如 `opponent_pool_max_distinct: 4` 时设 **`DINO_EVAL_CACHE_MAX=6`** 或保持默认 `8`），既保证当步活跃的融合 CPO 模型 + 4 个对手池模型 + 周期评测模型 100% 命中缓存，又能通过 LRU 及时淘汰释放旧对手的 `BFCArena` 显存。
+
 ## 4. 训练日志症状 → 根因 → 处置速查表
 
 | 日志症状（`klent:` / `cpo:` 段） | 核心数学/工程根因 | 立即处置方案 |

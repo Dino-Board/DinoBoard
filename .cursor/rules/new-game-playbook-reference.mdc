@@ -115,7 +115,7 @@ alwaysApply: false
 | **熵正则 `alpha` + 信任域 `beta`** | `alpha: 0.03`；中短训 `beta: 0.3, lr: 3e-4`；超长训大模型 `beta: 1.5, lr: 1e-4 → 5e-6 cosine` | 锁死稳态策略熵（`ent ≈ 1.2–1.5`）并控制单步 KL 步幅，防策略过早塌缩成单一套路 |
 | **CPO 多 Follower 耦合探索** | `num_followers: 3`, `kl_to_leader: 0.5`, `leader_episode_ratio: 0.4`, `matchup_mode: "mixed"`, `follower_self_ratio: 0.5`, `off_policy_weight: 0.5`, `is_clip: 2.0`, `diversity_coef: 0.05` | 在 Leader KL 邻域内维持多条差异化策略持续试错，避免单策略自弈盲区；`is_clip` + `kl_to_leader` 保住高有效样本率（`ess ≈ 0.80–0.998`），推理导出仅留 Leader 零成本 |
 | **开局探索 + 中盘分叉起点** | `opening_exploration`（`ratio=0.25, T=1.25, uniform_mix=0.15`）+ `midgame_start`（`ratio=0.15, fork 3..8`） | 专治无搜索自弈“开局路径锁死”；`training/klent.py` 自动过滤前缀步不进梯度，后续回报完全无偏，纯增状态分布覆盖面 |
-| **历史对手池 `opponent_pool`** | `enabled: true`, `self_ratio: 0.8`, `size: 20`, `max_distinct: 4` | 防止策略只针对“当前自己”过拟合而遗忘对旧套路的反制（循环遗忘） |
+| **历史对手池 `opponent_pool`** | `enabled: true`, `self_ratio: 0.8`, `size: 20~24`, `target_score: 0.55`, `max_distinct: 4`，配环境变量 **`DINO_EVAL_CACHE_MAX = opponent_pool_max_distinct + 2`**（如 `6` 或默认 `8`） | 防止循环遗忘；注意 `SharedEvaluatorCache` 每个缓存会话独立持有 ORT `BFCArena`（`T >= 100` + 2D `RelationBias` + `batch >= 1024` 单会话常驻 `~1.5–2.0 GiB`），严禁设 `DINO_EVAL_CACHE_MAX=128` 以免对手池累积 10+ 快照后撑爆 24GB 显存 |
 | **辅助分差头 + EMA 平滑** | `score_head`（`loss_weight: 0.5`, 初始 `s_loss ≈ 0.1`）+ `ema`（`decay: 0.99`） | 用高密度终局分差信号稳住主干表征（零推理开销），用 EMA 平滑自弈/评测权重波动 |
 | **权重衰减 + 梯度裁剪** | `weight_decay: 2e-4`, `grad_clip_norm: 1.0`, `zero_init_q: true` | 抑制长训权重膨胀与初始 Q 头噪声冲击 |
 | **对称样本增强（已原生支持）** | `training.symmetry_augmentation: true`（棋盘无关编码器 D4/D6 同步变换 `(state, legal_mask, action_id)`，不改终局 `z`） | 现已原生接入 `KlentTrainer`（普通 KLENT 与 CPO-KLENT 均支持静态表 `SymmetryAugmenter` 与样本相关 `SampleSymmetryAugmenter`），零额外内存倍增棋盘覆盖面 |
