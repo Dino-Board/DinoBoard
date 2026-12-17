@@ -217,22 +217,41 @@ def test_mw_4th_university_and_gray_tiles():
     pl["slots"] = ["animals", "build", "cards", "sponsors", "association"]
     pl["workers"] = 2
     pl["workers_out"] = {}
-    # Give player gray_ignore3 (bit 1) & gray_wild_icon (bit 3) tiles
+    # Give player gray_ignore3 (bit 1) & gray_wild_icon (bit 3) tiles, plus an enclosure & animal
+    # 434 (Red Panda: size 2, cost 13, requires 2 Science icons) so gray_ignore3 unlocks playing 434
+    # inside act_animals (not on turn!).
+    pl["money"] = 40
+    pl["universities"] = []
+    pl["partner_zoos"] = []
+    pl["zoo_cards"] = []
+    pl["hand"] = ["434"]
+    for z in ("deck", "discard", "display"):
+        st[z] = [c for c in st[z] if c != "434"]
+    st["players"][1 - p]["hand"] = [c for c in st["players"][1 - p]["hand"] if c != "434"]
+    pl["buildings"] = [{"id": 0, "kind": "enclosure", "size": 2, "cells": [[0, 0], [1, 0]], "occupied": False, "used": 0, "extra_size": 0, "name": None},{"id": 1, "kind": "enclosure", "size": 2, "cells": [[2, 0], [3, 0]], "occupied": False, "used": 0, "extra_size": 0, "name": None}]; pl["housing"] = {}
+    pl["slots"] = ["build", "cards", "sponsors", "animals", "association"]
     pl["marine_worlds"]["gray_tiles"] = (1 << 1) | (1 << 3)
     gs = engine.GameSession(GAME, 0, "")
     gs.load_external_state(json.dumps(st))
     turn_keys = [json.loads(k) for k, _ in gs.external_options()]
-    assert ["gray_tile", 1] in turn_keys  # kGrayIgnore3
-    assert ["gray_tile", 3] in turn_keys  # kGrayWildIcon
+    assert ["gray_tile", 1] not in turn_keys  # kGrayIgnore3 only inside act_animals when unlocking a play
+    assert ["gray_tile", 3] not in turn_keys  # kGrayWildIcon only inside act_association when unlocking support
+    assert ["act", "animals", 0] in turn_keys  # feasible via unspent kGrayIgnore3
 
-    # Flip gray_ignore3 -> stays on turn, removes tile, activates ignore3!
-    _step_key(gs, '["gray_tile",1]')
-    c1 = _core(gs)
-    assert c1["stack"][-1]["kind"] == "turn"
-    assert (c1["players"][p]["marine_worlds"]["gray_tiles"] & (1 << 1)) == 0
-    assert c1["marine_worlds"]["ignore3_active"] is True
+    # Enter act_animals -> gray_tile 1 IS offered because it unlocks Red Panda (434)!
+    gs_anim = engine.GameSession(GAME, 0, "")
+    gs_anim.load_external_state(json.dumps(st))
+    _step_key(gs_anim, '["act","animals",0]')
+    anim_keys = [json.loads(k) for k, _ in gs_anim.external_options()]
+    assert ["gray_tile", 1] in anim_keys
+    _step_key(gs_anim, '["gray_tile",1]')
+    c_anim = _core(gs_anim)
+    assert (c_anim["players"][p]["marine_worlds"]["gray_tiles"] & (1 << 1)) == 0
+    assert c_anim["marine_worlds"]["ignore3_active"] is True
+    assert any(json.loads(k)[:2] == ["play", "434"] for k, _ in gs_anim.external_options())
 
     # Take a 4th research university via Association str 5
+    c1 = _core(gs)
     _step_key(gs, '["act","association",0]')
     uni_keys = [k for k, _ in gs.external_options()
                 if json.loads(k)[0] == "university" and json.loads(k)[1].startswith("uni_")]
@@ -373,26 +392,22 @@ def test_bga_audit_gray_sponsor_immediate_use_and_skip_keeps():
         {"kind": "conservation_tile", "player": p, "data": {"space": 5}},
     ]
 
-    # Branch 1: pick sponsor_gray -> immediately enters paid_sponsor -> skip keeps gray_tiles bit 0!
+    # Gaining sponsor_gray keeps stack on turn/action frame (matching BGA anytimeActions USE_KEPT_BONUS)
+    # and exposes ["gray_tile", 0] when an affordable playable sponsor is in hand.
     gs = engine.GameSession(GAME, 0, "")
     gs.load_external_state(json.dumps(st))
     _step_key(gs, '["tile","sponsor_gray"]')
     c1 = _core(gs)
-    assert c1["stack"][-1]["kind"] == "paid_sponsor", f"stack={c1['stack']}"
-    assert c1["stack"][-1]["data"].get("from_gray") is True
+    assert c1["stack"][-1]["kind"] == "turn", f"stack={c1['stack']}"
     assert (c1["players"][p]["marine_worlds"]["gray_tiles"] & 1) == 1
-    _step_key(gs, '["skip"]')
-    c1_after = _core(gs)
-    assert c1_after["stack"][-1]["kind"] == "turn"
-    assert (c1_after["players"][p]["marine_worlds"]["gray_tiles"] & 1) == 1
+    keys1 = [json.loads(k) for k, _ in gs.external_options()]
+    assert ["gray_tile", 0] in keys1
 
-    # Branch 2: pick sponsor_gray -> play sponsor 203 immediately -> consumes gray_tiles bit 0!
-    gs2 = engine.GameSession(GAME, 0, "")
-    gs2.load_external_state(json.dumps(st))
-    _step_key(gs2, '["tile","sponsor_gray"]')
-    play_k = next(k for k, _ in gs2.external_options() if json.loads(k)[:2] == ["play", "203"])
-    _step_key(gs2, play_k)
-    c2_after = _core(gs2)
+    # Flipping ["gray_tile", 0] consumes bit 0 and opens paid_sponsor to play 203.
+    _step_key(gs, '["gray_tile",0]')
+    play_k = next(k for k, _ in gs.external_options() if json.loads(k)[:2] == ["play", "203"])
+    _step_key(gs, play_k)
+    c2_after = _core(gs)
     assert "203" in c2_after["players"][p]["zoo_cards"]
     assert (c2_after["players"][p]["marine_worlds"]["gray_tiles"] & 1) == 0
 
@@ -564,3 +579,79 @@ def test_mw_setup_draft_privacy_and_simultaneous_reveal():
         assert own_slots(gs, p)["draft_pool"] == [] and own_slots(gs, p)["draft_kept"] == []
 
 
+
+
+def test_bga_rule_diff_regressions_rep15_paid_sponsor_and_mid_multiplier():
+    """Verify C++ BGA parity fixes:
+    1) #254 Zoo School at Reputation 15 orders rep_bonus_tile before take_card (table 963757720).
+    2) paid_sponsor auto-pops when no affordable playable sponsor is in hand (tables 961775612/961877323/963010379).
+    3) Multiplier placed mid-action waits for the next execution of that action card (table 961877323)."""
+    # 1. #254 Zoo School at Reputation 15
+    st = _core(_play_to_turn(seed=720))
+    p = st["current"]
+    pl = st["players"][p]
+    pl["money"] = 40
+    pl["reputation"] = 15
+    pl["upgraded"] = ["cards", "sponsors"]
+    pl["slots"] = ["animals", "build", "cards", "association", "sponsors"]
+    pl["buildings"] = []
+    pl["hand"] = ["254"]
+    for z in ("deck", "discard", "display"):
+        st[z] = [c for c in st[z] if c != "254"]
+    st["players"][1 - p]["hand"] = [c for c in st["players"][1 - p]["hand"] if c != "254"]
+    st["marine_worlds"]["rep_bonus_tile"] = "posturing3"
+    gs = engine.GameSession(GAME, 0, "")
+    gs.load_external_state(json.dumps(st))
+    _step_key(gs, '["act","sponsors",0]')
+    _step_key(gs, '["play","254"]')
+    place_k = next(k for k, _ in gs.external_options() if json.loads(k)[0] == "place")
+    _step_key(gs, place_k)
+    c1 = _core(gs)
+    assert c1["stack"][-1]["kind"] == "rep_bonus_tile", f"Expected rep_bonus_tile before take_card, got {c1['stack']}"
+    assert any(fr["kind"] == "take_card" for fr in c1["stack"][:-1])
+
+    # 2. paid_sponsor auto-pops during settle() when hand has no affordable playable sponsor
+    # (e.g. Map 8 plan8a placement bonus or step transition leaving paid_sponsor on top)
+    st2 = _core(_play_to_turn(seed=721))
+    p2 = st2["current"]
+    st2["players"][p2]["hand"] = []
+    st2["players"][p2]["money"] = 0
+    st2["bonus_tiles"] = {"5": ["reputation2"], "8": []}
+    st2["stack"] = [
+        {"kind": "turn", "player": p2, "data": {}},
+        {"kind": "paid_sponsor", "player": p2, "data": {}},
+        {"kind": "conservation_tile", "player": p2, "data": {"space": 5}},
+    ]
+    gs2 = engine.GameSession(GAME, 0, "")
+    gs2.load_external_state(json.dumps(st2))
+    _step_key(gs2, '["money"]')
+    assert _core(gs2)["stack"][-1]["kind"] == "turn"
+
+    # 3. Mid-action Multiplier placed onto currently executing action card does not repeat on this turn
+    st3 = _core(_play_to_turn(seed=722))
+    p3 = st3["current"]
+    pl3 = st3["players"][p3]
+    pl3["money"] = 40
+    pl3["action_tokens"] = {}
+    pl3["slots"] = ["animals", "cards", "association", "sponsors", "build"]
+    gs3 = engine.GameSession(GAME, 0, "")
+    gs3.load_external_state(json.dumps(st3))
+    _step_key(gs3, '["act","build",0]')
+    c3 = _core(gs3)
+    assert c3["stack"][0]["kind"] == "turn_end" and c3["stack"][0]["data"].get("no_multiplier") is True
+    # Simulate placing a multiplier token onto build mid-action, then ending build:
+    c3["players"][p3]["action_tokens"] = {"build": ["multiplier"]}
+    build_k = next(k for k, _ in gs3.external_options() if json.loads(k)[0] == "build")
+    gs3b = engine.GameSession(GAME, 0, "")
+    gs3b.load_external_state(json.dumps(c3))
+    _step_key(gs3b, build_k)
+    # Finish any subframes until next player's turn; multiplier must still sit on build!
+    for _ in range(10):
+        cb = _core(gs3b)
+        assert cb["stack"][-1]["kind"] != "multiplier_repeat"
+        if cb["current"] != p3:
+            break
+        opts_b = [k for k, _ in gs3b.external_options()]
+        done_k = next((k for k in opts_b if json.loads(k)[0] in ("done", "skip", "no")), opts_b[0])
+        _step_key(gs3b, done_k)
+    assert "multiplier" in _core(gs3b)["players"][p3]["action_tokens"].get("build", [])

@@ -400,6 +400,7 @@ void turn_apply(State& s, int fi, const Option& o, Chance&) {
   bool xtoken = o.head == Head::xtoken;
   pl.last_action = xtoken ? kLastActionXtoken : static_cast<std::int8_t>(action);
   if (has_venom(s, p) && !has_token(s, p, action, TokenKind::kVenom)) pl.money -= std::min<int>(pl.money, kVenomCost);
+  const bool had_mult = has_token(s, p, action, TokenKind::kMultiplier);
   int base = use_card(s, p, action);
   int boost = xtoken ? 0 : hand_boost_strength(pl);
   spend_hand_boost(pl);
@@ -409,6 +410,7 @@ void turn_apply(State& s, int fi, const Option& o, Chance&) {
   s.turns[0].xtoken = xtoken;
   int te = push(s, FrameKind::turn_end, p);
   frame(s, te).d[fd::phase] = 0;
+  if (!g_upstream_rules && !had_mult) frame(s, te).d[fd::no_multiplier] = 1;
   if (xtoken) {
     gain(s, p, EffectKind::kEffXtoken, 1);
     return;
@@ -498,8 +500,9 @@ void turn_end(State& s, int fi, Chance& ch) {
   Player& pl = s.players[p];
   if (frame(s, fi).d[fd::phase] == 0) {
     int action = s.turn().action;
-    if (has_token(s, p, action, TokenKind::kMultiplier)) {
+    if (frame(s, fi).d[fd::no_multiplier] != 1 && has_token(s, p, action, TokenKind::kMultiplier)) {
       remove_action_token(s, p, action, TokenKind::kMultiplier);
+      if (!g_upstream_rules) frame(s, fi).d[fd::no_multiplier] = 1;
       push(s, FrameKind::multiplier_repeat, p);
       return;
     }
@@ -587,6 +590,7 @@ void extra_apply(State& s, int fi, const Option& o, Chance&) {
   if (owner == p && has_venom(s, p) && !has_token(s, p, action, TokenKind::kVenom)) {
     pl.money -= std::min<int>(pl.money, kVenomCost);
   }
+  const bool had_mult = owner == p && has_token(s, p, action, TokenKind::kMultiplier);
   int base = use_card(s, owner, action);
   int boost = xtoken ? 0 : hand_boost_strength(pl);
   if (!xtoken) spend_hand_boost(pl);
@@ -602,6 +606,7 @@ void extra_apply(State& s, int fi, const Option& o, Chance&) {
     int ee = push(s, FrameKind::extra_end, p);
     frame(s, ee).d[fd::phase] = 0;
     frame(s, ee).d[fd::extra_end_owner] = static_cast<std::int16_t>(owner);
+    if (!g_upstream_rules && !had_mult) frame(s, ee).d[fd::no_multiplier] = 1;
     gain(s, p, EffectKind::kEffXtoken, 1);
     return;
   }
@@ -614,6 +619,7 @@ void extra_apply(State& s, int fi, const Option& o, Chance&) {
   int ee = push(s, FrameKind::extra_end, p);
   frame(s, ee).d[fd::phase] = 0;
   frame(s, ee).d[fd::extra_end_owner] = static_cast<std::int16_t>(owner);
+  if (!g_upstream_rules && !had_mult) frame(s, ee).d[fd::no_multiplier] = 1;
   registry().start[action](s, p, strength);
 }
 
@@ -625,8 +631,10 @@ void extra_end(State& s, int fi, Chance&) {
     const int action = s.turn().action;
     // Official FAQ: a Multiplier token on your own action card works on extra actions
     // (Determination, Action: X), but not on a hypnotized opponent's card (owner != p).
-    if (!g_upstream_rules && owner == p && has_token(s, p, action, TokenKind::kMultiplier)) {
+    if (!g_upstream_rules && f.d[fd::no_multiplier] != 1 && owner == p &&
+        has_token(s, p, action, TokenKind::kMultiplier)) {
       remove_action_token(s, p, action, TokenKind::kMultiplier);
+      f.d[fd::no_multiplier] = 1;
       push(s, FrameKind::multiplier_repeat, p);
       return;
     }
@@ -855,6 +863,8 @@ bool should_auto_pop(const State& s, int fi) {
       return !okapi_stable_open(s, f.player);
     case FrameKind::person_sponsor:
       return !person_sponsor_open(s, f.player);
+    case FrameKind::paid_sponsor:
+      return !g_upstream_rules && !paid_sponsor_open(s, f.player);
     case FrameKind::act_animals_bonus: {
       const Player& pl = s.players[f.player];
       if (f.d[0] == 2) {

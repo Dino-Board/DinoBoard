@@ -360,13 +360,14 @@ const std::vector<Field>& frame_fields(FrameKind k) {
       {FrameKind::discard_hand, {{"count", 'I', fd::discard_count, 0}, {"limit", 'I', fd::discard_limit, 0}}},
       {FrameKind::extra_action,
        {{"actions", 'M', fd::extra_actions, 0}, {"optional", 'B', fd::extra_optional, 0}, {"owner", 'I', fd::extra_owner, 0}}},
-      {FrameKind::extra_end, {{"phase", 'I', fd::phase, 0}, {"owner", 'I', fd::extra_end_owner, 0}}},
+      {FrameKind::extra_end,
+       {{"phase", 'I', fd::phase, 0}, {"owner", 'I', fd::extra_end_owner, 0}, {"no_multiplier", 'B', fd::no_multiplier, 0}}},
       {FrameKind::final_scoring, {{"phase", 'I', fd::phase, 0}}},
       {FrameKind::free_build, {{"kinds", 'K', fd::free_build_n, fd::free_build_kinds}}},
       {FrameKind::move_animals, {{"building", 'I', move_animals_building, 0}}},
       {FrameKind::paid_sponsor, {{"from_gray", 'B', 0, 0}}},
       {FrameKind::sponsor_building, {{"card", 'C', sponsor_building_card, 0}}},
-      {FrameKind::turn_end, {{"phase", 'I', fd::phase, 0}}},
+      {FrameKind::turn_end, {{"phase", 'I', fd::phase, 0}, {"no_multiplier", 'B', fd::no_multiplier, 0}}},
   };
   static const std::vector<Field> none;
   auto it = table.find(k);

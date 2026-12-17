@@ -319,7 +319,12 @@ bool animals_feasible(State& s, int p, int strength) {
   const int var = s.marine_worlds ? action_variant(s, p, kAnimals) : 0;
   const bool can_a1 = (var == 1 && cnt >= 2);
   const int a3_disc = (var == 3 && !upg) ? 2 : 0;
-  const bool any = !plays(s, p, upg, false, can_a1, a3_disc).empty();
+  bool any = !plays(s, p, upg, false, can_a1, a3_disc).empty();
+  if (!any && s.marine_worlds && !s.ignore3_active && (pl.gray_tiles & (1u << kGrayIgnore3))) {
+    s.ignore3_active = true;
+    any = !plays(s, p, upg, false, can_a1, a3_disc).empty();
+    s.ignore3_active = false;
+  }
   pl.reputation = reputation;
   return any;
 }
@@ -387,6 +392,12 @@ void advance(State& s, int fi) {
     }
     f.d[fd::animals_phase] = fd::kAnimalsBonus;
     if (!plays(s, p, allow_display_play(s, f), true).empty()) return;
+    if (s.marine_worlds && !s.ignore3_active && (s.players[p].gray_tiles & (1u << kGrayIgnore3))) {
+      s.ignore3_active = true;
+      bool can_bonus = !plays(s, p, allow_display_play(s, f), true).empty();
+      s.ignore3_active = false;
+      if (can_bonus) return;
+    }
   }
   if (f.d[fd::animals_phase] == fd::kAnimalsBonus) {
     f.d[fd::animals_phase] = fd::kAnimalsTake;

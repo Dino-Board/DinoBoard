@@ -50,13 +50,19 @@ void play_sponsor(State& s, int p, CardIdx c, Chance& ch) {
   if (s.marine_worlds && d.id == 250) { ++added[kIcon_sea_animal]; ++added[kIcon_water]; }
   icons_played(s, p, added, before, ch);
   if (!g_upstream_rules) {
-    // Push conservation before reputation and immediate_effect so LIFO resolves immediate effects
-    // (e.g. Zoo School 254 take_card) and reputation bonuses before conservation_tile, matching
-    // play_animal and BGA.
+    // Push conservation first so conservation_tile resolves last; apply reputation before
+    // immediate_effect (so Zoo School 254 sees updated reputation range) and rotate any
+    // reputation milestone frame (upgrade / rep_bonus_tile) back on top of immediate_effect,
+    // matching BGA's synchronous +reputation child state and play_animal.
     gain(s, p, EffectKind::kEffAppeal, d.appeal);
     gain(s, p, EffectKind::kEffConservation, d.conservation);
+    const int rep_from = s.stack_n;
     gain(s, p, EffectKind::kEffReputation, d.reputation);
+    const int imm_from = s.stack_n;
     if (has_immediate(c)) immediate_effect(s, c, p);
+    if (imm_from > rep_from && s.stack_n > imm_from) {
+      std::rotate(s.stack + rep_from, s.stack + imm_from, s.stack + s.stack_n);
+    }
   } else {
     if (has_immediate(c)) immediate_effect(s, c, p);
     gain(s, p, EffectKind::kEffReputation, d.reputation);
@@ -357,6 +363,14 @@ void after_special_built(State& s, int p, int building) {
     int fi = push(s, FrameKind::move_animals, p);
     frame(s, fi).d[move_animals_building] = static_cast<std::int16_t>(building);
   }
+}
+
+bool paid_sponsor_open(const State& s, int p) {
+  const Player& pl = s.players[p];
+  for (CardIdx c : pl.hand_cards()) {
+    if (can_play_sponsor(s, p, c) && pl.money >= sr::sponsor_level(s, p, c)) return true;
+  }
+  return false;
 }
 
 bool sponsors_action_open(const State& s, int fi) {
