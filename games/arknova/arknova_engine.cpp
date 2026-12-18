@@ -232,6 +232,7 @@ void new_game(State& s, std::mt19937_64& rng, int map, bool marine_worlds) {
   if (map < 0 || map >= num_maps()) engine_error("new_game: bad map");
   s.map = static_cast<std::int8_t>(map);
   s.marine_worlds = marine_worlds;
+  s.promos = !g_upstream_rules;
   for (int i = 0; i < kPlayers; ++i) {
     std::vector<int> others = {kBuild, kCards, kAssociation, kSponsors};
     rng_shuffle(others, rng);

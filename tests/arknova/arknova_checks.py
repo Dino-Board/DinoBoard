@@ -59,8 +59,16 @@ def effective_icons_of(c: dict, marine_worlds: bool) -> collections.Counter:
     return ic
 
 
-def pool_composition_v2(indices, marine_worlds: bool) -> dict:
-    from arknova_reference import BGA_PROMOS, POOL_FEATURES
+def card_in_game_ref(c: dict, marine_worlds: bool, promos: bool = True) -> bool:
+    if c["id"] == 274:
+        return marine_worlds or promos
+    if c["id"] == 281:
+        return promos
+    return marine_worlds or not c["marine_world"]
+
+
+def pool_composition_v2(indices, marine_worlds: bool, promos: bool = True) -> dict:
+    from arknova_reference import POOL_FEATURES
     table, e = cards(), enums()
 
     def row_of(c):
@@ -79,8 +87,7 @@ def pool_composition_v2(indices, marine_worlds: bool) -> dict:
             out["project_category"][e["proj_categories"].index(c["proj_category"])] = 1.0
         return out
 
-    in_pool = [i for i in regular_cards()
-               if table[i]["id"] not in BGA_PROMOS and (marine_worlds or not table[i]["marine_world"])]
+    in_pool = [i for i in regular_cards() if card_in_game_ref(table[i], marine_worlds, promos)]
     totals = {name: np.zeros(w, dtype=np.float64) for name, w in POOL_FEATURES.items()}
     for i in in_pool:
         r = row_of(table[i])
@@ -88,10 +95,8 @@ def pool_composition_v2(indices, marine_worlds: bool) -> dict:
             totals[name] += r[name]
     acc = {name: np.zeros(w, dtype=np.float64) for name, w in POOL_FEATURES.items()}
     for i in indices:
-        if not marine_worlds and table[i]["marine_world"]:
+        if not card_in_game_ref(table[i], marine_worlds, promos):
             continue
-        if table[i]["id"] == 281 and not False:
-            pass
         r = row_of(table[i])
         for name in acc:
             acc[name] += r[name]
@@ -434,7 +439,7 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
     def endgame_of(p: int) -> tuple[float, float, float]:
         pl = pls[p]
         sponsors = [table[idx[cid]] for cid in pl["zoo_cards"] if table[idx[cid]]["type"] == "sponsor"]
-        ends = [sponsor_endgame(pl, c, core["map"]) for c in sponsors]
+        ends = [sponsor_endgame(pl, c, core["map"], opp_appeal=pls[1 - p]["appeal"]) for c in sponsors]
         card_cp, card_appeal = sum(cp for cp, _ in ends), sum(a for _, a in ends)
         one_to_go = not core["final_card_discarded"]
         if p == me:
@@ -493,7 +498,7 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
     ck.eq(g, "after_extra_action", min(after["extra_action"], 4) / 4)
     ck.eq(g, "after_mark", min(after["ab_mark"], 4) / 4)
     ck.eq(g, "after_mw_bonus", min(after["act_animals_bonus"] + after["act_sponsors_bonus"] + after["act_build_extra"], 4) / 4)
-    for name, v in pool_composition_v2([idx[c] for c in core["discard"]], bool(mw_g)).items():
+    for name, v in pool_composition_v2([idx[c] for c in core["discard"]], bool(mw_g), bool(core.get("promos"))).items():
         ck.eq(g, "discard_" + name, v)
     ck.eq(g, "trade_used", core["turn_flags"].get("harbor", False))
     ck.eq(g, "marine_worlds", bool(mw_g))
@@ -715,8 +720,16 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
         ck.eq(tok, "reputation_capped", "cards" not in pl["upgraded"] and pl["reputation"] >= 9)
         tokens = sum(effect[1] for i, (effect, repeats) in enumerate(zm["tokens"])
                      if repeats and not pl["tokens"][i] and effect and effect[0] == "money")
+        cur_appeal, sp_money = pl["appeal"], 0
+        for c in reversed(sponsors):
+            if c["id"] == 274:
+                cur_appeal = min(cur_appeal + 1, 113)
+            elif c["id"] == 281:
+                sp_money += int(cur_appeal / 10)
+            else:
+                sp_money += sponsor_income(pl, c, True)["money"]
         income = appeal_income(pl["appeal"]) + sum(kiosk_income_of(pl["buildings"], k) for k in kiosks) + tokens + \
-            sum(sponsor_income(pl, c, True)["money"] for c in sponsors) + map_inc
+            sp_money + map_inc
         ck.eq(tok, "break_income", income / 40)
         pack = pl["map_pack"]
         ck.eq(tok, "continent_markers", [c in pack["continent_markers"] for c in e["continents"]])
@@ -732,7 +745,7 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
         ck.eq(tok, "donations_made", 0 if not mw_p else mw_p.get("donations_made", 0) / 5)
         ck.eq(tok, "camouflage_left", 0 if not mw_p else mw_p.get("camouflage_left", 0) / 3)
         ck.eq(tok, "landscape_xtoken_used", bool(mw_p and mw_p.get("landscape_xtoken_used", False)))
-        unseen_pool = pool_composition_v2([c for c in regular_cards() if c not in known] if p == me else [], bool(mw_g))
+        unseen_pool = pool_composition_v2([c for c in regular_cards() if c not in known] if p == me else [], bool(mw_g), bool(core.get("promos")))
         for name, v in unseen_pool.items():
             ck.eq(tok, "unseen_" + name, v)
         ck.eq(tok, "unseen_final", [c not in known for c in final_scoring_cards()] if p == me else [0] * len(final_scoring_cards()))
@@ -741,7 +754,7 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
         ck.eq(tok, "post_cross_vp", min(max(vp, -30), 45) / 30)
         ck.eq(tok, "can_close_now", vp + round(tok["best_turn_vp"] * 15) >= 0)
         vis_hand = own[me]["hand"] if p == me else tracker.shown(opp)
-        hand_cp = sum(sponsor_endgame(pl, table[c], core["map"], in_zoo=False)[0]
+        hand_cp = sum(sponsor_endgame(pl, table[c], core["map"], in_zoo=False, opp_appeal=pls[1 - p]["appeal"])[0]
                       for c in vis_hand if table[c]["type"] == "sponsor")
         ck.eq(tok, "hand_endgame_cp", hand_cp / 6)
         ck.eq(tok, "reef_dwellers", sum(table[idx[cid]]["reef"] != "kReefNone" for cid in pl["zoo_cards"]) / 6)
@@ -1437,7 +1450,7 @@ def check_card(ck, t, loc, display_i, take, discard, *, me, core, prefix, top, d
         if c["type"] == "endgame":
             ck.eq(t, "yield", [0, 0])
         elif sponsor:
-            conservation, appeal = sponsor_endgame(holder, c, core["map"], in_zoo=held)
+            conservation, appeal = sponsor_endgame(holder, c, core["map"], in_zoo=held, opp_appeal=core["players"][1 - holder_idx]["appeal"])
             ck.eq(t, "yield", [conservation / 4, appeal / 10])
         else:
             ck.eq(t, "yield", [0, 0])

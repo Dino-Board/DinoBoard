@@ -594,6 +594,7 @@ def test_bga_rule_diff_regressions_rep15_paid_sponsor_and_mid_multiplier():
     pl["reputation"] = 15
     pl["upgraded"] = ["cards", "sponsors"]
     pl["slots"] = ["animals", "build", "cards", "association", "sponsors"]
+    pl["marine_worlds"]["action_variant"] = [0, 0, 0, 0, 0]
     pl["buildings"] = []
     pl["hand"] = ["254"]
     for z in ("deck", "discard", "display"):

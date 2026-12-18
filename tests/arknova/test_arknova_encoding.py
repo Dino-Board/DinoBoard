@@ -55,7 +55,7 @@ def test_every_token_decodes_to_the_state():
     # 12 and 205 on T1 (205 discards for strength), 0 on 10, 36 on 14, 8 on 4, 58 on 5, 39 on 6, 6 on
     # 11, 22 on 12; greedy 21 on 13, 47 on 2 (and chooses a reward). Random 48 reaches Venom and a
     # project in a private list, greedy 49 and 50 end-of-game appeal, random 39 Constriction.
-    for seed in (19, 12, 9, 31, 0, 36, 48, 8, 58, 39, 6, 22, 218):
+    for seed in (19, 12, 9, 31, 0, 36, 48, 8, 58, 39, 6, 22, 218, 10, 80):
         checks.check_episode(ck, seed, "random", stride=5, perspective_every=6)
     for seed in (21, 25, 49, 50, 69, 47):
         checks.check_episode(ck, seed, "greedy", stride=3, perspective_every=8)
@@ -73,7 +73,7 @@ def test_dominance_offers_only_the_primates_project():
     table, idx = cards(), card_index()
     dominance = next(c["id_str"] for c in table if "DOMINANCE" in c["abilities"])
     ck = checks.Checker()
-    episode = checks.Episode(0, "greedy")
+    episode = checks.Episode(21, "greedy")
     found = 0
     for n, sample, me, state, core, legal in episode.steps():
         toks = decode(sample["features"])
@@ -104,7 +104,7 @@ def test_discard_and_unseen_pools_account_for_every_card():
     every one of those is unseen."""
     table, idx = cards(), card_index()
     types = ("animal", "sponsor", "project")
-    in_game = [c["id"] not in BGA_PROMOS and not c["marine_world"] for c in table]
+    in_game = [not c["marine_world"] for c in table]
     totals = np.array([sum(c["type"] == t for c, used in zip(table, in_game) if used) for t in types])
     pool_totals = totals
     regular = {i for i, c in enumerate(table) if c["type"] != "endgame" and in_game[i]}

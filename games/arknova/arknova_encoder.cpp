@@ -85,19 +85,17 @@ using PoolRow = std::array<float, kPoolWidth>;
 
 // Per CardIdx, what the card adds to each pool column: its count (or value) in the column's bucket
 // over that bucket's count (or sum) among all regular cards of the active variant; zero for final scoring cards.
-const std::vector<PoolRow>& pool_shares(bool marine_worlds) {
-  auto build = [](bool mw_flag) {
+const std::vector<PoolRow>& pool_shares(bool marine_worlds, bool promos) {
+  auto build = [](bool mw_flag, bool promo_flag) {
     State proto{};
     proto.marine_worlds = mw_flag;
-    proto.promos = false;
+    proto.promos = promo_flag;
     auto at = [](int feature) { return feature - gf::discard_type; };
     std::vector<PoolRow> rows(static_cast<std::size_t>(num_cards()), PoolRow{});
     PoolRow total{};
     for (int i = 0; i < num_cards(); ++i) {
       const CardIdx c = static_cast<CardIdx>(i);
-      State check_st = proto;
-      check_st.promos = true;
-      if (!mw::card_in_game(check_st, c)) continue;
+      if (!mw::card_in_game(proto, c)) continue;
       const CardDef& d = card(c);
       PoolRow& r = rows[static_cast<std::size_t>(i)];
       switch (d.type) {
@@ -121,7 +119,6 @@ const std::vector<PoolRow>& pool_shares(bool marine_worlds) {
       }
       const IconCounts ic = mw::effective_card_icons(proto, c);
       for (int k = 0; k < kNumIcons; ++k) r[at(gf::discard_icons) + k] = ic[k];
-      if (!mw::card_in_game(proto, c) || is_bga_promo(c)) continue;
       for (int k = 0; k < kPoolWidth; ++k) total[k] += r[k];
     }
     for (PoolRow& r : rows) {
@@ -129,9 +126,11 @@ const std::vector<PoolRow>& pool_shares(bool marine_worlds) {
     }
     return rows;
   };
-  static const std::vector<PoolRow> base_shares = build(false);
-  static const std::vector<PoolRow> mw_shares = build(true);
-  return marine_worlds ? mw_shares : base_shares;
+  static const std::vector<PoolRow> shares[2][2] = {
+      {build(false, false), build(false, true)},
+      {build(true, false), build(true, true)},
+  };
+  return shares[marine_worlds ? 1 : 0][promos ? 1 : 0];
 }
 
 // Per CardIdx, the unseen_final column of a final scoring card (they come in CardIdx order), or -1.
@@ -303,7 +302,7 @@ class Writer {
     f[gf::after_mark] = std::min(after[3], 4) / 4.0f;
     f[gf::after_mw_bonus] = std::min(after[4], 4) / 4.0f;
     // The discard pile (public). Unseen pool & unseen_final live on me_'s player token for width balance.
-    const std::vector<PoolRow>& share = pool_shares(s_.marine_worlds);
+    const std::vector<PoolRow>& share = pool_shares(s_.marine_worlds, s_.promos);
     for (CardIdx c : s_.discard) {
       const PoolRow& r = share[static_cast<std::size_t>(c)];
       for (int k = 0; k < kPoolWidth; ++k) f[gf::discard_type + k] += r[k];
@@ -605,7 +604,7 @@ class Writer {
     for (int i = 0; i < pl.n_zoo_cards; ++i) reefs += card(pl.zoo_cards[i]).reef != ReefKind::kReefNone;
     f[pf::reef_dwellers] = reefs / 6.0f;
     if (p == me_) {
-      const std::vector<PoolRow>& share = pool_shares(s_.marine_worlds);
+      const std::vector<PoolRow>& share = pool_shares(s_.marine_worlds, s_.promos);
       const std::vector<std::uint8_t> known = known_cards(st_, me_, false);
       const Player& opp = s_.players[opp_];
       for (int c = 0; c < num_cards(); ++c) {
