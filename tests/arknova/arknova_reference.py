@@ -73,7 +73,7 @@ def building_type(kind: str, size: int) -> int:
 
 # ---- the card table, parsed from the generated data ---------------------------------------------
 
-# Printed ids of the promo sponsors only BGA games deal (State::promos); new_game leaves them out.
+# Printed ids of the promo sponsors BGA deals by default (State::promos; new_game sets !g_upstream_rules).
 BGA_PROMOS = frozenset({274, 281})
 
 @lru_cache(maxsize=1)
@@ -588,6 +588,8 @@ def sponsor_income(pl, c, in_zoo: bool) -> dict:
         out["xtokens"] = int(pl["xtokens"] < 5)
     elif cid == 220:
         out["money"] = 3
+    elif cid == 281:
+        out["money"] = int(pl["appeal"] / 10)
     elif cid == 257:  # 2 money per building next to the side entrance, except empty standard enclosures
         entrance = next((b for b in pl["buildings"] if b["name"] == "257"), None)
         if entrance is not None:
@@ -597,11 +599,15 @@ def sponsor_income(pl, c, in_zoo: bool) -> dict:
     return out
 
 
-def sponsor_endgame(pl, c, key: str, in_zoo: bool = True) -> tuple:
+def sponsor_endgame(pl, c, key: str, in_zoo: bool = True, opp_appeal: int | None = None) -> tuple:
     """(conservation, appeal) sponsor c's end-of-game effect gives pl now (as if played now, its
     icons counted, when it is not in pl's zoo)."""
     icons = zoo_icons(pl) + (collections.Counter() if in_zoo else c["icons"])
     facts, cid = map_facts(pl, key), c["id"]
+    if cid == 274:
+        return 0, (2 if opp_appeal is not None and opp_appeal > pl["appeal"] else 0)
+    if cid == 281:
+        return 0, (2 if opp_appeal is not None and opp_appeal < pl["appeal"] else 0)
     steps = {201: "science", 251: "bear"}
     if cid in steps:
         n = icons[steps[cid]]
@@ -780,10 +786,10 @@ def _pool_sum(indices) -> dict:
     return out
 
 
-def pool_composition(indices) -> dict:
+def pool_composition(indices, promos: bool = True) -> dict:
     """Pool column -> its values for a set of regular cards: each count (or sum) over the same
-    count among all regular cards of the base game (the BGA promos left out)."""
-    total = _pool_sum([i for i in regular_cards() if cards()[i]["id"] not in BGA_PROMOS])
+    count among all regular cards of the base game."""
+    total = _pool_sum([i for i in regular_cards() if promos or cards()[i]["id"] not in BGA_PROMOS])
     out = {name: np.divide(v, total[name], out=np.zeros_like(v), where=total[name] > 0)
            for name, v in _pool_sum(indices).items()}
     return {name: float(v[0]) if len(v) == 1 else v for name, v in out.items()}
@@ -802,7 +808,10 @@ def known_to(me: int, core, own, shown_opp) -> set:
             public += f["data"]["cards"]
     mine = own[me]
     # The BGA promos are known to be out of a game that does not deal them.
-    absent = set() if core.get("promos") else {i for i, c in enumerate(cards()) if c["id"] in BGA_PROMOS}
+    absent = set()
+    if not core.get("promos"):
+        absent |= {i for i, c in enumerate(cards())
+                   if c["id"] == 281 or (c["id"] == 274 and not core.get("marine_worlds"))}
     if not core.get("marine_worlds"):
         absent |= {i for i, c in enumerate(cards()) if c["marine_world"]}
     return ({idx[c] for c in public} | mine["hand"] | set(mine["final"]) | set(mine["tucked"]) |

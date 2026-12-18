@@ -239,7 +239,7 @@ struct TurnCtx {
 
 struct State {
   std::int8_t map = 0;  // map_def index; every zoo is on this map (Zoo::map)
-  bool promos = false;  // BGA's promo sponsors (is_bga_promo) are in this game's cards; new_game leaves them out
+  bool promos = false;  // BGA's promo sponsors (is_bga_promo) are in this game's cards; new_game sets !g_upstream_rules
   bool marine_worlds = false;  // Marine Worlds expansion enabled
   bool generic_uni_available = false;   // MW: generic 4th university is on Association board
   std::uint8_t new_unis_available = 0;  // MW: bit 0..5 per new animal university (kUniBird..kUniSeaAnimal)

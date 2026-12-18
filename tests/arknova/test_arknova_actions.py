@@ -29,7 +29,7 @@ MEANING = {
     "turn": {"act": PICK, "xtoken": PICK, "hand_discard": GIVE, "stored": TAKE},
     "extra_action": {"act": PICK, "xtoken": PICK, "skip": PICK,  # xtoken: Determination's any action
                      "hand_discard": GIVE},
-    "multiplier_repeat": {"act": PICK, "repeat": PICK, "skip": PICK},  # act: the strength of the repeat
+    "multiplier_repeat": {"act": PICK, "repeat": PICK, "skip": PICK, "hand_discard": GIVE},  # act: the strength of the repeat
     "ab_archaeologist": {"cell": PICK},  # the uncovered bonus space taken
     "act_cards": {"deck": TAKE, "display": TAKE, "snap": TAKE},
     "take_card": {"deck": TAKE, "display": TAKE},
@@ -99,7 +99,7 @@ def test_no_atom_means_both_taking_and_giving():
     # 106: a unique building placed with the "place" atom; 477/1774: a partner zoo gain that may be skipped;
     # 92: Archaeologist's free placement bonus; 96: a replenish between snaps; 210: Cut Down; 975: a
     # partner zoo gain that may be skipped; 823: Tournament 1's discard before an extra action
-    for seed in [*range(75), 77, 81, 92, 96, 106, 123, 210, 286, 477, 823, 975, 1774]:
+    for seed in [*range(75), 77, 79, 81, 92, 96, 106, 123, 174, 210, 276, 286, 477, 823, 975, 1774]:
         gs = engine.GameSession(GAME, seed=seed)
         rng = random.Random(seed)
         while not gs.is_terminal:
@@ -311,8 +311,9 @@ def test_public_list_longer_than_twelve_cards():
         own = own_slots(truth, q)
         located |= own["hand"] | set(own["final"]) | set(own["tucked"]) | {c for f in own["private"] for c in f}
         located |= {idx[c] for c in core["players"][q]["zoo_cards"]}
+    promos = bool(core.get("promos"))
     in_deck = [c for c in range(len(table)) if c not in located and table[c]["type"] != "endgame"
-               and table[c]["id"] not in BGA_PROMOS and not table[c]["marine_world"]]
+               and (promos or table[c]["id"] not in BGA_PROMOS) and not table[c]["marine_world"]]
     assert len(in_deck) == len(core["deck"])
     animals = [c for c in in_deck if table[c]["type"] == "animal"]
     others = [c for c in in_deck if table[c]["type"] != "animal"]
