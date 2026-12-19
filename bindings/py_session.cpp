@@ -1,4 +1,5 @@
 #include "py_common.h"
+#include "../games/carcassonne/carcassonne_endgame_solver.h"
 
 namespace dinoboard_py {
 namespace {
@@ -1236,6 +1237,69 @@ class GameSessionWrapper {
     return out;
   }
 
+  py::dict solve_endgame(int max_bag_tiles = 4, double time_limit_ms = 3000.0,
+                         std::int64_t node_budget = 0, int num_threads = 0,
+                         bool tie_as_draw = false, bool compute_margin = true) {
+    const auto* carc_state =
+        dynamic_cast<const board_ai::carcassonne::CarcassonneState*>(
+            bundle_->state.get());
+    if (carc_state == nullptr) {
+      throw std::runtime_error(
+          "solve_endgame: only supported for carcassonne games (got '" +
+          game_id_ + "')");
+    }
+    board_ai::carcassonne::CarcassonneEndgameConfig cfg{};
+    cfg.max_bag_tiles = max_bag_tiles;
+    cfg.time_limit_ms = time_limit_ms;
+    cfg.node_budget = node_budget;
+    cfg.num_threads = num_threads;
+    cfg.tie_as_draw = tie_as_draw;
+    cfg.compute_margin = compute_margin;
+
+    board_ai::carcassonne::CarcassonneEndgameResult res;
+    {
+      py::gil_scoped_release release;
+      res = board_ai::carcassonne::solve_carcassonne_endgame(*carc_state, cfg);
+    }
+
+    py::dict action_win_rates;
+    py::dict action_values;
+    py::list actions_list;
+    for (const auto& ev : res.actions) {
+      const py::int_ py_act(ev.action);
+      action_win_rates[py_act] = ev.win_rate;
+      action_values[py_act] = ev.value;
+      py::dict d;
+      d["action"] = ev.action;
+      d["win_rate"] = ev.win_rate;
+      d["value"] = ev.value;
+      d["score_margin"] = ev.score_margin;
+      d["has_margin"] = ev.has_margin;
+      d["exact"] = ev.exact;
+      d["best_meeple_action"] = ev.best_meeple_action;
+      actions_list.append(std::move(d));
+    }
+
+    py::dict out;
+    out["eligible"] = res.eligible;
+    out["completed"] = res.completed;
+    out["timed_out"] = res.timed_out;
+    out["perspective_player"] = res.perspective_player;
+    out["stage"] = res.stage;
+    out["deck_count"] = res.deck_count;
+    out["total_tiles_left"] = res.total_tiles_left;
+    out["best_action"] = res.best_action;
+    out["best_win_rate"] = res.best_win_rate;
+    out["best_value"] = res.best_value;
+    out["nodes_searched"] = res.nodes_searched;
+    out["leaves_evaluated"] = res.leaves_evaluated;
+    out["elapsed_ms"] = res.elapsed_ms;
+    out["action_win_rates"] = std::move(action_win_rates);
+    out["action_values"] = std::move(action_values);
+    out["actions"] = std::move(actions_list);
+    return out;
+  }
+
  private:
   const search::IPolicyValueEvaluator* session_evaluator_() const {
     return shared_evaluator_ ? shared_evaluator_ : evaluator_.get();
@@ -1387,7 +1451,14 @@ void register_session_bindings(py::module_& m) {
            &GameSessionWrapper::_debug_run_mcts_with_edge_traces,
            py::arg("simulations") = 16,
            py::arg("uct2_arrival_visits") = true,
-           py::arg("leaf_batch_size") = 1);
+           py::arg("leaf_batch_size") = 1)
+      .def("solve_endgame", &GameSessionWrapper::solve_endgame,
+           py::arg("max_bag_tiles") = 4,
+           py::arg("time_limit_ms") = 3000.0,
+           py::arg("node_budget") = 0LL,
+           py::arg("num_threads") = 0,
+           py::arg("tie_as_draw") = false,
+           py::arg("compute_margin") = true);
 }
 
 }  // namespace dinoboard_py
