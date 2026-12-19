@@ -68,11 +68,17 @@ class ArknovaBeliefTracker final : public IBeliefTracker {
     std::array<int, kPlayers> animal_turns{};
     std::array<int, kPlayers> sponsor_turns{};
     std::array<int, kPlayers> assoc_turns{};
+    std::array<int, kPlayers> dark_discards{};
+    std::array<int, kPlayers> last_dark_hand_before{};
+    int take_clock = 0;
+    std::array<std::array<int, kCardSlots>, kPlayers> public_take_dark_epoch{}; // 1 + dark_discards[p] when taken, 0 if never
+    std::array<std::array<int, kCardSlots>, kPlayers> public_take_seq{};        // ++take_clock when taken, 0 if never
   };
 
-  // One world's opponent hand from the belief net: the maybe-tucked cards placed in the hand, and
-  // the cards drawn from the regular pool for the rest (ascending).
+  // One world's sampled opponent secrets from the belief net:
+  // segment 0 = final scoring cards (ascending), segment 1 = regular hidden hand cards (ascending).
   struct HandSample {
+    std::vector<int> endgame_drawn;
     std::vector<int> maybe_in_hand;
     std::vector<int> drawn;
   };
@@ -99,22 +105,27 @@ class ArknovaBeliefTracker final : public IBeliefTracker {
   StateHash64 samples_state_ = 0;
 };
 
-// Input: unseen regular pool, the opponent's known hand cards, its maybe-tucked cards (in the hand
-// or tucked) (kBeliefClasses each), then compact semantic opponent / table / discard / tracker scalars.
-// The net's input adds the prefix of belief_sequence.h; its output is the next card of the hand.
+// Input: 308 tokens x 64 floats = 19712 floats (304 per-card tokens + 4 context tokens:
+// opp_player, me_player, table_state, tracker_history).
+// Sequence layout: {kBeliefClasses, 2} where segment 0 = opponent hidden Final Scoring cards
+// (from HiddenHand::endgame) and segment 1 = opponent hidden regular hand cards (from HiddenHand::regular).
 class ArknovaBeliefFeatureExtractor final : public IBeliefFeatureExtractor {
  public:
-  static constexpr int kScalars = 232;
-  static constexpr int kFeatureDim = 3 * kBeliefClasses + kScalars;  // 1144 (8-aligned for FP16)
+  static constexpr int kCardTokens = kBeliefClasses;
+  static constexpr int kContextTokens = 4;
+  static constexpr int kNumBeliefTokens = kCardTokens + kContextTokens;  // 308
+  static constexpr int kBeliefTokenDim = 64;
+  static constexpr int kFeatureDim = kNumBeliefTokens * kBeliefTokenDim;  // 19712 (8-aligned for FP16)
   int feature_dim() const override { return kFeatureDim; }
   int output_logit_count() const override { return kBeliefClasses; }
-  BeliefSequenceLayout sequence_layout() const override { return {kBeliefClasses, kPlayers - 1}; }
+  BeliefSequenceLayout sequence_layout() const override { return {kBeliefClasses, 2}; }
   void extract(const IGameState& masked_state, int perspective_player, const IBeliefTracker* tracker,
                std::vector<float>* out) const override;
 };
 
-// Labels: hand_counts[0][c] = 1 for the opponent's hand cards in HiddenHand::regular (hidden from
-// the observer, not named, not maybe-tucked); remaining[c] = 1 for HiddenHand::regular.
+// Labels: hand_counts[0][c] = 1 for opponent hidden Final Scoring cards (segment 0),
+// hand_counts[1][c] = 1 for opponent hidden regular hand cards excluding viz=1/named/maybe_tucked (segment 1);
+// remaining[c] = 1 for HiddenHand::endgame union HiddenHand::regular.
 class ArknovaBeliefLabelExtractor final : public IBeliefLabelExtractor {
  public:
   int label_class_count() const override { return kBeliefClasses; }

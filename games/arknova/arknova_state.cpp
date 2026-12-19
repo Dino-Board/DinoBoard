@@ -1,6 +1,7 @@
 #include "arknova_state.h"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <string>
 
@@ -113,6 +114,7 @@ const viz::VisibilitySchema& ArknovaState::schema() {
     viz::declare_field(schema, "draft_pool", viz::owner_only_first_axis({kPlayers, kDraftSlots}, kPlayers));
     viz::declare_field(schema, "draft_kept", viz::owner_only_first_axis({kPlayers, kDraftSlots}, kPlayers));
     viz::declare_field(schema, "draft_seen", viz::owner_only_first_axis({kPlayers, kDraftSeenSlots}, kPlayers));
+    viz::declare_field(schema, "discard", viz::all_hidden({kCardSlots}, kPlayers), viz::VizSync::kAllViewers);
     return schema;
   }();
   return s;
@@ -128,6 +130,7 @@ ArknovaState::ArknovaState() {
   fill_slots(&draft_pool[0][0], kPlayers * kDraftSlots, kEmptySlot);
   fill_slots(&draft_kept[0][0], kPlayers * kDraftSlots, kEmptySlot);
   fill_slots(&draft_seen[0][0], kPlayers * kDraftSeenSlots, kEmptySlot);
+  fill_slots(&discard_slots[0], kCardSlots, kEmptySlot);
 }
 
 void ArknovaState::reset_with_seed(std::uint64_t seed) {
@@ -135,6 +138,7 @@ void ArknovaState::reset_with_seed(std::uint64_t seed) {
   const bool bga_only = bga_maps_only;
   const bool mw = marine_worlds;
   *this = ArknovaState();
+  external_tracker_memory.reset();
   bga_maps_only = bga_only;
   marine_worlds = mw;
   std::mt19937_64 rng(seed);
@@ -150,7 +154,9 @@ void ArknovaState::reset_with_seed(std::uint64_t seed) {
 void ArknovaState::reset_from_json(const std::string& json) {
   IGameState::reset_step_count_base();
   *this = ArknovaState();
+  external_tracker_memory.reset();
   state_from_json(core, json);
+  external_tracker_memory = lookup_parsed_tracker_memory(&core, state_tracker_fingerprint(core));
   viz::init_viz(*this, schema());
   absorb_step(*this);
 }
@@ -209,6 +215,12 @@ State& ArknovaState::synced_core() const {
       }
     }
   }
+  for (std::size_t i = 0; i < core.discard.size(); ++i) {
+    core.discard[i] = valid_card(discard_slots[i]) ? static_cast<CardIdx>(discard_slots[i]) : kNoCard;
+  }
+  if (core.discard_vis.size() != core.discard.size()) {
+    core.discard_vis.resize(core.discard.size(), kDiscardVisPublic);
+  }
   core_stale_ = false;
   return core;
 }
@@ -263,6 +275,10 @@ void ArknovaState::absorb_core() {
       if (f.d[n_off] > kPrivateCards) throw std::runtime_error("arknova: too many private frame cards");
       for (int j = 0; j < f.d[n_off]; ++j) private_cards[p][k][j] = f.d[list_off + j];
     }
+  }
+  std::fill(discard_slots, discard_slots + kCardSlots, kEmptySlot);
+  for (std::size_t i = 0; i < s.discard.size() && i < static_cast<std::size_t>(kCardSlots); ++i) {
+    discard_slots[i] = s.discard[i];
   }
   core_stale_ = false;
 }
@@ -335,7 +351,9 @@ void ArknovaState::pack_public(std::vector<int>& out) const {
   out.push_back(s.current);
   out.push_back(static_cast<int>(s.deck.size()));
   out.push_back(static_cast<int>(s.discard.size()));
-  out.insert(out.end(), s.discard.begin(), s.discard.end());
+  for (std::size_t i = 0; i < s.discard.size(); ++i) {
+    out.push_back(i < s.discard_vis.size() ? static_cast<int>(s.discard_vis[i]) : static_cast<int>(kDiscardVisPublic));
+  }
   out.insert(out.end(), s.display, s.display + kDisplaySize);
   out.insert(out.end(), s.display_mark, s.display_mark + kDisplaySize);
   out.push_back(static_cast<int>(s.final_deck.size()));
@@ -483,8 +501,10 @@ void ArknovaState::unpack_public(const std::vector<int>& in) {
   State& s = core;
   s.current = r.as<std::int8_t>();
   s.deck.assign(static_cast<std::size_t>(r.count(kCardSlots, "deck")), kNoCard);
-  s.discard.resize(static_cast<std::size_t>(r.count(kCardSlots, "discard")));
-  for (CardIdx& c : s.discard) c = r.as<CardIdx>();
+  const std::size_t n_disc = static_cast<std::size_t>(r.count(kCardSlots, "discard"));
+  s.discard.assign(n_disc, kNoCard);
+  s.discard_vis.resize(n_disc);
+  for (std::size_t i = 0; i < n_disc; ++i) s.discard_vis[i] = static_cast<std::uint8_t>(r.next());
   for (CardIdx& c : s.display) c = r.as<CardIdx>();
   for (std::int8_t& m : s.display_mark) m = r.as<std::int8_t>();
   s.final_deck.assign(static_cast<std::size_t>(r.count(kCardSlots, "final deck")), kNoCard);
@@ -564,6 +584,7 @@ std::int16_t& hidden_slot(ArknovaState& s, viz::FieldId fid, const std::vector<i
     case kFieldDraftPool: return s.draft_pool[idx.at(0)][idx.at(1)];
     case kFieldDraftKept: return s.draft_kept[idx.at(0)][idx.at(1)];
     case kFieldDraftSeen: return s.draft_seen[idx.at(0)][idx.at(1)];
+    case kFieldDiscard: return s.discard_slots[idx.at(0)];
     default: throw std::invalid_argument("arknova: not a card slot field");
   }
 }
@@ -595,6 +616,10 @@ StateHash64 ArknovaState::state_hash() const {
   h.combine_bytes(draft_pool, sizeof draft_pool);
   h.combine_bytes(draft_kept, sizeof draft_kept);
   h.combine_bytes(draft_seen, sizeof draft_seen);
+  std::array<std::int16_t, kCardSlots> sorted_disc;
+  std::copy(discard_slots, discard_slots + kCardSlots, sorted_disc.begin());
+  std::sort(sorted_disc.begin(), sorted_disc.end());
+  h.add_pod_array(sorted_disc.data(), sorted_disc.size());
   // Draw order never enters the hash; the deck contents follow from every other zone.
   h.add(core.deck.size());
   h.add(core.final_deck.size());
@@ -666,22 +691,31 @@ void ArknovaState::hash_field_bulk(Hasher& h, viz::FieldId fid,
       src = &draft_seen[0][0];
       count = static_cast<std::size_t>(kPlayers) * static_cast<std::size_t>(kDraftSeenSlots);
       break;
+    case kFieldDiscard:
+      src = discard_slots;
+      count = static_cast<std::size_t>(kCardSlots);
+      break;
     default:
       IGameState::hash_field_bulk(h, fid, v, perspective);
       return;
   }
   h.add(static_cast<std::uint64_t>(fid));
-  if (v.is_all_visible_for(perspective)) {
+  if (fid != kFieldDiscard && v.is_all_visible_for(perspective)) {
     h.add_pod_array(src, count);
     return;
   }
   thread_local std::vector<std::int16_t> scratch;
   scratch.resize(count);
-  const std::size_t np = static_cast<std::size_t>(v.viewer_count());
-  const std::uint8_t* vdata = v.data.data() + p_off;
-  for (std::size_t k = 0; k < count; ++k) {
-    scratch[k] = vdata[k * np] ? src[k] : kHiddenCard;
+  if (v.is_all_visible_for(perspective)) {
+    std::copy(src, src + count, scratch.begin());
+  } else {
+    const std::size_t np = static_cast<std::size_t>(v.viewer_count());
+    const std::uint8_t* vdata = v.data.data() + p_off;
+    for (std::size_t k = 0; k < count; ++k) {
+      scratch[k] = vdata[k * np] ? src[k] : kHiddenCard;
+    }
   }
+  if (fid == kFieldDiscard) std::sort(scratch.begin(), scratch.end());
   h.add_pod_array(scratch.data(), count);
 }
 
@@ -715,6 +749,10 @@ void ArknovaState::mask_field_slot(viz::FieldId fid, const std::vector<int>& idx
 
 void ArknovaState::mask_all_hidden_slots(const viz::VisibilitySchema& sch, int perspective) {
   IGameState::mask_all_hidden_slots(sch, perspective);
+  for (std::size_t i = 0; i < core.discard.size(); ++i) {
+    const std::uint8_t vis = i < core.discard_vis.size() ? core.discard_vis[i] : kDiscardVisPublic;
+    if ((vis & discard_vis_owner(perspective)) == 0) core.discard[i] = kNoCard;
+  }
   // The core keeps truth copies of hidden data; drop what the perspective cannot see so nothing
   // reading the masked core can learn it.
   for (int p = 0; p < kPlayers; ++p) {

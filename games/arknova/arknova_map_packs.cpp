@@ -205,9 +205,7 @@ void find_person(State& s, int p, Chance* ch) {
     if (s.deck.empty()) {
       if (reshuffled || !ch || s.discard.empty()) break;
       reshuffled = true;
-      s.deck.swap(s.discard);
-      s.discard.clear();
-      ch->shuffle(s.deck);
+      reshuffle_discard_into_deck(s, *ch);
       continue;
     }
     CardIdx c = s.deck.back();
@@ -447,8 +445,7 @@ void map_pack_turn_apply(State& s, const Option& o) {
   const int p = s.top().player;
   Player& pl = s.players[p];
   if (o.head == Head::hand_boost) {
-    remove_from_hand(s, p, o.a[0]);
-    s.discard.push_back(o.a[0]);
+    dark_discard_from_hand(s, p, o.a[0]);
     pl.hand_boost = kBoostPending;
     return;
   }

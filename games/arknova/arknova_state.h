@@ -23,6 +23,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <random>
 #include <vector>
 
@@ -55,7 +56,34 @@ enum ArknovaField : viz::FieldId {
   kFieldDraftPool,
   kFieldDraftKept,
   kFieldDraftSeen,
+  kFieldDiscard,
 };
+
+// Perspective-invariant public action history accumulated via ArknovaBeliefTracker::observe_public_event
+// or bootstrapped from external JSON ("tracker_memory").
+struct ArknovaPublicMemory {
+  std::array<int, kPlayers> active_discards{};
+  std::array<std::array<int, 3>, kPlayers> discard_type{};         // animal, sponsor, project
+  std::array<std::array<int, 5>, kPlayers> discard_animal_size{};  // size 1..5
+  std::array<std::array<int, kNumIcons>, kPlayers> discard_icons{};
+  std::array<int, kPlayers> discard_cost_sum{};
+  std::array<int, kPlayers> fresh_blind_draws{};
+  std::array<int, kPlayers> total_blind_draws{};
+  std::array<int, kPlayers> display_takes{};
+  std::array<int, kPlayers> animal_turns{};
+  std::array<int, kPlayers> sponsor_turns{};
+  std::array<int, kPlayers> assoc_turns{};
+  std::array<int, kPlayers> dark_discards{};
+  std::array<int, kPlayers> last_dark_hand_before{};
+  int take_clock = 0;
+  std::array<std::array<int, kCardSlots>, kPlayers> public_take_dark_epoch{};
+  std::array<std::array<int, kCardSlots>, kPlayers> public_take_seq{};
+};
+
+std::uint64_t state_tracker_fingerprint(const State& s);
+void store_parsed_tracker_memory(const State* core_ptr, std::uint64_t fp,
+                                 std::shared_ptr<const ArknovaPublicMemory> mem);
+std::shared_ptr<const ArknovaPublicMemory> lookup_parsed_tracker_memory(const State* core_ptr, std::uint64_t fp);
 
 class ArknovaState final : public CloneableState<ArknovaState> {
  public:
@@ -104,11 +132,15 @@ class ArknovaState final : public CloneableState<ArknovaState> {
   std::int16_t draft_pool[kPlayers][kDraftSlots];
   std::int16_t draft_kept[kPlayers][kDraftSlots];
   std::int16_t draft_seen[kPlayers][kDraftSeenSlots];
+  std::int16_t discard_slots[kCardSlots];
   std::vector<ActionId> prefix;
   // The arknova_bga variant: reset_with_seed deals only Board Game Arena's maps.
   bool bga_maps_only = false;
   // The arknova_mw variant: enables the Marine Worlds expansion.
   bool marine_worlds = false;
+  // Optional non-hashed, non-schema external bootstrap pointer (cleared in reset_with_seed/reset_from_json,
+  // populated from JSON "tracker_memory" when present).
+  mutable std::shared_ptr<const ArknovaPublicMemory> external_tracker_memory;
 
  private:
   mutable bool core_stale_ = false;

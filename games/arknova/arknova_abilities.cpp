@@ -51,8 +51,8 @@ int icons_everywhere(const State& s, int icon) {
   return n;
 }
 
-void discard_all(State& s, const std::vector<CardIdx>& cards) {
-  s.discard.insert(s.discard.end(), cards.begin(), cards.end());
+void discard_all(State& s, const std::vector<CardIdx>& cards, std::uint8_t vis = kDiscardVisPublic) {
+  append_discard(s, cards, vis);
 }
 
 // ---- pick N from a drawn set (Perception, Scavenging) ------------------------------------
@@ -68,10 +68,10 @@ void pick_apply(State& s, int fi, const Option& o, Chance&) {
   cards.erase(std::find(cards.begin(), cards.end(), o.a[0]));
   set_frame_list(f, fd::pick_n, fd::pick_cards, cards);
   f.d[fd::pick_from_discard] = from_discard ? 1 : 0;
-  to_hand(s, f.player, o.a[0], from_discard);
+  to_hand(s, f.player, o.a[0], false);
   --f.d[fd::pick_count];
   if (f.d[fd::pick_count] <= 0 || cards.empty()) {
-    discard_all(s, cards);
+    discard_all(s, cards, discard_vis_owner(f.player));
     pop(s, fi);
   }
 }
@@ -143,8 +143,7 @@ void sun_apply(State& s, int fi, const Option& o, Chance&) {
   --f.d[fd::left];
   if (o.head == Head::done || f.d[fd::left] <= 0 || (o.head == Head::sell && pl.hand_size <= 1)) pop(s, fi);
   if (o.head == Head::sell) {
-    remove_from_hand(s, p, o.a[0]);
-    s.discard.push_back(o.a[0]);
+    dark_discard_from_hand(s, p, o.a[0]);
     gain(s, p, EffectKind::kEffMoney, kSunBathingPrice);
   }
 }
@@ -181,11 +180,11 @@ void dig_apply(State& s, int fi, const Option& o, Chance& ch) {
     refill_display(s, ch);
   } else if (o.head == Head::discard_hand) {
     CardIdx drawn = draw_from_deck(s, ch);
-    remove_from_hand(s, p, o.a[0]);
     if (rescue) {
+      remove_from_hand(s, p, o.a[0]);
       rescue_card(s, p, o.a[0], ch);
     } else {
-      s.discard.push_back(o.a[0]);
+      dark_discard_from_hand(s, p, o.a[0]);
     }
     if (drawn != kNoCard) to_hand(s, p, drawn, false);
   }
@@ -395,6 +394,7 @@ void resolve_keyword(State& s, int p, Keyword k, int value, Chance& ch) {
       return;
     }
     case Keyword::kSCAVENGING: {
+      if (s.discard_vis.size() < s.discard.size()) s.discard_vis.resize(s.discard.size(), kDiscardVisPublic);
       std::vector<CardIdx> taken;
       int n = std::min<int>(value, static_cast<int>(s.discard.size()));
       while (static_cast<int>(taken.size()) < n && !s.discard_next.empty()) {
@@ -402,13 +402,27 @@ void resolve_keyword(State& s, int p, Keyword k, int value, Chance& ch) {
         s.discard_next.erase(s.discard_next.begin());
         auto it = std::find(s.discard.begin(), s.discard.end(), c);
         if (it == s.discard.end()) engine_error("scavenging: a card known to come next is not in the discard pile");
+        const auto idx = it - s.discard.begin();
         s.discard.erase(it);
+        s.discard_vis.erase(s.discard_vis.begin() + idx);
         taken.push_back(c);
       }
+      std::array<std::uint8_t, kCardSlots> vis_by_card{};
+      for (std::size_t i = 0; i < s.discard.size(); ++i) {
+        if (s.discard[i] >= 0 && s.discard[i] < kCardSlots) vis_by_card[static_cast<std::size_t>(s.discard[i])] = s.discard_vis[i];
+      }
       ch.shuffle(s.discard);
+      s.discard_vis.resize(s.discard.size(), kDiscardVisPublic);
+      for (std::size_t i = 0; i < s.discard.size(); ++i) {
+        s.discard_vis[i] = (s.discard[i] >= 0 && s.discard[i] < kCardSlots) ? vis_by_card[static_cast<std::size_t>(s.discard[i])] : kDiscardVisNone;
+      }
       for (int i = static_cast<int>(taken.size()); i < n; ++i) {
         taken.push_back(s.discard.back());
         s.discard.pop_back();
+        s.discard_vis.pop_back();
+      }
+      if (!taken.empty()) {
+        for (std::uint8_t& v : s.discard_vis) v = static_cast<std::uint8_t>(v & discard_vis_owner(p));
       }
       offer_pick(s, p, taken, 1, /*from_discard=*/true);
       return;
@@ -569,7 +583,7 @@ void offer_pick(State& s, int p, const std::vector<CardIdx>& drawn, int keep, bo
     if (c != kNoCard) revealed.push_back(c);
   }
   if (static_cast<int>(revealed.size()) <= keep) {
-    for (CardIdx c : revealed) to_hand(s, p, c, from_discard);
+    for (CardIdx c : revealed) to_hand(s, p, c, false);
     return;
   }
   int fi = push(s, FrameKind::ab_pick, p);

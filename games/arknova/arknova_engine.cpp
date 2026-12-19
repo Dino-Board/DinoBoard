@@ -342,8 +342,7 @@ void setup_apply(State& s, int fi, const Option& o, Chance&) {
   pop(s, fi);
   for (CardIdx c : s.players[p].hand_cards()) {
     if (std::find(o.a, o.a + o.n, c) != o.a + o.n) continue;
-    remove_from_hand(s, p, c);
-    s.discard.push_back(c);
+    dark_discard_from_hand(s, p, c);
   }
 }
 

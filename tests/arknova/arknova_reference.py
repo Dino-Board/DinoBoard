@@ -730,15 +730,18 @@ def atom_index() -> dict:
 
 def own_slots(gs, p: int) -> dict:
     """Player p's private cards (hand, final cards, tucked, private frame lists, final cards it put
-    back under the final deck, Caves' stored cards, and MW setup_draft slots), as card indices."""
-    v = gs.extract_initial_observation(p)["tracker_init"]["own_slots"]
+    back under the final deck, Caves' stored cards, MW setup_draft slots, and visible discard cards),
+    as card indices."""
+    init_obs = gs.extract_initial_observation(p)
+    v = init_obs["tracker_init"]["own_slots"]
     n = len(cards())
     assert len(v) == 389
     return dict(hand={c for c in range(n) if v[c] == 1}, final=[c for c in v[304:310] if c >= 0],
                 tucked=[c for c in v[310:334] if c >= 0],
                 private=[[c for c in v[334 + 6 * k:340 + 6 * k] if c >= 0] for k in range(4)],
                 final_known=[c for c in v[358:375] if c >= 0], stored=[c for c in v[375:378] if c >= 0],
-                draft_pool=[c for c in v[378:381] if c >= 0], draft_kept=[c for c in v[381:384] if c >= 0])
+                draft_pool=[c for c in v[378:381] if c >= 0], draft_kept=[c for c in v[381:384] if c >= 0],
+                discard=set(init_obs["tracker_init"].get("own_discard", [])))
 
 
 # ---- card pools: the discard pile and the cards a player has not seen -----------------------------
@@ -799,8 +802,8 @@ def known_to(me: int, core, own, shown_opp) -> set:
     """Card indices whose place player `me` knows: the public zones of the serialized state, its own
     private slots and the opponent's hand cards it has seen."""
     idx = card_index()
-    public = list(core["discard"]) + [c for c in core["display"] if c is not None] + core["base_projects"] + \
-        core["base_project_deck"] + core["projects"]
+    public = [c for c in core["discard"] if c is not None] + [c for c in core["display"] if c is not None] + \
+        core["base_projects"] + core["base_project_deck"] + core["projects"]
     for pl in core["players"]:
         public += pl["zoo_cards"]
     for f in core["stack"]:
@@ -814,6 +817,6 @@ def known_to(me: int, core, own, shown_opp) -> set:
                    if c["id"] == 281 or (c["id"] == 274 and not core.get("marine_worlds"))}
     if not core.get("marine_worlds"):
         absent |= {i for i, c in enumerate(cards()) if c["marine_world"]}
-    return ({idx[c] for c in public} | mine["hand"] | set(mine["final"]) | set(mine["tucked"]) |
-            {c for frame in mine["private"] for c in frame} | set(mine["final_known"]) | set(mine["stored"]) |
-            set(shown_opp) | absent)
+    return ({idx[c] for c in public} | mine["hand"] | set(mine.get("discard", ())) | set(mine["final"]) |
+            set(mine["tucked"]) | {c for frame in mine["private"] for c in frame} | set(mine["final_known"]) |
+            set(mine["stored"]) | set(shown_opp) | absent)

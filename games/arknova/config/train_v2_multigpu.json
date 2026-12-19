@@ -1,0 +1,101 @@
+{
+  "network": {
+    "type": "token_transformer",
+    "d_model": 256,
+    "num_layers": 6,
+    "num_heads": 8,
+    "ffn_dim": 512,
+    "attention": "fused",
+    "value_pool": "type_pool",
+    "relative_position_radius": 9,
+    "anchor_embedding": false
+  },
+  "training": {
+    "steps": 8000,
+    "episodes_per_step": 256,
+    "batch_size": 1024,
+    "learning_rate": 0.0002,
+    "lr_schedule": {
+      "type": "cosine",
+      "lr_min": 5e-06,
+      "warmup_steps": 40
+    },
+    "optimizer": {
+      "type": "muon",
+      "momentum": 0.95,
+      "ns_steps": 5
+    },
+    "grad_clip_norm": 1.0,
+    "weight_decay": 0.0001,
+    "train_batches_per_step": 10,
+    "replay_buffer_size": 500000,
+    "compact_replay": {
+      "features_dtype": "float16"
+    },
+    "opening_exploration": {
+      "episode_ratio": 0.25,
+      "min_plies": 4,
+      "max_plies": 18,
+      "temperature": 1.25,
+      "uniform_mix": 0.15
+    },
+    "midgame_start": {
+      "episode_ratio": 0.15,
+      "min_plies": 36,
+      "max_plies": 100,
+      "temperature": 0.7,
+      "fork_min_choices": 3,
+      "fork_max_choices": 10
+    },
+    "playout_cap": {
+      "full_simulations": 400,
+      "fast_simulations": 80,
+      "full_search_prob": 0.25
+    },
+    "score_head": {
+      "loss_weight": 0.5,
+      "scale": 50.0
+    },
+    "score_breakdown_head": {
+      "loss_weight": 0.25,
+      "scale": 30.0
+    },
+    "ema": {
+      "decay": 0.99
+    },
+    "opponent_pool_enabled": true,
+    "opponent_pool_self_ratio": 0.75,
+    "opponent_pool_size": 20,
+    "inference_precision": "fp16",
+    "eval_benchmarks": [
+      "heuristic_free"
+    ],
+    "selfplay_concurrency": {
+      "enabled": true,
+      "leaf_batch_size": 16,
+      "opponent_pool_max_distinct": 2,
+      "evaluator": {
+        "batch_size": 256,
+        "batch_timeout_us": 30,
+        "max_queue_size": 32768,
+        "intra_op_num_threads": 1,
+        "num_inference_threads": 8,
+        "providers": []
+      }
+    }
+  },
+  "heuristic_guidance": {
+    "name": "beam_2x3",
+    "initial_ratio": 0.85,
+    "hold_steps": 15,
+    "steps": 60,
+    "temperature": 0.0
+  },
+  "runtime": {
+    "workers": 256,
+    "eval_every": 100,
+    "eval_games": 80,
+    "save_every": 50,
+    "seed": 20261219
+  }
+}

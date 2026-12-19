@@ -169,7 +169,7 @@ def test_card_atoms_do_what_their_class_says():
                 if cls in ("hand", "display", "snap", "private", "list") and card is not None:
                     kept = card in own_after[p]["hand"] or card in own_after[p]["final"] or in_play
                     assert kept, f"{cls} in {kind}: card {cid} was not gained (seed {seed})"
-                    assert cid not in after["discard"] and card not in own_after[p]["tucked"]
+                    assert cid not in after["discard"] and card not in own_after[p]["discard"] and card not in own_after[p]["tucked"]
                 elif cls in ("hand_discard", "display_discard"):
                     assert (card not in own_after[p]["hand"] or marker == p) and not in_play
                     if kind == "ab_pouch" and not harbor:
@@ -179,7 +179,11 @@ def test_card_atoms_do_what_their_class_says():
                     elif marker is not None:
                         assert card in own_after[marker]["hand"], f"{cls} in {kind}: marked card {cid} not with its marker"
                     elif not reshuffled:
-                        assert cid in after["discard"], f"{cls} in {kind}: card {cid} is not on the discard pile"
+                        if cls == "display_discard":
+                            assert cid in after["discard"], f"{cls} in {kind}: card {cid} is not on the discard pile"
+                        else:
+                            assert card in own_after[p]["discard"] and card not in own_after[1 - p]["discard"], (
+                                f"{cls} in {kind}: dark discard {cid} visibility mismatch")
                 elif cls == "final_discard":
                     assert card not in own_after[p]["final"]
                     assert len(after["final_deck"]) == len(before["final_deck"]) + 1
@@ -238,7 +242,8 @@ def test_setup_discards_can_be_named_in_any_order():
                 state = g.get_state_dict()
                 partial[frozenset(order[:k + 1])].add((g.state_hash_for_perspective(p), state["prefix"]))
         assert own_slots(g, p)["hand"] == set(hand) - set(discards)
-        assert {cards()[c]["id_str"] for c in discards} <= set(_core(g)["discard"])
+        assert set(discards) <= own_slots(g, p)["discard"]
+        assert _core(g)["discard"] == [None, None, None, None]
         finals.add((g.state_hash_for_perspective(0), g.state_hash_for_perspective(1), g.get_state_dict()["core_json"]))
     assert len(finals) == 1, "the order of the setup discards changed the result"
     assert all(len(states) == 1 for states in partial.values()), "the same discards in another order are another state"
@@ -309,7 +314,7 @@ def test_public_list_longer_than_twelve_cards():
                                core["base_project_deck"] + core["projects"] if c is not None}
     for q in (0, 1):
         own = own_slots(truth, q)
-        located |= own["hand"] | set(own["final"]) | set(own["tucked"]) | {c for f in own["private"] for c in f}
+        located |= own["hand"] | own["discard"] | set(own["final"]) | set(own["tucked"]) | {c for f in own["private"] for c in f}
         located |= {idx[c] for c in core["players"][q]["zoo_cards"]}
     promos = bool(core.get("promos"))
     in_deck = [c for c in range(len(table)) if c not in located and table[c]["type"] != "endgame"

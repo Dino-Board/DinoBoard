@@ -1,18 +1,18 @@
 {
   "network": {
     "type": "token_transformer",
-    "d_model": 192,
+    "d_model": 256,
     "num_layers": 6,
-    "num_heads": 6,
-    "ffn_dim": 384,
+    "num_heads": 8,
+    "ffn_dim": 512,
     "attention": "fused",
     "value_pool": "type_pool",
     "relative_position_radius": 9,
     "anchor_embedding": false
   },
   "training": {
-    "steps": 5000,
-    "episodes_per_step": 50,
+    "steps": 8000,
+    "episodes_per_step": 100,
     "batch_size": 512,
     "learning_rate": 0.0002,
     "lr_schedule": {
@@ -28,7 +28,7 @@
     "grad_clip_norm": 1.0,
     "weight_decay": 0.0001,
     "train_batches_per_step": 8,
-    "replay_buffer_size": 100000,
+    "replay_buffer_size": 500000,
     "compact_replay": {
       "features_dtype": "float16"
     },

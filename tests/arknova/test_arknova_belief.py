@@ -26,10 +26,12 @@ from conftest import get_test_model
 GAME = "arknova"
 ROOT = Path(__file__).resolve().parents[2]
 CLASSES = 304
-# Belief feature blocks (ArknovaBeliefFeatureExtractor), CLASSES wide each, then the scalars.
-UNSEEN, OPP_KNOWN, OPP_MAYBE = 0, 1, 2
-SCALARS = 3 * CLASSES
-NUM_SCALARS = 232
+NUM_TOKENS = 308
+TOKEN_DIM = 64
+FEATURE_DIM = NUM_TOKENS * TOKEN_DIM  # 19712
+# Card token columns: 34=unseen_reg, 35=unseen_end, 36=opp_known, 37=opp_maybe
+COL_UNSEEN_REG, COL_UNSEEN_END, COL_OPP_KNOWN, COL_OPP_MAYBE = 34, 35, 36, 37
+TOK_OPP, TOK_TABLE, TOK_TRK = 304, 306, 307
 
 
 def _belief_model(tmp_path, seed=7):
@@ -51,8 +53,12 @@ def _belief_model(tmp_path, seed=7):
     return str(path)
 
 
-def _block(features, k):
-    return features[k * CLASSES:(k + 1) * CLASSES]
+def _tokens(features):
+    return np.asarray(features, dtype=np.float32).reshape(NUM_TOKENS, TOKEN_DIM)
+
+
+def _card_col(features, col):
+    return _tokens(features)[:CLASSES, col]
 
 
 def test_metadata():
@@ -60,14 +66,14 @@ def test_metadata():
     variants = json.loads((ROOT / "games/arknova/config/game.json").read_text())["variants"]
     variant = variants[GAME]
     assert meta["has_belief_extractor"]
-    assert meta["belief_feature_dim"] == variant["belief_feature_dim"] == SCALARS + NUM_SCALARS == 1144
-    assert all(v["belief_feature_dim"] == 1144 for v in variants.values())
+    assert meta["belief_feature_dim"] == variant["belief_feature_dim"] == FEATURE_DIM == 19712
+    assert all(v["belief_feature_dim"] == FEATURE_DIM for v in variants.values())
     assert meta["belief_logit_count"] == variant["belief_logit_count"] == CLASSES
-    assert meta["belief_sequence_layout"] == {"classes": CLASSES, "segments": 1, "prefix_dim": 2 * CLASSES + 1}
+    assert meta["belief_sequence_layout"] == {"classes": CLASSES, "segments": 2, "prefix_dim": 3 * CLASSES + 2}
     belief = json.loads((ROOT / "games/arknova/config/belief.json").read_text())
-    assert belief["type"] == "autoregressive" and belief["training"] == {"loss": "sequence_nll"}
-    assert belief["batch_norm"] is False
-    assert belief["architecture"] == [384, 384, 384, 384] and belief["head"] == [256, 256]
+    assert belief["type"] == "autoregressive" and belief["backbone"] == "token_transformer"
+    assert belief["num_tokens"] == NUM_TOKENS and belief["token_dim"] == TOKEN_DIM
+    assert belief["training"] == {"loss": "sequence_nll"}
 
 
 def test_labels_are_possible_hands_of_the_pool(tmp_path):
@@ -79,22 +85,24 @@ def test_labels_are_possible_hands_of_the_pool(tmp_path):
     assert ep["belief_samples"]
     exact = hidden_hands = 0
     for bs in ep["belief_samples"]:
-        x = np.asarray(bs["features"], dtype=np.float32)
+        tok = _tokens(bs["features"])
         pool = np.asarray(bs["remaining"])
-        hand = np.flatnonzero(np.asarray(bs["hand_counts"])[0])
-        unseen = _block(x, UNSEEN)
+        hc = np.asarray(bs["hand_counts"], dtype=np.int32)
+        hand_final = np.flatnonzero(hc[0])
+        hand_reg = np.flatnonzero(hc[1])
+        unseen_reg, unseen_end = tok[:CLASSES, COL_UNSEEN_REG], tok[:CLASSES, COL_UNSEEN_END]
         assert pool.shape == (CLASSES,) and set(np.unique(pool)) <= {0, 1}
-        assert np.array_equal(unseen.astype(np.int32), pool.astype(np.int32)), "UNSEEN must match pool even mid-prefix"
-        assert np.all(pool[hand] == 1), "a label card is outside the pool"
-        assert not np.any(_block(x, OPP_KNOWN)[hand]) and not np.any(_block(x, OPP_MAYBE)[hand])
-        not_visible = round(float(x[SCALARS + 1]) * 20)  # opponent hand cards the observer has not seen
-        maybe = int(_block(x, OPP_MAYBE).sum())
-        assert not_visible - maybe <= len(hand) <= not_visible
+        assert np.array_equal((unseen_reg + unseen_end).astype(np.int32), pool.astype(np.int32))
+        assert np.all(unseen_end[hand_final] == 1) and np.all(unseen_reg[hand_reg] == 1)
+        assert not np.any(tok[:CLASSES, COL_OPP_KNOWN][hand_reg]) and not np.any(tok[:CLASSES, COL_OPP_MAYBE][hand_reg])
+        not_visible = round(float(tok[TOK_OPP, 6]) * 20)
+        maybe = int(tok[:CLASSES, COL_OPP_MAYBE].sum())
+        assert not_visible - maybe <= len(hand_reg) <= not_visible
+        assert len(hand_final) == round(float(tok[TOK_OPP, 7]) * 4)
         exact += maybe == 0
-        rows = engine.belief_sequence_training_rows(CLASSES, 1, pool[None].astype(np.int32),
-                                                    np.asarray(bs["hand_counts"], dtype=np.int32)[None])
-        assert rows["target"].tolist() == hand.tolist()
-        hidden_hands += len(hand) > 0
+        rows = engine.belief_sequence_training_rows(CLASSES, 2, pool[None].astype(np.int32), hc[None])
+        assert rows["target"].tolist() == hand_final.tolist() + hand_reg.tolist()
+        hidden_hands += len(hand_reg) > 0
     assert exact > 0 and hidden_hands > 100
 
 
@@ -108,7 +116,7 @@ def test_searches_with_maybe_tucked_cards(tmp_path):
         rng = random.Random(seed)
         while not gs.is_terminal and searched < 20:
             x = np.asarray(gs.belief_features(gs.current_player), dtype=np.float32)
-            if _block(x, OPP_MAYBE).any() and len(gs.get_legal_actions()) > 1:
+            if _card_col(x, COL_OPP_MAYBE).any() and len(gs.get_legal_actions()) > 1:
                 assert gs.get_ai_action(simulations=16, temperature=0.0)["action"] in gs.get_legal_actions()
                 searched += 1
             gs.apply_action(rng.choice(gs.get_legal_actions()))
@@ -139,7 +147,7 @@ def test_training_loop_trains_the_belief_net(tmp_path, caplog):
     train_cfg, _ = find_train_config(GAME)
     train_cfg["heuristic"], _ = find_heuristic_config(GAME)
     train_cfg["belief"], _ = find_belief_config(GAME)
-    train_cfg["belief"] = {**train_cfg["belief"], "architecture": [32, 32], "head": [32]}
+    train_cfg["belief"] = {**train_cfg["belief"], "d_model": 32, "num_layers": 1, "num_heads": 2, "ffn_dim": 64, "head": [32]}
     train_cfg["network"] = {**train_cfg["network"], "type": "token_transformer", "d_model": 32, "num_layers": 2,
                             "num_heads": 4, "ffn_dim": 64, "relative_position_radius": 4}
     train_cfg["heuristic_guidance"] = {"name": "greedy", "hold_steps": 0, "steps": 0, "initial_ratio": 0.0,
@@ -171,7 +179,7 @@ def test_base_projects_populate_open_project_features_on_turn_1():
         core = json.loads(gs.get_state_dict()["core_json"])
         assert core["projects"] == [] and len(core["base_projects"]) == 3
         x = np.asarray(gs.belief_features(0), dtype=np.float32)
-        open_proj = x[SCALARS + 21 : SCALARS + 41]
+        open_proj = _tokens(x)[TOK_TABLE, 10:30]
         assert float(open_proj.sum()) >= 1.5, f"seed={seed}: base_projects did not populate open project features"
 
 
@@ -196,10 +204,12 @@ def test_tracker_active_discards_and_perspective_invariance():
                                      public_snapshot=step_p.get("public_snapshot", {}))
         assert obs[0].get_belief_snapshot() == obs[1].get_belief_snapshot() == traces[0]["observation_trace"][ply_idx]["belief_snapshot_after"]
 
-    # Both players actively discarded 4 cards during setup_keep -> active_discards[1] >= 4.
+    # Both players actively discarded 4 cards during setup_keep -> active_discards[1] >= 4,
+    # while setup discards are dark so private discard_type is NOT leaked.
     x0 = np.asarray(obs[0].belief_features(0), dtype=np.float32)
-    assert x0[SCALARS + 200] >= 4.0 / 15.0 - 1e-6
-    assert float(x0[SCALARS + 201 : SCALARS + 204].sum()) >= 4.0 / 10.0 - 1e-6
+    t0 = _tokens(x0)[TOK_TRK]
+    assert t0[0] >= 4.0 / 15.0 - 1e-6
+    assert float(t0[10:13].sum()) == 0.0
 
     # Secret Pouch tuck (ab_pouch -> kHiddenHandCard) must NOT increment active_discards, whereas discard_hand MUST.
     host = engine.ExternalHost(GAME, 9, "map0")
@@ -213,14 +223,14 @@ def test_tracker_active_discards_and_perspective_invariance():
     gs_pouch.load_external_state(json.dumps(st))
     tuck_atoms = [atoms for key, atoms in gs_pouch.external_options() if json.loads(key)[0] == "tuck"][0]
     gs_pouch.apply_action(tuck_atoms[0])
-    assert float(np.asarray(gs_pouch.belief_features(0), dtype=np.float32)[SCALARS + 200]) == 0.0
+    assert float(_tokens(gs_pouch.belief_features(0))[TOK_TRK, 0]) == 0.0
 
     st["stack"] = [base_frame, {"kind": "discard_hand", "player": 1, "data": {"count": 1, "limit": None}}]
     gs_disc = engine.GameSession(GAME, seed=9, model_path="", use_filter=False)
     gs_disc.load_external_state(json.dumps(st))
     disc_atoms = [atoms for key, atoms in gs_disc.external_options() if json.loads(key)[0] == "discard"][0]
     gs_disc.apply_action(disc_atoms[0])
-    assert float(np.asarray(gs_disc.belief_features(0), dtype=np.float32)[SCALARS + 200]) == pytest.approx(1.0 / 15.0)
+    assert float(_tokens(gs_disc.belief_features(0))[TOK_TRK, 0]) == pytest.approx(1.0 / 15.0)
 
 
 def test_10cp_sample_world_prefers_high_yield_final_scoring_cards():

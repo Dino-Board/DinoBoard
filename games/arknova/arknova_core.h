@@ -32,6 +32,10 @@ constexpr int kMaxActionTokens = 4;
 constexpr int kMaxCardTokens = 12;
 constexpr int kMaxTucked = 24;
 constexpr int kMapPackSlots = 3;  // Rescue Station's slots under the map; Caves' storage slots
+// Per-discard-slot visibility bitmask: bit p means player p knows s.discard[i].
+constexpr std::uint8_t kDiscardVisNone = 0x0;
+constexpr std::uint8_t kDiscardVisPublic = 0x3;
+inline constexpr std::uint8_t discard_vis_owner(int p) { return static_cast<std::uint8_t>(1u << p); }
 // Tournament 1's hand card discard: free this turn, discarded (the next action gets +1), used.
 constexpr std::int8_t kBoostFree = 0, kBoostPending = 1, kBoostUsed = 2;
 constexpr const char* kHandBoostNames[] = {"free", "pending", "used"};
@@ -256,6 +260,7 @@ struct State {
   bool harbor_used = false;  // turn_flags["harbor"]: the Map 4 harbour was used this turn
   std::vector<CardIdx> deck;  // hidden; drawn from the back
   std::vector<CardIdx> discard;
+  std::vector<std::uint8_t> discard_vis;  // parallel to `discard`: bit p = visible to player p
   // Discard pile cards known to come out first when it is drawn from at random (Scavenging): what
   // a board outside the engine already revealed. Empty in self-play.
   std::vector<CardIdx> discard_next;

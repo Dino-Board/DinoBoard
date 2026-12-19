@@ -47,6 +47,9 @@ AnyMap serialize_arknova(const IGameState& state) {
   }
   std::fill(pub.deck.begin(), pub.deck.end(), kNoCard);
   std::fill(pub.final_deck.begin(), pub.final_deck.end(), kNoCard);
+  for (std::size_t i = 0; i < pub.discard.size(); ++i) {
+    if (i < pub.discard_vis.size() && pub.discard_vis[i] != kDiscardVisPublic) pub.discard[i] = kNoCard;
+  }
 
   AnyMap m;
   m["current_player"] = std::any(state.current_player());
@@ -76,6 +79,46 @@ AnyMap describe_arknova(ActionId action) {
     if (c >= 0 && c < num_cards()) m["card"] = std::any(card_id_string(static_cast<CardIdx>(c)));
   }
   return m;
+}
+
+std::vector<board_ai::PublicEvent> extract_arknova_events_only(const IGameState& state_before, ActionId action,
+                                                               const IGameState& state_after,
+                                                               int /*perspective_player*/) {
+  const auto& before = board_ai::checked_cast<ArknovaState>(state_before);
+  const auto& after = board_ai::checked_cast<ArknovaState>(state_after);
+  const State& sb = before.core;
+  const State& sa = after.core;
+  std::vector<board_ai::PublicEvent> events;
+
+  const ActionId pub_act = ArknovaRules().public_action(state_before, action);
+  if (pub_act == atom::kHiddenHandCard && sb.stack_n > 0) {
+    const FrameKind fk = sb.top().kind;
+    const bool harbor = !before.prefix.empty() && before.prefix.back() == atom::kHarbor;
+    if (harbor || (fk != FrameKind::setup_draft && fk != FrameKind::ab_pouch && fk != FrameKind::ab_store &&
+                   fk != FrameKind::ab_pilfer && fk != FrameKind::ab_pilfer_pick)) {
+      const int actor = before.current_player();
+      if (actor >= 0 && actor < kPlayers) {
+        AnyMap m;
+        m["actor"] = std::any(actor);
+        m["count"] = std::any(1);
+        m["hand_before"] = std::any(static_cast<int>(sb.players[actor].hand_size));
+        events.emplace_back("dark_discard", std::move(m));
+      }
+    }
+  }
+
+  for (int p = 0; p < kPlayers; ++p) {
+    for (int c = 0; c < num_cards(); ++c) {
+      const CardIdx ci = static_cast<CardIdx>(c);
+      if (!sb.players[p].shown_in_hand(ci) && sa.players[p].shown_in_hand(ci)) {
+        AnyMap m;
+        m["actor"] = std::any(p);
+        m["card"] = std::any(c);
+        events.emplace_back("public_take", std::move(m));
+      }
+    }
+  }
+  return events;
 }
 
 // ark-nova-ai interop: its state as exported by games/arknova/tools/diff_test.py export_state, its
@@ -194,7 +237,7 @@ board_ai::GameBundle make_arknova(const std::string& game_id, std::uint64_t seed
     }
     return out;
   };
-  b.install_event_protocol(board_ai::viz::no_events_extractor,
+  b.install_event_protocol(extract_arknova_events_only,
                            []() -> const board_ai::viz::VisibilitySchema& { return ArknovaState::schema(); });
   b.external_state_loader = load_ark_nova_ai_state;
   b.external_option_lister = ark_nova_ai_options;

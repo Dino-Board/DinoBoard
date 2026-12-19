@@ -442,8 +442,8 @@ def test_bga_audit_boost_before_extra_action_order():
 
 
 def test_mw_encoder_and_belief_features():
-    """Verify Marine Worlds encoder features (8-aligned 264-dim tokens, draft pool/kept, asymmetric
-    action_variant, wave/reef, MW global flags) and upgraded 1648-dim belief features are active."""
+    """Verify Marine Worlds encoder features (8-aligned 256-dim tokens, draft pool/kept, asymmetric
+    action_variant, wave/reef, MW global flags) and upgraded 19712-dim (308x64) token belief features are active."""
     import sys
     from pathlib import Path
     import numpy as np
@@ -453,8 +453,8 @@ def test_mw_encoder_and_belief_features():
 
     meta = engine.game_metadata(GAME)
     token_dim = meta["token_layout"]["token_dim"]
-    assert token_dim > 0 and token_dim % 8 == 0
-    assert meta["belief_feature_dim"] == 1144 and meta["belief_feature_dim"] % 8 == 0
+    assert token_dim == 256 and token_dim % 8 == 0
+    assert meta["belief_feature_dim"] == 19712 and meta["belief_feature_dim"] % 8 == 0
 
     seen_mw_global = False
     seen_draft = False
@@ -489,10 +489,11 @@ def test_mw_encoder_and_belief_features():
                         seen_wave_or_reef = True
             bf = np.asarray(gs.belief_features(p), dtype=np.float32)
             if bf.size > 0:
-                assert bf.shape == (1144,) and np.all(np.isfinite(bf))
-                if np.any(bf[933:1046] != 0):
+                assert bf.shape == (19712,) and np.all(np.isfinite(bf))
+                bf_tok = bf.reshape(308, 64)
+                if np.any(bf_tok[:304, 42:50] != 0):
                     seen_belief_extra_nz = True
-                if np.any(bf[1055:1075] != 0):
+                if bf_tok[306, 6] == 1.0 and np.any(bf_tok[:304, 5] != 0):
                     seen_mw_belief_nz = True
             gs.apply_action(rng.choice(gs.get_legal_actions()))
 
@@ -500,8 +501,8 @@ def test_mw_encoder_and_belief_features():
     assert seen_draft, "draft_pool/draft_kept never active during arknova_mw setup draft"
     assert seen_variant_nz, "asymmetric action_card.variant (1..4) never active in arknova_mw"
     assert seen_wave_or_reef, "wave/reef card features never active in arknova_mw"
-    assert seen_belief_extra_nz, "upgraded BGA hand-reading belief features [1538:1624] all zero"
-    assert seen_mw_belief_nz, "Marine Worlds opp action_variant belief features [1624:1644] all zero"
+    assert seen_belief_extra_nz, "upgraded V2 token belief opp synergy/endgame features [:304, 42:50] all zero"
+    assert seen_mw_belief_nz, "Marine Worlds V2 token belief flags (table[6] / card[5]) not active"
 
 
 def test_mw_setup_draft_privacy_and_simultaneous_reveal():
