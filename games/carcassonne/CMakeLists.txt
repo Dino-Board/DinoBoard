@@ -2,6 +2,7 @@ add_library(game_carcassonne STATIC
     carcassonne_state.cpp
     carcassonne_tiles.cpp
     carcassonne_rules.cpp
+    carcassonne_endgame_solver.cpp
     carcassonne_net_adapter.cpp
     carcassonne_register.cpp
     heuristic/carcassonne_rule_heuristic.cpp
