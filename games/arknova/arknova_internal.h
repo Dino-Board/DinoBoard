@@ -220,6 +220,11 @@ Option opt_skip();
 // ---- deck and display ------------------------------------------------------------------
 
 CardIdx draw_from_deck(State& s, Chance& ch);  // kNoCard when deck and discard are empty
+void push_discard(State& s, CardIdx c, std::uint8_t vis = kDiscardVisPublic);
+void append_discard(State& s, const std::vector<CardIdx>& cards, std::uint8_t vis = kDiscardVisPublic);
+void clear_discard(State& s);
+void reshuffle_discard_into_deck(State& s, Chance& ch);
+void dark_discard_from_hand(State& s, int p, CardIdx c);
 void to_hand(State& s, int p, CardIdx c, bool is_public);
 void remove_from_hand(State& s, int p, CardIdx c, bool face_down = false);
 void reconcile_hidden_cards(Player& pl);

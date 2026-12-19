@@ -303,7 +303,7 @@ void put_project_in_play(State& s, CardIdx project) {
       --s.n_project_tokens;
       break;
     }
-    s.discard.push_back(gone);
+    push_discard(s, gone, kDiscardVisPublic);
   }
 }
 

@@ -223,7 +223,7 @@ The belief net is of the autoregressive type (`belief.json` `"type": "autoregres
 
 ## Token Encoder
 
-`ArknovaTokenEncoder` is variable-length (`TokenLayout.variable_tokens`, `feature_dim` 0) with positions (`TokenLayout.token_positions`) and `RelationBias`: `token_dim = 248` floats per token, `num_entity_ids = 310` (`card` `1..304`, `action_card` `305..309`; `cell` tokens use `entity = 0`).
+`ArknovaTokenEncoder` is variable-length (`TokenLayout.variable_tokens`, `feature_dim` 0) with positions (`TokenLayout.token_positions`) and `RelationBias`: `token_dim = 256` floats per token, `num_entity_ids = 310` (`card` `1..304`, `action_card` `305..309`; `cell` tokens use `entity = 0`).
 
 Token layout (248 floats): header `0..6` (7 floats: `valid`, `entity`, `anchor`, `type` 0–8, `has_position`, `q`, `r`), per-type features `7..241` (up to 235 floats on `card`; narrower types leave unused feature columns 0), and `RelationBias` columns `242..246` (`key = 242`, `link = 243..246` up to 4 links, `max_id = 120`; enclosure relation IDs partition my zoo/candidates `board_group = 1` from opponent enclosures `board_group = 2` so cross-player IDs never collide; col `247` reserved 0).
 
@@ -408,6 +408,7 @@ in the pools (only their composition).
 | 210 | 1 | `opp_can_break_now` | 1 if the opponent's single best turn action can trigger the break immediately |
 | 211 | 1 | `est_breaks_left` | estimated breaks remaining in the game, clipped to [0, 1] |
 | 212 | 1 | `projected_vp_diff` | (my projected_vp - opponent projected_vp) / 50 |
+| 213-242 | 30 | `linked_slots` | Zoo Map Pack 2 / Tournament 1: 3 linked partner-zoo + university slots (10-slot side effect each) |
 ### `decision` token
 
 | offset | width | feature | meaning |
@@ -458,6 +459,16 @@ in the pools (only their composition).
 | 215-217 | 3 | `mw_stage` | MW `act_sponsors_bonus`: stage (pre / post / break) one-hot |
 | 218-222 | 5 | `mw_variant` | MW action bonus frame: asymmetric variant 0..4 one-hot |
 | 223 | 1 | `mw_extra_cost` | MW `act_build_extra`: extra building money cost / 10 |
+| 224 | 1 | `dig_rescue` | `ab_dig`: 1 if Rescue Station animal slide under map is offered |
+| 225 | 1 | `shark_active` | 1 when frame is `ab_shark` (MW Shark Attack) |
+| 226 | 1 | `shark_appeal` | `ab_shark`: threshold appeal / 20 |
+| 227 | 1 | `shark_appeal_odd` | `ab_shark`: 1 if threshold appeal is odd |
+| 228 | 1 | `no_multiplier` | 1 if innermost `turn_end` / `extra_end` frame has `no_multiplier` set |
+| 229 | 1 | `marker_any` | `continent_marker`: 1 if any continent marker may be removed |
+| 230-234 | 5 | `marker_areas` | `continent_marker`: bitmask of eligible continents (africa..europe) |
+| 235 | 1 | `hypnosis_reach` | `ab_hypnosis_pick`: opponent action card reach / 5 |
+| 236 | 1 | `free_build_extra_appeal` | `free_build`: 1 if placing the free pavilion gives +1 extra appeal (Landscape Gardener) |
+| 237 | 1 | `from_gray` | `paid_sponsor`: 1 if triggered by the gray Sponsor bonus tile |
 ### `player` token
 
 | offset | width | feature | meaning |
@@ -537,6 +548,15 @@ in the pools (only their composition).
 | 203 | 1 | `can_close_now` | 1 if this player's best legal turn can cross the tracks and trigger end of game now |
 | 204 | 1 | `hand_endgame_cp` | (my token only) sum of endgame CP on sponsors currently in my hand / 10 |
 | 205 | 1 | `reef_dwellers` | count of reef-dweller animals in this player's zoo / 8 |
+| 206-215 | 10 | `next_linked` | next unclaimed linked partner-zoo + university slot side effect (0 if all 3 claimed) |
+| 216 | 1 | `linked_pairs` | min(partner_zoos, universities) / 3 |
+| 217-219 | 3 | `linked_claimed` | per linked slot 0..2: 1 if claimed |
+| 220-222 | 3 | `linked_available` | per linked slot 0..2: 1 if unclaimed and has a reward |
+| 223 | 1 | `hand_boost_map` | 1 on Tournament 1 map |
+| 224 | 1 | `hand_boost_free` | Tournament 1: 1 if `hand_boost` state is `free` |
+| 225 | 1 | `hand_boost_used` | Tournament 1: 1 if `hand_boost` state is `used` this turn |
+| 226 | 1 | `snapping_available` | 1 if a map token with Snapping 1 is still unclaimed |
+| 227 | 1 | `snapping_active` | 1 if a map token with Snapping 1 has been taken |
 ### `action_card` token
 
 | offset | width | feature | meaning |
@@ -629,6 +649,9 @@ in the pools (only their composition).
 | 232 | 1 | `build_and_play_cost` | combined money cost to build the smallest missing enclosure and play this animal / 40 |
 | 233 | 1 | `can_build_and_play` | 1 if the holder has enough Build + Animals strength and money to build and play this animal in two actions |
 | 234 | 1 | `hits_opp_now` | 1 if playing this interactive card (Venom / Constriction / Pilfering / Hypnosis) can hit the opponent now |
+| 235 | 1 | `opp_build_and_play_cost` | (display animal) opponent's combined cost to build smallest missing enclosure and play / 40 |
+| 236 | 1 | `opp_can_build_and_play` | (display animal) 1 if opponent meets requirements and has money to build and play |
+| 237 | 1 | `human` | 1 if the card carries the person/human tag (Lagoon map search) |
 ### `project` token
 
 | offset | width | feature | meaning |
@@ -667,6 +690,13 @@ in the pools (only their composition).
 | 84 | 1 | `strength_short` | strength points the holder's Association card lacks to support a project, X-tokens aside, / 5 (needs 5, 4 with the Veterinarian) |
 | 85-87 | 3 | `appeal_lost` | per level 1-3: appeal lost by me when releasing an animal for a release project / 15 |
 | 88-90 | 3 | `opp_appeal_lost` | per level 1-3: appeal lost by the opponent when releasing an animal for a release project / 15 |
+| 91-93 | 3 | `deficit_me` | per level 1-3: max(0, req - count_me) / 5 (0 if no icon requirement) |
+| 94-96 | 3 | `deficit_opp` | per level 1-3: max(0, req - count_opp) / 5 |
+| 97 | 1 | `opp_affordable` | 1 if opponent has money for its display folder (1 when not on display) |
+| 98 | 1 | `opp_strength_short` | opponent Association strength points short before X-tokens / 5 |
+| 99 | 1 | `opp_assoc_strength` | opponent Association card effective strength / 5 |
+| 100 | 1 | `opp_active_workers` | opponent active association workers / 4 |
+| 101 | 1 | `opp_project_ready` | 1 if opponent has worker, Association strength + X-tokens, display money, and a supportable level |
 ### `cell` token
 
 | offset | width | feature | meaning |
@@ -730,6 +760,11 @@ in the pools (only their composition).
 | 38 | 1 | `taken_me` | I have taken it |
 | 39 | 1 | `taken_opp` | the opponent has taken it |
 | 40 | 1 | `chosen` | named by the prefix (`map_token:t`) |
+| 41 | 1 | `has_ability` | 1 if token grants an animal ability (Snapping, Determination, Pouch) |
+| 42 | 1 | `snapping` | 1 if token ability is Snapping 1 |
+| 43 | 1 | `determination` | 1 if token ability is Determination |
+| 44 | 1 | `pouch` | Pouch token ability value / 3 (or 1 if unnumbered) |
+| 45 | 1 | `triggers_hand_boost` | 1 if token 0 on Tournament 1 map (unlocks hand boost) |
 ### anchors
 
 | anchor | first id | count | token | head 0 | head 1 | head 2 |
@@ -816,7 +851,7 @@ are checked against the engine's layout by
 
 ## Configs
 
-`config/game.json` (feature 0 = variable tokens, `action_space = 1943`, `belief_feature_dim = 1144` / `304`, max 1500 plies; variants `arknova`, `arknova_bga`, `arknova_mw`), `mcts.json`, `train.json` (token transformer with `token_dim = 248`, `RelationBias`, `relative_position_radius` 9, ISMCTS `world_cap` 32, restrained `beam_2x3` guidance),
+`config/game.json` (feature 0 = variable tokens, `action_space = 1943`, `belief_feature_dim = 1144` / `304`, max 1500 plies; variants `arknova`, `arknova_bga`, `arknova_mw`), `mcts.json`, `train.json` (token transformer with `token_dim = 256`, `RelationBias`, `relative_position_radius` 9, ISMCTS `world_cap` 32, restrained `beam_2x3` guidance),
 `belief.json`, `heuristic.json`, `web.json`.
 
 Two game ids share these configs and the model folder. `arknova` deals every map in self-play;

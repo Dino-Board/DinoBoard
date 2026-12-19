@@ -316,30 +316,29 @@ class HandTracker:
             if f["kind"] == "ab_hunter":
                 public |= set(f["data"]["cards"])
         public = {idx[c] for c in public if c is not None}
-        disc_before = {idx[c] for c in core_before["discard"]}
+        disc_before = {idx[c] for c in core_before["discard"] if c is not None}
         reshuffled = core_after is not None and (
             len(core_after["deck"]) > len(core_before["deck"])
-            or (not core_before["deck"] and bool(disc_before) and not core_after["discard"] and not scavenging)
+            or (not core_before["deck"] and bool(core_before["discard"]) and not core_after["discard"] and not scavenging)
         )
         after = {q: own_after[q]["hand"] for q in (0, 1)}
         for q in (0, 1):
-            for fr in own_after[q]["private"]:
-                if fr and fr not in self.private[q] and not reshuffled and set(fr) <= disc_before:
-                    self.scav_pool[q] |= set(fr)
             left, entered = self.hand[q] - after[q], after[q] - self.hand[q]
             face_down_store = actor == q and top in ("ab_pouch", "ab_store") and name.startswith("hand_discard:") and not harbor
+            dark_discard = actor == q and name.startswith("hand_discard:") and not face_down_store
             if face_down_store:
                 seen = left & (self.known[q] | self.maybe[q])
                 self.maybe[q] |= self.known[q] & after[q]
                 self.maybe[q] = (self.maybe[q] - left) | seen
+            elif dark_discard:
+                self.known[q].clear()
+                self.maybe[q].clear()
             else:
                 self.maybe[q] -= left
-            self.known[q] -= left
+            if not dark_discard:
+                self.known[q] -= left
             for c in entered:
-                from_scav = (actor == q and top == "ab_pick" and c in self.scav_pool[q]) or (
-                    scavenging and len(disc_before) == 1 and c in disc_before
-                )
-                if c in public or c in self.hand[1 - q] or revealed or c in shown or from_scav:
+                if c in public or c in self.hand[1 - q] or revealed or c in shown or (top == "ab_search_pet" and c in disc_before):
                     self.known[q].add(c)
             if left or face_down_store or (actor == q and name.startswith("stored:")):
                 self._reconcile(q, own_after[q])
@@ -498,7 +497,7 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
     ck.eq(g, "after_extra_action", min(after["extra_action"], 4) / 4)
     ck.eq(g, "after_mark", min(after["ab_mark"], 4) / 4)
     ck.eq(g, "after_mw_bonus", min(after["act_animals_bonus"] + after["act_sponsors_bonus"] + after["act_build_extra"], 4) / 4)
-    for name, v in pool_composition_v2([idx[c] for c in core["discard"]], bool(mw_g), bool(core.get("promos"))).items():
+    for name, v in pool_composition_v2(sorted(own[me]["discard"]), bool(mw_g), bool(core.get("promos"))).items():
         ck.eq(g, "discard_" + name, v)
     ck.eq(g, "trade_used", core["turn_flags"].get("harbor", False))
     ck.eq(g, "marine_worlds", bool(mw_g))
@@ -524,6 +523,8 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
                   pls[1]["appeal"] - target_appeal(pls[1]["conservation"]))
     ck.eq(g, "est_breaks_left", min(max(-lead_vp / 22.0, 0.0), 5.0) / 5.0)
     ck.eq(g, "projected_vp_diff", min(max((proj_vps[me] - proj_vps[opp]) / 30.0, -1.0), 1.0))
+    zm_g = zoo_map(core["map"])
+    ck.eq(g, "linked_slots", [v for sl in zm_g["linked_slots"] for v in side_effect_vector(sl)])
 
     # ---- decision ----
     d = by_type["decision"][0]
@@ -547,7 +548,13 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
                mid_multi_snap=0, normal_done=0, engineer_used=0, build_extra_used=0, animals_phase=[0] * 3,
                all_small=0, tasks_used=[0] * 4, donated=0, optional=0, extra_actions=[0] * 5, extra_from_opponent=0,
                boost_action=[0] * 5, tile_space=[0, 0], can_replenish=0, replenish_between=0, only_one=0,
-               built=[0] * len(BUILDING_TYPES), offered=[0] * len(BUILDING_TYPES), list_len=0, pilfer_money=0)
+               built=[0] * len(BUILDING_TYPES), offered=[0] * len(BUILDING_TYPES), list_len=0, pilfer_money=0,
+               dig_rescue=0, shark_active=0, shark_appeal=0, shark_appeal_odd=0, no_multiplier=0,
+               marker_any=0, marker_areas=[0] * 5, hypnosis_reach=0, free_build_extra_appeal=0, from_gray=0)
+    for fr in reversed(stack):
+        if fr["kind"] in ("turn_end", "extra_end"):
+            exp["no_multiplier"] = bool(fr["data"].get("no_multiplier", False))
+            break
     if kind == "act_cards":
         mid_snap = data["may_snap"] == 2
         exp.update(remaining=(data["draw"] - data["drawn"]) / 5, done_count=data["drawn"] / 5, side2=data["upgraded"],
@@ -567,8 +574,20 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
                    tasks_used=[t in data["used"] for t in TASKS])
     elif kind == "act_sponsors":
         exp.update(budget=data["budget"] / 10, done_count=data["played"] / 5, side2=side2("sponsors"))
-    elif kind in ("ab_sun", "ab_dig", "ab_pouch", "ab_glide_bonus"):
+    elif kind in ("ab_sun", "ab_pouch", "ab_glide_bonus"):
         exp.update(remaining=data["left"] / 5)
+    elif kind == "ab_dig":
+        exp.update(remaining=data["left"] / 5, dig_rescue=bool(data.get("rescue", False)))
+    elif kind == "ab_shark":
+        app = data.get("appeal", 0)
+        exp.update(shark_active=1, remaining=data["left"] / 5, shark_appeal=app / 20, shark_appeal_odd=bool(app & 1))
+    elif kind == "continent_marker":
+        areas = data.get("areas", 0)
+        exp.update(marker_any=bool(data.get("any", False)), marker_areas=[(areas >> c) & 1 for c in range(5)])
+    elif kind == "ab_hypnosis_pick":
+        exp.update(list_len=len(data.get("candidates", [])) / 10, hypnosis_reach=data.get("reach", 0) / 5)
+    elif kind == "ab_pilfer_pick":
+        exp.update(list_len=len(data.get("candidates", [])) / 10)
     elif kind == "ab_snap":
         exp.update(remaining=data["left"] / 5, can_replenish=data["can_replenish"],
                    replenish_between=data["replenish_between"])
@@ -579,7 +598,7 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
     elif kind == "ab_project":
         exp.update(list_len=len(core["base_project_deck"]) / 10, only_one="only" in data)
     elif kind == "ab_search_pet":
-        pets = {c for c in core["discard"] if table[idx[c]]["type"] == "animal" and table[idx[c]]["tags"]["pet"] > 0}
+        pets = {c for c in core["discard"] if c is not None and table[idx[c]]["type"] == "animal" and table[idx[c]]["tags"]["pet"] > 0}
         exp.update(list_len=len(pets) / 10)
     elif kind == "discard_hand":
         hand = len(own[mover]["hand"])
@@ -597,6 +616,9 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
     elif kind == "free_build":
         for k, size in data["kinds"]:
             exp["offered"][building_type(k, size)] = 1
+        exp["free_build_extra_appeal"] = bool(data.get("extra_appeal", False))
+    elif kind == "paid_sponsor":
+        exp.update(from_gray=bool(data.get("from_gray", False)))
     elif kind == "ab_trade":
         exp.update(side2=data["side2"])
     elif kind == "ab_glide":
@@ -605,11 +627,31 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
         exp.update(done_count=data["left"] / 3, remaining=max(0, 3 - data["left"]) / 3)
     elif kind == "ab_recon_place":
         exp.update(remaining=data["n"] / 3)
+    elif kind == "act_sponsors_bonus":
+        exp.update(side2=bool(data.get("side2", False)))
+    elif kind == "act_animals_bonus":
+        exp.update(side2="animals" in pls[mover]["upgraded"])
+    elif kind == "act_cards_clever":
+        exp.update(side2="cards" in pls[mover]["upgraded"])
     for name, value in exp.items():
         ck.eq(d, name, value)
     chosen = dict(chosen_verb=[0] * 4, chosen_type=[0] * len(BUILDING_TYPES), chosen_position=[0] * 3, chosen_map_token=[0] * 7,
                   chosen_harbor=0, draft_phase=[0] * 3, my_draft_pool=[0] * 20, my_draft_kept=[0] * 20,
                   mw_stage=[0] * 3, mw_variant=[0] * 5, mw_extra_cost=0)
+    if kind == "act_sponsors_bonus":
+        chosen["mw_variant"] = onehot(5, data["variant"])
+        chosen["mw_stage"] = onehot(3, data["stage"])
+    elif kind == "act_build_extra":
+        bkind = e["building_kinds"][data["kind"]]
+        exp["offered"][building_type(bkind, 1)] = 1
+        ck.eq(d, "offered", exp["offered"])
+        chosen["mw_extra_cost"] = data["cost"] / 10
+    elif kind == "act_animals_bonus":
+        av = (pls[mover].get("marine_worlds") or {}).get("action_variant", [0] * 5)[0]
+        chosen["mw_variant"] = onehot(5, av)
+    elif kind == "act_cards_clever":
+        av = (pls[mover].get("marine_worlds") or {}).get("action_variant", [0] * 5)[2]
+        chosen["mw_variant"] = onehot(5, av)
     if kind == "setup_draft":
         if 0 <= data.get("round", -1) < 3:
             chosen["draft_phase"] = onehot(3, data["round"])
@@ -758,6 +800,17 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
                       for c in vis_hand if table[c]["type"] == "sponsor")
         ck.eq(tok, "hand_endgame_cp", hand_cp / 6)
         ck.eq(tok, "reef_dwellers", sum(table[idx[cid]]["reef"] != "kReefNone" for cid in pl["zoo_cards"]) / 6)
+        pairs = min(n_pz, n_uni)
+        ck.eq(tok, "next_linked", side_effect_vector(zm["linked_slots"][pairs] if pairs < 3 else None))
+        ck.eq(tok, "linked_pairs", pairs / 3)
+        ck.eq(tok, "linked_claimed", [k < pairs for k in range(3)])
+        ck.eq(tok, "linked_available", [k >= pairs and zm["linked_slots"][k] is not None for k in range(3)])
+        ck.eq(tok, "hand_boost_map", zm["rule"] == "tournament")
+        ck.eq(tok, "hand_boost_free", zm["rule"] == "tournament" and pack["hand_boost"] == "free")
+        ck.eq(tok, "hand_boost_used", zm["rule"] == "tournament" and pack["hand_boost"] == "used")
+        ta = zm.get("token_abilities", {})
+        ck.eq(tok, "snapping_available", any(kw == "SNAPPING_1" and pl["tokens"][int(ti)] for ti, (kw, _) in ta.items()))
+        ck.eq(tok, "snapping_active", any(kw == "SNAPPING_1" and not pl["tokens"][int(ti)] for ti, (kw, _) in ta.items()))
 
     # ---- action cards ----
     for i, tok in enumerate(by_type["action_card"]):
@@ -869,6 +922,8 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
     elif kind == "ab_search_pet":
         pets = []
         for c in core["discard"]:
+            if c is None:
+                continue
             ci = idx[c]
             if table[ci]["type"] == "animal" and table[ci]["tags"]["pet"] > 0 and ci not in pets:
                 pets.append(ci)
@@ -1025,6 +1080,13 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
         ck.eq(tok, "taken_me", not mine["tokens"][i])
         ck.eq(tok, "taken_opp", not theirs["tokens"][i])
         ck.eq(tok, "chosen", f"map_token:{i}" in prefix)
+        ta = m.get("token_abilities", {}).get(str(i))
+        kw = ta[0] if ta else None
+        ck.eq(tok, "has_ability", kw is not None)
+        ck.eq(tok, "snapping", kw == "SNAPPING_1")
+        ck.eq(tok, "determination", kw == "DETERMINATION")
+        ck.eq(tok, "pouch", (ta[1] / 3 if ta[1] > 0 else 1.0) if kw == "POUCH" else 0.0)
+        ck.eq(tok, "triggers_hand_boost", i == 0 and m["rule"] == "tournament")
 
     # ---- header: anchors are unique, and every legal atom has its logit ----
     anchors = [t.anchor for t in toks if t.anchor]
@@ -1038,7 +1100,7 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal):
                 assert source[0] in anchors, f"legal atom {name} has no anchor token"
             sources.add(source if source is not None else name)
         assert len(sources) == len(legal), "two legal atoms share a logit"
-        check_playable(ck, toks, legal, kind, data, prefix, mine, folders, side2, core["map"])
+        check_playable(ck, toks, legal, kind, data, prefix, mine, folders, side2, core["map"], core, me)
 
 
 def is_upgraded_v2(core: dict, p: int, action: str) -> bool:
@@ -1166,7 +1228,8 @@ def matched_enclosures_for_hand(core: dict, p: int, hand_indices) -> set[int]:
         if mw_g:
             if (pl.get("marine_worlds") or {}).get("camouflage_left", 0) > 0:
                 allowance += 1
-            if mw_g.get("ignore3_active", False):
+            if (p == core["current"] and mw_g.get("ignore3_active", False)) or bool(
+                    (pl.get("marine_worlds") or {}).get("gray_tiles", 0) & 2):
                 allowance += 3
         if unmet_requirements_v2(core, p, c) > allowance:
             continue
@@ -1302,6 +1365,23 @@ def check_card(ck, t, loc, display_i, take, discard, *, me, core, prefix, top, d
         ck.eq(t, "strength_short", strength_short_v2(core, holder_idx, c, top))
         ck.eq(t, "appeal_lost", project_appeal_lost_ref(core, me, c, held))
         ck.eq(t, "opp_appeal_lost", project_appeal_lost_ref(core, 1 - me, c, held))
+        cnt_me = project_count_v2(mine, c["proj_icon"], bool(mw_g))
+        cnt_opp = project_count_v2(theirs, c["proj_icon"], bool(mw_g))
+        reqs = [(s["required"] - 1 if (mw_g and c["id"] == 131 and s["required"] > 1) else s["required"]) for s in slots]
+        ck.eq(t, "deficit_me", [max(0, r - cnt_me) / 5 if r >= 0 else 0.0 for r in reqs])
+        ck.eq(t, "deficit_opp", [max(0, r - cnt_opp) / 5 if r >= 0 else 0.0 for r in reqs])
+        opp_aff = display_i < 0 or theirs["money"] >= folder
+        ck.eq(t, "opp_affordable", opp_aff)
+        ck.eq(t, "opp_strength_short", strength_short_v2(core, 1 - me, c, top))
+        from arknova_reference import action_strength
+        ck.eq(t, "opp_assoc_strength", action_strength(theirs, "association", core["map"]) / 5)
+        opp_active_w = theirs["workers"] - sum(theirs["workers_out"].values())
+        ck.eq(t, "opp_active_workers", opp_active_w / 4)
+        opp_proj_out = theirs["workers_out"].get("project", 0)
+        opp_need_w = 1 if opp_proj_out == 0 else (2 if opp_proj_out < 3 else 99)
+        opp_need_str = 4 if "203" in theirs["zoo_cards"] else 5
+        opp_has_str = action_strength(theirs, "association", core["map"]) + theirs["xtokens"] >= opp_need_str
+        ck.eq(t, "opp_project_ready", opp_active_w >= opp_need_w and opp_has_str and opp_aff and bool(t["can_opp"].any()))
         return
     animal, sponsor = c["type"] == "animal", c["type"] == "sponsor"
     s250_mw = bool(mw_g) and c["id"] == 250
@@ -1312,6 +1392,7 @@ def check_card(ck, t, loc, display_i, take, discard, *, me, core, prefix, top, d
     ck.eq(t, "conservation", c["conservation"] / 5)
     ck.eq(t, "reputation", c["reputation"] / 5)
     ck.eq(t, "level", c["level"] / 6)
+    ck.eq(t, "human", bool(c.get("human", False)))
     ck.eq(t, "rock", c["enc_rock"] / 2)
     ck.eq(t, "water", (2 if s250_mw else c["enc_water"]) / 2)
     ck.eq(t, "no_standard", animal and c["enc_standard"] < 0)
@@ -1428,6 +1509,16 @@ def check_card(ck, t, loc, display_i, take, discard, *, me, core, prefix, top, d
                         foe["conservation"] >= 1 and foe["conservation"] > holder["conservation"])
     ck.eq(t, "build_and_play_cost", bnp_cost)
     ck.eq(t, "can_build_and_play", can_bnp)
+    opp_bnp_cost, opp_can_bnp = 0.0, False
+    if not held and animal and loc == "display":
+        opp_money_raw = folder + animal_cost(theirs, c)
+        opp_has_pl = t["opp_has_place"] > 0.5
+        opp_req = t["opp_req_ok"] > 0.5
+        opp_raw_bnp = (0 if opp_has_pl else 2 * enc_sz) + opp_money_raw
+        opp_bnp_cost = min(opp_raw_bnp, 80) / 40
+        opp_can_bnp = opp_req and (theirs["money"] >= opp_raw_bnp)
+    ck.eq(t, "opp_build_and_play_cost", opp_bnp_cost)
+    ck.eq(t, "opp_can_build_and_play", opp_can_bnp)
     ck.eq(t, "hits_opp_now", hits)
     effect = t["effect"]
     assert set(np.unique(effect)) <= {0.0, 1.0}
@@ -1475,7 +1566,7 @@ def check_card(ck, t, loc, display_i, take, discard, *, me, core, prefix, top, d
     ck.eq(t, "trigger_gain", [amount / scale if kind == gain else 0 for kind, scale in TRIGGER_GAINS.items()])
 
 
-def check_playable(ck, toks, legal, kind, data, prefix, mine, folders, side2, key):
+def check_playable(ck, toks, legal, kind, data, prefix, mine, folders, side2, key, core=None, me=0):
     """The "can I play it now" flags against the rules: in a decision where cards are played, a card
     is a legal first atom exactly when its conditions, its place and its price are all fine."""
     if prefix:
@@ -1497,10 +1588,14 @@ def check_playable(ck, toks, legal, kind, data, prefix, mine, folders, side2, ke
                 yield t, f"display:{i}", i < folders
 
     if kind == "act_animals" and data["phase"] == "play":
+        mw_g = core.get("marine_worlds") if core else None
+        unflipped_ign3 = bool(mw_g and not mw_g.get("ignore3_active", False) and
+                              ((mine.get("marine_worlds") or {}).get("gray_tiles", 0) & 2))
         for t, atom, reachable in each("animal"):
             in_hand = atom.startswith("hand")
-            expect = flags(t) and (in_hand or (reachable and side2("animals")))
-            assert (atom in legal) == expect, f"animal {atom}: legal {atom in legal}, flags say {expect}"
+            if not unflipped_ign3:
+                expect = flags(t) and (in_hand or (reachable and side2("animals")))
+                assert (atom in legal) == expect, f"animal {atom}: legal {atom in legal}, flags say {expect}"
             for name in ("req_ok", "has_place"):
                 ck.mark("card", name, t[name])
     elif kind in ("act_sponsors", "paid_sponsor"):
@@ -1540,9 +1635,13 @@ def check_playable(ck, toks, legal, kind, data, prefix, mine, folders, side2, ke
                 i = round(t["display_pos"] * 6) - 1
                 atoms[f"display:{i}"] = (t, i < folders and data["side2"] and t["affordable"] == 1.0)
         if any(a in legal for a in atoms):
+            mw_g = core.get("marine_worlds") if core else None
+            unflipped_wild = bool(mw_g and not mw_g.get("wild_icon_active", False) and
+                                  ((mine.get("marine_worlds") or {}).get("gray_tiles", 0) & 8))
             for atom, (t, reachable) in atoms.items():
-                expect = bool(t["can_me"].any()) and reachable
-                assert (atom in legal) == expect, f"project {atom}: legal {atom in legal}, can_me {t['can_me']}"
+                if not unflipped_wild:
+                    expect = bool(t["can_me"].any()) and reachable
+                    assert (atom in legal) == expect, f"project {atom}: legal {atom in legal}, can_me {t['can_me']}"
                 ck.mark("project", "can_me", t["can_me"].any())
 
 
@@ -1681,7 +1780,9 @@ def check_perspectives(ck, episode, sample, me, core, own, state, legal):
             continue
         skip = {"my_hand", "opp_hand", "chosen", "chosen_discard"}
         if a.type == "project":
-            skip |= {"can_me", "can_opp", "count_me", "count_opp", "appeal_lost", "opp_appeal_lost"}
+            skip |= {"can_me", "can_opp", "count_me", "count_opp", "appeal_lost", "opp_appeal_lost",
+                     "deficit_me", "deficit_opp", "opp_affordable", "opp_strength_short",
+                     "opp_assoc_strength", "opp_active_workers", "opp_project_ready"}
         same(a, held_there[a.card()], skip)
         ck.mark(a.type, "opp_hand", True)
     acts_a, acts_b = group(mine, "action_card"), group(other, "action_card")
@@ -1698,7 +1799,10 @@ def check_perspectives(ck, episode, sample, me, core, own, state, legal):
         b = proj_b[c]
         for x, y in (("can_me", "can_opp"), ("can_opp", "can_me"), ("count_me", "count_opp"),
                      ("occupied_me", "occupied_opp"), ("occupied_opp", "occupied_me"),
-                     ("appeal_lost", "opp_appeal_lost"), ("opp_appeal_lost", "appeal_lost")):
+                     ("appeal_lost", "opp_appeal_lost"), ("opp_appeal_lost", "appeal_lost"),
+                     ("deficit_me", "deficit_opp"), ("deficit_opp", "deficit_me"),
+                     ("affordable", "opp_affordable"), ("opp_affordable", "affordable"),
+                     ("strength_short", "opp_strength_short"), ("opp_strength_short", "strength_short")):
             assert np.array_equal(a[x], b[y]), f"project {c}: my {x} is not the other view's {y}"
         ck.mark("project", "can_opp", a["can_opp"].any())
     # A display card says what playing it would take each player: my opp_ columns are the other
@@ -1708,7 +1812,8 @@ def check_perspectives(ck, episode, sample, me, core, own, state, legal):
     assert shown_a.keys() == shown_b.keys()
     for c, a in shown_a.items():
         b = shown_b[c]
-        for name in ("in_range", "money_now", "affordable", "req_ok", "has_place", "strength_short"):
+        for name in ("in_range", "money_now", "affordable", "req_ok", "has_place", "strength_short",
+                     "build_and_play_cost", "can_build_and_play"):
             assert np.array_equal(a["opp_" + name], b[name]), f"display card {c}: my opp_{name} is not the other's {name}"
             assert np.array_equal(a[name], b["opp_" + name]), f"display card {c}: my {name} is not the other's opp_{name}"
         for name in ("opp_req_ok", "opp_has_place"):

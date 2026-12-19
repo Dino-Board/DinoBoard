@@ -322,7 +322,7 @@ void glide_apply(State& s, int fi, const Option& o, Chance&) {
   if (o.head == Head::discard_hand) {
     CardIdx c = o.a[0];
     remove_from_hand(s, p, c);
-    s.discard.push_back(c);
+    push_discard(s, c, kDiscardVisPublic);
     f.d[kGlidePending] += card(c).tags[kIcon_sea_animal];
     --f.d[kGlideLeft];
     if (f.d[kGlideLeft] > 0 && s.players[p].hand_size > 0) return;
@@ -387,7 +387,7 @@ void scuba_apply(State& s, int fi, const Option& o, Chance&) {
     if (it != revealed.end()) revealed.erase(it);
     to_hand(s, f.player, o.a[0], true);
   }
-  s.discard.insert(s.discard.end(), revealed.begin(), revealed.end());
+  append_discard(s, revealed, discard_vis_owner(f.player));
 }
 
 // ---- 6. Symbiosis (ab_symbiosis) --------------------------------------------------------
@@ -469,7 +469,7 @@ void expedition_apply(State& s, int fi, const Option& o, Chance& ch) {
   if (o.head == Head::expedition) {
     CardIdx c = o.a[0];
     remove_zoo_card(s.players[p], c);
-    s.discard.push_back(c);
+    push_discard(s, c, kDiscardVisPublic);
     gain(s, p, EffectKind::kEffConservation, 1);
   } else if (o.head == Head::scuba) {
     push_scuba_dive(s, p, 3, ch);
@@ -481,7 +481,8 @@ void expedition_apply(State& s, int fi, const Option& o, Chance& ch) {
 void search_pet_options(State& s, int, std::vector<Option>& out) {
   std::vector<CardIdx> seen;
   for (CardIdx c : s.discard) {
-    if (is_animal(c) && card(c).tags[kIcon_pet] > 0 && std::find(seen.begin(), seen.end(), c) == seen.end()) {
+    if (c >= 0 && c < num_cards() && is_animal(c) && card(c).tags[kIcon_pet] > 0 &&
+        std::find(seen.begin(), seen.end(), c) == seen.end()) {
       seen.push_back(c);
       out.push_back(opt(Head::take, c));
     }
@@ -493,8 +494,13 @@ void search_pet_apply(State& s, int fi, const Option& o, Chance&) {
   int p = frame(s, fi).player;
   pop(s, fi);
   if (o.head != Head::take) return;
+  if (s.discard_vis.size() < s.discard.size()) s.discard_vis.resize(s.discard.size(), kDiscardVisPublic);
   auto it = std::find(s.discard.begin(), s.discard.end(), o.a[0]);
-  if (it != s.discard.end()) s.discard.erase(it);
+  if (it != s.discard.end()) {
+    const auto idx = it - s.discard.begin();
+    s.discard.erase(it);
+    s.discard_vis.erase(s.discard_vis.begin() + idx);
+  }
   to_hand(s, p, o.a[0], true);
 }
 
@@ -836,21 +842,17 @@ void sponsors_bonus_apply(State& s, int fi, const Option& o, Chance& ch) {
     pl.money -= 5;
     gain(s, p, EffectKind::kEffReputation, 1);
   } else if (o.head == Head::sponsor_disc_m) {
-    remove_from_hand(s, p, o.a[0]);
-    s.discard.push_back(o.a[0]);
+    dark_discard_from_hand(s, p, o.a[0]);
     gain(s, p, EffectKind::kEffMoney, 4);
   } else if (o.head == Head::sponsor_disc_lvl) {
-    remove_from_hand(s, p, o.a[0]);
-    s.discard.push_back(o.a[0]);
+    dark_discard_from_hand(s, p, o.a[0]);
     s.sponsors3_discount = 2;
   } else if (o.head == Head::sponsor_disc_snap) {
-    remove_from_hand(s, p, o.a[0]);
-    s.discard.push_back(o.a[0]);
+    dark_discard_from_hand(s, p, o.a[0]);
     to_hand(s, p, take_from_display(s, o.a[1]), true);
   } else if (o.head == Head::sponsor_break_play) {
     CardIdx disc = o.a[0], sp = o.a[1];
-    remove_from_hand(s, p, disc);
-    s.discard.push_back(disc);
+    dark_discard_from_hand(s, p, disc);
     pl.money -= sr::sponsor_level(s, p, sp);
     remove_from_hand(s, p, sp);
     play_sponsor(s, p, sp, ch);
@@ -983,7 +985,7 @@ void push_scuba_dive(State& s, int p, int count, Chance& ch) {
   if (revealed.empty()) return;
   bool any_sponsor = std::any_of(revealed.begin(), revealed.end(), is_sponsor);
   if (!any_sponsor) {
-    s.discard.insert(s.discard.end(), revealed.begin(), revealed.end());
+    append_discard(s, revealed, discard_vis_owner(p));
     return;
   }
   int fi = push(s, FrameKind::ab_scuba, p);
@@ -991,7 +993,7 @@ void push_scuba_dive(State& s, int p, int count, Chance& ch) {
   int limit = std::min<int>(static_cast<int>(revealed.size()), kFrameData - fd::cards_list);
   f.d[fd::cards_n] = static_cast<std::int16_t>(limit);
   for (int i = 0; i < limit; ++i) f.d[fd::cards_list + i] = revealed[i];
-  for (int i = limit; i < static_cast<int>(revealed.size()); ++i) s.discard.push_back(revealed[i]);
+  for (int i = limit; i < static_cast<int>(revealed.size()); ++i) push_discard(s, revealed[i], discard_vis_owner(p));
 }
 
 void push_symbiosis(State& s, int p, CardIdx self_card) {
@@ -1033,8 +1035,15 @@ void push_expedition(State& s, int p, Chance& ch) {
 }
 
 void push_search_pet(State& s, int p) {
-  bool any = std::any_of(s.discard.begin(), s.discard.end(),
-                         [](CardIdx c) { return is_animal(c) && card(c).tags[kIcon_pet] > 0; });
+  if (s.discard_vis.size() < s.discard.size()) s.discard_vis.resize(s.discard.size(), kDiscardVisPublic);
+  bool any = false;
+  for (std::size_t i = 0; i < s.discard.size(); ++i) {
+    const CardIdx c = s.discard[i];
+    if (c >= 0 && c < num_cards() && is_animal(c) && card(c).tags[kIcon_pet] > 0) {
+      any = true;
+      s.discard_vis[i] = kDiscardVisPublic;
+    }
+  }
   if (!any) return;
   push(s, FrameKind::ab_search_pet, p);
 }
@@ -1072,9 +1081,7 @@ void reveal_until_icon_tuck_bottom(State& s, int p, Icon icon, Chance& ch) {
     if (s.deck.empty()) {
       if (reshuffled || s.discard.empty()) break;
       reshuffled = true;
-      s.deck.swap(s.discard);
-      s.discard.clear();
-      ch.shuffle(s.deck);
+      reshuffle_discard_into_deck(s, ch);
     }
     if (s.deck.empty()) break;
     CardIdx c = s.deck.back();
@@ -1260,7 +1267,8 @@ void turn_apply(State& s, const Option& o, Chance&) {
   int bit = o.a[0];
   s.players[p].gray_tiles &= static_cast<std::uint8_t>(~(1u << bit));
   if (bit == kGraySponsor) {
-    push(s, FrameKind::paid_sponsor, p);
+    const int fi = push(s, FrameKind::paid_sponsor, p);
+    frame(s, fi).d[0] = 1;
   } else if (bit == kGrayIgnore3) {
     s.ignore3_active = true;
   } else if (bit == kGrayExtraShift) {

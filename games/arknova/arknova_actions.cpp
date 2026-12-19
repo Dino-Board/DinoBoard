@@ -217,7 +217,8 @@ class Mapper {
     } else if (f_.kind == FrameKind::ab_search_pet) {
       std::vector<CardIdx> pets;
       for (CardIdx d : s_.discard) {
-        if (is_animal(d) && card(d).tags[kIcon_pet] > 0 && std::find(pets.begin(), pets.end(), d) == pets.end()) {
+        if (d >= 0 && d < num_cards() && is_animal(d) && card(d).tags[kIcon_pet] > 0 &&
+            std::find(pets.begin(), pets.end(), d) == pets.end()) {
           pets.push_back(d);
         }
       }

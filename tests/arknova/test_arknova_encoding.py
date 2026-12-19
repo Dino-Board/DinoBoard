@@ -30,7 +30,7 @@ RARE = {("decision", "turn_borrowed"), ("decision", "extra_from_opponent"), ("de
         ("decision", "replenish_between"), ("decision", "only_one"), ("decision", "turn_xtoken"),
         ("decision", "engineer_used"), ("decision", "chosen_map_token"), ("decision", "optional"),
         ("decision", "extra_actions"), ("decision", "donated"), ("decision", "mid_multi_snap"),
-        ("decision", "pilfer_money"), ("global", "final_turns"),
+        ("decision", "pilfer_money"), ("decision", "hypnosis_reach"), ("global", "final_turns"),
         ("project", "public_list"), ("project", "opp_maybe_tucked"), ("project", "opp_tucked"),
         ("enclosure", "target"), ("project", "my_stored"),
         # Marine Worlds expansion-only features (verified active in test_arknova_mw.py)
@@ -41,7 +41,10 @@ RARE = {("decision", "turn_borrowed"), ("decision", "extra_from_opponent"), ("de
         ("decision", "build_extra_used"), ("player", "gray_tiles"), ("player", "hand_plus1"),
         ("player", "no_placement_bonuses"), ("player", "donations_made"), ("player", "camouflage_left"),
         ("player", "landscape_xtoken_used"), ("player", "reef_dwellers"), ("decision", "my_draft_pool"),
-        ("decision", "my_draft_kept"), ("card", "wave"), ("card", "reef"), ("project", "plan_bonus")}
+        ("decision", "my_draft_kept"), ("card", "wave"), ("card", "reef"), ("project", "plan_bonus"),
+        ("decision", "free_build_extra_appeal"), ("decision", "from_gray"),
+        ("decision", "shark_appeal"), ("decision", "shark_appeal_odd"),
+        ("reward", "determination")}
 
 
 def test_every_token_decodes_to_the_state():
@@ -55,7 +58,7 @@ def test_every_token_decodes_to_the_state():
     # 12 and 205 on T1 (205 discards for strength), 0 on 10, 36 on 14, 8 on 4, 58 on 5, 39 on 6, 6 on
     # 11, 22 on 12; greedy 21 on 13, 47 on 2 (and chooses a reward). Random 48 reaches Venom and a
     # project in a private list, greedy 49 and 50 end-of-game appeal, random 39 Constriction.
-    for seed in (19, 12, 9, 31, 0, 36, 48, 8, 58, 39, 6, 22, 218, 10, 80):
+    for seed in (19, 12, 9, 31, 0, 36, 48, 8, 58, 39, 6, 22, 218, 10, 80, 188):
         checks.check_episode(ck, seed, "random", stride=5, perspective_every=6)
     for seed in (21, 25, 49, 50, 69, 47):
         checks.check_episode(ck, seed, "greedy", stride=3, perspective_every=8)
@@ -73,7 +76,7 @@ def test_dominance_offers_only_the_primates_project():
     table, idx = cards(), card_index()
     dominance = next(c["id_str"] for c in table if "DOMINANCE" in c["abilities"])
     ck = checks.Checker()
-    episode = checks.Episode(21, "greedy")
+    episode = checks.Episode(191, "greedy")
     found = 0
     for n, sample, me, state, core, legal in episode.steps():
         toks = decode(sample["features"])
@@ -115,13 +118,13 @@ def test_discard_and_unseen_pools_account_for_every_card():
         toks = decode(sample["features"])
         g, me_tok, opp_tok = toks[0], toks[2], toks[3]
         assert not opp_tok["unseen_type"].any() and not opp_tok["unseen_final"].any()
-        discard = [idx[c] for c in core["discard"]]
+        discard = sorted(own[me]["discard"])
         if previous is not None and len(discard) > len(previous[0]):
             assert not np.array_equal(g["discard_type"], previous[1]) or not np.array_equal(
                 g["discard_icons"], previous[2]), f"decision {n}: cards discarded, discard columns unchanged"
             grew += 1
         previous = (discard, g["discard_type"], g["discard_icons"])
-        # Every regular card, once: the discard pile, the zones I see, and the unseen pool.
+        # Every regular card, once: the discard cards I see, the zones I see, and the unseen pool.
         visible = [idx[c] for c in [c for c in core["display"] if c is not None] + core["base_projects"] +
                    core["base_project_deck"] + core["projects"] + core["players"][0]["zoo_cards"] +
                    core["players"][1]["zoo_cards"]]
@@ -136,9 +139,10 @@ def test_discard_and_unseen_pools_account_for_every_card():
         from_encoder = np.rint((g["discard_type"] + me_tok["unseen_type"]) * pool_totals).astype(int)
         assert (from_encoder + by_type(visible) == totals).all(), f"decision {n}"
         assert (np.rint(me_tok["unseen_type"] * pool_totals) == by_type(unseen)).all()
-        # The truth: the deck and the opponent's hidden regular cards are the unseen pool.
+        # The truth: the deck and the opponent's hidden regular cards (including dark discards) are the unseen pool.
+        opp_dark_discard = own[opp]["discard"] - own[me]["discard"]
         hidden = ((own[opp]["hand"] - tracker.shown(opp)) | set(own[opp]["tucked"]) | set(own[opp]["stored"]) |
-                  {c for fr in own[opp]["private"] for c in fr}) - tracker.maybe[opp] - tracker.known_tucked[opp]
+                  opp_dark_discard | {c for fr in own[opp]["private"] for c in fr}) - tracker.maybe[opp] - tracker.known_tucked[opp]
         hidden &= regular
         assert hidden <= set(unseen) and len(unseen) == len(core["deck"]) + len(hidden), f"decision {n}"
     assert grew >= 5
@@ -190,11 +194,11 @@ def test_layout_is_what_the_network_is_built_from():
     meta = engine.game_metadata(GAME)
     tl, lay = meta["token_layout"], layout()
     assert tl["variable_tokens"] and tl["token_positions"] and meta["feature_dim"] == 0
-    assert tl["token_dim"] == lay.token_dim == 248 and lay.header == 7
+    assert tl["token_dim"] == lay.token_dim == 256 and lay.header == 7
     assert tl["num_token_types"] == len(lay.type_names) == 9
     assert tl["num_pointer_heads"] == lay.raw["num_heads"] == 6
     widest = max(o + w for feats in lay.features.values() for o, w in feats.values())
-    assert lay.rel_key == lay.header + widest == 242 and lay.rel_link == 243 and lay.rel_count == 4
+    assert lay.rel_key == lay.header + widest == 250 and lay.rel_link == 251 and lay.rel_count == 4
     assert lay.rel_max_id == 120
     assert lay.token_dim == ((lay.header + widest + 5 + 7) // 8) * 8 and lay.token_dim % 8 == 0
     for name, feats in lay.features.items():  # contiguous, in order, no overlap

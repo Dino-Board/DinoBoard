@@ -76,7 +76,7 @@ namespace board_ai::arknova {
   X(trade_used, 1) X(marine_worlds, 1) X(generic_uni_available, 1)                                 \
   X(new_unis_available, 6) X(rep_bonus_tile, 16) X(partner_zoo_supply, 5) X(base_uni_supply, 3)    \
   X(mw_turn_flags, 5) X(steps_to_break, 1) X(me_can_break_now, 1) X(opp_can_break_now, 1)          \
-  X(est_breaks_left, 1) X(projected_vp_diff, 1)
+  X(est_breaks_left, 1) X(projected_vp_diff, 1) X(linked_slots, 30)
 
 // What a map reward gives (a placement bonus, a left-edge token): per EffectKind its amount,
 // money / 10, an enclosure's size / 5, anything else / 3. Side-panel slots use a compact 10-slot subset.
@@ -93,7 +93,10 @@ namespace board_ai::arknova {
   X(tile_space, 2) X(can_replenish, 1) X(replenish_between, 1) X(only_one, 1) X(built, 13)         \
   X(offered, 13) X(list_len, 1) X(pilfer_money, 1) X(chosen_verb, 4) X(chosen_type, 13)            \
   X(chosen_position, 3) X(chosen_map_token, 7) X(chosen_harbor, 1) X(draft_phase, 3)               \
-  X(my_draft_pool, 20) X(my_draft_kept, 20) X(mw_stage, 3) X(mw_variant, 5) X(mw_extra_cost, 1)
+  X(my_draft_pool, 20) X(my_draft_kept, 20) X(mw_stage, 3) X(mw_variant, 5) X(mw_extra_cost, 1)    \
+  X(dig_rescue, 1) X(shark_active, 1) X(shark_appeal, 1) X(shark_appeal_odd, 1) X(no_multiplier, 1)\
+  X(marker_any, 1) X(marker_areas, 5) X(hypnosis_reach, 1) X(free_build_extra_appeal, 1)           \
+  X(from_gray, 1)
 
 #define ARKNOVA_PLAYER_FEATURES(X)                                                                 \
   X(me, 1) X(opponent, 1) X(to_move, 1) X(appeal, 1) X(money, 1) X(money_extra, 1)                 \
@@ -112,7 +115,10 @@ namespace board_ai::arknova {
   X(no_placement_bonuses, 1) X(donations_made, 1) X(camouflage_left, 1) X(landscape_xtoken_used, 1)\
   ARKNOVA_POOL_FEATURES(X, unseen) X(unseen_final, 17)                                             \
   X(break_excess_cards, 1) X(gap_to_crossover, 1) X(post_cross_vp, 1) X(can_close_now, 1)          \
-  X(hand_endgame_cp, 1) X(reef_dwellers, 1)
+  X(hand_endgame_cp, 1) X(reef_dwellers, 1)                                                        \
+  X(next_linked, ARKNOVA_SIDE_EFFECT_WIDTH) X(linked_pairs, 1) X(linked_claimed, 3)                \
+  X(linked_available, 3) X(hand_boost_map, 1) X(hand_boost_free, 1) X(hand_boost_used, 1)          \
+  X(snapping_available, 1) X(snapping_active, 1)
 
 #define ARKNOVA_ACTION_CARD_FEATURES(X)                                                            \
   X(mine, 1) X(opponent, 1) X(action, 5) X(slot, 5) X(strength, 1) X(effective_strength, 1)        \
@@ -138,7 +144,8 @@ namespace board_ai::arknova {
   X(opp_req_ok, 1) X(opp_has_place, 1) X(opp_strength_short, 1) X(marked_me, 1) X(marked_opp, 1)   \
   X(rescued, 1) X(wave, 1) X(reef, 15) X(vacates_size, 1) X(vacates_rock, 1) X(vacates_water, 1)   \
   X(final_progress, 1) X(final_to_next, 1) X(final_next_cp, 1) X(post_refill_pos, 1)               \
-  X(dies_on_break, 1) X(build_and_play_cost, 1) X(can_build_and_play, 1) X(hits_opp_now, 1)
+  X(dies_on_break, 1) X(build_and_play_cost, 1) X(can_build_and_play, 1) X(hits_opp_now, 1)        \
+  X(opp_build_and_play_cost, 1) X(opp_can_build_and_play, 1) X(human, 1)
 
 #define ARKNOVA_PROJECT_FEATURES(X)                                                                \
   ARKNOVA_LOCATION_FEATURES(X)                                                                     \
@@ -146,7 +153,9 @@ namespace board_ai::arknova {
   X(level_conservation, 3) X(level_reputation, 3) X(play_bonus, 4) X(plan_bonus, 6)                \
   X(occupied_free, 3) X(occupied_me, 3) X(occupied_opp, 3) X(occupied_blocked, 3) X(can_me, 3)     \
   X(can_opp, 3) X(count_me, 1) X(count_opp, 1) X(affordable, 1) X(strength_short, 1)               \
-  X(appeal_lost, 3) X(opp_appeal_lost, 3)
+  X(appeal_lost, 3) X(opp_appeal_lost, 3)                                                          \
+  X(deficit_me, 3) X(deficit_opp, 3) X(opp_affordable, 1) X(opp_strength_short, 1)                 \
+  X(opp_assoc_strength, 1) X(opp_active_workers, 1) X(opp_project_ready, 1)
 
 // A cell's map rule features say what covering it does under the map's special rule, in terms of
 // the effect rather than of the map: the rule cells themselves are landmarks.
@@ -167,7 +176,8 @@ namespace board_ai::arknova {
 // One per left-edge token of the map (taken when supporting a project; map_token:<index> atoms).
 #define ARKNOVA_REWARD_FEATURES(X)                                                                 \
   X(index, 7) X(effect, ARKNOVA_EFFECT_WIDTH) X(repeats, 1) X(taken_me, 1) X(taken_opp, 1)         \
-  X(chosen, 1)
+  X(chosen, 1) X(has_ability, 1) X(snapping, 1) X(determination, 1) X(pouch, 1)                    \
+  X(triggers_hand_boost, 1)
 
 // Offsets (relative to the first feature) as enumerators: gf::break_pos, df::frame, ...
 #define ARKNOVA_FEATURE_ENUM(name, width) name, name##_last = name + (width)-1,

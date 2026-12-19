@@ -44,11 +44,40 @@ bool Option::operator==(const Option& o) const {
 
 // ---- deck and display ------------------------------------------------------------------
 
+void push_discard(State& s, CardIdx c, std::uint8_t vis) {
+  if (s.discard_vis.size() < s.discard.size()) s.discard_vis.resize(s.discard.size(), kDiscardVisPublic);
+  s.discard.push_back(c);
+  s.discard_vis.push_back(static_cast<std::uint8_t>(vis & kDiscardVisPublic));
+}
+
+void append_discard(State& s, const std::vector<CardIdx>& cards, std::uint8_t vis) {
+  if (s.discard_vis.size() < s.discard.size()) s.discard_vis.resize(s.discard.size(), kDiscardVisPublic);
+  s.discard.insert(s.discard.end(), cards.begin(), cards.end());
+  s.discard_vis.insert(s.discard_vis.end(), cards.size(), static_cast<std::uint8_t>(vis & kDiscardVisPublic));
+}
+
+void clear_discard(State& s) {
+  s.discard.clear();
+  s.discard_vis.clear();
+}
+
+void reshuffle_discard_into_deck(State& s, Chance& ch) {
+  s.deck.swap(s.discard);
+  clear_discard(s);
+  ch.shuffle(s.deck);
+}
+
+void dark_discard_from_hand(State& s, int p, CardIdx c) {
+  Player& pl = s.players[p];
+  remove_from_hand(s, p, c, /*face_down=*/true);
+  pl.hand_known.fill(0);
+  pl.maybe_tucked.fill(0);
+  push_discard(s, c, discard_vis_owner(p));
+}
+
 CardIdx draw_from_deck(State& s, Chance& ch) {
   if (s.deck.empty()) {
-    s.deck.swap(s.discard);
-    s.discard.clear();
-    ch.shuffle(s.deck);
+    reshuffle_discard_into_deck(s, ch);
   }
   if (s.deck.empty()) return kNoCard;
   CardIdx c = s.deck.back();
@@ -132,7 +161,7 @@ void discard_from_display(State& s, int index) {
   if (q >= 0) {
     to_hand(s, q, c, true);
   } else {
-    s.discard.push_back(c);
+    push_discard(s, c, kDiscardVisPublic);
   }
 }
 
@@ -822,8 +851,7 @@ void discard_hand_options(State& s, int fi, std::vector<Option>& out) {
 void discard_hand_apply(State& s, int fi, const Option& o, Chance&) {
   Frame& f = frame(s, fi);
   Player& pl = s.players[f.player];
-  remove_from_hand(s, f.player, o.a[0]);
-  s.discard.push_back(o.a[0]);
+  dark_discard_from_hand(s, f.player, o.a[0]);
   f.d[fd::discard_count] = static_cast<std::int16_t>((f.d[fd::discard_count] == kNull ? 1 : f.d[fd::discard_count]) - 1);
   int limit = f.d[fd::discard_limit];
   if ((limit != kNull && pl.hand_size <= limit) || (limit == kNull && f.d[fd::discard_count] <= 0) || pl.hand_size == 0) {

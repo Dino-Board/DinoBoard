@@ -210,7 +210,7 @@ void release_animal(State& s, int p, CardIdx c) {
   }
   if (!found) engine_error("release_animal: animal has no housing");
   pl.appeal = static_cast<std::int16_t>(std::max(0, pl.appeal - card(c).appeal));
-  s.discard.push_back(c);
+  push_discard(s, c, kDiscardVisPublic);
 }
 
 namespace {

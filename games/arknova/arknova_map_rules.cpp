@@ -184,8 +184,7 @@ void harbor_options(State& s, std::vector<Option>& out) {
 void harbor_apply(State& s, const Option& o) {
   const int p = s.top().player;
   Player& pl = s.players[p];
-  remove_from_hand(s, p, o.a[0]);
-  s.discard.push_back(o.a[0]);
+  dark_discard_from_hand(s, p, o.a[0]);
   s.harbor_used = true;
   gain(s, p, EffectKind::kEffMoney, kHarborMoney);
   // A hand discard that this discard has satisfied (hand empty, or down to the limit at a break)

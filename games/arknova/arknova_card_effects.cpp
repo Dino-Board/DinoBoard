@@ -199,9 +199,7 @@ CardIdx reveal_until(State& s, int p, bool (*test)(CardIdx), Chance& ch) {
   while (true) {
     if (s.deck.empty()) {
       if (reshuffled || s.discard.empty()) break;
-      s.deck.swap(s.discard);
-      s.discard.clear();
-      ch.shuffle(s.deck);
+      reshuffle_discard_into_deck(s, ch);
       reshuffled = true;
     }
     CardIdx c = s.deck.back();
@@ -212,7 +210,7 @@ CardIdx reveal_until(State& s, int p, bool (*test)(CardIdx), Chance& ch) {
     }
     revealed.push_back(c);
   }
-  s.discard.insert(s.discard.end(), revealed.begin(), revealed.end());
+  append_discard(s, revealed, kDiscardVisPublic);
   if (found != kNoCard) to_hand(s, p, found, true);
   return found;
 }

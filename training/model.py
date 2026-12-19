@@ -154,9 +154,34 @@ def validate_belief_config(belief_config: dict, *, where: str = "belief.json") -
     belief_type = belief_config["type"]
     if belief_type not in BELIEF_TYPES:
         raise ValueError(f"{where}: type={belief_type!r} is not supported; expected one of {sorted(BELIEF_TYPES)}.")
-    missing = BELIEF_TYPES[belief_type] - set(belief_config)
+    if belief_type == "autoregressive":
+        backbone = belief_config.get("backbone", "mlp")
+        if backbone == "token_transformer":
+            required = BELIEF_AUTOREGRESSIVE_TOKEN_TRANSFORMER_KEYS
+            if "card_tokens" in belief_config and "num_tokens" not in belief_config:
+                raise ValueError(f"{where}: type 'autoregressive' with 'card_tokens' needs ['num_tokens'].")
+        elif backbone == "mlp":
+            required = BELIEF_TYPES["autoregressive"]
+        else:
+            raise ValueError(
+                f"{where}: autoregressive backbone={backbone!r} is not supported; "
+                f"expected 'mlp' or 'token_transformer'."
+            )
+    else:
+        required = BELIEF_TYPES[belief_type]
+    missing = required - set(belief_config)
     if missing:
         raise ValueError(f"{where}: type {belief_type!r} needs {sorted(missing)}.")
+    if belief_type == "autoregressive" and belief_config.get("backbone", "mlp") == "token_transformer":
+        for k in ("token_dim", "d_model", "num_layers", "num_heads", "ffn_dim"):
+            v = belief_config[k]
+            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+                raise ValueError(f"{where}: {k} must be a positive int, got {v!r}.")
+        if belief_config["d_model"] % belief_config["num_heads"] != 0:
+            raise ValueError(
+                f"{where}: d_model={belief_config['d_model']} must be divisible by "
+                f"num_heads={belief_config['num_heads']}."
+            )
     loss = belief_config["training"]["loss"]
     if (belief_type == "autoregressive") != (loss == BELIEF_SEQUENCE_LOSS):
         raise ValueError(f"{where}: type 'autoregressive' and training.loss {BELIEF_SEQUENCE_LOSS!r} go together; "
@@ -171,6 +196,10 @@ BELIEF_TYPES = {
     # (with batch_norm / residual / block_size) is the trunk that reads the position, `head` the
     # hidden widths of the head that reads [trunk output, prefix] at every step.
     "autoregressive": {"architecture", "batch_norm", "residual", "block_size", "head"},
+}
+
+BELIEF_AUTOREGRESSIVE_TOKEN_TRANSFORMER_KEYS = {
+    "backbone", "token_dim", "d_model", "num_layers", "num_heads", "ffn_dim", "head"
 }
 
 # belief.json::training.loss of the "autoregressive" type (and of no other).
@@ -1289,17 +1318,195 @@ class AutoregressiveBeliefNet(nn.Module):
     def forward(self, features: torch.Tensor, prefix: torch.Tensor, position: torch.Tensor) -> torch.Tensor:
         return self.head(torch.cat([self.trunk(features)[position], prefix], dim=1))
 
+    def forward_one_position(self, features: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
+        context = self.trunk(features).expand(prefix.shape[0], -1)
+        return self.head(torch.cat([context, prefix], dim=1))
+
+
+class TokenTransformerAutoregressiveBeliefNet(nn.Module):
+    """Token-Transformer autoregressive belief net (engine/core/belief_sequence.h):
+    encodes structured tokens [B, num_tokens, token_dim] with shared card-type weights
+    for card tokens [0..card_tokens-1] and per-slot embeddings for context tokens
+    [card_tokens..num_tokens-1], once per position, then scores each class via dot-product
+    between a step-MLP query and each contextualized card token."""
+
+    def __init__(self, feature_dim: int, prefix_dim: int, classes: int, *,
+                 num_tokens: int, token_dim: int, d_model: int,
+                 num_layers: int, num_heads: int, ffn_dim: int,
+                 card_tokens: int, head_layers: Sequence[int]):
+        super().__init__()
+        if not head_layers:
+            raise ValueError("TokenTransformerAutoregressiveBeliefNet: 'head' needs at least one hidden layer")
+        if num_tokens * token_dim != feature_dim:
+            raise ValueError(
+                f"TokenTransformerAutoregressiveBeliefNet: num_tokens*token_dim="
+                f"{num_tokens}*{token_dim}={num_tokens * token_dim} != feature_dim={feature_dim}"
+            )
+        if card_tokens != classes:
+            raise ValueError(
+                f"TokenTransformerAutoregressiveBeliefNet: card_tokens={card_tokens} != classes={classes}"
+            )
+        if num_tokens <= card_tokens:
+            raise ValueError(
+                f"TokenTransformerAutoregressiveBeliefNet: num_tokens={num_tokens} must exceed "
+                f"card_tokens={card_tokens} for context tokens"
+            )
+        self.feature_dim = feature_dim
+        self.prefix_dim = prefix_dim
+        self.num_tokens = num_tokens
+        self.token_dim = token_dim
+        self.card_tokens = card_tokens
+        self.classes = classes
+        self.d_model = d_model
+
+        self.token_proj = nn.Linear(token_dim, d_model)
+        self.card_type_emb = nn.Parameter(torch.zeros(1, 1, d_model))
+        self.ctx_slot_emb = nn.Parameter(torch.zeros(1, num_tokens - card_tokens, d_model))
+        nn.init.normal_(self.card_type_emb, std=0.02)
+        nn.init.normal_(self.ctx_slot_emb, std=0.02)
+
+        enc_layer = nn.TransformerEncoderLayer(
+            d_model=d_model,
+            nhead=num_heads,
+            dim_feedforward=ffn_dim,
+            dropout=0.0,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,
+        )
+        self.encoder = nn.TransformerEncoder(enc_layer, num_layers=num_layers, enable_nested_tensor=False)
+        self.final_norm = nn.LayerNorm(d_model)
+
+        layers: list[nn.Module] = []
+        width = d_model + prefix_dim
+        for h in head_layers:
+            layers += [nn.Linear(width, int(h)), nn.ReLU()]
+            width = int(h)
+        layers.append(nn.Linear(width, d_model))
+        self.head = nn.Sequential(*layers)
+        self.card_bias = nn.Linear(d_model, 1)
+        # Zero-init final projections so an untrained belief net outputs exact 0.0 residual logits.
+        nn.init.zeros_(self.head[-1].weight)
+        nn.init.zeros_(self.head[-1].bias)
+        nn.init.zeros_(self.card_bias.weight)
+        nn.init.zeros_(self.card_bias.bias)
+
+    def encode_position(self, features: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        x = self.token_proj(features.view(-1, self.num_tokens, self.token_dim))
+        card_tok = x[:, :self.card_tokens, :] + self.card_type_emb
+        ctx_tok = x[:, self.card_tokens:, :] + self.ctx_slot_emb
+        h = self.final_norm(self.encoder(torch.cat([card_tok, ctx_tok], dim=1)))
+        return h[:, :self.classes, :], h[:, self.classes:, :].mean(dim=1)
+
+    def forward(self, features: torch.Tensor, prefix: torch.Tensor, position: torch.Tensor) -> torch.Tensor:
+        card_h, ctx_h = self.encode_position(features)
+        q_vec = self.head(torch.cat([ctx_h[position], prefix], dim=1))
+        dot = torch.bmm(q_vec.unsqueeze(1), card_h[position].transpose(1, 2)).squeeze(1)
+        bias = self.card_bias(card_h).squeeze(-1)[position]
+        return dot + bias
+
+    def forward_one_position(self, features: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
+        card_h, ctx_h = self.encode_position(features)
+        ctx_exp = ctx_h.expand(prefix.shape[0], -1)
+        q_vec = self.head(torch.cat([ctx_exp, prefix], dim=1))
+        dot = torch.matmul(q_vec, card_h.squeeze(0).transpose(0, 1))
+        bias = self.card_bias(card_h).squeeze(-1)
+        return dot + bias
+
+
+class _BeliefTokenTransformerTrunk(nn.Module):
+    """Fixed-token pre-LN Transformer encoder trunk for AutoregressiveTransformerBeliefNet.
+    Uses `_TransformerBlock(..., attention='matmul')` so both PyTorch SDPA training and
+    legacy TorchScript ONNX export (FP32 & FP16) work cleanly without nested-tensor ops."""
+
+    def __init__(self, *, num_tokens: int, token_dim: int, d_model: int,
+                 num_layers: int, num_heads: int, ffn_dim: int):
+        super().__init__()
+        self.num_tokens = num_tokens
+        self.token_dim = token_dim
+        self.token_proj = nn.Linear(token_dim, d_model)
+        self.pos_embed = nn.Parameter(torch.randn(1, num_tokens, d_model) * 0.02)
+        self.cls = nn.Parameter(torch.randn(1, 1, d_model) * 0.02)
+        self.blocks = nn.ModuleList(
+            _TransformerBlock(num_tokens + 1, d_model, num_heads, ffn_dim, attention="matmul")
+            for _ in range(num_layers)
+        )
+        self.final_norm = nn.LayerNorm(d_model)
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        tok = features.reshape(-1, self.num_tokens, self.token_dim)
+        h = self.token_proj(tok) + self.pos_embed
+        h = torch.cat([self.cls.expand(h.shape[0], -1, -1), h], dim=1)
+        for blk in self.blocks:
+            h = blk(h)
+        h = self.final_norm(h)
+        return 0.5 * (h[:, 0] + h[:, 1:].mean(dim=1))
+
+
+class AutoregressiveTransformerBeliefNet(nn.Module):
+    """General Token-Transformer autoregressive belief net (engine/core/belief_sequence.h):
+    `self.trunk` encodes structured tokens `[B, F // token_dim, token_dim]` into `[B, d_model]`
+    once per position, and `self.head` scores `[context, prefix]` -> `classes` logits with a
+    zero-initialized output projection so an untrained net deals uniformly."""
+
+    def __init__(self, feature_dim: int, prefix_dim: int, classes: int, *,
+                 token_dim: int, d_model: int, num_layers: int,
+                 num_heads: int, ffn_dim: int, head_layers: Sequence[int],
+                 num_tokens: int | None = None):
+        super().__init__()
+        if not head_layers:
+            raise ValueError("AutoregressiveTransformerBeliefNet: 'head' needs at least one hidden layer")
+        if feature_dim <= 0 or feature_dim % token_dim != 0:
+            raise ValueError(
+                f"AutoregressiveTransformerBeliefNet: feature_dim={feature_dim} must be a positive "
+                f"multiple of token_dim={token_dim}"
+            )
+        inferred_tokens = feature_dim // token_dim
+        if num_tokens is not None and num_tokens != inferred_tokens:
+            raise ValueError(
+                f"AutoregressiveTransformerBeliefNet: num_tokens={num_tokens} * token_dim={token_dim} "
+                f"!= feature_dim={feature_dim}"
+            )
+        self.feature_dim = feature_dim
+        self.prefix_dim = prefix_dim
+        self.num_tokens = inferred_tokens
+        self.token_dim = token_dim
+        self.classes = classes
+        self.d_model = d_model
+        self.trunk = _BeliefTokenTransformerTrunk(
+            num_tokens=inferred_tokens, token_dim=token_dim, d_model=d_model,
+            num_layers=num_layers, num_heads=num_heads, ffn_dim=ffn_dim,
+        )
+        layers: list[nn.Module] = []
+        width = d_model + prefix_dim
+        for h in head_layers:
+            layers += [nn.Linear(width, int(h)), nn.ReLU()]
+            width = int(h)
+        layers.append(nn.Linear(width, classes))
+        self.head = nn.Sequential(*layers)
+        nn.init.zeros_(self.head[-1].weight)
+        nn.init.zeros_(self.head[-1].bias)
+
+    def forward(self, features: torch.Tensor, prefix: torch.Tensor, position: torch.Tensor) -> torch.Tensor:
+        return self.head(torch.cat([self.trunk(features)[position], prefix], dim=1))
+
+    def forward_one_position(self, features: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
+        context = self.trunk(features).expand(prefix.shape[0], -1)
+        return self.head(torch.cat([context, prefix], dim=1))
+
 
 class _OnePositionBelief(nn.Module):
-    """Export wrapper of AutoregressiveBeliefNet: every prefix row belongs to the one position."""
+    """Export wrapper of autoregressive belief nets: every prefix row belongs to the one position."""
 
-    def __init__(self, net: AutoregressiveBeliefNet):
+    def __init__(
+        self,
+        net: AutoregressiveBeliefNet | TokenTransformerAutoregressiveBeliefNet | AutoregressiveTransformerBeliefNet,
+    ):
         super().__init__()
         self.net = net
 
     def forward(self, features: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
-        context = self.net.trunk(features).expand(prefix.shape[0], -1)
-        return self.net.head(torch.cat([context, prefix], dim=1))
+        return self.net.forward_one_position(features, prefix)
 
 
 def create_belief_model_from_config(belief_config: dict, *,
@@ -1322,6 +1529,33 @@ def create_belief_model_from_config(belief_config: dict, *,
     if belief_config["type"] == "autoregressive":
         if sequence_layout["classes"] != output_dim:
             raise ValueError(f"belief sequence layout {sequence_layout} disagrees with output_dim={output_dim}")
+        if belief_config.get("backbone", "mlp") == "token_transformer":
+            if "card_tokens" in belief_config:
+                return TokenTransformerAutoregressiveBeliefNet(
+                    input_dim,
+                    sequence_layout["prefix_dim"],
+                    output_dim,
+                    num_tokens=int(belief_config["num_tokens"]),
+                    token_dim=int(belief_config["token_dim"]),
+                    d_model=int(belief_config["d_model"]),
+                    num_layers=int(belief_config["num_layers"]),
+                    num_heads=int(belief_config["num_heads"]),
+                    ffn_dim=int(belief_config["ffn_dim"]),
+                    card_tokens=int(belief_config["card_tokens"]),
+                    head_layers=belief_config["head"],
+                )
+            return AutoregressiveTransformerBeliefNet(
+                input_dim,
+                sequence_layout["prefix_dim"],
+                output_dim,
+                token_dim=int(belief_config["token_dim"]),
+                d_model=int(belief_config["d_model"]),
+                num_layers=int(belief_config["num_layers"]),
+                num_heads=int(belief_config["num_heads"]),
+                ffn_dim=int(belief_config["ffn_dim"]),
+                head_layers=belief_config["head"],
+                num_tokens=int(belief_config["num_tokens"]) if "num_tokens" in belief_config else None,
+            )
         return AutoregressiveBeliefNet(
             input_dim, sequence_layout["prefix_dim"], output_dim,
             belief_config["architecture"], belief_config["head"], belief_config["batch_norm"],
@@ -1375,7 +1609,10 @@ def export_belief_onnx(net: nn.Module, path: Path, input_dim: int) -> str:
     if saved_device.type != "cpu":
         net.to("cpu")
     try:
-        if isinstance(net, AutoregressiveBeliefNet):
+        if isinstance(
+            net,
+            (AutoregressiveBeliefNet, TokenTransformerAutoregressiveBeliefNet, AutoregressiveTransformerBeliefNet),
+        ):
             # Two inputs: one position's features and any number of prefixes (see the class).
             if input_dim != net.feature_dim:
                 raise ValueError(f"export_belief_onnx: input_dim={input_dim}, the net reads {net.feature_dim} features")

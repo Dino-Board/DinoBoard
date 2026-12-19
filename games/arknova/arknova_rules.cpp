@@ -5,6 +5,7 @@
 
 #include "../../engine/core/viz_runtime.h"
 #include "arknova_actions.h"
+#include "arknova_internal.h"
 
 namespace board_ai::arknova {
 
@@ -58,6 +59,22 @@ void absorb_step(ArknovaState& st) {
       }
     }
   }
+  const viz::VizTensor& vd = viz::viz_get_by_id(st, kFieldDiscard);
+  const int n_disc = static_cast<int>(st.core.discard.size());
+  for (int i = 0; i < kCardSlots; ++i) {
+    const std::uint8_t vis = (i < n_disc && i < static_cast<int>(st.core.discard_vis.size()))
+                                 ? st.core.discard_vis[static_cast<std::size_t>(i)]
+                                 : kDiscardVisPublic;
+    const std::size_t base_off = viz::flat_offset_data_only(vd.shape, {i});
+    const bool want0 = (i >= n_disc) || ((vis & discard_vis_owner(0)) != 0);
+    const bool want1 = (i >= n_disc) || ((vis & discard_vis_owner(1)) != 0);
+    const bool now0 = vd.data[base_off] != 0;
+    const bool now1 = vd.data[base_off + 1] != 0;
+    if (now0 == want0 && now1 == want1) continue;
+    viz::reset_to_base(st, "discard", ArknovaState::schema(), {i});
+    if (want0) viz::reveal_slot_to(st, "discard", {i}, 0);
+    if (want1) viz::reveal_slot_to(st, "discard", {i}, 1);
+  }
 }
 
 void advance_forced(ArknovaState& st, std::mt19937_64& rng) {
@@ -89,11 +106,8 @@ ActionId ArknovaRules::public_action(const IGameState& state_before, ActionId ac
       s.top().kind == FrameKind::setup_draft) {
     return atom::kHiddenHandCard;
   }
-  const bool tuck_atom = action >= atom::kHandDiscard && action < atom::kHandDiscard + kCardSlots;
-  // After `harbor` the card goes face up to the discard pile, whatever decision is pending.
-  const bool harbor = !st.prefix.empty() && st.prefix.back() == atom::kHarbor;
-  // Pouch tucks the card face down; the Caves store it face down.
-  if (tuck_atom && !harbor && s.stack_n && (s.top().kind == FrameKind::ab_pouch || s.top().kind == FrameKind::ab_store)) {
+  // Rescue Station rescues emit atom::kHand (public); every atom::kHandDiscard is face-down.
+  if (action >= atom::kHandDiscard && action < atom::kHandDiscard + kCardSlots) {
     return atom::kHiddenHandCard;
   }
   return action;
