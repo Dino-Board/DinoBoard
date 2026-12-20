@@ -109,13 +109,12 @@
   - 周期评测锁定 `"eval_game": "burgundy"`（100% 2019 版规则，对齐历史 `Step 2050/4100/6150/8200` 的 `8.5% -> 13.5% -> 21.5% -> 23.5%` 基准曲线）。
   - 恢复后首两步（`Step 8827..8828`）指标零冲击：`v_loss=0.497, kl=0.0000, ess=0.873->0.896, gamma=0.0284, mean_vp=110.5->111.2`，`GPU 3` 显存 `7,403 MiB`。
 
-### 3.6 `Step 12691 -> 12692` Muon `minibatch_size` 热修复与 4 天（`96.0h`）续训扩展
-- **停机备份与根因定位**：2026-12-20 18:15（UTC+8）于 `Step 12691`（最新评测 `Step 12300` 胜率 `29.0%`）发送 `SIGTERM` 优雅落盘并备份为 `checkpoint.pre_mb_fix_bak.pt`、`train_cpo_klent_5d.pre_mb_fix_bak.json`。原配置 `minibatch_size = 16384` 在 Muon 正交归一化固定步长（$\Delta W \propto \text{lr}$）下每步仅 `mb = 6` 次梯度更新，导致 `kl = 0.0000` 更新饥饿。
-- **反过拟合与 3 步实测对比（严格保持 `epochs = 1` 样本零重复遍历）**：在 `/tmp/burg_mb_probe` 上用 `--train-devices 0,1,2 --devices 3` 实测 `beta = 1.0, epochs = 1, lr = 8.5e-5`：
-  - `minibatch_size = 1536`（`mb = 59`, `OMP=4`）：稳态单步 `24.6s`（`2.40 updates/s`），`kl = 0.0001, v_loss = 0.4403, ess = 0.865`。
-  - `minibatch_size = 1024`（`mb = 88`, `OMP=4`）：稳态单步 `27.1s`（`3.25 updates/s`，步时仅慢 `+10.2% < 15%`）；加开纯数学等价工程吞吐项 **`OMP_NUM_THREADS=16, MKL_NUM_THREADS=16`**（`on_policy_microbatch_size = 2048` 优于 `1024` 的 `27.2s`）后提速至 **`25.6s/步`**（**`3.44 updates/s`**，较 `16384` 提升 **`14.7×`** 每步更新次数且与 `train_klent_cpo.json` 1:1 对齐）。
-- **生产参数变更与 4 天（`96.0h`）排期（`PID=593766`）**：
-  - `klent`: `epochs: 1`（保持 `single_epoch_sharded` 零 NCCL 快路径）、`minibatch_size: 1024`、`beta: 1.0`（`alpha = 0.045, ess_target = 0.88` 不变）。
-  - `steps: 19900 -> 25800`（`+13,109` 步）、`eval_every: 2050 -> 1800`（周期评测 `14400, 16200, 18000, 19800, 21600, 23400, 25200` + 终局 `25800` 共 8 次 200 局 `PUCT-1000`）。
-  - Cosine LR 平滑热抬：`learning_rate = 1.6e-4, lr_min = 7.5e-6`，使 `Step 12692` 恢复起始学习率平滑抬升至 **`8.57e-05`**（接续原 `4.89e-05`），中点 `~3.05e-05`，`Step 25800` 退火至 `7.50e-06`。
-- **恢复后实测首 4 步（`Step 12692..12695`）**：`PID=593766 (PPID=1)` 稳定运行，`GPU 3` 显存 `7,925 MiB < 9 GiB`；`mb = 84~85`、`kl = 0.0001`、`v_loss = 0.4126 -> 0.4069 -> 0.3994 -> 0.3922` 连续下降、`q_ev = 0.458~0.476`、`ess = 0.821~0.898`；按 `25.6~30.1s/步` + 8 次评测计，预计 **`94.8h ~ 111.2h`**（约 2026-12-24 17:15 ~ 12-25 09:35 UTC+8）完成全部 `25,800` 步。
+### 3.6 `Step 12691 -> 12692` Muon Minibatch SNR 相变修复、25 步真实验证与 96.0h 续训重启
+- **停机备份与 `MB=1024` 事故复盘**：2026-12-20 18:15（UTC+8）于 `Step 12691`（最新评测 `Step 12300` 胜率 `29.0%`）优雅落盘并备份为 `checkpoint.pre_mb_fix_bak.pt`、`train_cpo_klent_5d.pre_mb_fix_bak.json`。最初尝试 `minibatch_size = 1024, lr = 8.57e-5` 虽将 `mb` 从 `6` 提至 `85`，但在 `seeta` 19 点单步 `ACTUAL_KL` 扫描（`/tmp/diag_cpo/diag.log`）中被证实触发了 **Muon Minibatch SNR 相变律**：由于 Muon 的 Newton-Schulz 正交化每步都将小批梯度噪声（`~1/sqrt(0.36*M)`）归一化到单位谱范数，`MB=1024, lr=8.57e-5, beta=1.0` 导致 `ACT_KL = 0.01637`（相对基线 `0.000897` 超调 `18.3×`）、`d_ent_ema = +0.00513/步` 正熵漂移并引发策略崩塌；即使降至 `lr=1.5e-5`，`MB=1024`（`d_ent_ema=+0.00227`）与 `MB=2048`（`d_ent_ema=+0.00068`）仍存在正熵漂移。
+- **`minibatch_size = 4096` 黄金甜点与 25 步真实验证通关**：
+  - 跨越 SNR 阈值后，**`epochs = 1, minibatch_size = 4096`（`mb = 21~22`, `on_policy_microbatch_size = 2048`, `OMP_NUM_THREADS = 16`）** 在所有测试点均保持 `d_ent_ema < 0`（`-0.00033 ~ -0.00040`，干净跟踪 `ent1 < ent0`），同时稳态单步耗时最快（扫描 `19.8–20.4s/步`，较 `MB=1024` 快 `~22%`）；在 `beta = 1.0, lr_eff = 2.5e-5..2.7e-5` 下 `ACT_KL = 0.00164`、`EMA_KL = 0.000422`（`2.0×` 基线单步推进且零熵超调）。
+  - 从 `checkpoint.pre_mb_fix_bak.pt`（排除损坏的 `12800/13000` 快照）在 `/tmp/burg_verify` 执行 **25 步真机闭环验证（`Steps 12692..12716`，`beta=1.0, mb=21~22, lr=2.65e-5`）**：稳态步时 **`24.11s/步`**，`ent0` 稳定于 **`1.234..1.264`** 且 **25/25 步全部满足 `ent1 < ent0`**，**`pool_wr = 481/925 = 52.00%`（>= 52% 门槛）**；随后 100 局 GPU **`PUCT-200` 对抗评测**（`Step 12716` vs `model_step_12600.onnx`）取得 **`53-47`（`53.0%` >= 48% 门槛）**。
+- **干净回滚与 96.0h 生产续训（`PID=96467, PPID=1`）**：
+  - 恢复 `checkpoint.pre_mb_fix_bak.pt -> checkpoint.pt`，清除损坏的 `model_step_12800/13000.onnx`（含 `fp16/`）并回指 `model_step_12600.onnx -> model_latest.onnx`（对手池保留 63 个干净快照）。
+  - 生产配置更新为：`epochs = 1, minibatch_size = 4096, beta = 1.0, on_policy_microbatch_size = 2048`；按实测 `24.11s/步` + 7 次 200 局 `PUCT-1000` 评测（`eval_every = 2000`，每次 `~725s`）标定 **`steps = 26800`**（`14,109` 步 + `7` 次评测 ≈ **`95.9h`**）；Cosine LR 设为 `learning_rate = 4.48e-05, lr_min = 6.0e-06`，使 `Step 12692` 精准以 **`lr = 2.70e-05`** 起步并平滑退火至 `6.0e-06`。
+  - 上线实测首 3 步（`Steps 12692..12694`）：`GPU 0/1/2 = 11.2 GiB`、`GPU 3 = 7,925 MiB`；`lr=2.70e-05, mb=21~22, ent0=1.242->1.268->1.250`（每步均 `ent1 < ent0`）、`ess=0.866..0.902`、`q_ev=0.442..0.454`。
