@@ -44,7 +44,9 @@ alwaysApply: false
    - **5.2 搜索训练路线（备选：`AlphaZero`，用于短热启动或强依赖树搜索/对称增强的游戏）**：
      - **核心防过拟合视角**：靠回放池多步采样，首要防**小窗口重复刷旧样本导致 Value 记忆化**——硬守 `sample_reuse < 1.0`、`replay_buffer >= 100` 步（`float16` compact）、`symmetry_augmentation: true`（棋盘无关编码器白拿 8–12× D4/D6 样本），配齐 KataGo 套件（`playout_cap`、`score_head`、`score_breakdown_head`、`ema`、指数 `temperature_schedule`、`opening_exploration`、`midgame_start`、`opponent_pool`；PUCT 开 `dirichlet_shaped: true` + `root_policy_temperature` + `fpu_reduction ~0.2`）。
      - *衔接提示*：短跑 AlphaZero 引导热启动后，可直接 `--init-from <warmstart>/checkpoint.pt` 切入主推的 `CPO-KLENT`（`initial_ratio: 0.0`）；`ppo` 仅作次要对照（降 `lr: 1e-4` 且不支持 `ema`）。
-6. **硬件吞吐调优**：对照 `training/performance.md`，开启 `DINO_PREFER_FP16=1`，`evaluator.batch_size` 严格取 **2 的整次幂**（对齐 CUDA Graph 分桶），扫描 `workers` / `leaf_batch_size` / `num_inference_threads` 将 GPU 利用率拉至 `~95–100%`。
+6. **硬件吞吐调优（只动数学等价旋钮，严禁调算法超参刷假 `wall_smp/s`）**：
+   - **合法的真工程吞吐旋钮（数学严格等价，必调）**：对照 `training/performance.md`，依据瓶颈切分训练/自弈卡拓扑（KLENT 训练重用 `3+1`、MCTS 自弈重用 `4卡串行` 或 `1+3`）、开启 `async_selfplay: true`、`on_policy_amp: "bf16"`、仅改显存切分不改梯度步长的 `on_policy_microbatch_size`、开启 `DINO_PREFER_FP16=1` 并把 `evaluator.batch_size` 严格取 **2 的整次幂**（配 `batch_timeout_us` / `num_inference_threads`）、调优 `runtime.workers` / `leaf_batch_size` / CPU `OMP_NUM_THREADS` 及 `DINO_EVAL_CACHE_MAX = opponent_pool_max_distinct + 2`，将 GPU 利用率压满至 `~95–100%`。
+   - **严禁用来刷假 `wall_smp/s` 的算法红线**：在 Muon（正交归一化固定步长 $\Delta W \propto \text{lr}$）下，**严禁把 `minibatch_size` 拉大到 `8192/16384` 来刷表面吞吐**；`epochs` 必须保持 `1`（最多 `2`，防骰子/发牌随机性单步过拟合），`minibatch_size` 保持在 **`1024 ~ 2048`**（保证每步 `~80k` 样本有 `40 ~ 90` 次 Muon 更新而非个位数 `mb=6`），调参后必须核查日志 `mb >= 40`、`kl > 0` 与 `v_loss / q_ev` 正常推进。
 7. **评测尺子与上线大预算搜索调优（解耦两段式）**：
    - **训练期定期评测（Benchmark）— 一律用 `PUCT`**（零调参、极难犯错、跨代/跨算法对比公平）：
      - 固定 **`PUCT (c_puct=1.4, fpu_reduction=0.2)`**，确定性游戏 `world_cap=0`，随机/隐藏信息游戏 `world_cap ≈ √S_bench`（取最近 2 的幂，严禁 `1`）；

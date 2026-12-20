@@ -101,3 +101,21 @@
   1. **消除 Gumbel `depth >= 1` 内节点有界 $\sigma(\hat{Q})$ 锁死**：在 `alpha = 0.020` 下，策略熵已收敛至 `ent ≈ 0.92–0.94`（先验 logit 间距 $\Delta\text{logit} = \Delta Q / 0.020$ 过尖）；由于 Gumbel 搜索在 `depth >= 1` 内节点采用确定性非根节点选择且 $\sigma(\hat{Q})$ 有界，过尖先验会在深搜（`3.0s ≈ 61,500 sims`）中锁死内节点 `#2..#4` 候选分支。
   2. **对齐线上 `burgundy_2p.onnx` 先验平滑度分布**：上调至 `alpha = 0.045` 可将闭式不动点先验温度精准对齐线上主力模型 `burgundy_2p.onnx`（实测 `H_med = 1.42, Logit(max-med) = 1.58`），同时按比例放大 `beta = 2.0` 与 `kl_to_leader = 0.090` 保持信赖域阻尼比 $\beta/\alpha \approx 44.4$ 及 Follower 耦合比 $\gamma/\alpha = 2.0$ 不变。
 - **恢复后实测动力学验证（`Step 3513..3520+`）**：单步更新熵增量 $\Delta\text{ent} = \text{ent}_1 - \text{ent}_0$ 由热更新前的负值（`-0.002`/步）立即反转为严格正值（每步稳定 **`+0.004 ~ +0.005`**），在 `ema.decay = 0.99` 与 $\frac{\beta}{\alpha+\beta} = 0.978$ 绝热阻尼下平滑抬升策略熵，同时保持 `cpo_ess ≈ 0.88–0.91`、`cpo_gamma ≈ 0.090` 零离策冲击。
+
+### 3.5 `Step 8826 -> 8827` 双版本（2011 初版 + 2019 版 50/50）无损兼容热切换记录
+- **热切换时间与无缝恢复**：2026-12-19 16:41（UTC+8）先在副本预编译并跑通 8 项双版本与等价性单测，随后于 `Step 8826` 发送 `SIGTERM` 优雅落盘 `checkpoint.pt`，仅用 ~13s 停机窗口完成 `checkpoint.pt`（`model_state_dict` + `ema_state_dict`）与对手池全部 47 个 `.onnx`（含 `fp16/`）新增 23 行 `type_weight` 归零，并从 `Step 8827` 无缝 `--resume`（`PID=546728`）。
+- **双版本与评测配置**：
+  - 训练自弈切换为 `--game burgundy_mix`：每局按 SplitMix64 无偏 50% / 50% 抽样 `is_1st_edition ∈ {0, 1}`，双方公国地图在 BGA `#1..#10`（`0..9`）上独立随机抽取（同一 `seed` 下初版与 19 版发牌/地图/骰子完全同构）。
+  - 周期评测锁定 `"eval_game": "burgundy"`（100% 2019 版规则，对齐历史 `Step 2050/4100/6150/8200` 的 `8.5% -> 13.5% -> 21.5% -> 23.5%` 基准曲线）。
+  - 恢复后首两步（`Step 8827..8828`）指标零冲击：`v_loss=0.497, kl=0.0000, ess=0.873->0.896, gamma=0.0284, mean_vp=110.5->111.2`，`GPU 3` 显存 `7,403 MiB`。
+
+### 3.6 `Step 12691 -> 12692` Muon `minibatch_size` 热修复与 4 天（`96.0h`）续训扩展
+- **停机备份与根因定位**：2026-12-20 18:15（UTC+8）于 `Step 12691`（最新评测 `Step 12300` 胜率 `29.0%`）发送 `SIGTERM` 优雅落盘并备份为 `checkpoint.pre_mb_fix_bak.pt`、`train_cpo_klent_5d.pre_mb_fix_bak.json`。原配置 `minibatch_size = 16384` 在 Muon 正交归一化固定步长（$\Delta W \propto \text{lr}$）下每步仅 `mb = 6` 次梯度更新，导致 `kl = 0.0000` 更新饥饿。
+- **反过拟合与 3 步实测对比（严格保持 `epochs = 1` 样本零重复遍历）**：在 `/tmp/burg_mb_probe` 上用 `--train-devices 0,1,2 --devices 3` 实测 `beta = 1.0, epochs = 1, lr = 8.5e-5`：
+  - `minibatch_size = 1536`（`mb = 59`, `OMP=4`）：稳态单步 `24.6s`（`2.40 updates/s`），`kl = 0.0001, v_loss = 0.4403, ess = 0.865`。
+  - `minibatch_size = 1024`（`mb = 88`, `OMP=4`）：稳态单步 `27.1s`（`3.25 updates/s`，步时仅慢 `+10.2% < 15%`）；加开纯数学等价工程吞吐项 **`OMP_NUM_THREADS=16, MKL_NUM_THREADS=16`**（`on_policy_microbatch_size = 2048` 优于 `1024` 的 `27.2s`）后提速至 **`25.6s/步`**（**`3.44 updates/s`**，较 `16384` 提升 **`14.7×`** 每步更新次数且与 `train_klent_cpo.json` 1:1 对齐）。
+- **生产参数变更与 4 天（`96.0h`）排期（`PID=593766`）**：
+  - `klent`: `epochs: 1`（保持 `single_epoch_sharded` 零 NCCL 快路径）、`minibatch_size: 1024`、`beta: 1.0`（`alpha = 0.045, ess_target = 0.88` 不变）。
+  - `steps: 19900 -> 25800`（`+13,109` 步）、`eval_every: 2050 -> 1800`（周期评测 `14400, 16200, 18000, 19800, 21600, 23400, 25200` + 终局 `25800` 共 8 次 200 局 `PUCT-1000`）。
+  - Cosine LR 平滑热抬：`learning_rate = 1.6e-4, lr_min = 7.5e-6`，使 `Step 12692` 恢复起始学习率平滑抬升至 **`8.57e-05`**（接续原 `4.89e-05`），中点 `~3.05e-05`，`Step 25800` 退火至 `7.50e-06`。
+- **恢复后实测首 4 步（`Step 12692..12695`）**：`PID=593766 (PPID=1)` 稳定运行，`GPU 3` 显存 `7,925 MiB < 9 GiB`；`mb = 84~85`、`kl = 0.0001`、`v_loss = 0.4126 -> 0.4069 -> 0.3994 -> 0.3922` 连续下降、`q_ev = 0.458~0.476`、`ess = 0.821~0.898`；按 `25.6~30.1s/步` + 8 次评测计，预计 **`94.8h ~ 111.2h`**（约 2026-12-24 17:15 ~ 12-25 09:35 UTC+8）完成全部 `25,800` 步。
