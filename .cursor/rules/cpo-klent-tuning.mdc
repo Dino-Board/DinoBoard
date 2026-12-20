@@ -50,6 +50,7 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
 > **工程注记**：
 > 1. **`alpha` 在线校准**：优先按上表「`3.0s` 大预算深搜部署推荐 `alpha`」固定启动；若训练早期抽样评估真实局面发现 `Logit(max - med)` 已超 `2.8 ~ 3.5`（或 `Top-1 > 60%`），立即按 $\alpha_{\text{new}} \approx \alpha_{\text{old}} \cdot \frac{\text{max-med}_{\text{cur}}}{\text{max-med}_{\text{target}}}$ 上调 `alpha`（同步将 `kl_to_leader` 调至 `~2.0× alpha`、`kl_to_leader_min` 设为 `~0.25× alpha`）并 `--resume`。
 > 2. **显存与 ORT 缓存铁律（`DINO_EVAL_CACHE_MAX`）**：启动前设 `export DINO_PREFER_FP16=1`，但**切忌在 $T \ge 100$ tokens、带 2D `RelationBias` 且 `evaluator.batch_size >= 1024` 的重策大模型上盲目设 `DINO_EVAL_CACHE_MAX=128`**——每个缓存的 ORT Session 会独占 `~1.5–2.0 GiB` 的 `BFCArena` 显存池导致 OOM！应严格按 **`DINO_EVAL_CACHE_MAX = opponent_pool_max_distinct + 2`** 设置（例如 `6` 或保持默认 `8`）。
+> 3. **Muon `minibatch_size` vs `epochs=1` 防饿死与真吞吐红线**：Muon 对梯度做 Newton-Schulz 正交归一化，**单步步长 $\Delta W \propto \text{lr}$ 与 `minibatch_size` 无关**；**严禁为刷假 `wall_smp/s` 把 `minibatch_size` 拉大到 `8192/16384`**（会让 `~86k` 样本/步的更新数跌成个位数 `mb=6`、`kl≈0` 停滞），也勿靠加 `epochs >= 4` 重复过拟合单局骰子/发牌噪声。**必须锁定 `epochs: 1`（零重复遍历，且保留 `single_epoch_sharded` 零 NCCL 快路径）+ `minibatch_size: 1024 ~ 2048`（确保 `mb >= 40`）**；吞吐调优**只能**动数学等价工程旋钮（`3+1`/`1+3` 拓扑、`async_selfplay`、`on_policy_amp="bf16"`、`on_policy_microbatch_size`、ORT `fp16` + `evaluator` 参数、`runtime.workers`、`OMP_NUM_THREADS`、`DINO_EVAL_CACHE_MAX`），调优后核查日志 `mb >= 40`、`kl > 0` 与 `v_loss / q_ev` 正常推进。
 
 ## 3. 标准 CPO-KLENT 生产配置模板（`train_klent.json`）
 
@@ -69,9 +70,9 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
     "algorithm": "klent",
     "klent": {
       "alpha": 0.045,
-      "beta": 2.0,
-      "epochs": 2,
-      "minibatch_size": 4096,
+      "beta": 1.0,
+      "epochs": 1,
+      "minibatch_size": 1024,
       "q_loss_weight": 1.0,
       "value_loss_weight": 0.5,
       "zero_init_q": true,
