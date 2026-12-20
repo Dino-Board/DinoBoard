@@ -16,7 +16,7 @@
       "alpha": 0.045,
       "beta": 1.0,
       "epochs": 1,
-      "minibatch_size": 1024,
+      "minibatch_size": 4096,
       "q_loss_weight": 1.0,
       "value_loss_weight": 0.5,
       "zero_init_q": true,
@@ -50,15 +50,15 @@
       "momentum": 0.95,
       "ns_steps": 5
     },
-    "steps": 25800,
+    "steps": 26800,
     "episodes_per_step": 512,
     "batch_size": 2048,
     "train_batches_per_step": 16,
     "replay_buffer_size": 262144,
-    "learning_rate": 0.00016,
+    "learning_rate": 4.48e-05,
     "lr_schedule": {
       "type": "cosine",
-      "lr_min": 7.5e-06
+      "lr_min": 6e-06
     },
     "grad_clip_norm": 1.0,
     "weight_decay": 0.00015,
@@ -136,7 +136,7 @@
   },
   "runtime": {
     "workers": 1024,
-    "eval_every": 1800,
+    "eval_every": 2000,
     "eval_games": 200,
     "save_every": 200,
     "seed": 20261216
