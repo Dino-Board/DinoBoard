@@ -13,7 +13,7 @@
   "training": {
     "algorithm": "klent",
     "klent": {
-      "alpha": 0.045,
+      "alpha": 0.03,
       "beta": 1.0,
       "epochs": 1,
       "minibatch_size": 4096,
@@ -55,7 +55,7 @@
     "batch_size": 2048,
     "train_batches_per_step": 16,
     "replay_buffer_size": 262144,
-    "learning_rate": 4.48e-05,
+    "learning_rate": 6.3e-05,
     "lr_schedule": {
       "type": "cosine",
       "lr_min": 6e-06
@@ -137,7 +137,7 @@
   },
   "runtime": {
     "workers": 1024,
-    "eval_every": 2000,
+    "eval_every": 900,
     "eval_games": 200,
     "save_every": 200,
     "seed": 20261216

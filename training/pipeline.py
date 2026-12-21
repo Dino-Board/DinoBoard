@@ -373,15 +373,18 @@ def run_training_loop(
 
     # MCTS profiles drive selfplay / eval. Top-level
     # max_game_plies is a game property shared across profiles.
+    eval_game_id = str(train_cfg.get("eval_game") or game_id)
+    if eval_game_id != game_id:
+        logger.info(f"periodic eval_game override: {eval_game_id} (training game: {game_id})")
     selfplay_profile = resolve_profile(game_id, "selfplay")
-    eval_profile = resolve_profile(game_id, "eval")
+    eval_profile = resolve_profile(eval_game_id, "eval")
     if "mcts_selfplay_overrides" in train_cfg:
         selfplay_profile = apply_profile_overrides(
             game_id, selfplay_profile, train_cfg["mcts_selfplay_overrides"])
         logger.info(f"mcts selfplay profile overrides: {train_cfg['mcts_selfplay_overrides']}")
     if "mcts_eval_overrides" in train_cfg:
         eval_profile = apply_profile_overrides(
-            game_id, eval_profile, train_cfg["mcts_eval_overrides"])
+            eval_game_id, eval_profile, train_cfg["mcts_eval_overrides"])
         logger.info(f"mcts eval profile overrides: {train_cfg['mcts_eval_overrides']}")
     game_max_plies = max_game_plies(game_id)
     # Selfplay seeds are seed + step*10000 + i; eval seeds live in a
@@ -2332,7 +2335,7 @@ def run_training_loop(
                 for bench in benchmarks:
                     if bench == "heuristic_constrained":
                         r = run_eval_vs_heuristic(
-                            game_id, eval_infer, eval_games, eval_seed_base + step * 100000,
+                            eval_game_id, eval_infer, eval_games, eval_seed_base + step * 100000,
                             eval_profile.simulations, eval_profile.world_cap,
                             True, h_temp, max_workers,
                             opponent_selection=eval_profile.opponent_selection,
@@ -2357,7 +2360,7 @@ def run_training_loop(
                             f"  eval vs heuristic (constrained): {format_match_result(r)}")
                     elif bench == "heuristic_free":
                         r = run_eval_vs_heuristic(
-                            game_id, eval_infer, eval_games, eval_seed_base + step * 100000 + 50000,
+                            eval_game_id, eval_infer, eval_games, eval_seed_base + step * 100000 + 50000,
                             eval_profile.simulations, eval_profile.world_cap,
                             False, free_h_temp, max_workers,
                             opponent_selection=eval_profile.opponent_selection,
@@ -2392,7 +2395,7 @@ def run_training_loop(
                             bench_label = Path(bench_model).stem
                             bench_key = bench_model
                         bench_result = run_eval_batch(
-                            game_id, eval_infer, bench_model,
+                            eval_game_id, eval_infer, bench_model,
                             eval_games, eval_seed_base + step * 100000 + 90000,
                             eval_profile.simulations, eval_profile.simulations,
                             eval_profile.world_cap, eval_profile.world_cap,

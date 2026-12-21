@@ -79,6 +79,7 @@ struct BurgundyData {
   int8_t game_first_player = 0;
   int8_t winner = -1;
   bool terminal = false;
+  bool is_1st_edition = false;
 
   int8_t phase = 0;        // 0..4 (A..E)
   int8_t round = 0;        // 0..4 (1..5)
@@ -142,7 +143,16 @@ struct BurgundyData {
 
 class BurgundyState final : public CloneableState<BurgundyState> {
  public:
-  BurgundyState();
+  enum class EditionMode : uint8_t {
+    k2019 = 0,
+    kFirst = 1,
+    kMixed50 = 2,
+  };
+
+  explicit BurgundyState(EditionMode mode = EditionMode::k2019);
+
+  EditionMode edition_mode() const { return edition_mode_; }
+  void set_edition_mode(EditionMode mode) { edition_mode_ = mode; }
 
   static const viz::VisibilitySchema& schema();
   const viz::VisibilitySchema& schema_ref() const override { return schema(); }
@@ -177,6 +187,9 @@ class BurgundyState final : public CloneableState<BurgundyState> {
 
   BurgundyData data{};
   std::vector<BurgundyData> undo_stack{};
+
+ private:
+  EditionMode edition_mode_ = EditionMode::k2019;
 };
 
 }  // namespace board_ai::burgundy

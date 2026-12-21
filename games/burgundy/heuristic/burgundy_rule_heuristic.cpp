@@ -168,13 +168,14 @@ float eval_stored_tile_value(const BurgundyData& d, int seat, int tid) {
       float mult = std::max(0.20f, rem_rounds / 25.0f);
       float base_k = 3.8f;
       if (k == 8 || k == 12) base_k = 5.6f;
-      else if (k == 3 || k == 6 || k == 1) base_k = 4.6f;
+      else if (k == 3 || k == 1) base_k = 4.6f;
+      else if (k == 6) base_k = d.is_1st_edition ? 3.2f : 4.6f;
       else if (k == 2) base_k = 2.8f + 1.2f * ps.mines_count;
       val = 1.8f + base_k * mult;
     } else {
       PlayerState tmp = ps;
       tmp.knowledge_mask = (uint32_t{1} << (k - 1));
-      float cur_vp = static_cast<float>(BurgundyRules::compute_endgame_knowledge_vp(tmp));
+      float cur_vp = static_cast<float>(BurgundyRules::compute_endgame_knowledge_vp(tmp, d.is_1st_edition));
       val = 2.0f + 0.40f * cur_vp + 0.35f * rem_phases;
     }
   }
@@ -215,7 +216,7 @@ float evaluate_single_player(const BurgundyData& d, int seat) {
   const float progress = 1.0f - (rem_rounds / 25.0f);
 
   float score = static_cast<float>(ps.vp);
-  score += static_cast<float>(BurgundyRules::compute_endgame_knowledge_vp(ps));
+  score += static_cast<float>(BurgundyRules::compute_endgame_knowledge_vp(ps, d.is_1st_edition));
 
   float silver_val = 1.0f + 0.20f * (rem_rounds / 25.0f);
   float worker_val = 0.5f + 0.38f * (rem_rounds / 25.0f) * (ps.has_k(8) ? 1.30f : 1.0f);
@@ -231,7 +232,7 @@ float evaluate_single_player(const BurgundyData& d, int seat) {
       float per_tile = (rem_rounds > 1.0f) ? (1.35f + (ps.has_k(25) ? 0.45f : 0.0f)) : 1.0f;
       score += static_cast<float>(cnt) * per_tile;
       if (cnt >= 2 && rem_rounds > 1.0f) score += 0.25f * static_cast<float>(cnt - 1);
-      if (ps.has_k(15) && ps.sold_goods[at(c)] == 0 && rem_rounds > 1.0f) score += 0.7f;
+      if (ps.has_k(15) && ps.sold_goods[at(c)] == 0 && rem_rounds > 1.0f) score += (d.is_1st_edition ? 1.05f : 0.7f);
     }
   }
 
@@ -248,7 +249,7 @@ float evaluate_single_player(const BurgundyData& d, int seat) {
   if (ps.has_k(3))  score += 7.0f * k_mult;
   if (ps.has_k(4))  score += 6.0f * k_mult;
   if (ps.has_k(5))  score += 5.5f * k_mult;
-  if (ps.has_k(6))  score += 7.5f * k_mult;
+  if (ps.has_k(6))  score += (d.is_1st_edition ? 4.5f : 7.5f) * k_mult;
   if (ps.has_k(7))  score += 6.0f * k_mult;
   if (ps.has_k(8))  score += 10.5f * k_mult;
   if (ps.has_k(9))  score += 6.0f * k_mult;
@@ -283,7 +284,7 @@ float evaluate_single_player(const BurgundyData& d, int seat) {
     int opp_filled = __builtin_popcountll(opp.filled_mask & cmask);
     int opp_rem = tot - opp_filled;
     float reward = (d.color_bonus_claimed[at(col)] == 0) ? 5.0f : 2.0f;
-    if (ps.has_k(26)) reward += 3.0f;
+    if (ps.has_k(26)) reward += (d.is_1st_edition ? 2.0f : 3.0f);
     float frac = static_cast<float>(my_filled) / static_cast<float>(tot);
     float race_factor = (my_rem < opp_rem) ? 1.25f : (my_rem == opp_rem ? 0.95f : 0.60f);
     if (static_cast<float>(my_rem) * 1.5f <= rem_rounds + 2.0f) {

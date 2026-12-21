@@ -149,11 +149,49 @@ def _check_seasalt(snap: dict, original: dict, trial_state: dict) -> int:
     return known_constraints
 
 
+def _check_wingspan(snap: dict, original: dict, trial_state: dict) -> int:
+    """Known to observer (seat 0):
+      - own hand, bonuses, seen_discarded_bonuses, setup_dealt_birds/bonuses
+      - opponent's known_hand_p1 subset from public tray/display draws
+      - observer's seen_discarded_bonuses MUST stay in _test_bonus_discard (never dealt to opp)
+      - exact 0-duplicate conservation of all bird and bonus cards in every sampled world.
+    """
+    opp = 1 - OBSERVER
+    orig_me = original["players"][OBSERVER]
+    samp_me = trial_state["players"][OBSERVER]
+    orig_opp = original["players"][opp]
+    samp_opp = trial_state["players"][opp]
+
+    assert samp_me["hand"] == orig_me["hand"]
+    assert samp_me["bonuses"] == orig_me["bonuses"]
+    assert samp_me["seen_discarded_bonuses"] == orig_me["seen_discarded_bonuses"]
+    assert samp_me["setup_dealt_birds"] == orig_me["setup_dealt_birds"]
+    assert samp_me["setup_dealt_bonuses"] == orig_me["setup_dealt_bonuses"]
+    assert trial_state["tray_birds"] == original["tray_birds"]
+    assert trial_state["bird_known_discarded"] == original["bird_known_discarded"]
+    assert len(samp_opp["hand"]) == orig_opp["hand_count"]
+    assert len(samp_opp["bonuses"]) == orig_opp["bonus_count"]
+
+    known_constraints = 0
+    for bn in orig_me["seen_discarded_bonuses"]:
+        assert bn not in samp_opp["bonuses"] and bn not in samp_opp["setup_dealt_bonuses"]
+        assert bn in trial_state["_test_bonus_discard"]
+        known_constraints += 1
+    for bn in orig_me["setup_dealt_bonuses"]:
+        assert bn not in samp_opp["setup_dealt_bonuses"]
+        known_constraints += 1
+    for b in snap.get("known_hand_p1", []):
+        assert b in samp_opp["hand"]
+        known_constraints += 1
+    return known_constraints
+
+
 _CHECKERS = {
     "loveletter": _check_loveletter,
     "loveletter_3p": _check_loveletter,
     "tickettoride": _check_tickettoride,
     "seasalt": _check_seasalt,
+    "wingspan": _check_wingspan,
 }
 
 ISMCTS_SAMPLE_GAMES = list(_CHECKERS.keys())

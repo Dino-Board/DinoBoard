@@ -22,7 +22,7 @@ sys.path.insert(0, str(PROJECT_ROOT))
 import dinoboard_engine as engine
 
 
-DEPLOYED_MODEL_GAMES = [g for g in ["tictactoe", "quoridor", "splendor", "azul", "loveletter", "coup"]
+DEPLOYED_MODEL_GAMES = [g for g in ["tictactoe", "quoridor", "splendor", "azul", "loveletter", "coup", "wingspan"]
                         if g in engine.available_games()]
 
 

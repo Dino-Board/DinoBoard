@@ -55,11 +55,20 @@ enum : viz::FieldId {
   kFPlayerMinesCount,
   kFPlayerScoreCat,
   kFPlayerBoardId,
+  kFIs1stEdition,
 };
+
+inline bool sample_mixed_1st_edition(std::uint64_t seed) {
+  std::uint64_t z = (seed ^ 0xB096D1ED17104ULL) + 0x9E3779B97F4A7C15ULL;
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+  z = z ^ (z >> 31);
+  return (z & 1ULL) != 0;
+}
 
 }  // namespace
 
-BurgundyState::BurgundyState() {
+BurgundyState::BurgundyState(EditionMode mode) : edition_mode_(mode) {
   reset_with_seed(1);
 }
 
@@ -113,6 +122,7 @@ const viz::VisibilitySchema& BurgundyState::schema() {
     pub("player_mines_count", {kNumPlayers});
     pub("player_score_cat", {kNumPlayers, 6});
     pub("player_board_id", {kNumPlayers});
+    pub("is_1st_edition", {});
     return sc;
   }();
   return s;
@@ -237,6 +247,13 @@ void BurgundyState::reset_with_seed(std::uint64_t seed) {
   IGameState::reset_step_count_base();
   undo_stack.clear();
   data = BurgundyData{};
+  if (edition_mode_ == EditionMode::kFirst) {
+    data.is_1st_edition = true;
+  } else if (edition_mode_ == EditionMode::kMixed50) {
+    data.is_1st_edition = sample_mixed_1st_edition(seed);
+  } else {
+    data.is_1st_edition = false;
+  }
 
   std::mt19937_64 rng(seed);
   // Independently sample each player's duchy across BGA official boards #1..#10 (0..9); boards may differ.
@@ -387,6 +404,7 @@ StateHash64 BurgundyState::state_hash() const {
     mix(static_cast<std::size_t>(ps.bridge_prio));
     mix(static_cast<std::size_t>(ps.bonus_tiles_count));
   }
+  mix(static_cast<std::size_t>(data.is_1st_edition ? 1 : 0));
   return static_cast<StateHash64>(h);
 }
 
@@ -434,6 +452,7 @@ std::any BurgundyState::read_field_slot(viz::FieldId fid, const std::vector<int>
     case kFPlayerMinesCount: return static_cast<int>(data.players[at(idx[0])].mines_count);
     case kFPlayerScoreCat: return static_cast<int>(data.players[at(idx[0])].score_cat[at(idx[1])]);
     case kFPlayerBoardId: return static_cast<int>(data.player_board_id[at(idx[0])]);
+    case kFIs1stEdition: return static_cast<int>(data.is_1st_edition ? 1 : 0);
     default: throw std::out_of_range("BurgundyState::read_field_slot unknown fid");
   }
 }
@@ -491,6 +510,9 @@ void BurgundyState::write_field_slot(viz::FieldId fid, const std::vector<int>& i
     case kFPlayerBoardId:
       data.player_board_id[at(idx[0])] = static_cast<int8_t>(std::max(0, std::min(kNumBoards - 1, v)));
       if (idx[0] == 0) data.board_id = data.player_board_id[0];
+      return;
+    case kFIs1stEdition:
+      data.is_1st_edition = (v != 0);
       return;
     default: throw std::out_of_range("BurgundyState::write_field_slot unknown fid");
   }
@@ -577,6 +599,7 @@ void BurgundyState::hash_field_bulk(Hasher& h, viz::FieldId fid,
     case kFPlayerMinesCount: hash_1d(kNumPlayers, [&](int p) { return static_cast<int>(data.players[at(p)].mines_count); }); return;
     case kFPlayerScoreCat: hash_2d(kNumPlayers, 6, [&](int p, int i) { return static_cast<int>(data.players[at(p)].score_cat[at(i)]); }); return;
     case kFPlayerBoardId: hash_1d(kNumPlayers, [&](int p) { return static_cast<int>(data.player_board_id[at(p)]); }); return;
+    case kFIs1stEdition: hash_scalar(data.is_1st_edition ? 1 : 0); return;
     default:
       IGameState::hash_field_bulk(h, fid, v, perspective);
       return;

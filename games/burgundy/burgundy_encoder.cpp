@@ -110,7 +110,8 @@ float compute_dice_coverage(const PlayerState& ps, int board_id, uint64_t fronti
 }
 
 // Compute current / potential value of a knowledge tile for a given player (normalized ~0..1)
-float estimate_knowledge_value(const PlayerState& ps, int k_1based, int phase) {
+float estimate_knowledge_value(const PlayerState& ps, int k_1based, int phase,
+                               bool is_1st_edition = false) {
   if (k_1based < 1 || k_1based > kNumKnowledge) return 0.0f;
   float rem_phases = static_cast<float>(kNumPhases - phase);  // 5..1
   if (k_1based <= 14) {
@@ -121,7 +122,7 @@ float estimate_knowledge_value(const PlayerState& ps, int k_1based, int phase) {
       case 3: base = 0.16f; break;
       case 4: base = 0.14f; break;
       case 5: base = 0.14f; break;
-      case 6: base = 0.16f; break;
+      case 6: base = is_1st_edition ? 0.10f : 0.16f; break;
       case 7: base = 0.14f; break;
       case 8: base = 0.20f; break;
       case 9: base = 0.13f; break;
@@ -136,8 +137,36 @@ float estimate_knowledge_value(const PlayerState& ps, int k_1based, int phase) {
   }
   PlayerState tmp = ps;
   tmp.knowledge_mask = (uint32_t{1} << (k_1based - 1));
-  float cur_vp = static_cast<float>(BurgundyRules::compute_endgame_knowledge_vp(tmp));
+  float cur_vp = static_cast<float>(BurgundyRules::compute_endgame_knowledge_vp(tmp, is_1st_edition));
   return clampf((cur_vp + 0.8f * rem_phases) / 20.0f, 0.0f, 1.0f);
+}
+
+// Edition-sensitive delta in [-1, 1] for knowledge #6, #15, #26 (0 for all other tiles)
+inline float compute_tile_edition_vp_delta(int tid, const PlayerState& ps, int phase,
+                                           bool is_1st_edition) {
+  if (tid < 0 || tile_color(tid) != kColKnowledge) return 0.0f;
+  const int k = tile_knowledge(tid);
+  const float rem = static_cast<float>(kNumPhases - phase);
+  if (k == 6) return is_1st_edition ? -0.5f : 0.5f;
+  if (k == 15) {
+    int sold_types = 0;
+    for (int c = 0; c < kNumGoodsColors; ++c) {
+      if (ps.sold_goods[at(c)] > 0) ++sold_types;
+    }
+    float scale = clampf((static_cast<float>(sold_types) + 0.5f * rem) / 6.0f, 0.0f, 1.0f);
+    return (is_1st_edition ? 1.0f : -1.0f) * scale;
+  }
+  if (k == 26) {
+    float scale = clampf((static_cast<float>(ps.bonus_tiles_count) + 0.3f * rem) / 4.0f, 0.0f, 1.0f);
+    return (is_1st_edition ? -1.0f : 1.0f) * scale;
+  }
+  return 0.0f;
+}
+
+inline bool is_edition_sensitive_tile(int tid) {
+  if (tid < 0 || tile_color(tid) != kColKnowledge) return false;
+  int k = tile_knowledge(tid);
+  return k == 6 || k == 15 || k == 26;
 }
 
 // Fast bitmask-accelerated tile fit & immediate VP preview
@@ -181,7 +210,8 @@ TileEvalResult eval_tile_fast(const BurgundyData& d, int seat, int tid,
 }
 
 // V1 20-dim tile identity helper (preserved verbatim for BurgundyTokenEncoderV1)
-void write_tile_identity_v1(float* f, int off, int tid, const PlayerState& me_ps, int phase) {
+void write_tile_identity_v1(float* f, int off, int tid, const PlayerState& me_ps, int phase,
+                            bool is_1st_edition = false) {
   if (tid < 0) return;
   int col = tile_color(tid);
   if (col >= 0 && col < kNumColors) f[off + col] = 1.0f;
@@ -195,7 +225,7 @@ void write_tile_identity_v1(float* f, int off, int tid, const PlayerState& me_ps
   } else if (col == kColKnowledge) {
     int k = tile_knowledge(tid);
     f[off + 18] = (k <= 14) ? 1.0f : 0.0f;
-    f[off + 19] = estimate_knowledge_value(me_ps, k, phase);
+    f[off + 19] = estimate_knowledge_value(me_ps, k, phase, is_1st_edition);
   } else {
     f[off + 19] = 1.0f;
   }
@@ -214,7 +244,7 @@ void write_tile_identity_v1(float* f, int off, int tid, const PlayerState& me_ps
 void write_tile_identity_v2(float* f, int off, int tid,
                             const PlayerState& me_ps, const PlayerState& opp_ps,
                             const PlayerBoardSummary& me_sum, const PlayerBoardSummary& opp_sum,
-                            int phase) {
+                            int phase, bool is_1st_edition = false) {
   if (tid < 0) return;
   int col = tile_color(tid);
   if (col >= 0 && col < kNumColors) f[off + col] = 1.0f;
@@ -243,8 +273,8 @@ void write_tile_identity_v2(float* f, int off, int tid,
     int k = tile_knowledge(tid);
     if (k >= 1 && k <= kNumKnowledge) {
       f[off + 6 + (k - 1)] = 1.0f;
-      f[off + 32] = estimate_knowledge_value(me_ps, k, phase);
-      f[off + 33] = estimate_knowledge_value(opp_ps, k, phase);
+      f[off + 32] = estimate_knowledge_value(me_ps, k, phase, is_1st_edition);
+      f[off + 33] = estimate_knowledge_value(opp_ps, k, phase, is_1st_edition);
     }
   } else {
     // Ship / Mine / Castle
@@ -465,7 +495,7 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
     f[17] = static_cast<float>(d.dice[at(seat)][1]) / 6.0f;
     const auto& stopo = (idx == 0) ? me_topo : opp_topo;
     f[18] = compute_dice_coverage(ps, d.board_for(seat), fr);
-    f[19] = clampf(static_cast<float>(BurgundyRules::compute_endgame_knowledge_vp(ps)) / 40.0f, 0.0f, 1.5f);
+    f[19] = clampf(static_cast<float>(BurgundyRules::compute_endgame_knowledge_vp(ps, d.is_1st_edition)) / 40.0f, 0.0f, 1.5f);
     for (int k = 1; k <= 14; ++k) f[19 + k] = ps.has_k(k) ? 1.0f : 0.0f;
     f[34] = ps.has_k(15) ? 1.0f : 0.0f;
     f[35] = ps.has_k(24) ? 1.0f : 0.0f;
@@ -544,7 +574,7 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
     f[0] = (tid >= 0) ? 1.0f : 0.0f;
     f[1] = static_cast<float>(dep + 1) / 6.0f;
     if (tid >= 0) {
-      write_tile_identity_v1(f, 2, tid, me_ps, d.phase);
+      write_tile_identity_v1(f, 2, tid, me_ps, d.phase, d.is_1st_edition);
       if (me_free) f[22] = 1.0f;
       else if (me_d0 > 0) {
         int w = BurgundyRules::take_workers_needed(me_ps, dep, me_d0, false);
@@ -560,8 +590,8 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
       f[25] = clampf(static_cast<float>(mr.best_vp) / 25.0f, 0.0f, 1.0f);
       f[26] = clampf(static_cast<float>(orr.legal_hexes) / 4.0f, 0.0f, 1.0f);
       f[27] = clampf(static_cast<float>(orr.best_vp) / 25.0f, 0.0f, 1.0f);
-      f[28] = (!d.bought_this_turn && me_ps.has_k(6) && me_ps.silver >= 2) ? 1.0f : 0.0f;
-      f[29] = (!d.bought_this_turn && me_ps.has_k(6) && me_ps.workers >= 2) ? 1.0f : 0.0f;
+      f[28] = (!d.bought_this_turn && (!d.is_1st_edition || (d.pending_len == 0 && d.free_actions == 0)) && me_ps.has_k(6) && me_ps.silver >= 2) ? 1.0f : 0.0f;
+      f[29] = (!d.is_1st_edition && !d.bought_this_turn && me_ps.has_k(6) && me_ps.workers >= 2) ? 1.0f : 0.0f;
       if (pf.kind == kPendBldTake && ((pf.param0 >> col) & 1)) f[30] = 1.0f;
       int tot = kColorTotalHexes[at(col)];
       f[31] = static_cast<float>(tot - __builtin_popcountll(me_ps.filled_mask & me_topo.color_mask[at(col)])) / 12.0f;
@@ -577,15 +607,15 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
                           kTypeBlackTile, 0, 0, 0, 0, 0, col >= 0 ? (7 + col) : 0, 0);
     f[0] = (tid >= 0) ? 1.0f : 0.0f;
     if (tid >= 0) {
-      write_tile_identity_v1(f, 2, tid, me_ps, d.phase);
+      write_tile_identity_v1(f, 2, tid, me_ps, d.phase, d.is_1st_edition);
       auto mr = eval_tile_fast(d, me, tid, me_front);
       auto orr = eval_tile_fast(d, opp, tid, opp_front);
       f[24] = clampf(static_cast<float>(mr.legal_hexes) / 4.0f, 0.0f, 1.0f);
       f[25] = clampf(static_cast<float>(mr.best_vp) / 25.0f, 0.0f, 1.0f);
       f[26] = clampf(static_cast<float>(orr.legal_hexes) / 4.0f, 0.0f, 1.0f);
       f[27] = clampf(static_cast<float>(orr.best_vp) / 25.0f, 0.0f, 1.0f);
-      f[28] = (!d.bought_this_turn && me_ps.silver >= 2) ? 1.0f : 0.0f;
-      f[29] = (!d.bought_this_turn && me_ps.has_k(6) && me_ps.workers >= 2) ? 1.0f : 0.0f;
+      f[28] = (!d.bought_this_turn && (!d.is_1st_edition || (d.pending_len == 0 && d.free_actions == 0)) && me_ps.silver >= 2) ? 1.0f : 0.0f;
+      f[29] = (!d.is_1st_edition && !d.bought_this_turn && me_ps.has_k(6) && me_ps.workers >= 2) ? 1.0f : 0.0f;
       int tot = kColorTotalHexes[at(col)];
       f[31] = static_cast<float>(tot - __builtin_popcountll(me_ps.filled_mask & me_topo.color_mask[at(col)])) / 12.0f;
       f[32] = static_cast<float>(tot - __builtin_popcountll(opp_ps.filled_mask & opp_topo.color_mask[at(col)])) / 12.0f;
@@ -606,7 +636,7 @@ void BurgundyTokenEncoderV1::encode_features(const IGameState& masked_state, int
       f[0] = (tid >= 0) ? 1.0f : 0.0f;
       f[1] = (side == 0) ? 1.0f : 0.0f;
       if (tid >= 0) {
-        write_tile_identity_v1(f, 2, tid, ps, d.phase);
+        write_tile_identity_v1(f, 2, tid, ps, d.phase, d.is_1st_edition);
         auto r = eval_tile_fast(d, seat, tid, fr);
         f[22] = clampf(static_cast<float>(r.legal_hexes) / 4.0f, 0.0f, 1.0f);
         f[23] = clampf(static_cast<float>(r.best_vp) / 25.0f, 0.0f, 1.0f);
@@ -806,9 +836,15 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
   const bool opp_can_buy_black = (opp_ps.silver >= 2) &&
                                  (d.current_player != opp || !d.bought_this_turn) &&
                                  (opp_dice_left > 0 || d.current_player == opp);
-  const bool opp_can_buy_k6 = opp_ps.has_k(6) && (opp_ps.silver >= 2 || opp_ps.workers >= 2) &&
+  const bool opp_can_buy_k6 = opp_ps.has_k(6) &&
+                              (opp_ps.silver >= 2 || (!d.is_1st_edition && opp_ps.workers >= 2)) &&
                               (d.current_player != opp || !d.bought_this_turn) &&
                               (opp_dice_left > 0 || d.current_player == opp);
+  const float is_1st_f = d.is_1st_edition ? 1.0f : 0.0f;
+  const bool can_me_buy_now = BurgundyRules::can_buy_tile_now(d, me) &&
+                              BurgundyRules::can_buy_anything(d, me);
+  const int me_eg_k_vp_all = BurgundyRules::compute_endgame_knowledge_vp(me_ps, d.is_1st_edition);
+  const int opp_eg_k_vp_all = BurgundyRules::compute_endgame_knowledge_vp(opp_ps, d.is_1st_edition);
 
   // Track which colors / buildings `me` already holds in storage
   uint8_t me_storage_color_mask = 0;
@@ -879,7 +915,7 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
         int k = tile_knowledge(itid);
         f[51] = static_cast<float>(k) / 26.0f;
         f[52] = (k <= 14) ? 1.0f : 0.0f;
-        f[53] = estimate_knowledge_value(me_ps, k, d.phase);
+        f[53] = estimate_knowledge_value(me_ps, k, d.phase, d.is_1st_edition);
       }
       auto ir = eval_tile_fast(d, me, itid, me_sum.frontier_mask);
       f[65] = clampf(static_cast<float>(ir.legal_hexes) / 4.0f, 0.0f, 1.0f);
@@ -894,6 +930,13 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
     f[42] = static_cast<float>(me_topo.size_hist[2]) / 10.0f;
     f[43] = static_cast<float>(me_topo.size_hist[3]) / 6.0f;
     f[44] = static_cast<float>(me_topo.size_hist[4]) / 4.0f;
+    // Dual-edition global conditioning [59..64] (previously always 0)
+    f[59] = is_1st_f;
+    f[60] = d.is_1st_edition ? 0.0f : 1.0f;
+    f[61] = can_me_buy_now ? 1.0f : 0.0f;
+    f[62] = d.is_1st_edition ? 1.0f : (2.0f / 3.0f);
+    f[63] = d.is_1st_edition ? (2.0f / 3.0f) : 1.0f;
+    f[64] = clampf(static_cast<float>(me_eg_k_vp_all - opp_eg_k_vp_all) / 30.0f, -1.0f, 1.0f);
     f[67] = static_cast<float>(me_dice_left) / 2.0f;
     f[68] = static_cast<float>(opp_dice_left) / 2.0f;
   }
@@ -933,7 +976,7 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
     f[17] = static_cast<float>(d.dice[at(seat)][1]) / 6.0f;
     const auto& stopo = (idx == 0) ? me_topo : opp_topo;
     f[18] = compute_dice_coverage(ps, d.board_for(seat), psum.frontier_mask);
-    int eg_k_vp = BurgundyRules::compute_endgame_knowledge_vp(ps);
+    int eg_k_vp = BurgundyRules::compute_endgame_knowledge_vp(ps, d.is_1st_edition);
     f[19] = clampf(static_cast<float>(eg_k_vp) / 40.0f, 0.0f, 1.5f);
     for (int k = 1; k <= 14; ++k) f[19 + k] = ps.has_k(k) ? 1.0f : 0.0f;
     f[34] = ps.has_k(15) ? 1.0f : 0.0f;
@@ -1032,6 +1075,14 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
     f[35] = (future_goods[at(dep)] > 0) ? 1.0f : 0.0f;
     f[36] = (me_rem == 1 && d.color_bonus_claimed[at(dep)] < 2) ? 1.0f : 0.0f;
     f[37] = (opp_rem == 1 && d.color_bonus_claimed[at(dep)] < 2) ? 1.0f : 0.0f;
+    // Dual-edition goods/#15 marginal signals [65..67] (previously always 0)
+    f[65] = is_1st_f;
+    f[66] = (me_ps.sold_goods[at(dep)] == 0 && me_ps.has_k(15))
+                ? (d.is_1st_edition ? 1.0f : (2.0f / 3.0f))
+                : 0.0f;
+    f[67] = (opp_ps.sold_goods[at(dep)] == 0 && opp_ps.has_k(15))
+                ? (d.is_1st_edition ? 1.0f : (2.0f / 3.0f))
+                : 0.0f;
   }
 
   // ---- 4. DepotTile tokens (type 3, 12 tokens, rel_key = 7+col, link0 = 1+dep) ----
@@ -1045,7 +1096,7 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
     f[0] = (tid >= 0) ? 1.0f : 0.0f;
     f[1] = static_cast<float>(dep + 1) / 6.0f;
     if (tid >= 0) {
-      write_tile_identity_v2(f, 2, tid, me_ps, opp_ps, me_sum, opp_sum, d.phase);
+      write_tile_identity_v2(f, 2, tid, me_ps, opp_ps, me_sum, opp_sum, d.phase, d.is_1st_edition);
       int w0 = 99, w1 = 99;
       if (me_free) {
         f[36] = 1.0f;
@@ -1066,8 +1117,8 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
       f[39] = clampf(static_cast<float>(mr.best_vp) / 25.0f, 0.0f, 1.5f);
       f[40] = clampf(static_cast<float>(orr.legal_hexes) / 4.0f, 0.0f, 1.0f);
       f[41] = clampf(static_cast<float>(orr.best_vp) / 25.0f, 0.0f, 1.5f);
-      f[42] = (!d.bought_this_turn && me_ps.has_k(6) && me_ps.silver >= 2) ? 1.0f : 0.0f;
-      f[43] = (!d.bought_this_turn && me_ps.has_k(6) && me_ps.workers >= 2) ? 1.0f : 0.0f;
+      f[42] = (!d.bought_this_turn && (!d.is_1st_edition || (d.pending_len == 0 && d.free_actions == 0)) && me_ps.has_k(6) && me_ps.silver >= 2) ? 1.0f : 0.0f;
+      f[43] = (!d.is_1st_edition && !d.bought_this_turn && me_ps.has_k(6) && me_ps.workers >= 2) ? 1.0f : 0.0f;
       if (pf.kind == kPendBldTake && ((pf.param0 >> col) & 1)) f[44] = 1.0f;
       int tot = kColorTotalHexes[at(col)];
       f[45] = static_cast<float>(tot - __builtin_popcountll(me_ps.filled_mask & me_topo.color_mask[at(col)])) / 12.0f;
@@ -1092,6 +1143,14 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
       bool dup_st = (col == kColBuilding) ? ((me_storage_bld_mask & (1u << tile_building(tid))) != 0)
                                           : ((me_storage_color_mask & (1u << col)) != 0);
       f[53] = dup_st ? 1.0f : 0.0f;
+      // Dual-edition depot-tile features [54..57] (previously always 0)
+      f[54] = is_1st_f;
+      f[55] = is_edition_sensitive_tile(tid) ? 1.0f : 0.0f;
+      f[56] = compute_tile_edition_vp_delta(tid, me_ps, d.phase, d.is_1st_edition);
+      const bool can_buy_dep_now = !d.is_1st_edition && pf.kind == kPendTownHall &&
+                                   BurgundyRules::can_buy_tile_now(d, me) &&
+                                   me_ps.has_k(6) && (me_ps.silver >= 2 || me_ps.workers >= 2);
+      f[57] = (can_buy_dep_now && mr.legal_hexes > 0) ? 1.0f : 0.0f;
     }
   }
 
@@ -1104,15 +1163,15 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
                           /*rel_key=*/col >= 0 ? (7 + col) : 0, 0, 0, 0);
     f[0] = (tid >= 0) ? 1.0f : 0.0f;
     if (tid >= 0) {
-      write_tile_identity_v2(f, 2, tid, me_ps, opp_ps, me_sum, opp_sum, d.phase);
+      write_tile_identity_v2(f, 2, tid, me_ps, opp_ps, me_sum, opp_sum, d.phase, d.is_1st_edition);
       auto mr = eval_tile_fast(d, me, tid, me_sum.frontier_mask, me_d0);
       auto orr = eval_tile_fast(d, opp, tid, opp_sum.frontier_mask);
       f[38] = clampf(static_cast<float>(mr.legal_hexes) / 4.0f, 0.0f, 1.0f);
       f[39] = clampf(static_cast<float>(mr.best_vp) / 25.0f, 0.0f, 1.5f);
       f[40] = clampf(static_cast<float>(orr.legal_hexes) / 4.0f, 0.0f, 1.0f);
       f[41] = clampf(static_cast<float>(orr.best_vp) / 25.0f, 0.0f, 1.5f);
-      f[42] = (!d.bought_this_turn && me_ps.silver >= 2) ? 1.0f : 0.0f;
-      f[43] = (!d.bought_this_turn && me_ps.has_k(6) && me_ps.workers >= 2) ? 1.0f : 0.0f;
+      f[42] = (!d.bought_this_turn && (!d.is_1st_edition || (d.pending_len == 0 && d.free_actions == 0)) && me_ps.silver >= 2) ? 1.0f : 0.0f;
+      f[43] = (!d.is_1st_edition && !d.bought_this_turn && me_ps.has_k(6) && me_ps.workers >= 2) ? 1.0f : 0.0f;
       int tot = kColorTotalHexes[at(col)];
       f[45] = static_cast<float>(tot - __builtin_popcountll(me_ps.filled_mask & me_topo.color_mask[at(col)])) / 12.0f;
       f[46] = static_cast<float>(tot - __builtin_popcountll(opp_ps.filled_mask & opp_topo.color_mask[at(col)])) / 12.0f;
@@ -1125,6 +1184,14 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
       bool dup_st = (col == kColBuilding) ? ((me_storage_bld_mask & (1u << tile_building(tid))) != 0)
                                           : ((me_storage_color_mask & (1u << col)) != 0);
       f[53] = dup_st ? 1.0f : 0.0f;
+      // Dual-edition black-tile features [54..57] (previously always 0)
+      f[54] = is_1st_f;
+      f[55] = is_edition_sensitive_tile(tid) ? 1.0f : 0.0f;
+      f[56] = compute_tile_edition_vp_delta(tid, me_ps, d.phase, d.is_1st_edition);
+      const bool can_buy_blk_now = !d.is_1st_edition && pf.kind == kPendTownHall &&
+                                   BurgundyRules::can_buy_tile_now(d, me) &&
+                                   (me_ps.silver >= 2 || (me_ps.has_k(6) && me_ps.workers >= 2));
+      f[57] = (can_buy_blk_now && mr.legal_hexes > 0) ? 1.0f : 0.0f;
     }
   }
 
@@ -1144,8 +1211,10 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
                             /*rel_key=*/col >= 0 ? (7 + col) : 0, 0, 0, 0);
       f[0] = (tid >= 0) ? 1.0f : 0.0f;
       f[1] = (side == 0) ? 1.0f : 0.0f;
+      f[65] = is_1st_f;
       if (tid >= 0) {
-        write_tile_identity_v2(f, 2, tid, ps, other_ps, psum, osum, d.phase);
+        write_tile_identity_v2(f, 2, tid, ps, other_ps, psum, osum, d.phase, d.is_1st_edition);
+        f[66] = compute_tile_edition_vp_delta(tid, ps, d.phase, d.is_1st_edition);
         auto r = eval_tile_fast(d, seat, tid, psum.frontier_mask);
         f[36] = clampf(static_cast<float>(r.legal_hexes) / 4.0f, 0.0f, 1.0f);
         f[37] = clampf(static_cast<float>(r.best_vp) / 25.0f, 0.0f, 1.5f);
@@ -1324,6 +1393,9 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
       }
       f[63] = (side == 0) ? 1.0f : 0.0f;
       f[64] = (d.board_for(0) == d.board_for(1) && ((other_ps.filled_mask & (uint64_t{1} << h)) != 0)) ? 1.0f : 0.0f;
+      // Dual-edition hex features [65..66] (previously always 0)
+      f[65] = is_1st_f;
+      f[66] = (f[60] > 0.5f && ps.has_k(26)) ? (d.is_1st_edition ? (2.0f / 3.0f) : 1.0f) : 0.0f;
     }
   }
 }

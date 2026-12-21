@@ -98,12 +98,31 @@ def _check_seasalt(state: dict, snap: dict, perspective: int) -> None:
             )
 
 
+def _check_wingspan(state: dict, snap: dict, perspective: int) -> None:
+    """Tracker maintains `known_hand_p0` and `known_hand_p1` (birds publicly observed entering each
+    player's hand from the tray or Oystercatcher display, cleared on play or unrevealed hand
+    removal). Every claimed bird MUST currently reside in that player's ground-truth hand."""
+    if not snap:
+        return
+    players = state["players"]
+    for p, key in ((0, "known_hand_p0"), (1, "known_hand_p1")):
+        claimed = set(snap.get(key, []))
+        truth_hand = set(players[p]["hand"])
+        assert claimed <= truth_hand, (
+            f"wingspan: tracker {key}={sorted(claimed)} is not a subset of truth "
+            f"hand={sorted(truth_hand)} (perspective={perspective})"
+        )
+    if snap.get("setup_sealed"):
+        assert sum(snap["setup_kept_birds"]) + len(snap["setup_discarded_birds"]) <= 10
+
+
 # Per-game checker. Each takes (gt_state_dict, tracker_snapshot_dict, perspective).
 # Add a new entry per hidden-info game.
 _CHECKERS = {
     "loveletter": _check_loveletter,
     "tickettoride": _check_tickettoride,
     "seasalt": _check_seasalt,
+    "wingspan": _check_wingspan,
 }
 
 TRACKER_TRUTH_GAMES = list(_CHECKERS.keys())
