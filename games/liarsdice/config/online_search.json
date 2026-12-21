@@ -1,0 +1,32 @@
+{
+  "game_id": "liarsdice",
+  "target_move_budget_sec": 3.0,
+  "reference_hardware": "NVIDIA RTX 4070 Ti SUPER (CUDA + DINO_PREFER_FP16=1 + CUDA Graphs) / AMD Ryzen 9 9950X3D (8 intra threads on CPU)",
+  "default_profile": "default",
+  "profiles": {
+    "default": {
+      "status": "timed_puct_baseline",
+      "variant": "liarsdice",
+      "model": "games/liarsdice/model/liarsdice_2p.onnx",
+      "belief_model": "games/liarsdice/model/liarsdice_belief_2p.onnx",
+      "budget_mode": "wall_clock_ms",
+      "time_limit_ms": 3000,
+      "simulation_ceiling": 1000000,
+      "world_cap": 150,
+      "c_puct": 2.0,
+      "fpu_reduction": null,
+      "opponent_selection": "prior",
+      "temperature": 0.0,
+      "gpu": {
+        "leaf_batch_size": 32,
+        "prefer_fp16": true
+      },
+      "cpu": {
+        "leaf_batch_size": 16,
+        "intra_op_num_threads": 8
+      },
+      "search": {},
+      "notes": "Timed 3.0s PUCT baseline (`world_cap=150`, `opponent_selection='prior'`)."
+    }
+  }
+}

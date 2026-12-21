@@ -1,6 +1,6 @@
 # Game Configuration Reference
 
-All config lives in `games/<id>/config/`. Six files, each with a distinct scope.
+All config lives in `games/<id>/config/`. Seven files (`belief.json` optional; the other six required for every game), each with a distinct scope.
 
 ---
 
@@ -95,7 +95,9 @@ are always resolved from the base file).
 | lr_schedule.step_size | int | Steps between decays (step schedule only) |
 | grad_clip_norm | float | Gradient clipping norm (default 1.0) |
 | weight_decay | float | L2 regularization weight (default 1e-4) |
-| train_batches_per_step | int | Gradient updates per step |
+| target_replay_ratio | float | Optional (> 0, recommended over static `train_batches_per_step`). Dynamic sample draws per newly recorded replay-buffer sample (`step_samples`); auto-scales minibatches under `playout_cap.full_search_prob`, opponent-pool seat filtering, exploration prefixes, and game-length drift via a checkpointed error-diffusion accumulator. |
+| belief_target_replay_ratio | float | Optional (> 0, defaults to `target_replay_ratio`). Independent replay-ratio target for `belief_buffer` (which records all plies even when `playout_cap` filters PV samples). |
+| train_batches_per_step | int | Static gradient updates per step (optional when `target_replay_ratio` is set; overridden if both are present). |
 | replay_buffer_size | int | Max samples in replay buffer |
 | simulations_start | int | Simulations override for initial steps (before model ready) |
 | eval_benchmarks | string[] | Benchmark list, e.g. ["heuristic_free"] |
@@ -190,34 +192,47 @@ then decay linearly to 0 over `decay_steps`. The trigger step is saved in
 
 ---
 
-## web.json — Web/API Profile Deltas
+## web.json — Built-in Web UI Profile Deltas (Strictly 100-Sim Single-Leaf PUCT)
 
-Three required profiles, each a flat object overriding baseline fields. DinoBoard currently uses a **unified single web AI tier** (`simulations: 100` across `web_expert`, `web_casual`, and `analysis`, with per-game tuned `search`, `world_cap`, and `tail_solve`):
+Three required profiles, each a flat object overriding baseline fields. Because the built-in web UI runs lightweight single-session play without GPU leaf-batch parallelism, **`web.json` MUST stay on stable `simulations: 100` plain `PUCT` (`"search": {}`)** across `web_expert`, `web_casual` (`<= 100`), and `analysis` — never enable `gumbel` or `gumbel_batch_slices` in `web.json` (enforced by `tests/framework/test_online_search_config.py`). High-budget `3.0s` optimal parameters belong in `online_search.json` below.
 
 | Profile | Purpose |
 |---------|---------|
-| web_expert | Live web AI (default `simulations: 100` + optional tuned `search` block such as `gumbel` / `turn_gumbel`) |
-| web_casual | Kept for schema compatibility; kept aligned with `web_expert` under the unified single-tier web UI |
-| analysis | Drop-score / smart-hint pipeline. Only `simulations` and `world_cap` are consumed from this profile; the pipeline hard-codes `temperature=0.0`, `cover_root_edges=true`, and unfiltered search so every legal human move has visit data. |
+| web_expert | Live built-in web AI (`simulations: 100`, `search: {}` plain PUCT, optional `world_cap` / `tail_solve_enabled`) |
+| web_casual | Kept for schema compatibility (`simulations <= 100`, `search: {}` plain PUCT) |
+| analysis | Drop-score / smart-hint pipeline (`simulations: 100`, `search: {}`). Only `simulations` and `world_cap` are consumed; the pipeline hard-codes `temperature=0.0`, `cover_root_edges=true`, and unfiltered PUCT search. |
 
 Example:
 ```json
 {
-  "web_expert": {
-    "simulations": 100,
-    "world_cap": 0,
-    "search": { "algorithm": "gumbel", "gumbel_num_considered": 16, "gumbel_c_visit": 50.0, "gumbel_c_scale": 1.0 }
-  },
-  "web_casual": {
-    "simulations": 100,
-    "world_cap": 0,
-    "search": { "algorithm": "gumbel", "gumbel_num_considered": 16, "gumbel_c_visit": 50.0, "gumbel_c_scale": 1.0 }
-  },
-  "analysis": { "simulations": 100, "world_cap": 0 }
+  "web_expert": { "simulations": 100, "world_cap": 32, "temperature": 0.0, "search": {} },
+  "web_casual": { "simulations": 100, "world_cap": 32, "temperature": 0.0, "search": {} },
+  "analysis":   { "simulations": 100, "world_cap": 32, "search": {} }
 }
 ```
 
-> Note: `gumbel_c_scale: 1.0` is the engine default and universal scale anchor. For high-sim production / eval search (`>= 1k` sims), use plain `gumbel` with `gumbel_batch_slices: true`, `gumbel_c_scale ≈ 1.0`, and `turn_dag_share: false` (see `new-game-playbook` Step 7).
+---
+
+## online_search.json — Per-Game Optimal `3.0s` Online Deployment Parameters (Required)
+
+Every game directory MUST maintain `games/<id>/config/online_search.json` as the single source of truth for its `3.0s/move` online production search setup (validated by `tests/framework/test_online_search_config.py`), so anyone cloning `DinoBoard` gets the complete optimal search configuration without reading external bridge repositories.
+
+| Field | Type | Description |
+|-------|------|-------------|
+| game_id | string | Base game directory ID |
+| target_move_budget_sec | float | Target move budget in seconds (`3.0`) |
+| reference_hardware | string | Hardware baseline used to calibrate `sims_per_sec` / `simulations_3s` |
+| default_profile | string | Key in `profiles` used by default in online production |
+| profiles.<name>.status | string | `"tuned_3s_gumbel"` \| `"calibrated_3s_gumbel"` \| `"timed_puct_baseline"` |
+| profiles.<name>.variant | string | Engine variant ID (must exist in `game.json::variants`) |
+| profiles.<name>.model / belief_model | string | Relative paths to shipped ONNX weights under `games/<id>/model/` |
+| profiles.<name>.budget_mode | string | `"fixed_simulations"` (`simulations_3s` + `time_limit_ms: 0`, required for Gumbel Sequential Halving) or `"wall_clock_ms"` (`time_limit_ms: 3000` + `simulation_ceiling`) |
+| profiles.<name>.gpu / cpu | object | Hardware execution knobs: `leaf_batch_size` (`1..2048`), `sims_per_sec` (required for `fixed_simulations`), `prefer_fp16`, `intra_op_num_threads` |
+| profiles.<name>.world_cap / c_puct / fpu_reduction / opponent_selection / temperature | number / string | Core MCTS / determinization parameters |
+| profiles.<name>.search | object | Validated search dict (`{}` for PUCT; `{"algorithm": "gumbel", "gumbel_num_considered": 16, "gumbel_c_visit": 50.0, "gumbel_c_scale": ..., "gumbel_batch_slices": true, "gumbel_noise": false}` for tuned 3.0s Gumbel) |
+| profiles.<name>.endgame_solver | object | Optional exact endgame / tail-solver policy (e.g., Carcassonne `solve_endgame` at `max_bag_tiles <= 4`, or Splendor `tail_solve_enabled: false` under hidden reserves) |
+
+Multiple shipped checkpoints for the same game (e.g., `splendor`'s `tok_mcts` with `gumbel_c_scale: 0.5` vs `tok_klent` with `gumbel_c_scale: 1.0`, or `harmonies`'s `side_b` vs `side_a`) are recorded as separate named entries under `profiles`.
 
 ---
 
@@ -342,9 +357,10 @@ python -m training.cli --game coup --output runs/coup_test \
 
 ```
 games/loveletter/config/
-  game.json       — game_id, display_name, players, max_game_plies, variants
-  mcts.json       — {"c_puct": 1.6, "opponent_selection": "prior"}
-  train.json      — network + training + mcts.{selfplay,eval} + heuristic_guidance + runtime
-  web.json        — web_expert + web_casual + analysis
-  heuristic.json  — named pool + selectors
+  game.json          — game_id, display_name, players, max_game_plies, variants
+  mcts.json          — {"c_puct": 1.6, "opponent_selection": "prior"}
+  train.json         — network + training + mcts.{selfplay,eval} + heuristic_guidance + runtime
+  web.json           — 100-sim single-leaf PUCT (web_expert + web_casual + analysis)
+  online_search.json — optimal 3.0s online deployment search profiles (GPU/CPU leaf_batch_size, sims_per_sec, search)
+  heuristic.json     — named pool + selectors
 ```

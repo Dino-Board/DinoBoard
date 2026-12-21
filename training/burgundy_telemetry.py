@@ -29,7 +29,8 @@ def extract_building_action_masks(feats_3d: np.ndarray, legal_mask: np.ndarray) 
     return sub_m.any(axis=-1), sub_m
 
 def _eval_head_probs(feats_2d: np.ndarray, mask_np: np.ndarray, net: torch.nn.Module, dev: torch.device,
-                     is_klent: bool, klent_cfg: Any, q_head: Any, cpo_cfg: Any, cpo_heads: Any, gamma: float) -> np.ndarray:
+                     is_klent: bool, klent_cfg: Any, q_head: Any, cpo_cfg: Any, cpo_heads: Any, gamma: float,
+                     klent_alpha: float | None = None) -> np.ndarray:
     kf = int(cpo_heads.num_followers) if cpo_heads is not None else 0
     mods = [m for m in (net, q_head, cpo_heads) if m is not None]
     was = [m.training for m in mods]
@@ -41,7 +42,8 @@ def _eval_head_probs(feats_2d: np.ndarray, mask_np: np.ndarray, net: torch.nn.Mo
                 xb = torch.as_tensor(feats_2d[i:i + 512], dtype=torch.float32, device=dev)
                 mb = torch.as_tensor(mask_np[i:i + 512] > 0, dtype=torch.bool, device=dev)
                 if is_klent and klent_cfg is not None and q_head is not None:
-                    a, b = float(klent_cfg.alpha), float(klent_cfg.beta)
+                    a = float(klent_cfg.alpha if klent_alpha is None else klent_alpha)
+                    b = float(klent_cfg.beta)
                     if kf > 0 and cpo_cfg is not None:
                         ll, _, _, lq, fl, fq, _ = cpo_heads.forward_all_klent(net, q_head, xb)
                         df = torch.tensor([a * s + b + gamma + 1e-12 for s in cpo_cfg.follower_scales()], dtype=torch.float32, device=dev).view(1, kf, 1)
@@ -64,7 +66,7 @@ def _eval_head_probs(feats_2d: np.ndarray, mask_np: np.ndarray, net: torch.nn.Mo
 def log_burgundy_building_telemetry(
     *, step: int, episodes: list[dict[str, Any]], output_dir: Path, logger: logging.Logger, token_dim: int,
     net: torch.nn.Module, device: torch.device, is_ppo_step: bool, is_klent_step: bool,
-    klent_cfg: Any = None, klent_q_head: Any = None, cpo_cfg: Any = None, cpo_heads: Any = None, cpo_gamma: float = 0.0, max_samples: int = 4096,
+    klent_cfg: Any = None, klent_alpha: float | None = None, klent_q_head: Any = None, cpo_cfg: Any = None, cpo_heads: Any = None, cpo_gamma: float = 0.0, max_samples: int = 4096,
 ) -> dict[str, Any]:
     on_pol, kf = bool(is_ppo_step or is_klent_step), (int(cpo_heads.num_followers) if cpo_heads is not None else 0)
     term_rows: dict[str, list[np.ndarray]] = {"all_seats": []}
@@ -94,7 +96,7 @@ def log_burgundy_building_telemetry(
         acts_np, roles_np = np.array([int(s["action_id"]) for _, s in picked], dtype=np.int64), np.array([r for r, _ in picked])
         bldg_m, sub_m = extract_building_action_masks(feats_2d.reshape(len(picked), -1, td), masks_np)
         has_b, all_av = bldg_m.any(axis=-1), np.flatnonzero(bldg_m.any(axis=-1))
-        probs = _eval_head_probs(feats_2d, masks_np, net, device, is_klent_step, klent_cfg, klent_q_head, cpo_cfg, cpo_heads, cpo_gamma)
+        probs = _eval_head_probs(feats_2d, masks_np, net, device, is_klent_step, klent_cfg, klent_q_head, cpo_cfg, cpo_heads, cpo_gamma, klent_alpha=klent_alpha)
         def _stat(idx: np.ndarray, hl: list[int]) -> dict[str, Any]:
             np_i, av_i = int(len(idx)), (idx[has_b[idx]] if len(idx) else np.empty(0, dtype=np.int64))
             na, nc = int(len(av_i)), (int(bldg_m[idx, acts_np[idx]].sum()) if np_i else 0)

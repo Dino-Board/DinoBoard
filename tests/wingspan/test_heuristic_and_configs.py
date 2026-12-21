@@ -167,10 +167,7 @@ def test_wingspan_deployed_models_mcts_profiles_and_gumbel_session():
 
     for prof_name in ("selfplay", "eval", "web_expert", "web_casual", "analysis"):
         p = resolve_profile("wingspan", prof_name)
-        if prof_name in ("web_expert", "web_casual"):
-            assert p.search["algorithm"] == "gumbel"
-        else:
-            assert p.search == {}
+        assert p.search == {}
 
     mdir = ROOT / "games" / "wingspan" / "model"
     assert not list(mdir.rglob("*.bak*"))

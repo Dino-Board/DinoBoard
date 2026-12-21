@@ -45,7 +45,7 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
 | **III. 长局重策刷分**<br>勃艮第 `burgundy` / 卡卡颂 `carcassonne` / 自然和弦 `harmonies` / 森林混洗 `forestshuffle` / 工业革命 `brass` / 方舟动物园 `arknova` | `80~200+` 步，单步微利累积 $\Delta Q \sim 0.02\text{--}0.05$，分支 `40~300+` | `0.018 ~ 0.025` | **`0.038 ~ 0.050`**<br>（如勃艮第生产锁定 **`0.045`**，`beta: 2.0`，`kl_to_leader: 0.090`） | `beta: 1.5 ~ 2.5`<br>`epochs: 1 ~ 2` | `0.08 ~ 0.10`（`ess_target: 0.86 ~ 0.88`） |
 
 > **工程注记**：
-> 1. **`alpha` 在线校准**：优先按上表「`3.0s` 大预算深搜部署推荐 `alpha`」固定启动；若训练早期抽样评估真实局面发现 `Logit(max - med)` 已超 `2.8 ~ 3.5`（或 `Top-1 > 60%`），立即按 $\alpha_{\text{new}} \approx \alpha_{\text{old}} \cdot \frac{\text{max-med}_{\text{cur}}}{\text{max-med}_{\text{target}}}$ 上调 `alpha`（同步将 `kl_to_leader` 调至 `~2.0× alpha`、`kl_to_leader_min` 设为 `~0.25× alpha`）并 `--resume`。
+> 1. **`alpha_schedule` 原生余弦退火与三段式范式（推荐主战路线）**：高 `alpha`（如 `0.040 ~ 0.045`）利于早期防锁死但会把稳态 QRE 上限卡死在噪声平台，因此长训推荐直接开启原生 `alpha_schedule`（例如 `"alpha": 0.040, "alpha_schedule": {"type": "cosine", "alpha_min": 0.015, "hold_steps": 300}`，或中途 `--resume` 用 `"start_step": S0, "end_step": S1` 从当前 `0.030` 余弦退火至底噪 **`alpha_min ≈ 0.015 ~ 0.018`**——**切忌退火到 `0`**，需留非零底噪维持次优动作 $Q$ 校准与 Follower Retrace `ESS`）；若退火末期先验偏尖（`Logit(max-med) > 4.8`），接 **~1 天串行 `PUCT` 搜索微调**（`target_replay_ratio: 1.2~1.6`）即可自动拉回 `[1.6, 4.8]` 搜索友好区间，再挂线上 `3.0s` 裸 `gumbel`。
 > 2. **显存与 ORT 缓存铁律（`DINO_EVAL_CACHE_MAX`）**：启动前设 `export DINO_PREFER_FP16=1`，但**切忌在 $T \ge 100$ tokens、带 2D `RelationBias` 且 `evaluator.batch_size >= 1024` 的重策大模型上盲目设 `DINO_EVAL_CACHE_MAX=128`**——每个缓存的 ORT Session 会独占 `~1.5–2.0 GiB` 的 `BFCArena` 显存池导致 OOM！应严格按 **`DINO_EVAL_CACHE_MAX = opponent_pool_max_distinct + 2`** 设置（例如 `6` 或保持默认 `8`）。
 > 3. **Muon `minibatch_size` 双边甜点与 `lr` 比例缩放铁律（SNR 相变律）**：Muon 通过 Newton-Schulz 正交归一化将每步更新固定为 $\Delta W \propto \text{lr}$（噪声 $\sim 1/\sqrt{0.36 M}$ 同样被归一化到单位谱范数）：
 >    - **不可过大**：切忌为刷假 `wall_smp/s` 把 `minibatch_size` 拉大到 `8192/16384`（`~86k` 样本/步下仅 `mb=6`，更新严重饥饿）；
@@ -69,7 +69,8 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
   "training": {
     "algorithm": "klent",
     "klent": {
-      "alpha": 0.045,
+      "alpha": 0.040,
+      "alpha_schedule": { "type": "cosine", "alpha_min": 0.015, "hold_steps": 300 },
       "beta": 1.0,
       "epochs": 1,
       "minibatch_size": 4096,

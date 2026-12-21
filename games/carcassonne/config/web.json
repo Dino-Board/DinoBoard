@@ -1,33 +1,19 @@
 {
   "web_expert": {
     "simulations": 100,
-    "world_cap": 512,
+    "world_cap": 32,
     "temperature": 0.0,
-    "search": {
-      "algorithm": "gumbel",
-      "gumbel_batch_slices": true,
-      "gumbel_num_considered": 16,
-      "gumbel_c_visit": 50.0,
-      "gumbel_c_scale": 1.0,
-      "gumbel_noise": false
-    }
+    "search": {}
   },
   "web_casual": {
     "simulations": 100,
-    "world_cap": 512,
+    "world_cap": 32,
     "temperature": 0.0,
-    "search": {
-      "algorithm": "gumbel",
-      "gumbel_batch_slices": true,
-      "gumbel_num_considered": 16,
-      "gumbel_c_visit": 50.0,
-      "gumbel_c_scale": 1.0,
-      "gumbel_noise": false
-    }
+    "search": {}
   },
   "analysis": {
     "simulations": 100,
-    "world_cap": 512,
+    "world_cap": 32,
     "search": {}
   }
 }

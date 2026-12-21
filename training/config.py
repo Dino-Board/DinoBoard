@@ -226,3 +226,85 @@ def adaptive_guidance_ratio(
         return initial_ratio
     return compute_schedule_ratio(
         step, trigger_step + decay_steps, initial_ratio, hold_steps=trigger_step)
+
+
+def _parse_optional_positive_float(train_cfg: dict, key: str) -> float | None:
+    raw = train_cfg.get(key)
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"training.{key} must be a positive number, got {raw!r}")
+    val = float(raw)
+    if not (math.isfinite(val) and val > 0.0):
+        raise ValueError(f"training.{key} must be finite and > 0, got {raw!r}")
+    return val
+
+
+def parse_replay_schedule(
+    train_cfg: dict,
+    *,
+    require_pv: bool = True,
+    require_belief: bool = False,
+) -> tuple[float | None, float | None, int | None]:
+    """Parse replay-buffer batch scheduling from `training`.
+
+    Supports either static `train_batches_per_step` (int >= 1) or dynamic
+    `target_replay_ratio` (sample draws per newly recorded replay sample,
+    automatically adapting to `playout_cap.full_search_prob`, opponent-pool
+    `latest_seat` filtering, exploration prefixes, and shifting game length).
+    `belief_target_replay_ratio` optionally overrides `target_replay_ratio` for
+    the belief buffer (which records all plies even under `playout_cap`).
+    """
+    pv_ratio = _parse_optional_positive_float(train_cfg, "target_replay_ratio")
+    belief_ratio = _parse_optional_positive_float(train_cfg, "belief_target_replay_ratio")
+    if belief_ratio is None:
+        belief_ratio = pv_ratio
+
+    raw_static = train_cfg.get("train_batches_per_step")
+    static_batches: int | None = None
+    if raw_static is not None:
+        if isinstance(raw_static, bool) or not isinstance(raw_static, int) or raw_static < 1:
+            raise ValueError(
+                f"training.train_batches_per_step must be int >= 1, got {raw_static!r}"
+            )
+        static_batches = int(raw_static)
+
+    if require_pv and pv_ratio is None and static_batches is None:
+        raise KeyError(
+            "training must specify either 'target_replay_ratio' (> 0) or "
+            "'train_batches_per_step' (int >= 1)"
+        )
+    if require_belief and belief_ratio is None and static_batches is None:
+        raise KeyError(
+            "belief training requires 'training.target_replay_ratio', "
+            "'training.belief_target_replay_ratio', or 'training.train_batches_per_step'"
+        )
+    return pv_ratio, belief_ratio, static_batches
+
+
+def schedule_replay_batches(
+    new_samples: int,
+    buffer_len: int,
+    batch_size: int,
+    target_replay_ratio: float | None,
+    static_batches: int | None,
+    debt: float = 0.0,
+) -> tuple[int, float]:
+    """Compute `(batches_this_step, next_debt)` for a replay buffer update.
+
+    When `target_replay_ratio` is set, uses nearest-integer error-diffusion
+    quantization against `eff_batch = min(batch_size, buffer_len)` so long-run
+    cumulative sample draws match `sum(new_samples) * target_replay_ratio`
+    within +/- 0.5 batch regardless of `playout_cap` or game-length drift.
+    """
+    if target_replay_ratio is None:
+        if static_batches is None:
+            raise ValueError("schedule_replay_batches requires target_replay_ratio or static_batches")
+        return int(static_batches), 0.0
+    next_debt = float(debt) + max(0, int(new_samples)) * float(target_replay_ratio)
+    if buffer_len <= 0 or batch_size <= 0:
+        return 0, next_debt
+    eff_batch = min(int(batch_size), int(buffer_len))
+    batches = max(0, int(math.floor(next_debt / eff_batch + 0.5)))
+    next_debt -= batches * eff_batch
+    return batches, next_debt
