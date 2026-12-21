@@ -7,6 +7,7 @@ globs:
   - "games/**/config/belief.json"
   - "games/**/config/heuristic.json"
   - "games/**/config/mcts.json"
+  - "games/**/config/online_search.json"
 alwaysApply: false
 ---
 
@@ -42,7 +43,7 @@ alwaysApply: false
        5. **`score_head`（`0.5`）+ `ema`（`0.99`）** 补足表征密度并平滑自弈权重。
      - **对称样本增强（已原生支持）**：棋盘类游戏开启 `symmetry_augmentation: true` 后，`KlentTrainer` 会对 `(state, legal_mask, action_id)` 同步施加随机群变换（支持静态表 `SymmetryAugmenter` 与样本相关 `SampleSymmetryAugmenter`，终局 `z` 不变）；`playout_cap` / `selfplay_search` / `replay_buffer` / `tail_solve_enabled` 等则属于搜索路线专有项，不用于无搜索训练。
    - **5.2 搜索训练路线（备选：`AlphaZero`，用于短热启动或强依赖树搜索/对称增强的游戏）**：
-     - **核心防过拟合视角**：靠回放池多步采样，首要防**小窗口重复刷旧样本导致 Value 记忆化**——硬守 `sample_reuse < 1.0`、`replay_buffer >= 100` 步（`float16` compact）、`symmetry_augmentation: true`（棋盘无关编码器白拿 8–12× D4/D6 样本），配齐 KataGo 套件（`playout_cap`、`score_head`、`score_breakdown_head`、`ema`、指数 `temperature_schedule`、`opening_exploration`、`midgame_start`、`opponent_pool`；PUCT 开 `dirichlet_shaped: true` + `root_policy_temperature` + `fpu_reduction ~0.2`）。
+     - **核心防过拟合视角**：靠回放池多步采样，首要防**小窗口重复刷旧样本导致 Value 记忆化**——直接在 `training` 中配置 **`"target_replay_ratio": 0.8`（严格 `< 1.0`；短程搜索微调可设 `1.2~1.6`）** 由框架按当步真实入池样本自动缩放批次数（避免 `playout_cap` 快搜过滤导致手动 `train_batches_per_step` 膨胀 4 倍，同时信念网自动按全步独立锁准回放比）、`replay_buffer >= 100` 步（`float16` compact）、`symmetry_augmentation: true`（棋盘无关编码器白拿 8–12× D4/D6 样本），配齐 KataGo 套件（`playout_cap`、`score_head`、`score_breakdown_head`、`ema`、指数 `temperature_schedule`、`opening_exploration`、`midgame_start`、`opponent_pool`；PUCT 开 `dirichlet_shaped: true` + `root_policy_temperature` + `fpu_reduction ~0.2`）。
      - *衔接提示*：短跑 AlphaZero 引导热启动后，可直接 `--init-from <warmstart>/checkpoint.pt` 切入主推的 `CPO-KLENT`（`initial_ratio: 0.0`）；`ppo` 仅作次要对照（降 `lr: 1e-4` 且不支持 `ema`）。
 6. **硬件吞吐调优（只动数学等价旋钮，严禁调算法超参刷假 `wall_smp/s`）**：
    - **合法的真工程吞吐旋钮（数学严格等价，必调）**：对照 `training/performance.md`，依据瓶颈切分训练/自弈卡拓扑（KLENT 训练重用 `3+1`、MCTS 自弈重用 `4卡串行` 或 `1+3`）、开启 `async_selfplay: true`、`on_policy_amp: "bf16"`、仅改显存切分不改梯度步长的 `on_policy_microbatch_size`、开启 `DINO_PREFER_FP16=1` 并把 `evaluator.batch_size` 严格取 **2 的整次幂**（配 `batch_timeout_us` / `num_inference_threads`）、调优 `runtime.workers` / `leaf_batch_size` / CPU `OMP_NUM_THREADS` 及 `DINO_EVAL_CACHE_MAX = opponent_pool_max_distinct + 2`，将 GPU 利用率压满至 `~95–100%`。
@@ -57,9 +58,9 @@ alwaysApply: false
        1. **`c`**：固定 `(m=16, w=0 或近 √S_1s 的 2 的幂)`，按 2 倍刻度扫 `c ∈ {0.5, 1.0, 2.0}`（极高方差补 `0.25`，宽平台取偏稳值）→ `c*`。
        2. **`m`**：扫 `m ∈ {8, 16}`（极小分支补 `4`，极大分支补 `32`）→ `m_1s*`。
        3. **`w`**（仅随机/隐藏信息游戏）：围绕 `√S_1s` 扫相邻 3 档 `{w0/2, w0, 2*w0}` → `w_1s*`。
-     - **Step 3 — `3.0s` 生产映射与终审验收（预算 `S_3s` vs AlphaGo `puct=1.4`，换全新互斥 `--seed`）**：直接映射 `c = c*`、`m_3s = max(16, m_1s*)`、`w_3s ≈ w_1s* × √3`（取最近 2 的幂，不完美信息游戏顺带复核相邻一档）。在 `3.0s` 等墙钟下用**全新互斥种子段**与基准 **`puct (c_puct=1.4, w=w_3s*, lb_puct*)`** 打 **200 局终审**（多桌部署对 `simulations` 留 10–15% 余量），通过后落盘 `mcts.json` 并同步线上服务（`bga-dinoboard` / `DinoBoard-service`），**同步核查线上 bridge 的 `MAX_LEAF_BATCH` 上限、`leaf_batch_size` / `gumbel_batch_slices` / `search={...}` 嵌套透传与 Gumbel `time_limit_ms=0` 约束，并通过 `/health` + 真引擎 `/infer` 冒烟确认参数生效而非报错或静默回退**。
+     - **Step 3 — `3.0s` 生产映射与终审验收（预算 `S_3s` vs AlphaGo `puct=1.4`，换全新互斥 `--seed`）**：直接映射 `c = c*`、`m_3s = max(16, m_1s*)`、`w_3s ≈ w_1s* × √3`（取最近 2 的幂，不完美信息游戏顺带复核相邻一档）。在 `3.0s` 等墙钟下用**全新互斥种子段**与基准 **`puct (c_puct=1.4, w=w_3s*, lb_puct*)`** 打 **200 局终审**（多桌部署对 `simulations` 留 10–15% 余量），通过后将完整最优线上参数（含 GPU/CPU `leaf_batch_size`、`sims_per_sec`、`simulations_3s`、`world_cap`、`search`、多模型 profile 与残局求解器策略）写入该游戏独立的 **`games/<game>/config/online_search.json`**（同时更新 `mcts.json` 基线，**保持内置网页端 `web.json` 为 `simulations: 100` 纯单叶 `PUCT` `search: {}` 不动**），并同步线上服务（`bga-dinoboard` / `DinoBoard-service`），**同步核查线上 bridge 的 `MAX_LEAF_BATCH` 上限、`leaf_batch_size` / `gumbel_batch_slices` / `search={...}` 嵌套透传与 Gumbel `time_limit_ms=0` 约束，并通过 `/health` + 真引擎 `/infer` 冒烟确认参数生效而非报错或静默回退**。
    - *AlphaZero 自弈训练备注*：低 sim 自弈训练仍保持 `gumbel_c_scale ≈ 1.0`，防止 `policy_kl` 过小引发熵坍缩。
-   - *无前端游戏权重单一信源*：发布至 `games/<game>/model/{<game>_2p.onnx, fp16/<game>_2p.onnx, ...}`（确保 `mtime(fp16) >= mtime(fp32)`、无 `.bak` 残留、CUDA FP16 冒烟通过），搜索参数统一维护在 `games/<game>/config/mcts.json`。
+   - *每游戏权重与线上最优搜索参数单一信源*：所有游戏权重统一发布至 `games/<game>/model/{<variant>_2p.onnx, fp16/<variant>_2p.onnx, ...}`（确保 `mtime(fp16) >= mtime(fp32)`、无 `.bak` 残留、CUDA FP16 冒烟通过）；**每个游戏必须在 `games/<game>/config/online_search.json` 中独立记录线上 `3.0s` 最优搜索参数**，而内置网页端 `games/<game>/config/web.json` 固定保持 `100` 次模拟纯 `PUCT`（由 `tests/framework/test_online_search_config.py` 门禁守护）。
 
 ## 详细参考与理论附录
 

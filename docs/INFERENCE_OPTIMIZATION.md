@@ -65,29 +65,34 @@
 
 ---
 
-## 四、无前端游戏模型与搜索算法同步规范（Single Source of Truth）
+## 四、每游戏模型与线上最优搜索参数记录规范（Single Source of Truth）
 
-适用于主仓库中**没有 `web/` 前端**、由外部推理服务（如 `bga-dinoboard`、`hullqin`）或离线评估脚本消费的游戏（例如 `forestshuffle`、`brass`、`arknova`）。所有训练产出与调优结论统一以主仓库 `games/<game>/` 为唯一真源，禁止把搜索超参硬编码分散到外部服务代码中。
+所有游戏（无论是否包含仓库内置 `web/` 网页前端）的发版权重与**线上 `3.0s` 最优搜索参数**统一沉淀在主仓库各自游戏目录 `games/<game>/` 下，确保任何人单独拉取 `DinoBoard` 主仓库即可获得完整的线上最优推理配置，同时与内置网页端的轻量试玩配置彻底解耦。
 
 ### 1. 模型文件真源：`games/<game>/model/`
 - **固定文件布局**（带信念网的 2 人游戏共 4 个文件；无信念网则 2 个）：
-  - `games/<game>/model/<game>_2p.onnx`（FP32 主模型，供外部路径配置、SHA256 校验与 CPU 回退）
-  - `games/<game>/model/fp16/<game>_2p.onnx`（FP16 sidecar，FP32 I/O + FP16 内部算子）
-  - `games/<game>/model/<game>_belief_2p.onnx`（FP32 信念网络，如适用）
-  - `games/<game>/model/fp16/<game>_belief_2p.onnx`（FP16 信念网络 sidecar，如适用）
+  - `games/<game>/model/<variant>_2p.onnx`（FP32 主模型，供外部路径配置、SHA256 校验与 CPU 回退）
+  - `games/<game>/model/fp16/<variant>_2p.onnx`（FP16 sidecar，FP32 I/O + FP16 内部算子）
+  - `games/<game>/model/<variant>_belief_2p.onnx`（FP32 信念网络，如适用）
+  - `games/<game>/model/fp16/<variant>_belief_2p.onnx`（FP16 信念网络 sidecar，如适用）
 - **生成与时间戳约束**：
   - FP16 sidecar 统一由 `training.model.convert_onnx_fp16(src, dst)`（`keep_io_types=True`）生成或从 `runs/<run>/models/fp16/` 同步；
   - 必须保证 `mtime(fp16/<name>.onnx) >= mtime(<name>.onnx)`，确保线上开启 `DINO_PREFER_FP16=1` 时 `resolve_preferred_model_path()` 自动命中 FP16；
   - **原子落盘 + 保持 git 干净**：先写 `.tmp` 再 `os.replace`，不要在主仓库 `games/<game>/model/` 留 `.bak*` 文件（备份请放 `/tmp/`）；同步完成后必须用 `dinoboard_engine.GameSession` 做一次 CUDA + FP16 推理冒烟。
 
-### 2. 搜索算法真源：`games/<game>/config/mcts.json`
-- 无前端游戏的线上搜索算法与超参统一维护在 `games/<game>/config/mcts.json`（`config/web.json` 仅作占位，不作为外部推理服务真源）。
-- 支持字段包括但不限于：`algorithm`（如 `"puct"` / `"gumbel"` / `"turn_gumbel"` / `"turn_puct"`）、`c_puct`、`world_cap`、`opponent_selection`、`leaf_batch_size`、`gumbel_num_considered`、`gumbel_c_visit`、`gumbel_c_scale`、`gumbel_batch_slices`、`turn_batch_slices`、`turn_dag_share`、`turn_max_tau`、`turn_max_mix`、`turn_max_shrink`、`turn_c_puct`、`turn_crn_worlds`、`turn_collision_flush`、`turn_dag_dedup`、`turn_root_warmstart_k`、`turn_root_warmstart_visits`、`turn_root_select`（`visits`/`lcb`/`var_lcb`/`q_filtered`）、`turn_lcb_z`、`turn_q_filter_alpha`。
-- 外部推理服务（如 `bga-dinoboard`）直接从 `DINOBOARD_ROOT/games/<game>/config/mcts.json` 加载全部字段并透传给 `session.get_ai_action(...)`，环境变量仅保留作临时覆写。
+### 2. 线上 `3.0s` 最优搜索参数唯一记录文件：`games/<game>/config/online_search.json`
+- **硬性规定（由 `tests/framework/test_online_search_config.py` 自动门禁校验）**：
+  1. **每个游戏必须在其 `games/<game>/config/` 目录下维护独立的 `online_search.json`**，完整记录该游戏线上 `3.0s/步` 最优部署搜索参数：
+     - `target_move_budget_sec`（默认 `3.0`）、`reference_hardware`（标定基准硬件，如 RTX 4070 Ti SUPER FP16 / 9950X3D CPU）与 `default_profile`；
+     - `profiles.<name>`：支持同一游戏下记录多个已发版模型的各自最优参数（例如 `splendor` 下 `tok_mcts` 使用 `gumbel_c_scale=0.5`，而 `tok_klent` 对应 `splendor_tok_klent_2p.onnx` 使用 `gumbel_c_scale=1.0`；`harmonies` 下区分 `side_b` 与 `side_a`）；
+     - 每个 profile 明确标注 `status`（`tuned_3s_gumbel` / `calibrated_3s_gumbel` / `timed_puct_baseline`）、`variant`、`model`（及可选 `belief_model`）、预算模式 `budget_mode`（Gumbel 固定模拟数 `"fixed_simulations"` + `simulations_3s` + `time_limit_ms: 0`；定时 PUCT `"wall_clock_ms"` + `time_limit_ms: 3000`）、**`gpu.leaf_batch_size` 与 `cpu.leaf_batch_size`（及标定 `sims_per_sec`）**、`world_cap`、`c_puct`、`fpu_reduction`、`opponent_selection`、`search` 算法块，以及残局求解器开关 `endgame_solver`（如 Carcassonne `solve_endgame` 牌袋 `<=4` 限时 `2200ms`，Splendor 暗扣牌下必须关闭 `tail_solve`）。
+  2. **仓库内置网页端 `games/<game>/config/web.json` 严禁混入大预算或并行切片搜索**：
+     - 内置网页端运行在单会话/无 GPU 叶批并行的轻量环境，`web.json`（`web_expert` / `web_casual` / `analysis`）**统一固定使用稳健的 `simulations: 100` 单叶纯 `PUCT`（`search: {}`）**，不启用 `gumbel_batch_slices` 等并行机制，杜绝网页端卡顿或低模拟数 Gumbel 退化。
+  3. **`games/<game>/config/mcts.json`** 继续作为 `mcts_profile.py` 的基线共享参数（同时供 `bga-dinoboard` 等外部桥接器按需读取默认 `c_puct` / `world_cap` / `search`）。
 
 ### 3. 发版同步流
-1. 训练 / 搜索调优定型 → 先原子更新主仓库 `DinoBoard/games/<game>/model/`（含 `fp16/`）与 `games/<game>/config/mcts.json`，冒烟验证并提交 git；
-2. 需要上线时 → 将上述 `model/`（含 `fp16/`）与 `config/mcts.json` 原子同步至独立线上目录（如 `DinoBoard-service/games/<game>/`），热重载对应推理进程即可。
+1. 训练 / 搜索调优定型 → 先原子更新主仓库 `DinoBoard/games/<game>/model/`（含 `fp16/`）与 **`games/<game>/config/online_search.json`**（及 `mcts.json` 基线），跑通 `pytest tests/framework/test_online_search_config.py` 与 CUDA FP16 冒烟后提交 git；
+2. 需要上线时 → 将上述 `model/`（含 `fp16/`）与 `config/` 原子同步至独立线上目录（如 `DinoBoard-service/games/<game>/`），并确保外部桥接器（如 `bga-dinoboard`）与 `online_search.json` 中的 `leaf_batch_size`、`sims_per_sec`、`search` 一致。
 
 ---
 
@@ -107,7 +112,7 @@
 ### 2. 配对赛制与统计规范
 - **强制同种子交换先后手**：每个种子 `s` 成对生成 `[cand, opp]` 与 `[opp, cand]` 两局，`run_concurrent_arena_batch` 以 `task["seed"]` 初始化对局 RNG，保证每对两局的发牌/板块/骰子序列完全一致，大幅削减随机方差。
 - **短阶段动态剪枝**：每轮只派发 3~4 组任务，每跑完一轮即看胜率与 95% CI 剪枝（例如发现 `w=32 > w=64 > w=128` 单调趋势后立即止损高 `world_cap`、转向组合决赛）。
-- **发版门禁**：冠军配置必须在新种子 200 局配对赛中相对当前线上基准稳定胜出，再统一写入 `games/<game>/config/mcts.json`（及同步线上部署目录）。
+- **发版门禁**：冠军配置必须在新种子 200 局配对赛中相对当前线上基准稳定胜出，再统一写入 `games/<game>/config/online_search.json`（及 `mcts.json` 基线，保持 `web.json` 为 100 次单叶 PUCT 不动）并同步线上部署目录。
 
 ### 3. 核心实战心得（以勃艮第 High-Budget 实测为例）
 1. **高/低预算存在显著参数反转，切忌把低预算最优直接搬到线上**：

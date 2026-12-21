@@ -73,7 +73,16 @@ _KLENT_KEYS = {
     "alpha", "beta", "epochs", "minibatch_size",
     "q_loss_weight", "value_loss_weight", "zero_init_q",
 }
-_KLENT_OPTIONAL_KEYS = {"cpo"}
+_KLENT_OPTIONAL_KEYS = {"cpo", "alpha_schedule"}
+_ALPHA_SCHEDULE_TYPES = ("cosine", "linear", "constant")
+
+
+@dataclass(frozen=True)
+class AlphaSchedule:
+    type: str
+    alpha_min: float
+    start_step: int = 1
+    end_step: int = 0
 
 
 @dataclass(frozen=True)
@@ -86,6 +95,79 @@ class KlentConfig:
     value_loss_weight: float
     zero_init_q: bool
     cpo: CpoConfig | None = None
+    alpha_schedule: AlphaSchedule | None = None
+
+
+def _parse_alpha_schedule(raw: Any, base_alpha: float, beta: float) -> AlphaSchedule | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ValueError(f"training.klent.alpha_schedule must be an object, got {raw!r}")
+    allowed = {"type", "alpha_min", "start_step", "hold_steps", "end_step"}
+    extra = set(raw) - allowed
+    if extra:
+        raise ValueError(f"training.klent.alpha_schedule has unknown keys {sorted(extra)}")
+    if "start_step" in raw and "hold_steps" in raw:
+        raise ValueError("training.klent.alpha_schedule cannot set both 'start_step' and 'hold_steps'")
+    sched_type = raw.get("type", "cosine")
+    if sched_type not in _ALPHA_SCHEDULE_TYPES:
+        raise ValueError(
+            f"training.klent.alpha_schedule.type must be one of {_ALPHA_SCHEDULE_TYPES}, got {sched_type!r}"
+        )
+    if sched_type == "constant":
+        alpha_min = float(raw.get("alpha_min", base_alpha))
+    else:
+        if "alpha_min" not in raw:
+            raise ValueError(f"training.klent.alpha_schedule (type={sched_type!r}) requires 'alpha_min'")
+        if isinstance(raw["alpha_min"], bool) or not isinstance(raw["alpha_min"], (int, float)):
+            raise ValueError(f"training.klent.alpha_schedule.alpha_min must be a number, got {raw['alpha_min']!r}")
+        alpha_min = float(raw["alpha_min"])
+    if not (math.isfinite(alpha_min) and 0.0 <= alpha_min <= base_alpha):
+        raise ValueError(
+            f"training.klent.alpha_schedule.alpha_min must satisfy 0 <= alpha_min <= alpha ({base_alpha}), "
+            f"got {alpha_min}"
+        )
+    if alpha_min + beta <= 0.0:
+        raise ValueError("training.klent.alpha_schedule needs alpha_min + beta > 0")
+
+    if "hold_steps" in raw:
+        hs = raw["hold_steps"]
+        if isinstance(hs, bool) or not isinstance(hs, int) or hs < 0:
+            raise ValueError(f"training.klent.alpha_schedule.hold_steps must be int >= 0, got {hs!r}")
+        start_step = max(1, hs)
+    else:
+        ss = raw.get("start_step", 1)
+        if isinstance(ss, bool) or not isinstance(ss, int) or ss < 1:
+            raise ValueError(f"training.klent.alpha_schedule.start_step must be int >= 1, got {ss!r}")
+        start_step = ss
+
+    es = raw.get("end_step", 0)
+    if isinstance(es, bool) or not isinstance(es, int) or es < 0:
+        raise ValueError(f"training.klent.alpha_schedule.end_step must be int >= 0, got {es!r}")
+    if es > 0 and es < start_step:
+        raise ValueError(
+            f"training.klent.alpha_schedule.end_step ({es}) must be 0 or >= start_step ({start_step})"
+        )
+    return AlphaSchedule(type=str(sched_type), alpha_min=alpha_min, start_step=start_step, end_step=es)
+
+
+def compute_klent_alpha(cfg: KlentConfig, step: int, total_steps: int) -> float:
+    """Evaluate active Leader `alpha` at 1-indexed `step` out of `total_steps`."""
+    sched = cfg.alpha_schedule
+    if sched is None or sched.type == "constant":
+        return float(cfg.alpha)
+    eff_start = sched.start_step
+    eff_end = sched.end_step if sched.end_step > 0 else int(total_steps)
+    if step <= eff_start or eff_end <= eff_start:
+        return float(cfg.alpha)
+    if step >= eff_end:
+        return float(sched.alpha_min)
+    progress = max(0.0, min(1.0, (step - eff_start) / (eff_end - eff_start)))
+    if sched.type == "cosine":
+        return float(sched.alpha_min + (cfg.alpha - sched.alpha_min) * 0.5 * (1.0 + math.cos(math.pi * progress)))
+    if sched.type == "linear":
+        return float(cfg.alpha + (sched.alpha_min - cfg.alpha) * progress)
+    raise ValueError(f"unknown alpha_schedule type: {sched.type!r}")
 
 
 def parse_klent_config(train_cfg: dict) -> KlentConfig | None:
@@ -115,22 +197,25 @@ def parse_klent_config(train_cfg: dict) -> KlentConfig | None:
     if not isinstance(block["zero_init_q"], bool):
         raise ValueError(f"training.klent.zero_init_q must be bool, got {block['zero_init_q']!r}")
     cpo_cfg = parse_cpo_config(block.get("cpo"), parent_path="training.klent")
+    alpha_val = float(block["alpha"])
+    beta_val = float(block["beta"])
+    for name, v in (("alpha", alpha_val), ("beta", beta_val), ("value_loss_weight", float(block["value_loss_weight"]))):
+        if not (math.isfinite(v) and v >= 0.0):
+            raise ValueError(f"training.klent.{name} must be finite >= 0, got {v}")
+    if alpha_val + beta_val <= 0.0:
+        raise ValueError("training.klent needs alpha + beta > 0")
+    alpha_sched = _parse_alpha_schedule(block.get("alpha_schedule"), alpha_val, beta_val)
     cfg = KlentConfig(
-        alpha=float(block["alpha"]),
-        beta=float(block["beta"]),
+        alpha=alpha_val,
+        beta=beta_val,
         epochs=int(block["epochs"]),
         minibatch_size=int(block["minibatch_size"]),
         q_loss_weight=float(block["q_loss_weight"]),
         value_loss_weight=float(block["value_loss_weight"]),
         zero_init_q=block["zero_init_q"],
         cpo=cpo_cfg,
+        alpha_schedule=alpha_sched,
     )
-    for name in ("alpha", "beta", "value_loss_weight"):
-        v = getattr(cfg, name)
-        if not (math.isfinite(v) and v >= 0.0):
-            raise ValueError(f"training.klent.{name} must be finite >= 0, got {v}")
-    if cfg.alpha + cfg.beta <= 0.0:
-        raise ValueError("training.klent needs alpha + beta > 0")
     if cfg.epochs < 1 or cfg.minibatch_size < 1:
         raise ValueError("training.klent.epochs and minibatch_size must be >= 1")
     if not (math.isfinite(cfg.q_loss_weight) and cfg.q_loss_weight > 0.0):
@@ -172,7 +257,11 @@ class KlentQHead(nn.Module):
 
 
 class KlentSelfplayWrapper(nn.Module):
-    """Wraps (net, q_head) for ONNX selfplay export emitting (improved_logits, value)."""
+    """Wraps (net, q_head) for ONNX selfplay export emitting (improved_logits, value).
+
+    Stores scaling coefficients in registered buffers so `FastOnnxExporter`
+    updates annealed `alpha` in-place via `state_dict` without re-tracing.
+    """
 
     def __init__(self, net: nn.Module, q_head: KlentQHead, alpha: float, beta: float):
         super().__init__()
@@ -180,6 +269,18 @@ class KlentSelfplayWrapper(nn.Module):
         self.q_head = q_head
         self.alpha = float(alpha)
         self.beta = float(beta)
+        p = next(net.parameters(), None)
+        dev = p.device if p is not None else torch.device("cpu")
+        self.register_buffer("coef_logits", torch.empty(1, dtype=torch.float32, device=dev))
+        self.register_buffer("coef_q", torch.empty(1, dtype=torch.float32, device=dev))
+        self.set_hyperparams(alpha)
+
+    def set_hyperparams(self, alpha: float) -> None:
+        self.alpha = float(alpha)
+        denom = self.alpha + self.beta + 1e-12
+        with torch.no_grad():
+            self.coef_logits.fill_(self.beta / denom)
+            self.coef_q.fill_(1.0 / denom)
 
     @property
     def variable_tokens(self) -> bool:
@@ -191,8 +292,7 @@ class KlentSelfplayWrapper(nn.Module):
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         logits, value, _, q_values = self.q_head.forward_all(self.net, x)
-        denom = self.alpha + self.beta + 1e-12
-        improved_logits = (self.beta * logits + q_values) / denom
+        improved_logits = self.coef_logits * logits + self.coef_q * q_values
         return improved_logits, value
 
 
@@ -227,6 +327,7 @@ class KlentTrainer:
         augment_rng: np.random.Generator | None = None,
     ):
         self.cfg = cfg
+        self.current_alpha = float(cfg.alpha)
         self.current_kl_to_leader = float(cfg.cpo.kl_to_leader) if cfg.cpo is not None else 0.0
         self.num_players = num_players
         self.action_space = action_space
@@ -261,7 +362,10 @@ class KlentTrainer:
         self._compiled_cpo: dict[tuple[int, int, int, int], list[Any]] = {}
 
     def state_dict(self) -> dict[str, Any]:
-        return {"current_kl_to_leader": float(self.current_kl_to_leader)}
+        return {
+            "current_kl_to_leader": float(self.current_kl_to_leader),
+            "current_alpha": float(self.current_alpha),
+        }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
         if isinstance(state, dict) and "current_kl_to_leader" in state and self.cfg.cpo is not None:
@@ -515,7 +619,7 @@ class KlentTrainer:
         chunks: list[tuple[np.ndarray, torch.Tensor, torch.Tensor]],
     ) -> tuple[list[tuple[np.ndarray, torch.Tensor, np.ndarray]], dict[str, float]]:
         cfg = self.cfg
-        denom = cfg.alpha + cfg.beta + 1e-12
+        denom = self.current_alpha + cfg.beta + 1e-12
         non_blocking = dev.type == "cuda"
         outputs: list[tuple[np.ndarray, torch.Tensor, np.ndarray]] = []
         stats = {"ent0": 0.0, "ent1": 0.0, "kl": 0.0, "ret0": 0.0, "ret1": 0.0}
@@ -642,7 +746,7 @@ class KlentTrainer:
         target_p_gpu: torch.Tensor | None = None,
     ) -> tuple[list[tuple[np.ndarray, torch.Tensor | None, np.ndarray]], dict[str, float]]:
         cfg = self.cfg
-        denom = cfg.alpha + cfg.beta + 1e-12
+        denom = self.current_alpha + cfg.beta + 1e-12
         outputs: list[tuple[np.ndarray, torch.Tensor | None, np.ndarray]] = []
         stats = {"ent0": 0.0, "ent1": 0.0, "kl": 0.0, "ret0": 0.0, "ret1": 0.0}
         mask_all = store.tensors["mask"]
@@ -809,7 +913,12 @@ class KlentTrainer:
         grad_clip_norm: float,
         ema_update_fn: Callable[[], None] | None = None,
         cpo_heads: CpoFollowerHeads | None = None,
+        *,
+        total_steps: int | None = None,
     ) -> dict[str, float]:
+        self.current_alpha = compute_klent_alpha(
+            self.cfg, step, int(total_steps) if total_steps is not None else step
+        )
         if self.cfg.cpo is not None:
             if cpo_heads is None:
                 raise ValueError("KLENT+CPO requires cpo_heads to be passed to KlentTrainer.update")
@@ -1197,6 +1306,7 @@ class KlentTrainer:
 
         out = {k: v / max(1, batches) for k, v in totals.items()}
         out.update({
+            "alpha": float(self.current_alpha),
             "samples": float(n),
             "ent0": stat_totals["ent0"] / n,
             "ent1": stat_totals["ent1"] / n,
@@ -1220,10 +1330,11 @@ class KlentTrainer:
         cpo = cfg.cpo
         assert cpo is not None
         gamma = self.current_kl_to_leader
-        denom_l = cfg.alpha + cfg.beta + 1e-12
+        alpha = self.current_alpha
+        denom_l = alpha + cfg.beta + 1e-12
         k_followers = cpo.num_followers
         alphas_f = torch.tensor(
-            [cfg.alpha * s for s in cpo.follower_scales()],
+            [alpha * s for s in cpo.follower_scales()],
             device=dev, dtype=torch.float32,
         )
         denoms_f = (alphas_f + cfg.beta + gamma + 1e-12).view(1, k_followers, 1)
@@ -1352,9 +1463,10 @@ class KlentTrainer:
         cpo = cfg.cpo
         assert cpo is not None
         gamma = self.current_kl_to_leader
+        alpha = self.current_alpha
         k_followers = cpo.num_followers
         alphas_f = torch.tensor(
-            [cfg.alpha * s for s in cpo.follower_scales()],
+            [alpha * s for s in cpo.follower_scales()],
             device=dev, dtype=torch.float32,
         )
         denoms_f = (alphas_f + cfg.beta + gamma + 1e-12).view(1, k_followers, 1)
@@ -1495,7 +1607,8 @@ class KlentTrainer:
         cpo = cfg.cpo
         assert cpo is not None
         gamma = self.current_kl_to_leader
-        denom_l = cfg.alpha + cfg.beta + 1e-12
+        alpha = self.current_alpha
+        denom_l = alpha + cfg.beta + 1e-12
         k_followers = cpo.num_followers
         mask_all = store.tensors["mask"]
         actions_all = store.tensors["actions"]
@@ -1510,7 +1623,7 @@ class KlentTrainer:
 
         with torch.cuda.device(dev):
             alphas_f = torch.tensor(
-                [cfg.alpha * s for s in cpo.follower_scales()],
+                [alpha * s for s in cpo.follower_scales()],
                 device=dev, dtype=torch.float32,
             )
             denoms_f = (alphas_f + cfg.beta + gamma + 1e-12).view(1, k_followers, 1)
@@ -1661,8 +1774,9 @@ class KlentTrainer:
         assert beh_all is not None and w_l_pi_all is not None
 
         with torch.cuda.device(dev):
+            alpha = self.current_alpha
             alphas_f = torch.tensor(
-                [cfg.alpha * s for s in cpo.follower_scales()],
+                [alpha * s for s in cpo.follower_scales()],
                 device=dev, dtype=torch.float32,
             )
             denoms_f = (alphas_f + cfg.beta + gamma + 1e-12).view(1, k_followers, 1)
@@ -2410,6 +2524,7 @@ class KlentTrainer:
         out = {k: v / max(1, batches) for k, v in totals.items()}
         kl_fl_cnt = stat_totals["cpo_kl_fl_cnt"]
         out.update({
+            "alpha": float(self.current_alpha),
             "samples": float(n),
             "ent0": stat_totals["ent0"] / n,
             "ent1": stat_totals["ent1"] / n,

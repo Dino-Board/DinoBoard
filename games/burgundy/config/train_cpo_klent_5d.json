@@ -14,6 +14,12 @@
     "algorithm": "klent",
     "klent": {
       "alpha": 0.03,
+      "alpha_schedule": {
+        "type": "cosine",
+        "alpha_min": 0.015,
+        "start_step": 16201,
+        "end_step": 23400
+      },
       "beta": 1.0,
       "epochs": 1,
       "minibatch_size": 4096,
@@ -25,7 +31,7 @@
         "kl_to_leader": 0.09,
         "ess_target": 0.88,
         "kl_to_leader_lr": 0.02,
-        "kl_to_leader_min": 0.012,
+        "kl_to_leader_min": 0.004,
         "kl_to_leader_max": 0.6,
         "leader_episode_ratio": 0.36,
         "matchup_mode": "vs_leader",
@@ -50,12 +56,12 @@
       "momentum": 0.95,
       "ns_steps": 5
     },
-    "steps": 26800,
+    "steps": 23400,
     "episodes_per_step": 512,
     "batch_size": 2048,
     "train_batches_per_step": 16,
     "replay_buffer_size": 262144,
-    "learning_rate": 6.3e-05,
+    "learning_rate": 9.525e-05,
     "lr_schedule": {
       "type": "cosine",
       "lr_min": 6e-06

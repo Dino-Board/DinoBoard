@@ -56,7 +56,9 @@ from .config import (
     parse_compact_replay,
     parse_midgame_start,
     parse_opening_exploration,
+    parse_replay_schedule,
     parse_selfplay_search,
+    schedule_replay_batches,
     selfplay_exploration_args,
 )
 from .cpo import (
@@ -66,7 +68,7 @@ from .cpo import (
     PpoCpoFollowerSelfplayWrapper,
     split_cpo_episodes,
 )
-from .klent import KlentQHead, KlentSelfplayWrapper, KlentTrainer, parse_klent_config
+from .klent import KlentQHead, KlentSelfplayWrapper, KlentTrainer, compute_klent_alpha, parse_klent_config
 from .mcts_profile import MctsProfile, apply_profile_overrides, max_game_plies, profile_as_dict, resolve_profile
 from .model import (
     BELIEF_SEQUENCE_LOSS,
@@ -757,10 +759,29 @@ def run_training_loop(
     else:
         latest_exporter.export(export_net, initial_onnx, feature_dim, _fp16_sidecar(initial_onnx))
         current_model_path = str(initial_onnx)
+    def _klent_alpha_for_step(target_step: int) -> float:
+        assert klent_cfg is not None
+        return compute_klent_alpha(klent_cfg, target_step, steps)
+
+    initial_klent_alpha = _klent_alpha_for_step(start_step) if klent_cfg is not None else 0.0
+    if klent_cfg is not None and klent_cfg.alpha_schedule is not None:
+        sched = klent_cfg.alpha_schedule
+        eff_end = sched.end_step if sched.end_step > 0 else steps
+        logger.info(
+            f"KLENT alpha_schedule: type={sched.type}, alpha={klent_cfg.alpha} -> "
+            f"alpha_min={sched.alpha_min} over steps {sched.start_step}..{eff_end} "
+            f"(alpha_at_start_step[{start_step}]={initial_klent_alpha:.5f})"
+        )
+
     klent_selfplay_onnx = models_dir / "model_klent_selfplay.onnx"
-    if klent_exporter is not None and klent_cfg is not None and export_klent_q_head is not None:
+    klent_selfplay_wrapper: KlentSelfplayWrapper | None = (
+        KlentSelfplayWrapper(export_net, export_klent_q_head, initial_klent_alpha, klent_cfg.beta)
+        if (klent_exporter is not None and klent_cfg is not None and export_klent_q_head is not None)
+        else None
+    )
+    if klent_exporter is not None and klent_selfplay_wrapper is not None:
         klent_exporter.export(
-            KlentSelfplayWrapper(export_net, export_klent_q_head, klent_cfg.alpha, klent_cfg.beta),
+            klent_selfplay_wrapper,
             klent_selfplay_onnx, feature_dim, _fp16_sidecar(klent_selfplay_onnx))
 
     klent_trainer: KlentTrainer | None = None
@@ -786,37 +807,43 @@ def run_training_loop(
     cpo_fused_wrapper: FusedKlentCpoSelfplayWrapper | None = (
         FusedKlentCpoSelfplayWrapper(
             export_net, export_klent_q_head, export_cpo_heads,
-            klent_cfg.alpha, klent_cfg.beta, initial_cpo_gamma, cpo_cfg.follower_scales(),
+            initial_klent_alpha, klent_cfg.beta, initial_cpo_gamma, cpo_cfg.follower_scales(),
         )
         if (use_fused_klent_cpo and klent_cfg is not None and export_klent_q_head is not None
             and cpo_cfg is not None and export_cpo_heads is not None)
         else None
     )
 
-    def _export_cpo_fused_onnx(*, write_fp32: bool = True) -> None:
+    def _export_cpo_fused_onnx(*, alpha: float | None = None, write_fp32: bool = True) -> None:
         if cpo_fused_exporter is None or cpo_fused_wrapper is None:
             return
         assert klent_cfg is not None and cpo_cfg is not None
-        cpo_fused_wrapper.set_hyperparams(klent_cfg.alpha, _active_cpo_gamma())
+        eff_alpha = initial_klent_alpha if alpha is None else float(alpha)
+        cpo_fused_wrapper.set_hyperparams(eff_alpha, _active_cpo_gamma())
         cpo_fused_exporter.export(
             cpo_fused_wrapper, cpo_fused_selfplay_onnx, feature_dim,
             _fp16_sidecar(cpo_fused_selfplay_onnx), write_fp32=write_fp32,
         )
 
-    _export_cpo_fused_onnx(write_fp32=not make_fp16)
+    _export_cpo_fused_onnx(alpha=initial_klent_alpha, write_fp32=not make_fp16)
 
-    def _export_cpo_followers_onnx(*, write_fp32: bool = True) -> list[str]:
+    def _export_cpo_followers_onnx(*, alpha: float | None = None, write_fp32: bool = True) -> list[str]:
         if use_fused_klent_cpo or cpo_cfg is None or export_cpo_heads is None:
             return []
         paths: list[str] = []
         scales = cpo_cfg.follower_scales()
         gamma = _active_cpo_gamma()
+        eff_alpha = (
+            (initial_klent_alpha if alpha is None else float(alpha))
+            if klent_cfg is not None
+            else 0.0
+        )
         for fi in range(cpo_cfg.num_followers):
             fp = models_dir / f"model_cpo_follower_{fi}.onnx"
             if klent_cfg is not None:
                 wrapper: torch.nn.Module = KlentCpoFollowerSelfplayWrapper(
                     export_net, export_cpo_heads, fi,
-                    alpha_i=klent_cfg.alpha * scales[fi],
+                    alpha_i=eff_alpha * scales[fi],
                     beta=klent_cfg.beta,
                     kl_to_leader=gamma,
                 )
@@ -828,7 +855,7 @@ def run_training_loop(
             paths.append(str(fp))
         return paths
 
-    cpo_follower_onnx_paths = _export_cpo_followers_onnx()
+    cpo_follower_onnx_paths = _export_cpo_followers_onnx(alpha=initial_klent_alpha)
 
     # Scheduling parameters (three-segment: hold → linear decay → zero).
     # heuristic_guidance lives at train.json's top level (it is a training
@@ -1092,12 +1119,38 @@ def run_training_loop(
     import dinoboard_engine as _engine
     meta = _engine.game_metadata(game_id)
     belief_enabled = meta["has_belief_extractor"] and "belief" in train_config
+    has_guided_mcts_steps = heuristic_guidance_initial > 0 and (
+        guidance_until is not None or heuristic_guidance_steps > 0
+    )
+    require_pv_replay = (ppo_trainer is None and klent_trainer is None) or has_guided_mcts_steps
+    pv_target_replay_ratio, belief_target_replay_ratio, static_train_batches = parse_replay_schedule(
+        train_cfg,
+        require_pv=require_pv_replay,
+        require_belief=belief_enabled,
+    )
+    pv_replay_debt = (
+        float(resume_ckpt.get("pv_replay_debt", 0.0))
+        if (resume_ckpt is not None and pv_target_replay_ratio is not None)
+        else 0.0
+    )
+    belief_replay_debt = 0.0
+    warned_high_playout_cap_reuse = False
+    if pv_target_replay_ratio is not None or belief_target_replay_ratio is not None:
+        override_note = (
+            f" (overrides static train_batches_per_step={static_train_batches})"
+            if static_train_batches is not None
+            else ""
+        )
+        logger.info(
+            f"Replay schedule: target_replay_ratio={pv_target_replay_ratio}, "
+            f"belief_target_replay_ratio={belief_target_replay_ratio}{override_note}"
+        )
     belief_net = None
     belief_optimizer = None
     belief_buffer: deque[tuple] | None = None  # lists, or ndarrays under compact_replay
     belief_lr_schedule = None
     belief_batch_size = 1024
-    belief_batches_per_step = 1
+    belief_batches_per_step = static_train_batches or 1
     belief_class_count = meta["belief_logit_count"]  # (N-1) * K — used for shape check
     current_belief_model_path = ""
     if belief_enabled:
@@ -1118,7 +1171,7 @@ def run_training_loop(
         belief_lr_init = learning_rate
         belief_lr_schedule = lr_schedule
         belief_batch_size = batch_size
-        belief_batches_per_step = int(train_cfg["train_batches_per_step"])
+        belief_batches_per_step = static_train_batches or 1
         belief_loss_kind = str(b_train["loss"])
         belief_weight_decay = weight_decay
         belief_params = list(belief_net.parameters())
@@ -1136,6 +1189,8 @@ def run_training_loop(
             belief_net.load_state_dict(b_ckpt["model_state_dict"])
             belief_optimizer.load_state_dict(b_ckpt["optimizer_state_dict"])
             belief_expected_step = int(b_ckpt.get("step", start_step - 1))
+            if belief_target_replay_ratio is not None:
+                belief_replay_debt = float(b_ckpt.get("belief_replay_debt", 0.0))
             logger.info(
                 f"Resume: belief restored from {resume_belief_path} "
                 f"(last step={b_ckpt.get('step', '?')})"
@@ -1903,6 +1958,8 @@ def run_training_loop(
 
             ppo_metrics = None
             klent_metrics = None
+            train_batches = 0
+            pv_reuse = 0.0
             if not on_policy_step:
                 # Sample-then-tensorize: convert ONLY the sampled minibatch to
                 # tensors each step, not the whole replay buffer. Tensorizing all
@@ -1914,7 +1971,31 @@ def run_training_loop(
                 buf = list(replay_buffer)
                 n = len(buf)
                 grad_clip = train_cfg.get("grad_clip_norm", 1.0)
-                train_batches = train_cfg["train_batches_per_step"]
+                train_batches, pv_replay_debt = schedule_replay_batches(
+                    step_samples,
+                    n,
+                    batch_size,
+                    pv_target_replay_ratio,
+                    static_train_batches,
+                    pv_replay_debt,
+                )
+                pv_drawn = train_batches * min(batch_size, n)
+                pv_reuse = pv_drawn / step_samples if step_samples > 0 else 0.0
+                if (
+                    pv_target_replay_ratio is None
+                    and playout_cap is not None
+                    and not warned_high_playout_cap_reuse
+                    and step_samples > 0
+                    and pv_reuse > 2.0
+                ):
+                    warned_high_playout_cap_reuse = True
+                    logger.warning(
+                        f"Step {step}: playout_cap (full_search_prob={playout_cap['full_search_prob']}) "
+                        f"recorded {step_samples} full-search samples while static "
+                        f"train_batches_per_step={train_batches} drew {pv_drawn} samples "
+                        f"(reuse={pv_reuse:.2f}x > 2.0x value-overfit risk). Set "
+                        f"training.target_replay_ratio (e.g. 0.8) to auto-scale batches."
+                    )
                 net.train()
                 if score_head is not None:
                     score_head.train()
@@ -2049,7 +2130,8 @@ def run_training_loop(
                 klent_metrics = klent_trainer.update(
                     net, klent_q_head, optimizer, episodes, step, grad_clip,
                     ema_update_fn=_ema_klent_step if ema_net is not None else None,
-                    cpo_heads=cpo_heads)
+                    cpo_heads=cpo_heads,
+                    total_steps=steps)
                 n = step_samples = int(klent_metrics["samples"])
                 avg_policy_loss = klent_metrics["policy_loss"]
                 avg_value_loss = klent_metrics["value_loss"]
@@ -2079,7 +2161,7 @@ def run_training_loop(
             _export_mods: list[tuple[torch.nn.Module, torch.device]] = []
             if _need_cpu_move:
                 _seen_mod_ids: set[int] = set()
-                for _m in (export_net, export_klent_q_head, export_cpo_heads, cpo_fused_wrapper):
+                for _m in (export_net, export_klent_q_head, export_cpo_heads, cpo_fused_wrapper, klent_selfplay_wrapper):
                     if _m is not None and id(_m) not in _seen_mod_ids:
                         _seen_mod_ids.add(id(_m))
                         _p = next(_m.parameters(), None)
@@ -2093,18 +2175,26 @@ def run_training_loop(
                     latest_exporter.export(
                         export_net, latest_onnx, feature_dim, _fp16_sidecar(latest_onnx))
                     current_model_path = str(latest_onnx)
+                next_klent_alpha = (
+                    _klent_alpha_for_step(min(steps, step + 1))
+                    if klent_cfg is not None
+                    else 0.0
+                )
                 if use_fused_klent_cpo:
-                    _export_cpo_fused_onnx(write_fp32=not make_fp16)
-                if klent_exporter is not None and klent_cfg is not None and export_klent_q_head is not None:
+                    _export_cpo_fused_onnx(alpha=next_klent_alpha, write_fp32=not make_fp16)
+                if klent_exporter is not None and klent_selfplay_wrapper is not None:
+                    klent_selfplay_wrapper.set_hyperparams(next_klent_alpha)
                     klent_exporter.export(
-                        KlentSelfplayWrapper(export_net, export_klent_q_head, klent_cfg.alpha, klent_cfg.beta),
+                        klent_selfplay_wrapper,
                         klent_selfplay_onnx,
                         feature_dim,
                         _fp16_sidecar(klent_selfplay_onnx),
                         write_fp32=not make_fp16,
                     )
                 if cpo_cfg is not None and export_cpo_heads is not None:
-                    cpo_follower_onnx_paths = _export_cpo_followers_onnx(write_fp32=not make_fp16)
+                    cpo_follower_onnx_paths = _export_cpo_followers_onnx(
+                        alpha=next_klent_alpha, write_fp32=not make_fp16
+                    )
             finally:
                 for _m, _orig_dev in _export_mods:
                     _m.to(_orig_dev)
@@ -2148,48 +2238,72 @@ def run_training_loop(
             # the multiset id derived from hand_counts; remaining[R] is unused
             # by the trainer (only needed at sim entry for feasibility masking).
             belief_loss_val = None
+            belief_step_batches = 0
+            belief_reuse = 0.0
             if belief_enabled and belief_buffer:
-                belief_lr = compute_lr(step, steps, belief_lr_init, belief_lr_schedule)
-                for pg in belief_optimizer.param_groups:
-                    pg["lr"] = belief_lr
-                if belief_loss_kind == BELIEF_SEQUENCE_LOSS:
-                    belief_loss_val, belief_uniform_val = _train_belief_step_sequence(
-                        belief_net, belief_optimizer, belief_buffer,
-                        layout=meta["belief_sequence_layout"],
-                        batch_size=belief_batch_size,
-                        batches_per_step=belief_batches_per_step,
-                        grad_clip=train_cfg.get("grad_clip_norm", 1.0),
-                    )
-                else:
-                    belief_loss_val = _train_belief_step(
-                        belief_net, belief_optimizer, belief_buffer,
-                        num_players=num_players, K=belief_K,
-                        batch_size=belief_batch_size,
-                        batches_per_step=belief_batches_per_step,
-                        grad_clip=train_cfg.get("grad_clip_norm", 1.0),
-                        loss=belief_loss_kind,
-                    )
-                if not math.isfinite(belief_loss_val):
-                    raise RuntimeError(
-                        f"belief loss diverged: {belief_loss_val} — abort to "
-                        "prevent training-on-NaN drift (Plan §2.4)"
-                    )
+                belief_buf_n = len(belief_buffer)
+                belief_step_batches, belief_replay_debt = schedule_replay_batches(
+                    belief_step_samples,
+                    belief_buf_n,
+                    belief_batch_size,
+                    belief_target_replay_ratio,
+                    belief_batches_per_step,
+                    belief_replay_debt,
+                )
+                belief_drawn = belief_step_batches * min(belief_batch_size, belief_buf_n)
+                belief_reuse = belief_drawn / belief_step_samples if belief_step_samples > 0 else 0.0
                 belief_latest = models_dir / "belief_latest.onnx"
-                assert belief_exporter is not None
-                belief_exporter.export(belief_net, belief_latest, belief_in)
-                current_belief_model_path = str(belief_latest)
-                if step % save_every == 0:
+                if belief_step_batches > 0:
+                    belief_lr = compute_lr(step, steps, belief_lr_init, belief_lr_schedule)
+                    for pg in belief_optimizer.param_groups:
+                        pg["lr"] = belief_lr
+                    if belief_loss_kind == BELIEF_SEQUENCE_LOSS:
+                        belief_loss_val, belief_uniform_val = _train_belief_step_sequence(
+                            belief_net, belief_optimizer, belief_buffer,
+                            layout=meta["belief_sequence_layout"],
+                            batch_size=belief_batch_size,
+                            batches_per_step=belief_step_batches,
+                            grad_clip=train_cfg.get("grad_clip_norm", 1.0),
+                        )
+                    else:
+                        belief_loss_val = _train_belief_step(
+                            belief_net, belief_optimizer, belief_buffer,
+                            num_players=num_players, K=belief_K,
+                            batch_size=belief_batch_size,
+                            batches_per_step=belief_step_batches,
+                            grad_clip=train_cfg.get("grad_clip_norm", 1.0),
+                            loss=belief_loss_kind,
+                        )
+                    if not math.isfinite(belief_loss_val):
+                        raise RuntimeError(
+                            f"belief loss diverged: {belief_loss_val} — abort to "
+                            "prevent training-on-NaN drift (Plan §2.4)"
+                        )
+                    assert belief_exporter is not None
+                    belief_exporter.export(belief_net, belief_latest, belief_in)
+                    current_belief_model_path = str(belief_latest)
+                elif not belief_latest.exists():
+                    assert belief_exporter is not None
+                    belief_exporter.export(belief_net, belief_latest, belief_in)
+                    current_belief_model_path = str(belief_latest)
+                if step % save_every == 0 and belief_latest.exists():
                     with atomic_write(models_dir / f"belief_step_{step:05d}.onnx") as tmp:
                         shutil.copy2(belief_latest, tmp)
 
             elapsed = time.perf_counter() - t0
             train_elapsed = time.perf_counter() - t_train_start
+            samples_col = f"episodes={len(episodes)}, samples={n}"
+            if not on_policy_step:
+                samples_col += (
+                    f", step_samples={step_samples}, batches={train_batches}, "
+                    f"reuse={pv_reuse:.2f}"
+                )
             log_parts = [
                 f"Step {step}/{steps}: p_loss={avg_policy_loss:.4f}, "
                 f"v_loss={avg_value_loss:.4f}"
                 + (f", s_loss={avg_score_loss:.4f}" if score_head is not None else "")
                 + (f", sb_loss={avg_breakdown_loss:.4f}" if breakdown_head is not None else ""),
-                f"episodes={len(episodes)}, samples={n}",
+                samples_col,
                 # pX = (z+1)/N share accumulated over episodes; total over p
                 # equals len(episodes). One decimal — share is fractional.
                 ", ".join(f"p{p}={per_player_wins[p]:.1f}" for p in range(num_players)),
@@ -2242,7 +2356,8 @@ def run_training_loop(
                 log_parts.append(
                     f"klent: q_loss={klent_metrics['q_loss']:.4f}, ent0={klent_metrics['ent0']:.3f}, "
                     f"ent1={klent_metrics['ent1']:.3f}, kl={klent_metrics['kl']:.4f}, "
-                    f"q_ev={klent_metrics['q_ev']:.3f}, mb={klent_metrics['minibatches']:.0f}")
+                    f"q_ev={klent_metrics['q_ev']:.3f}, mb={klent_metrics['minibatches']:.0f}, "
+                    f"alpha={klent_metrics['alpha']:.5f}")
                 if "cpo_ess" in klent_metrics:
                     gamma_part = (
                         f", gamma={klent_metrics['cpo_gamma']:.4f}"
@@ -2265,16 +2380,21 @@ def run_training_loop(
                     f"mid_eps={len(midgame_plies_list)}, mid_plies={avg_mid:.1f}")
             if belief_enabled:
                 buf_n = len(belief_buffer) if belief_buffer is not None else 0
+                b_sched_col = (
+                    f", b_batches={belief_step_batches}, b_reuse={belief_reuse:.2f}"
+                    if belief_step_samples > 0
+                    else ""
+                )
                 if belief_loss_val is not None:
                     log_parts.append(
                         f"b_loss={belief_loss_val:.4f}, b_buf={buf_n}, "
-                        f"b_step={belief_step_samples}"
+                        f"b_step={belief_step_samples}{b_sched_col}"
                     )
                     if belief_loss_kind == BELIEF_SEQUENCE_LOSS:
                         # Nats per hidden element the net gains over a uniform deal.
                         log_parts.append(f"b_gain={belief_uniform_val - belief_loss_val:.4f}")
                 else:
-                    log_parts.append(f"b_buf={buf_n}, b_step={belief_step_samples}")
+                    log_parts.append(f"b_buf={buf_n}, b_step={belief_step_samples}{b_sched_col}")
             # Game-defined per-episode stats (averaged over the step's
             # episodes). Splendor's extractor returns {"turns": main_actions
             # / num_players}, which excludes return-token sub-actions and
@@ -2317,6 +2437,11 @@ def run_training_loop(
                         is_ppo_step=ppo_step,
                         is_klent_step=klent_step,
                         klent_cfg=klent_cfg,
+                        klent_alpha=(
+                            float(klent_metrics["alpha"])
+                            if klent_metrics is not None and "alpha" in klent_metrics
+                            else (_klent_alpha_for_step(step) if klent_cfg is not None else None)
+                        ),
                         klent_q_head=export_klent_q_head,
                         cpo_cfg=cpo_cfg,
                         cpo_heads=export_cpo_heads,
@@ -2445,6 +2570,7 @@ def run_training_loop(
                     "model_state_dict": net.state_dict(),
                     "optimizer_state_dict": optimizer.state_dict(),
                     "guidance_trigger_step": guidance_trigger_step,
+                    "pv_replay_debt": pv_replay_debt,
                 }
                 if score_head is not None:
                     checkpoint["score_head_state_dict"] = score_head.state_dict()
@@ -2472,6 +2598,7 @@ def run_training_loop(
                         "step": step,
                         "model_state_dict": belief_net.state_dict(),
                         "optimizer_state_dict": belief_optimizer.state_dict(),
+                        "belief_replay_debt": belief_replay_debt,
                     }
                     with atomic_write(output_dir / "belief_checkpoint.pt") as tmp:
                         torch.save(belief_checkpoint, tmp)

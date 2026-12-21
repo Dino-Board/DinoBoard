@@ -28,12 +28,16 @@ WINDOW = 5
 # this filter is treated as a game-defined custom metric from
 # episode_stats_extractor.
 STANDARD_FIELDS = {
-    "p_loss", "v_loss", "episodes", "samples", "p0", "p1", "p2", "p3",
+    "p_loss", "v_loss", "s_loss", "sb_loss",
+    "episodes", "samples", "step_samples", "batches", "reuse",
+    "p0", "p1", "p2", "p3",
     "draw", "plies", "cap_hits", "sims", "lr",
-    "b_loss", "b_buf", "b_step", "time", "selfplay", "train",
+    "b_loss", "b_buf", "b_step", "b_batches", "b_reuse", "b_gain",
+    "time", "selfplay", "train", "sp_wait", "async_lag",
     "h_ratio", "f_ratio", "ts",
     # search-diversity read-out and opening-exploration counters
-    "prior_ent", "prior_top1", "search_ent", "policy_kl", "expl_eps", "expl_plies",
+    "prior_ent", "prior_top1", "search_ent", "policy_kl",
+    "expl_eps", "expl_plies", "mid_eps", "mid_plies", "alpha",
 }
 
 

@@ -1,0 +1,79 @@
+{
+  "game_id": "splendor",
+  "target_move_budget_sec": 3.0,
+  "reference_hardware": "NVIDIA RTX 4070 Ti SUPER (CUDA + DINO_PREFER_FP16=1 + CUDA Graphs) / AMD Ryzen 9 9950X3D (8 intra threads on CPU)",
+  "default_profile": "tok_mcts",
+  "profiles": {
+    "tok_mcts": {
+      "status": "tuned_3s_gumbel",
+      "variant": "splendor_tok",
+      "model": "games/splendor/model/splendor_tok_2p.onnx",
+      "budget_mode": "fixed_simulations",
+      "simulations_3s": 111000,
+      "time_limit_ms": 0,
+      "world_cap": 256,
+      "c_puct": 1.6,
+      "fpu_reduction": null,
+      "opponent_selection": "puct",
+      "temperature": 0.0,
+      "gpu": {
+        "leaf_batch_size": 256,
+        "sims_per_sec": 37000,
+        "prefer_fp16": true
+      },
+      "cpu": {
+        "leaf_batch_size": 32,
+        "sims_per_sec": 2250,
+        "intra_op_num_threads": 8
+      },
+      "search": {
+        "algorithm": "gumbel",
+        "gumbel_num_considered": 16,
+        "gumbel_c_visit": 50.0,
+        "gumbel_c_scale": 0.5,
+        "gumbel_batch_slices": true,
+        "gumbel_noise": false
+      },
+      "endgame_solver": {
+        "tail_solve_enabled": false,
+        "note": "Must keep tail_solve disabled in imperfect-information online play (hidden deck reserves can trigger false 1-world ProvenWin)."
+      },
+      "notes": "Default BGA/HullQin 3.0s production profile (jx5). Calibrated P50 ~2.59s / P90 ~3.05s at 111k sims."
+    },
+    "tok_klent": {
+      "status": "tuned_3s_gumbel",
+      "variant": "splendor_tok",
+      "model": "games/splendor/model/splendor_tok_klent_2p.onnx",
+      "budget_mode": "fixed_simulations",
+      "simulations_3s": 111000,
+      "time_limit_ms": 0,
+      "world_cap": 256,
+      "c_puct": 1.6,
+      "fpu_reduction": null,
+      "opponent_selection": "puct",
+      "temperature": 0.0,
+      "gpu": {
+        "leaf_batch_size": 256,
+        "sims_per_sec": 37000,
+        "prefer_fp16": true
+      },
+      "cpu": {
+        "leaf_batch_size": 32,
+        "sims_per_sec": 2250,
+        "intra_op_num_threads": 8
+      },
+      "search": {
+        "algorithm": "gumbel",
+        "gumbel_num_considered": 16,
+        "gumbel_c_visit": 50.0,
+        "gumbel_c_scale": 1.0,
+        "gumbel_batch_slices": true,
+        "gumbel_noise": false
+      },
+      "endgame_solver": {
+        "tail_solve_enabled": false
+      },
+      "notes": "Dedicated 3.0s Gumbel optimum for 4M CPO-KLENT checkpoint (jx5_klent): sharper KLENT prior pairs with c_scale=1.0."
+    }
+  }
+}

@@ -1,16 +1,16 @@
 {
   "web_expert": {
-    "simulations": 192,
+    "simulations": 100,
     "world_cap": 32,
     "temperature": 0.0
   },
   "web_casual": {
-    "simulations": 48,
+    "simulations": 100,
     "world_cap": 16,
     "temperature": 0.15
   },
   "analysis": {
-    "simulations": 256,
+    "simulations": 100,
     "world_cap": 32
   }
 }

@@ -1,0 +1,41 @@
+{
+  "game_id": "wingspan",
+  "target_move_budget_sec": 3.0,
+  "reference_hardware": "NVIDIA RTX 4070 Ti SUPER (CUDA + DINO_PREFER_FP16=1 + CUDA Graphs) / AMD Ryzen 9 9950X3D (8 intra threads on CPU)",
+  "default_profile": "default",
+  "profiles": {
+    "default": {
+      "status": "calibrated_3s_gumbel",
+      "variant": "wingspan",
+      "model": "games/wingspan/model/wingspan_2p.onnx",
+      "belief_model": "games/wingspan/model/wingspan_belief_2p.onnx",
+      "budget_mode": "fixed_simulations",
+      "simulations_3s": 54000,
+      "time_limit_ms": 0,
+      "world_cap": 256,
+      "c_puct": 1.4,
+      "fpu_reduction": 0.2,
+      "opponent_selection": "puct",
+      "temperature": 0.0,
+      "gpu": {
+        "leaf_batch_size": 64,
+        "sims_per_sec": 18000,
+        "prefer_fp16": true
+      },
+      "cpu": {
+        "leaf_batch_size": 16,
+        "sims_per_sec": 1200,
+        "intra_op_num_threads": 8
+      },
+      "search": {
+        "algorithm": "gumbel",
+        "gumbel_num_considered": 16,
+        "gumbel_c_visit": 50.0,
+        "gumbel_c_scale": 1.0,
+        "gumbel_batch_slices": true,
+        "gumbel_noise": false
+      },
+      "notes": "3.0s Gumbel baseline (18k sims/s * 3.0s = 54k sims at leaf_batch_size=64); re-tune (c, m, w) after V1/V2 training completes."
+    }
+  }
+}

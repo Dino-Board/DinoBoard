@@ -763,3 +763,130 @@ def test_p3c_retrace_contraction_no_blowup_and_default_kl_lr():
     assert bool(torch.all((v_all >= -1.0) & (v_all <= 1.0)))
     assert torch.allclose(q_all, torch.ones_like(q_all), atol=1e-6)
     assert torch.allclose(v_all, torch.ones_like(v_all), atol=1e-6)
+
+
+def test_klent_alpha_schedule_math_and_e2e_pipeline(tmp_path: Path, caplog):
+    import re
+    import onnxruntime as ort
+    from training.cli import find_game_config, find_heuristic_config, find_train_config
+    from training.klent import KlentSelfplayWrapper, compute_klent_alpha
+    from training.model import FastOnnxExporter, export_onnx
+    from training.pipeline import run_training_loop
+
+    base_klent = {
+        "alpha": 0.045,
+        "beta": 1.0,
+        "epochs": 1,
+        "minibatch_size": 32,
+        "q_loss_weight": 1.0,
+        "value_loss_weight": 0.5,
+        "zero_init_q": True,
+    }
+    cfg_cos = parse_klent_config({
+        "algorithm": "klent",
+        "klent": {
+            **base_klent,
+            "alpha_schedule": {"type": "cosine", "alpha_min": 0.015, "hold_steps": 2, "end_step": 12},
+        },
+    })
+    assert cfg_cos is not None and cfg_cos.alpha_schedule is not None
+    assert compute_klent_alpha(cfg_cos, 1, 20) == pytest.approx(0.045)
+    assert compute_klent_alpha(cfg_cos, 2, 20) == pytest.approx(0.045)
+    assert compute_klent_alpha(cfg_cos, 7, 20) == pytest.approx(0.030)
+    assert compute_klent_alpha(cfg_cos, 12, 20) == pytest.approx(0.015)
+    assert compute_klent_alpha(cfg_cos, 20, 20) == pytest.approx(0.015)
+
+    for bad_sched in (
+        {"type": "cosine"},
+        {"type": "cosine", "alpha_min": 0.06},
+        {"type": "cosine", "alpha_min": -0.01},
+        {"type": "cosine", "alpha_min": 0.015, "start_step": 2, "hold_steps": 2},
+        {"type": "cosine", "alpha_min": 0.015, "start_step": 10, "end_step": 5},
+    ):
+        with pytest.raises(ValueError):
+            parse_klent_config({"algorithm": "klent", "klent": {**base_klent, "alpha_schedule": bad_sched}})
+
+    # Verify FastOnnxExporter updates KlentSelfplayWrapper alpha buffer in-place without stale graph constants.
+    net = create_model_from_config({"type": "mlp", "hidden_layers": [16, 16]}, input_dim=9, policy_dim=9, num_players=2)
+    qh = KlentQHead(net, 9, zero_init=False)
+    wrap = KlentSelfplayWrapper(net, qh, alpha=0.045, beta=1.0)
+    fast_ex = FastOnnxExporter(export_onnx, make_fp16=False)
+    p_onnx = tmp_path / "klent_sp.onnx"
+    fast_ex.export(wrap, p_onnx, 9)
+    wrap.set_hyperparams(0.015)
+    fast_ex.export(wrap, p_onnx, 9)
+    x_np = np.ones((2, 9), dtype=np.float32)
+    with torch.no_grad():
+        ref_logits, _ = wrap(torch.from_numpy(x_np))
+    sess = ort.InferenceSession(str(p_onnx), providers=["CPUExecutionProvider"])
+    ort_logits = sess.run(None, {"features": x_np})[0]
+    np.testing.assert_allclose(ort_logits, ref_logits.numpy(), rtol=1e-5, atol=1e-5)
+
+    # End-to-end CPO-KLENT pipeline run with alpha_schedule over 3 steps.
+    caplog.set_level("INFO", logger="training.pipeline")
+    train_cfg, _ = find_train_config("tictactoe")
+    train_cfg["heuristic"] = {"named": {"random": {"type": "rule"}}, "selectors": {"eval_vs_heuristic": {"name": "random", "temperature": 0.0}, "web": {"name": "random", "temperature": 0.0}}}
+    train_cfg["heuristic_guidance"] = {"name": "random", "hold_steps": 0, "steps": 0, "initial_ratio": 0.0, "temperature": 0.0}
+    train_cfg["network"] = {"type": "mlp", "hidden_layers": [16, 16]}
+    train_cfg["training"] = {
+        "algorithm": "klent",
+        "klent": {
+            **base_klent,
+            "alpha_schedule": {"type": "linear", "alpha_min": 0.015, "start_step": 1, "end_step": 3},
+            "cpo": {
+                "num_followers": 2,
+                "kl_to_leader": 0.08,
+                "ess_target": 0.88,
+                "kl_to_leader_lr": 0.02,
+                "kl_to_leader_min": 0.01,
+                "kl_to_leader_max": 0.3,
+                "leader_episode_ratio": 0.5,
+                "matchup_mode": "vs_leader",
+                "follower_self_ratio": 0.0,
+                "off_policy_weight": 0.75,
+                "is_clip": 1.0,
+                "follower_loss_weight": 1.0,
+                "follower_on_leader_weight": 0.25,
+                "follower_alpha_min_scale": 0.5,
+                "follower_alpha_max_scale": 2.0,
+                "diversity_coef": 0.02,
+                "init_noise_std": 0.02,
+            },
+        },
+        "steps": 3,
+        "episodes_per_step": 12,
+        "batch_size": 32,
+        "learning_rate": 0.001,
+        "selfplay_concurrency": {
+            "enabled": True,
+            "leaf_batch_size": 1,
+            "evaluator": {
+                "batch_size": 16,
+                "batch_timeout_us": 500,
+                "max_queue_size": 64,
+                "num_inference_threads": 1,
+                "intra_op_num_threads": 1,
+            },
+        },
+    }
+    out_dir = tmp_path / "run_alpha_sched"
+    run_training_loop(
+        game_id="tictactoe",
+        game_config=find_game_config("tictactoe"),
+        train_config=train_cfg,
+        output_dir=out_dir,
+        steps=3,
+        episodes_per_step=12,
+        eval_every=0,
+        eval_games=2,
+        max_workers=2,
+        batch_size=32,
+        learning_rate=0.001,
+        seed=19,
+    )
+    alphas_logged = [
+        float(re.search(r"alpha=([\d.]+)", r.getMessage()).group(1))
+        for r in caplog.records
+        if r.getMessage().startswith("Step ")
+    ]
+    assert alphas_logged == pytest.approx([0.045, 0.030, 0.015], abs=1e-5)

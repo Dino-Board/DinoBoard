@@ -1,0 +1,47 @@
+{
+  "game_id": "carcassonne",
+  "target_move_budget_sec": 3.0,
+  "reference_hardware": "NVIDIA RTX 4070 Ti SUPER (CUDA + DINO_PREFER_FP16=1 + CUDA Graphs) / AMD Ryzen 9 9950X3D (8 intra threads on CPU)",
+  "default_profile": "rtok_v2",
+  "profiles": {
+    "rtok_v2": {
+      "status": "tuned_3s_gumbel",
+      "variant": "carcassonne_rtok_v2",
+      "model": "games/carcassonne/model/carcassonne_rtok_v2_2p.onnx",
+      "budget_mode": "fixed_simulations",
+      "simulations_3s": 30000,
+      "time_limit_ms": 0,
+      "world_cap": 512,
+      "c_puct": 1.6,
+      "fpu_reduction": null,
+      "opponent_selection": "puct",
+      "temperature": 0.0,
+      "gpu": {
+        "leaf_batch_size": 128,
+        "sims_per_sec": 10000,
+        "prefer_fp16": true
+      },
+      "cpu": {
+        "leaf_batch_size": 32,
+        "sims_per_sec": 1350,
+        "intra_op_num_threads": 8
+      },
+      "search": {
+        "algorithm": "gumbel",
+        "gumbel_num_considered": 16,
+        "gumbel_c_visit": 50.0,
+        "gumbel_c_scale": 1.0,
+        "gumbel_batch_slices": true,
+        "gumbel_noise": false
+      },
+      "endgame_solver": {
+        "method": "GameSession.solve_endgame",
+        "enabled": true,
+        "max_bag_tiles": 4,
+        "time_limit_ms": 2200.0,
+        "note": "tie_as_draw=False on BGA (seat 1 wins ties), True on HullQin (shared victory); falls back to Gumbel search on 2.2s soft timeout."
+      },
+      "notes": "Stage 0 tile placement & Stage 1 meeple placement both run 30k-sim Gumbel at 3.0s."
+    }
+  }
+}

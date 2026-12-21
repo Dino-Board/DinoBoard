@@ -1,0 +1,40 @@
+{
+  "game_id": "burgundy",
+  "target_move_budget_sec": 3.0,
+  "reference_hardware": "NVIDIA RTX 4070 Ti SUPER (CUDA + DINO_PREFER_FP16=1 + CUDA Graphs) / AMD Ryzen 9 9950X3D (8 intra threads on CPU)",
+  "default_profile": "default",
+  "profiles": {
+    "default": {
+      "status": "tuned_3s_gumbel",
+      "variant": "burgundy",
+      "model": "games/burgundy/model/burgundy_2p.onnx",
+      "budget_mode": "fixed_simulations",
+      "simulations_3s": 61500,
+      "time_limit_ms": 0,
+      "world_cap": 256,
+      "c_puct": 1.4,
+      "fpu_reduction": 0.2,
+      "opponent_selection": "puct",
+      "temperature": 0.0,
+      "gpu": {
+        "leaf_batch_size": 128,
+        "sims_per_sec": 20500,
+        "prefer_fp16": true
+      },
+      "cpu": {
+        "leaf_batch_size": 8,
+        "sims_per_sec": 900,
+        "intra_op_num_threads": 8
+      },
+      "search": {
+        "algorithm": "gumbel",
+        "gumbel_num_considered": 16,
+        "gumbel_c_visit": 50.0,
+        "gumbel_c_scale": 2.0,
+        "gumbel_batch_slices": true,
+        "gumbel_noise": false
+      },
+      "notes": "400-game 3.0s equal-wall-clock validation: +34.7 Elo over puct=1.4 (67.3k sims, w=256) and +48.5 Elo over m=8."
+    }
+  }
+}
