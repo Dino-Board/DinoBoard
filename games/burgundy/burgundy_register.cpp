@@ -56,6 +56,7 @@ AnyMap serialize_burgundy(const IGameState& state) {
   m["board_id"] = std::any(static_cast<int>(d.board_id));
   m["board_number"] = std::any(static_cast<int>(d.board_id + 1));
   m["player_board_id"] = std::any(std::vector<int>{d.player_board_id[0], d.player_board_id[1]});
+  m["is_1st_edition"] = std::any(d.is_1st_edition ? 1 : 0);
   m["current_player"] = std::any(static_cast<int>(d.current_player));
   m["is_terminal"] = std::any(d.terminal);
   m["winner"] = std::any(static_cast<int>(d.winner));
@@ -256,6 +257,7 @@ extract_events_burgundy(const IGameState& before_ig, ActionId action,
 }
 
 // External state injector for exact differential testing:
+//   "set_edition <0|1|2019|1st>"
 //   "set_board <12 depot_tiles> <4 black_tiles> <white_die> <p0_d0> <p0_d1> <p1_d0> <p1_d1>"
 //   "set_round_dice <white_die> <p0_d0> <p0_d1> <p1_d0> <p1_d1>"
 //   "set_start_goods <p0_g0> <p0_g1> <p0_g2> <p1_g0> <p1_g1> <p1_g2>"
@@ -266,6 +268,18 @@ void load_burgundy_external(IGameState& state, const std::string& spec) {
   std::istringstream iss(spec);
   std::string cmd;
   iss >> cmd;
+  if (cmd == "set_edition") {
+    std::string val;
+    iss >> val;
+    if (val == "1" || val == "1st" || val == "true" || val == "2011" || val == "first") {
+      d.is_1st_edition = true;
+    } else if (val == "0" || val == "2019" || val == "false" || val == "2nd") {
+      d.is_1st_edition = false;
+    } else {
+      throw std::invalid_argument("burgundy external_state_loader: invalid set_edition value '" + val + "'");
+    }
+    return;
+  }
   if (cmd == "set_duchy_and_start") {
     int bid = 0, h0 = kStartCastleHex, h1 = kStartCastleHex;
     iss >> bid >> h0 >> h1;
@@ -320,10 +334,13 @@ void load_burgundy_external(IGameState& state, const std::string& spec) {
   throw std::invalid_argument("burgundy external_state_loader: unknown command '" + cmd + "'");
 }
 
-board_ai::GameBundle make_burgundy(const std::string& game_id, std::uint64_t seed) {
+board_ai::GameBundle make_burgundy(
+    const std::string& game_id,
+    std::uint64_t seed,
+    BurgundyState::EditionMode mode = BurgundyState::EditionMode::k2019) {
   board_ai::GameBundle b;
   b.game_id = game_id;
-  auto s = std::make_unique<BurgundyState>();
+  auto s = std::make_unique<BurgundyState>(mode);
   s->reset_with_seed(seed);
   b.state = std::move(s);
   b.rules = std::make_unique<BurgundyRules>();
@@ -425,6 +442,14 @@ board_ai::GameBundle make_burgundy(const std::string& game_id, std::uint64_t see
   return b;
 }
 
-board_ai::GameRegistrar reg_burgundy("burgundy", [](std::uint64_t seed) { return make_burgundy("burgundy", seed); });
+board_ai::GameRegistrar reg_burgundy("burgundy", [](std::uint64_t seed) {
+  return make_burgundy("burgundy", seed, BurgundyState::EditionMode::k2019);
+});
+board_ai::GameRegistrar reg_burgundy_1st("burgundy_1st", [](std::uint64_t seed) {
+  return make_burgundy("burgundy_1st", seed, BurgundyState::EditionMode::kFirst);
+});
+board_ai::GameRegistrar reg_burgundy_mix("burgundy_mix", [](std::uint64_t seed) {
+  return make_burgundy("burgundy_mix", seed, BurgundyState::EditionMode::kMixed50);
+});
 
 }  // namespace

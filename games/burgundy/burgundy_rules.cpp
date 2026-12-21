@@ -82,6 +82,83 @@ bool any_hex_legal_for_storage_slot(const PlayerState& ps, int board_id, int slo
   return false;
 }
 
+bool has_affordable_buy_tile(const BurgundyData& d, int seat) {
+  if (d.bought_this_turn) return false;
+  const auto& ps = d.players[at(seat)];
+  bool has_black = false;
+  for (int s = 0; s < kBlackSlots2P; ++s) {
+    if (d.black_tiles[at(s)] >= 0) { has_black = true; break; }
+  }
+  if (ps.silver >= 2 && has_black) return true;
+  if (ps.has_k(6)) {
+    bool has_depot = false;
+    for (int s = 0; s < kTotalDepotSlots; ++s) {
+      if (d.depot_tiles[at(s)] >= 0) { has_depot = true; break; }
+    }
+    if (ps.silver >= 2 && (has_black || has_depot)) return true;
+    if (!d.is_1st_edition && ps.workers >= 2 && (has_black || has_depot)) return true;
+  }
+  return false;
+}
+
+void append_legal_buy_actions(const BurgundyData& d, int seat, std::vector<ActionId>& out) {
+  if (!BurgundyRules::can_buy_tile_now(d, seat)) return;
+  const auto& ps = d.players[at(seat)];
+  if (ps.silver >= 2) {
+    for (int s = 0; s < kBlackSlots2P; ++s) {
+      if (d.black_tiles[at(s)] >= 0) out.push_back(kActBuyBlackSilverBase + s);
+    }
+    if (ps.has_k(6)) {
+      for (int s = 0; s < kTotalDepotSlots; ++s) {
+        if (d.depot_tiles[at(s)] >= 0) out.push_back(kActBuyDepotSilverBase + s);
+      }
+    }
+  }
+  if (!d.is_1st_edition && ps.has_k(6) && ps.workers >= 2) {
+    for (int s = 0; s < kTotalDepotSlots; ++s) {
+      if (d.depot_tiles[at(s)] >= 0) out.push_back(kActBuyAnyWorkersBase + s);
+    }
+    for (int s = 0; s < kBlackSlots2P; ++s) {
+      if (d.black_tiles[at(s)] >= 0) out.push_back(kActBuyAnyWorkersBase + kTotalDepotSlots + s);
+    }
+  }
+}
+
+bool is_buy_action_id(ActionId action) {
+  return action >= kActBuyBlackSilverBase &&
+         action < kActBuyAnyWorkersBase + kTotalDepotSlots + kBlackSlots2P;
+}
+
+int take_bought_tile_and_pay(BurgundyData& d, int seat, ActionId action) {
+  auto& ps = d.players[at(seat)];
+  d.bought_this_turn = 1;
+  if (action >= kActBuyBlackSilverBase && action < kActBuyBlackSilverBase + kBlackSlots2P) {
+    int slot = action - kActBuyBlackSilverBase;
+    ps.silver -= 2;
+    int tid = d.black_tiles[at(slot)];
+    d.black_tiles[at(slot)] = -1;
+    return tid;
+  }
+  if (action >= kActBuyDepotSilverBase && action < kActBuyDepotSilverBase + kTotalDepotSlots) {
+    int slot = action - kActBuyDepotSilverBase;
+    ps.silver -= 2;
+    int tid = d.depot_tiles[at(slot)];
+    d.depot_tiles[at(slot)] = -1;
+    return tid;
+  }
+  int idx = action - kActBuyAnyWorkersBase;
+  ps.workers -= 2;
+  if (idx < kTotalDepotSlots) {
+    int tid = d.depot_tiles[at(idx)];
+    d.depot_tiles[at(idx)] = -1;
+    return tid;
+  }
+  int bs = idx - kTotalDepotSlots;
+  int tid = d.black_tiles[at(bs)];
+  d.black_tiles[at(bs)] = -1;
+  return tid;
+}
+
 }  // namespace
 
 bool BurgundyRules::can_place_tile_on_hex(const PlayerState& ps, int board_id, int tile_id, int hex) {
@@ -166,15 +243,15 @@ int BurgundyRules::preview_placement_immediate_vp(const BurgundyData& d, int sea
   return vp;
 }
 
-int BurgundyRules::compute_endgame_knowledge_vp(const PlayerState& ps) {
+int BurgundyRules::compute_endgame_knowledge_vp(const PlayerState& ps, bool is_1st_edition) {
   int vp = 0;
-  // #15: 2 VP per different goods type sold at least once (2019 official edition!)
+  // #15: 3 VP (2011 1st ed) or 2 VP (2019 ed) per different goods type sold at least once
   if (ps.has_k(15)) {
     int types = 0;
     for (int c = 0; c < kNumGoodsColors; ++c) {
       if (ps.sold_goods[at(c)] > 0) ++types;
     }
-    vp += 2 * types;
+    vp += (is_1st_edition ? 3 : 2) * types;
   }
   // #16..#23: 4 VP per matching building in duchy
   std::array<int, kNumBuildings> bcounts{};
@@ -208,30 +285,31 @@ int BurgundyRules::compute_endgame_knowledge_vp(const PlayerState& ps) {
     for (int c = 0; c < kNumGoodsColors; ++c) total_sold += ps.sold_goods[at(c)];
     vp += total_sold;
   }
-  // #26: 3 VP per bonus tile owned (2019 official edition!)
+  // #26: 2 VP (2011 1st ed) or 3 VP (2019 ed) per bonus tile owned
   if (ps.has_k(26)) {
-    vp += 3 * ps.bonus_tiles_count;
+    vp += (is_1st_edition ? 2 : 3) * ps.bonus_tiles_count;
   }
   return vp;
 }
 
-bool BurgundyRules::can_buy_anything(const BurgundyData& d, int seat) {
-  if (d.bought_this_turn) return false;
+bool BurgundyRules::can_buy_tile_now(const BurgundyData& d, int seat) {
+  if (d.terminal || d.current_player != seat || d.bought_this_turn) return false;
   const auto& ps = d.players[at(seat)];
-  bool has_black = false;
-  for (int s = 0; s < kBlackSlots2P; ++s) {
-    if (d.black_tiles[at(s)] >= 0) { has_black = true; break; }
+  if (d.is_1st_edition) {
+    // BGA 1st edition: buying is only allowed before/between/after dice actions
+    // (playerAction / confirmTurn), forbidden during castleAdvAction or advPlaceTile.
+    return d.pending_len == 0 && d.free_actions == 0;
   }
-  if (ps.silver >= 2 && has_black) return true;
-  if (ps.has_k(6)) {
-    bool has_depot = false;
-    for (int s = 0; s < kTotalDepotSlots; ++s) {
-      if (d.depot_tiles[at(s)] >= 0) { has_depot = true; break; }
-    }
-    if (ps.silver >= 2 && (has_black || has_depot)) return true;
-    if (ps.workers >= 2 && (has_black || has_depot)) return true;
+  // BGA 2019 edition: allowed in playerAction/confirmTurn (storage <= 3),
+  // castleAdvAction (free_actions > 0, storage < 3), and advPlaceTile (kPendTownHall, storage < 3).
+  if (d.pending_len == 0) {
+    return d.free_actions == 0 || ps.storage_count() < kStorageCap;
   }
-  return false;
+  return d.top_pending().kind == kPendTownHall && ps.storage_count() < kStorageCap;
+}
+
+bool BurgundyRules::can_buy_anything(const BurgundyData& d, int seat) {
+  return can_buy_tile_now(d, seat) && has_affordable_buy_tile(d, seat);
 }
 
 std::vector<ActionId> BurgundyRules::legal_actions(const IGameState& state) const {
@@ -283,6 +361,7 @@ std::vector<ActionId> BurgundyRules::legal_actions(const IGameState& state) cons
         out.push_back(kActPlaceSlotD0Base + s);
       }
     }
+    append_legal_buy_actions(d, seat, out);
     out.push_back(kActSkipOrEnd);
     return out;
   }
@@ -386,27 +465,8 @@ std::vector<ActionId> BurgundyRules::legal_actions(const IGameState& state) cons
     }
   }
 
-  // Optional 1/turn black-market buy (also extended by #6: any depot and/or 2 workers)
-  if (!d.bought_this_turn) {
-    if (ps.silver >= 2) {
-      for (int s = 0; s < kBlackSlots2P; ++s) {
-        if (d.black_tiles[at(s)] >= 0) out.push_back(kActBuyBlackSilverBase + s);
-      }
-      if (ps.has_k(6)) {
-        for (int s = 0; s < kTotalDepotSlots; ++s) {
-          if (d.depot_tiles[at(s)] >= 0) out.push_back(kActBuyDepotSilverBase + s);
-        }
-      }
-    }
-    if (ps.has_k(6) && ps.workers >= 2) {
-      for (int s = 0; s < kTotalDepotSlots; ++s) {
-        if (d.depot_tiles[at(s)] >= 0) out.push_back(kActBuyAnyWorkersBase + s);
-      }
-      for (int s = 0; s < kBlackSlots2P; ++s) {
-        if (d.black_tiles[at(s)] >= 0) out.push_back(kActBuyAnyWorkersBase + kTotalDepotSlots + s);
-      }
-    }
-  }
+  // Optional 1/turn black-market buy (extended by #6; gated by BGA edition buy timing)
+  append_legal_buy_actions(d, seat, out);
 
   // EndTurn is legal once both dice and all free actions are spent
   if (!ad.has_any_action_die()) {
@@ -590,7 +650,8 @@ void BurgundyRules::execute_place_tile(BurgundyData& d, int seat, int tile_id, i
         for (int s = 0; s < kStorageCap; ++s) {
           if (any_hex_legal_for_storage_slot(ps, d.board_for(seat), s, 0, true)) { can_place_any = true; break; }
         }
-        if (can_place_any) d.push_pending(kPendTownHall, -1, -1);
+        const bool can_buy_in_th = !d.is_1st_edition && ps.storage_count() < kStorageCap && has_affordable_buy_tile(d, seat);
+        if (can_place_any || can_buy_in_th) d.push_pending(kPendTownHall, -1, -1);
         break;
       }
       case kBldMarket:
@@ -619,7 +680,7 @@ void BurgundyRules::finalize_game(BurgundyData& d) {
     int unsold = 0;
     for (int c = 0; c < kNumGoodsColors; ++c) unsold += ps.goods[at(c)];
     int res_vp = unsold + ps.silver + (ps.workers / 2);
-    int k_vp = compute_endgame_knowledge_vp(ps);
+    int k_vp = compute_endgame_knowledge_vp(ps, d.is_1st_edition);
     ps.vp += static_cast<int16_t>(res_vp + k_vp);
     ps.score_cat[4] += static_cast<int16_t>(res_vp);
     ps.score_cat[5] += static_cast<int16_t>(k_vp);
@@ -745,6 +806,11 @@ void BurgundyRules::apply_action(BurgundyData& d, ActionId action, std::mt19937_
   }
 
   if (pf.kind == kPendTownHall) {
+    if (is_buy_action_id(action)) {
+      int tid = take_bought_tile_and_pay(d, seat, action);
+      give_tile_to_storage(d, seat, tid);
+      return;
+    }
     d.pop_pending();
     if (action == kActSkipOrEnd) {
       maybe_auto_end_turn(d, rng);
@@ -879,44 +945,9 @@ void BurgundyRules::apply_action(BurgundyData& d, ActionId action, std::mt19937_
     return;
   }
 
-  // BuyBlackSilver (0..3)
-  if (action >= kActBuyBlackSilverBase && action < kActBuyBlackSilverBase + kBlackSlots2P) {
-    int slot = action - kActBuyBlackSilverBase;
-    ps.silver -= 2;
-    d.bought_this_turn = 1;
-    int tid = d.black_tiles[at(slot)];
-    d.black_tiles[at(slot)] = -1;
-    give_tile_to_storage(d, seat, tid);
-    maybe_auto_end_turn(d, rng);
-    return;
-  }
-
-  // BuyDepotSilver (#6, 0..11)
-  if (action >= kActBuyDepotSilverBase && action < kActBuyDepotSilverBase + kTotalDepotSlots) {
-    int slot = action - kActBuyDepotSilverBase;
-    ps.silver -= 2;
-    d.bought_this_turn = 1;
-    int tid = d.depot_tiles[at(slot)];
-    d.depot_tiles[at(slot)] = -1;
-    give_tile_to_storage(d, seat, tid);
-    maybe_auto_end_turn(d, rng);
-    return;
-  }
-
-  // BuyAnyWorkers (#6, 0..11 depot + 12..15 black)
-  if (action >= kActBuyAnyWorkersBase && action < kActBuyAnyWorkersBase + kTotalDepotSlots + kBlackSlots2P) {
-    int idx = action - kActBuyAnyWorkersBase;
-    ps.workers -= 2;
-    d.bought_this_turn = 1;
-    int tid = -1;
-    if (idx < kTotalDepotSlots) {
-      tid = d.depot_tiles[at(idx)];
-      d.depot_tiles[at(idx)] = -1;
-    } else {
-      int bs = idx - kTotalDepotSlots;
-      tid = d.black_tiles[at(bs)];
-      d.black_tiles[at(bs)] = -1;
-    }
+  // BuyBlackSilver / BuyDepotSilver (#6) / BuyAnyWorkers (2019 #6)
+  if (is_buy_action_id(action)) {
+    int tid = take_bought_tile_and_pay(d, seat, action);
     give_tile_to_storage(d, seat, tid);
     maybe_auto_end_turn(d, rng);
     return;

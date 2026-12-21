@@ -13,6 +13,16 @@
       "feature_dim": 0,
       "action_space": 135,
       "num_players": 2
+    },
+    "burgundy_1st": {
+      "feature_dim": 0,
+      "action_space": 135,
+      "num_players": 2
+    },
+    "burgundy_mix": {
+      "feature_dim": 0,
+      "action_space": 135,
+      "num_players": 2
     }
   }
 }

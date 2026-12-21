@@ -95,6 +95,9 @@ SNAPSHOT_ONLY_KEYS: dict[str, set[str]] = {
     "seasalt": {
         "__viz__",  # framework: per-field viz slice for perspective
     },
+    "wingspan": {
+        "__viz__",  # framework: per-field viz slice for perspective
+    },
 }
 
 GAME_FILE_PREFIX: dict[str, str] = {

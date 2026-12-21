@@ -357,6 +357,25 @@
         "seasalt_register.cpp",
         "heuristic/seasalt_rule_heuristic.cpp"
       ]
+    },
+    {
+      "id": "wingspan",
+      "enabled": true,
+      "framework_whitelist": true,
+      "capabilities": [
+        "hidden_info",
+        "snapshot",
+        "tracker"
+      ],
+      "sources": [
+        "wingspan_data.cpp",
+        "wingspan_state.cpp",
+        "wingspan_rules.cpp",
+        "wingspan_belief.cpp",
+        "wingspan_encoder.cpp",
+        "wingspan_register.cpp",
+        "heuristic/wingspan_heuristic.cpp"
+      ]
     }
   ]
 }

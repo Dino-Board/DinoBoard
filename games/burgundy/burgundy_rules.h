@@ -21,7 +21,8 @@ class BurgundyRules final : public IGameRules {
   static int take_workers_needed(const PlayerState& ps, int depot, int die_val, bool is_free);
   static int sell_workers_needed(const PlayerState& ps, int goods_color, int die_val, bool is_free);
   static int preview_placement_immediate_vp(const BurgundyData& d, int seat, int tile_id, int hex);
-  static int compute_endgame_knowledge_vp(const PlayerState& ps);
+  static int compute_endgame_knowledge_vp(const PlayerState& ps, bool is_1st_edition = false);
+  static bool can_buy_tile_now(const BurgundyData& d, int seat);
   static bool can_buy_anything(const BurgundyData& d, int seat);
 
  protected:
