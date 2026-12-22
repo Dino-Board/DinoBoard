@@ -113,16 +113,17 @@
     ],
     "eval_heuristic": "rule_v1",
     "mcts_eval_overrides": {
-      "simulations": 1000,
+      "simulations": 3000,
       "c_puct": 1.4,
       "fpu_reduction": 0.2,
-      "world_cap": 32,
+      "world_cap": 64,
       "opponent_selection": "puct",
       "search": {}
     },
     "selfplay_concurrency": {
       "enabled": true,
       "leaf_batch_size": 1,
+      "eval_leaf_batch_size": 32,
       "opponent_pool_max_distinct": 4,
       "evaluator": {
         "batch_size": 2048,

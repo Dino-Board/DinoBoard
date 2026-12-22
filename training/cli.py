@@ -220,6 +220,11 @@ def find_train_config(game_id: str) -> tuple[dict, Path]:
                 v = block[key]
                 if not isinstance(v, int) or isinstance(v, bool) or v < 1:
                     raise ValueError(f"{path} {where}.{key} must be int >= 1, got {v!r}.")
+            if "eval_leaf_batch_size" in sc:
+                elbs = sc["eval_leaf_batch_size"]
+                if not isinstance(elbs, int) or isinstance(elbs, bool) or elbs < 1:
+                    raise ValueError(
+                        f"{path} selfplay_concurrency.eval_leaf_batch_size must be int >= 1, got {elbs!r}.")
             devices = ev.get("devices", [])
             if (not isinstance(devices, list)
                     or any(not isinstance(d, int) or isinstance(d, bool) or d < 0 for d in devices)

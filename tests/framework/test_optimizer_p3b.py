@@ -297,3 +297,188 @@ def test_load_real_splendor_checkpoint_orig_38204_if_present():
         p.grad = torch.zeros_like(p)
     opt.step()
     assert opt.state[qkv0]["momentum_buffer"].shape == (768, 256)
+
+
+def test_muon_adamw_drops_cpo_and_q_heads_on_puct_resume_and_compute_lr_start_step():
+    from training.optimizer import compute_lr
+
+    torch.manual_seed(123)
+    net1 = _ToyFusedNet(8)
+    score1 = nn.Linear(8, 2)
+    q1 = nn.Linear(8, 9)
+    cpo1 = nn.Linear(8, 18)
+    opt1 = build_optimizer(
+        net1,
+        {"score_head": score1, "klent_q_head": q1, "cpo_heads": cpo1},
+        learning_rate=1e-3,
+        weight_decay=1e-4,
+        saved_state=None,
+        optimizer_cfg=MUON_CFG,
+    )
+    for m in (net1, score1, q1, cpo1):
+        for p in m.parameters():
+            p.grad = torch.randn_like(p)
+    opt1.step()
+    saved = opt1.state_dict()
+    expected_qkv_buf = opt1.state[net1.blocks[0].qkv.weight]["momentum_buffer"].clone()
+    expected_score_avg = opt1.state[score1.weight]["exp_avg"].clone()
+
+    # Resume into PUCT (score_head kept, klent_q_head + cpo_heads dropped).
+    net2 = _ToyFusedNet(8)
+    net2.load_state_dict(net1.state_dict())
+    score2 = nn.Linear(8, 2)
+    score2.load_state_dict(score1.state_dict())
+    opt2 = build_optimizer(
+        net2,
+        {"score_head": score2},
+        learning_rate=2e-4,
+        weight_decay=1e-4,
+        saved_state=saved,
+        optimizer_cfg=MUON_CFG,
+    )
+    assert torch.equal(opt2.state[net2.blocks[0].qkv.weight]["momentum_buffer"], expected_qkv_buf)
+    assert torch.equal(opt2.state[score2.weight]["exp_avg"], expected_score_avg)
+    assert [g["name"] for g in opt2.adamw.param_groups] == ["pv", "score_head"]
+    for m in (net2, score2):
+        for p in m.parameters():
+            p.grad = torch.randn_like(p)
+    opt2.step()
+
+    # Cosine lr_schedule with start_step for post-KLENT fine-tuning.
+    sched = {"type": "cosine", "lr_min": 5e-6, "start_step": 23401}
+    assert compute_lr(23401, 24000, 2e-5, sched) == pytest.approx(2e-5)
+    assert compute_lr(24000, 24000, 2e-5, sched) == pytest.approx(5e-6)
+    assert compute_lr(23700, 24000, 2e-5, sched) == pytest.approx(1.25e-5, rel=1e-2)
+
+
+def test_e2e_cpo_klent_resume_into_puct_finetune(tmp_path):
+    from training import pipeline
+    from training.cli import find_game_config, find_heuristic_config, find_train_config
+
+    game_cfg = find_game_config("splendor_tok")
+    base_cfg, _ = find_train_config("splendor_tok")
+    heur_cfg, _ = find_heuristic_config("splendor_tok")
+
+    net_cfg = {
+        "type": "token_transformer",
+        "d_model": 32,
+        "num_layers": 2,
+        "num_heads": 4,
+        "ffn_dim": 64,
+        "attention": "fused",
+        "value_pool": "cls",
+        "anchor_embedding": True,
+    }
+    klent_train_cfg = {
+        "network": net_cfg,
+        "heuristic": heur_cfg,
+        "heuristic_guidance": {"name": "rule_v1", "initial_ratio": 0.0, "hold_steps": 0, "steps": 0, "temperature": 0.0},
+        "training": {
+            "algorithm": "klent",
+            "klent": {
+                "alpha": 0.04,
+                "beta": 1.0,
+                "epochs": 1,
+                "minibatch_size": 16,
+                "q_loss_weight": 1.0,
+                "value_loss_weight": 0.5,
+                "zero_init_q": True,
+                "cpo": {
+                    "num_followers": 2,
+                    "kl_to_leader": 0.08,
+                    "ess_target": 0.88,
+                    "leader_episode_ratio": 0.5,
+                    "matchup_mode": "vs_leader",
+                    "follower_self_ratio": 0.0,
+                    "off_policy_weight": 0.75,
+                    "is_clip": 2.0,
+                    "follower_loss_weight": 1.0,
+                    "follower_on_leader_weight": 0.25,
+                    "follower_alpha_min_scale": 0.5,
+                    "follower_alpha_max_scale": 2.0,
+                    "diversity_coef": 0.02,
+                    "init_noise_std": 0.02,
+                },
+            },
+            "optimizer": {"type": "muon", "momentum": 0.95, "ns_steps": 3},
+            "score_head": {"loss_weight": 0.5, "scale": 15.0},
+            "selfplay_concurrency": {
+                "enabled": True,
+                "leaf_batch_size": 1,
+                "eval_leaf_batch_size": 4,
+                "evaluator": {
+                    "batch_size": 16,
+                    "batch_timeout_us": 50,
+                    "max_queue_size": 64,
+                    "intra_op_num_threads": 1,
+                    "num_inference_threads": 1,
+                },
+            },
+        },
+    }
+    pipeline.run_training_loop(
+        game_id="splendor_tok",
+        game_config=game_cfg,
+        train_config=klent_train_cfg,
+        output_dir=tmp_path,
+        steps=2,
+        episodes_per_step=4,
+        eval_every=0,
+        eval_games=0,
+        max_workers=2,
+        batch_size=16,
+        learning_rate=3e-4,
+        seed=101,
+    )
+    ckpt1 = torch.load(tmp_path / "checkpoint.pt", map_location="cpu", weights_only=False)
+    assert ckpt1["step"] == 2
+    assert "klent_q_head_state_dict" in ckpt1 and "cpo_heads_state_dict" in ckpt1
+
+    # Seamlessly resume the CPO-KLENT run directory into PUCT fine-tuning!
+    puct_train_cfg = {
+        "network": net_cfg,
+        "heuristic": heur_cfg,
+        "heuristic_guidance": {"name": "rule_v1", "initial_ratio": 0.0, "hold_steps": 0, "steps": 0, "temperature": 0.0},
+        "training": {
+            "algorithm": "alphazero",
+            "optimizer": {"type": "muon", "momentum": 0.95, "ns_steps": 3},
+            "lr_schedule": {"type": "cosine", "lr_min": 1e-5, "start_step": 3},
+            "target_replay_ratio": 1.2,
+            "replay_buffer_size": 5000,
+            "score_head": {"loss_weight": 0.5, "scale": 15.0},
+            "mcts_selfplay_overrides": {"simulations": 8},
+            "mcts_eval_overrides": {"simulations": 8},
+            "selfplay_concurrency": {
+                "enabled": True,
+                "leaf_batch_size": 4,
+                "eval_leaf_batch_size": 4,
+                "evaluator": {
+                    "batch_size": 16,
+                    "batch_timeout_us": 50,
+                    "max_queue_size": 64,
+                    "intra_op_num_threads": 1,
+                    "num_inference_threads": 1,
+                },
+            },
+        },
+    }
+    pipeline.run_training_loop(
+        game_id="splendor_tok",
+        game_config=game_cfg,
+        train_config=puct_train_cfg,
+        output_dir=tmp_path,
+        steps=4,
+        episodes_per_step=2,
+        eval_every=4,
+        eval_games=2,
+        eval_benchmarks=["heuristic_free"],
+        max_workers=2,
+        batch_size=16,
+        learning_rate=5e-5,
+        seed=101,
+        resume_from=str(tmp_path),
+    )
+    ckpt2 = torch.load(tmp_path / "checkpoint.pt", map_location="cpu", weights_only=False)
+    assert ckpt2["step"] == 4
+    assert "klent_q_head_state_dict" not in ckpt2
+    assert "score_head_state_dict" in ckpt2
