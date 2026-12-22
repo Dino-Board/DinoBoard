@@ -536,7 +536,11 @@ def run_training_loop(
         if ckpt_path.exists():
             ckpt = torch.load(str(ckpt_path), map_location="cpu", weights_only=False)
             net.load_state_dict(ckpt["model_state_dict"])
-            resume_pv_optimizer_state = ckpt.get("optimizer_state_dict")
+            if bool(train_cfg.get("reset_optimizer_on_resume", False)):
+                resume_pv_optimizer_state = None
+                logger.info("Resume: reset_optimizer_on_resume=true; starting with fresh optimizer state")
+            else:
+                resume_pv_optimizer_state = ckpt.get("optimizer_state_dict")
             resume_ckpt = ckpt
             start_step = int(ckpt["step"]) + 1
             logger.info(
@@ -1422,16 +1426,40 @@ def run_training_loop(
     # binding doesn't support).
     if _sc_cfg.get("enabled", False):
         _ev_eval = _sc_cfg["evaluator"]
+        _orig_sc = train_cfg.get("selfplay_concurrency") or {}
+        _orig_ev = _orig_sc.get("evaluator") or {}
+        # Synchronous periodic eval runs with async selfplay paused, so use all
+        # configured training + selfplay CUDA GPUs (even under explicit CLI
+        # --train-devices 0,1,2 --devices 3 split) and allow eval_leaf_batch_size.
+        _eval_provs = [str(p).lower() for p in (_ev_eval.get("providers", []) or [])]
+        _uses_cuda_ep = any("cuda" in p or "tensorrt" in p for p in _eval_provs)
+        if _uses_cuda_ep:
+            _train_gpu_ids = [
+                int(d.index) for d in train_devices if d.type == "cuda" and d.index is not None
+            ]
+            _eval_devices = sorted({*_train_gpu_ids, *(int(d) for d in ev_devices_orig)})
+        else:
+            _eval_devices = list(ev_devices_orig) if ev_devices_orig else list(_ev_eval.get("devices", []))
+        _eval_nit = int(_orig_ev.get("num_inference_threads", _ev_eval["num_inference_threads"]))
+        if _eval_devices:
+            _n_ev = len(_eval_devices)
+            if len(ev_devices_orig) < _n_ev:
+                _eval_nit = max(_eval_nit, 2 * _n_ev)
+            if _eval_nit < _n_ev or _eval_nit % _n_ev != 0:
+                _eval_nit = max(_n_ev, ((_eval_nit + _n_ev - 1) // _n_ev) * _n_ev)
+        _eval_lbs = int(_sc_cfg.get("eval_leaf_batch_size", _sc_cfg["leaf_batch_size"]))
+        _eval_threads = min(max_workers, max(1, eval_games)) if eval_games > 0 else max_workers
+        _eval_max_q = max(int(_ev_eval["max_queue_size"]), _eval_threads * _eval_lbs * 2)
         concurrent_eval_cfg = {
-            "num_threads": max_workers,
+            "num_threads": _eval_threads,
             "batch_size": int(_ev_eval["batch_size"]),
             "batch_timeout_us": int(_ev_eval["batch_timeout_us"]),
-            "max_queue_size": int(_ev_eval["max_queue_size"]),
+            "max_queue_size": _eval_max_q,
             "intra_op_num_threads": int(_ev_eval["intra_op_num_threads"]),
-            "num_inference_threads": int(_ev_eval["num_inference_threads"]),
+            "num_inference_threads": _eval_nit,
             "providers": list(_ev_eval.get("providers", []) or []),
-            "devices": list(_ev_eval.get("devices", [])),
-            "leaf_batch_size": int(_sc_cfg["leaf_batch_size"]),
+            "devices": _eval_devices,
+            "leaf_batch_size": _eval_lbs,
         }
     else:
         concurrent_eval_cfg = None
@@ -2450,6 +2478,8 @@ def run_training_loop(
             prev_was_klent_step = bool(klent_step)
 
             if eval_every > 0 and step % eval_every == 0:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
                 eval_model = current_model_path
                 eval_infer = inference_model(eval_model, use_cache=True)
                 h_temp = eval_constrained_temperature
@@ -2546,6 +2576,8 @@ def run_training_loop(
                         eval_win_rates[bench_key] = bench_result["win_rate"]
                         logger.info(
                             f"  eval vs {bench_label}: {format_match_result(bench_result)}")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
                 if (guidance_until is not None and guidance_trigger_step is None
                         and step >= heuristic_guidance_hold_steps

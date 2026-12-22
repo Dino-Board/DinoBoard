@@ -216,10 +216,15 @@ class MuonAdamW:
         self.muon = torch.optim.Muon(
             [{"params": muon_params, "name": "pv_matrices"}], lr=learning_rate, weight_decay=weight_decay,
             momentum=cfg["momentum"], ns_steps=cfg["ns_steps"], adjust_lr_fn="match_rms_adamw")
-        adam_groups = (
-            [{"params": adam_params, "name": "pv"}]
-            + [{"params": list(m.parameters()), "name": n} for n, m in aux_heads.items()]
-        )
+        self._adam_named_params: dict[str, list[torch.nn.Parameter]] = {
+            "pv": adam_params,
+            **{n: list(m.parameters()) for n, m in aux_heads.items()},
+        }
+        self._init_lr = learning_rate
+        self._init_wd = weight_decay
+        adam_groups = [
+            {"params": ps, "name": n} for n, ps in self._adam_named_params.items()
+        ]
         self.adamw = SelectiveAdamW(
             adam_groups,
             no_decay_ids=self._no_decay_ids,
@@ -393,7 +398,50 @@ class MuonAdamW:
 
     def load_state_dict(self, state):
         self.muon.load_state_dict(state["muon"])
-        self.adamw.load_state_dict(state["adamw"])
+        adam_state = state["adamw"]
+        cur_names = list(self._adam_named_params.keys())
+        saved_raw_groups = adam_state["param_groups"]
+        saved_names = [g.get("name") for g in saved_raw_groups]
+        total_saved = sum(len(g["params"]) for g in saved_raw_groups)
+        total_cur = sum(len(ps) for ps in self._adam_named_params.values())
+        if saved_names == cur_names or (all(n is None for n in saved_names) and total_saved == total_cur):
+            self.adamw.load_state_dict(adam_state)
+        else:
+            saved_groups: dict[str, dict] = {}
+            for i, g in enumerate(saved_raw_groups):
+                name = g.get("name")
+                if name is None:
+                    if i >= len(_LEGACY_GROUP_NAMES):
+                        raise ValueError(f"saved MuonAdamW has unnamed param group #{i}")
+                    name = _LEGACY_GROUP_NAMES[i]
+                saved_groups[name] = {**g, "name": name}
+            if "pv" not in saved_groups:
+                raise ValueError("saved MuonAdamW state has no 'pv' param group")
+            kept = [n for n in cur_names if n in saved_groups]
+            kept_ids = {pid for n in kept for pid in saved_groups[n]["params"]}
+            for n in saved_groups:
+                if n not in self._adam_named_params:
+                    logger.info(f"Resume: dropped optimizer state of disabled '{n}'")
+            kept_groups = [{"params": self._adam_named_params[n], "name": n} for n in kept]
+            all_cuda = _supports_fused_adamw(
+                [{"params": ps} for ps in self._adam_named_params.values()]
+            )
+            new_adamw = SelectiveAdamW(
+                kept_groups,
+                no_decay_ids=self._no_decay_ids,
+                lr=self._init_lr,
+                weight_decay=self._init_wd,
+                fused=all_cuda,
+            )
+            new_adamw.load_state_dict({
+                "state": {k: v for k, v in adam_state["state"].items() if k in kept_ids},
+                "param_groups": [saved_groups[n] for n in kept],
+            })
+            for n in cur_names:
+                if n not in saved_groups:
+                    new_adamw.add_param_group({"params": self._adam_named_params[n], "name": n})
+                    logger.info(f"Resume: '{n}' optimizer state freshly initialized")
+            self.adamw = new_adamw
         self._sync_muon_state_to_batched_bufs()
 
 
@@ -479,9 +527,11 @@ def compute_lr(step: int, total_steps: int, base_lr: float, schedule: dict | Non
     sched_type = schedule["type"]
     if sched_type == "cosine":
         lr_min = schedule["lr_min"]
-        if total_steps <= 1:
-            return base_lr
-        progress = (step - 1) / (total_steps - 1)
+        s0 = int(schedule.get("start_step", 1))
+        s1 = int(schedule.get("end_step", total_steps)) or total_steps
+        if s1 <= s0:
+            return base_lr if step <= s0 else lr_min
+        progress = (step - s0) / (s1 - s0)
         progress = max(0.0, min(1.0, progress))
         return lr_min + (base_lr - lr_min) * 0.5 * (1.0 + math.cos(math.pi * progress))
     if sched_type == "step":

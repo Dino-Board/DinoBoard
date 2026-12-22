@@ -125,6 +125,7 @@ When to use `playout_cap`, `score_head`, `ema` (and the MCTS `fpu_reduction`) an
 | enabled | bool | Enable batched concurrent inference |
 | opponent_pool_max_distinct | int | Max distinct models loaded simultaneously |
 | leaf_batch_size | int | Leaves each MCTS search collects (virtual loss) before one batched evaluation; 1 = classic one-leaf search. Required when enabled. |
+| eval_leaf_batch_size | int | Optional (defaults to `leaf_batch_size`). Dedicated `leaf_batch_size` used by synchronous periodic `eval` across all configured `evaluator.devices` GPUs (essential when 1-sim KLENT/PPO selfplay uses `leaf_batch_size: 1` while periodic eval runs deep `PUCT 2000-4000` search, e.g. `eval_leaf_batch_size: 16`). |
 | evaluator.batch_size | int | Max batch for inference |
 | evaluator.batch_timeout_us | int | Microseconds to wait for batch fill |
 | evaluator.max_queue_size | int | Max pending requests; must be >= workers * leaf_batch_size |
