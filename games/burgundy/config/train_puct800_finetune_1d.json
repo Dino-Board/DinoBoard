@@ -17,16 +17,17 @@
       "momentum": 0.95,
       "ns_steps": 5
     },
-    "steps": 24850,
-    "episodes_per_step": 64,
-    "batch_size": 2048,
+    "steps": 25050,
+    "episodes_per_step": 128,
+    "batch_size": 4096,
     "target_replay_ratio": 1.5,
     "replay_buffer_size": 262144,
-    "learning_rate": 1.5e-05,
+    "learning_rate": 9e-06,
     "lr_schedule": {
       "type": "cosine",
-      "lr_min": 4e-06,
-      "start_step": 23401
+      "lr_min": 3e-06,
+      "start_step": 23401,
+      "end_step": 25050
     },
     "grad_clip_norm": 1.0,
     "weight_decay": 0.0001,
@@ -117,7 +118,7 @@
   },
   "runtime": {
     "workers": 192,
-    "eval_every": 250,
+    "eval_every": 275,
     "eval_games": 200,
     "save_every": 100,
     "seed": 202612240
