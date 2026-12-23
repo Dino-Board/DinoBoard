@@ -133,13 +133,13 @@
 | **样本复用率** | `(batch_size * train_batches_per_step) / new_samples_per_step < 1.0` | 防价值记忆化（value overfit）的第一道防线 |
 | **回放池容量** | `>= 100 * new_samples_per_step` + `"compact_replay": {"features_dtype": "float16"}` | 防止小窗口过拟合陈旧策略 |
 | **价值目标** | 纯终局回报 `z` | **绝不**用 TD(λ) 或搜索均值 `V_search` 自举 |
-| **`playout_cap`** | `full / fast ≈ 4:1`（如 `192/48` 或 `256/64`），`full_search_prob: 0.25` | 对局提速 3–4× 并去相关（`selfplay_search: gumbel` 时关闭） |
+| **`playout_cap`** | `full / fast ≈ 4:1`（如 `192/48` 或 `256/64`），`full_search_prob: 0.25` | 对局提速 3–4× 并降低单局样本相关性 |
 | **`score_head` / `score_breakdown_head`** | `0.5` / `0.25`（令初始 `s_loss ≈ 0.1`） | 高密度主干监督，零推理成本 |
 | **`ema`** | `decay: 0.99`（`0.99–0.995`） | 平滑自弈/评测导出权重且不滞后 |
 | **`temperature_schedule`** | 快指数衰减（`initial: 0.85 → final: 0.1, halflife_plies ≈ 0.08 * avg_plies`） | 保持残局价值目标干净 |
 | **`opening_exploration` / `midgame_start`** | `ratio: 0.25` / `0.15` | 拓宽开局与中盘多样性 |
 | **`opponent_pool`** | `enabled: true, self_ratio: 0.75–0.8, max_distinct: 2–4, size: 20` | 防循环遗忘与自弈坍缩 |
-| **自弈搜索** | 按目标训练 sim 实测选型（`gumbel` / `puct + world_cap`） | 随机游戏严禁 `world_cap=1`；PUCT 开 `dirichlet_shaped: true` + `root_policy_temperature` + `fpu_reduction ~0.2`；Gumbel 训练期保持 `gumbel_c_scale ≈ 1.0` 保住 `policy_kl` |
+| **自弈搜索（强制纯 `PUCT`）** | **固定默认 `PUCT`（严禁设 `selfplay_search: gumbel`！）** | 配 `c_puct: 1.4`、`fpu_reduction: 0.2`、`dirichlet_shaped: true`、`root_policy_temperature: 1.25->1.1`；随机游戏 `world_cap ≈ √sims`（严禁 `world_cap=1`）；**严禁用 Gumbel 跑 MCTS 训练或搜索微调** |
 
 ---
 
@@ -237,7 +237,7 @@ DINO_PREFER_FP16=1 CUDA_VISIBLE_DEVICES=0 python scripts/search_arena.py match \
    - **分支 A（`gumbel_3s_tuned` 显著击败或战平 `puct_3s_14`）**：裸 `gumbel` 准予作为 `games/<id>/config/online_search.json` 的 `default` 线上算法上线；
    - **分支 B（`gumbel_3s_tuned` 输给 `puct_3s_14`）**：**`PUCT=1.4` 守门触发否决！** 严禁将线上切为 Gumbel；必须将升级后的 **`puct (c_puct=1.4, w=w_3s*, lb_puct*, tail_solve_enabled=true)`** 设为 `online_search.json` 默认线上配置（把调参挖出的 `world_cap` 跨回合树复用、`lb_puct*` 等跨算法红利吃干榨净），同时将最优 Gumbel 参数存为 `gumbel_tuned_ref` 备查。
    - 生产存在多桌并发时对 `simulations` 预留 10–15% 耗时余量，落盘至 `games/<id>/config/{online_search.json, mcts.json}`（保持 `web.json` 为 `100` 次纯单叶 `PUCT` 不动）并同步线上服务（`bga-dinoboard` / `DinoBoard-service`）。
-   - *AlphaZero 自弈备注*：低 sim 自弈训练仍维持 `gumbel_c_scale ≈ 1.0`，避免 `policy_kl` 过小引发熵坍缩。
+   - **MCTS 训练禁令**：自弈训练与搜索微调阶段**一律严禁使用 Gumbel（禁设 `selfplay_search.algorithm: "gumbel" / "turn_gumbel"`）**，必须固定使用带 KataGo 护栏（`root_policy_temperature` + `dirichlet_shaped`）的纯 `PUCT`。
 
 ---
 
@@ -247,6 +247,7 @@ DINO_PREFER_FP16=1 CUDA_VISIBLE_DEVICES=0 python scripts/search_arena.py match \
 - **静默零边 `RelationBias`**：只在 `rel_links` 填了 ID 而漏设目标 `rel_key` 不会报错，但边数为 0；训练前必跑断言检查。
 - **CUDA Graph 分桶浪费**：`evaluator.batch_size` 取非 2 的幂（如 `384`）会静默 padding 到 `512`，白丢 20–25% 吞吐。
 - **`score_head.scale` 过小**：导致 `s_loss` 压过 `v_loss`；务必按实测分差标准差定 `scale` 使初始 `s_loss ≈ 0.1`。
+- **在 MCTS 训练或微调中误用 `selfplay_search.algorithm: "gumbel"`（严禁！）**：Gumbel 蒸馏目标 $\log \pi_t + \sigma(\hat{Q})$ 无有限熵不动点，同时禁用了 `root_policy_temperature` 与 `dirichlet_shaped`，中高 sim 下压小 `c_scale` 还会同步锁死内节点战术反制（如 `azul_tok` 历史教训）；凡 MCTS 训练/热启动/微调一律固定用 `PUCT`，严禁擅自切为 Gumbel。
 - **大预算开启 `turn_dag_share: true` 或给 `gumbel` 传 `time_limit_ms > 0`**：高 sim 下 `turn_dag_share: true` 稳定亏 ~`-25 Elo`（改用裸 `gumbel` + `gumbel_batch_slices: true`）；`algorithm=gumbel` 传 `time_limit_ms > 0` 会直接抛异常，必须配固定 `simulations`。
 - **`turn_gumbel` 强 Softmax-Max（`turn_max_tau > 0`）**：会放大神经估值噪声并造成严重掉分（`-52.5 Elo`），务必保持 `turn_max_tau: 0.0`。
 

@@ -83,7 +83,7 @@ are always resolved from the base file).
 |-------|------|-------------|
 | algorithm | "alphazero" \| "ppo" \| "klent" | Optional (default `"alphazero"`). Selects MCTS self-play, on-policy PPO, or KLENT (with `training.ppo` / `training.klent` blocks and optional nested `cpo` block; see `docs/TRAINING_ALGORITHMS.md`). Note: `value_target_td_lambda` is banned in AlphaZero. |
 | optimizer | object | Optional (default `{"type": "adamw"}`). For `token_transformer`, prefer `{"type": "muon", "momentum": 0.95, "ns_steps": 5}` (orthogonalizes 2D trunk weights via Muon, keeps 1D/embeddings/heads on AdamW). |
-| selfplay_search | object | (AlphaZero only, optional) Override self-play search algorithm (`gumbel`, `turn_gumbel`, etc.); validated by `training/search_schema.py`. Pair with `mcts_selfplay_overrides` (e.g. `{"simulations": 200}`). |
+| selfplay_search | object | (AlphaZero only, optional — **DO NOT set to `"gumbel"` / `"turn_gumbel"` in training!**) Legacy self-play search override validated by `training/search_schema.py`. All production MCTS training, warmup, and search fine-tuning MUST leave this unset (default `"puct"` with KataGo `root_policy_temperature` + `dirichlet_shaped`). |
 | train_devices / on_policy_amp / on_policy_microbatch_size / async_selfplay | list / string / int / bool | (`klent` / `ppo` only, optional) Shared on-policy runtime knobs: CUDA train GPU list, bf16 AMP (`"auto"`/`"bf16"`/`"fp32"`), length-bucketed microbatch size (default `512`), and 1-step lag async multi-GPU selfplay. |
 | steps | int | Total training steps |
 | episodes_per_step | int | Self-play episodes per step |

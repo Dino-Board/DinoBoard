@@ -5,6 +5,33 @@ globs:
 alwaysApply: false
 ---
 
+# Game Configuration Reference
+
+All config lives in `games/<id>/config/`. Seven files (`belief.json` optional; the other six required for every game), each with a distinct scope.
+
+---
+
+## game.json — Game-Level Properties
+
+| Field | Type | Description |
+|-------|------|-------------|
+| game_id | string | Canonical ID (matches manifest.json) |
+| display_name | string | Chinese display name for web UI |
+| display_name_en | string | English display name for web UI |
+| victory_mode | "winner_takes"\|"loser_pays" | `winner_takes` (default): 1 winner, N-1 losers. `loser_pays`: 1 loser, N-1 winners. Does NOT affect C++ value model (which reads `winners()`/`losers()` from state). Only consumer: the web platform's game sessions (`platform/game_service/sessions.py`). |
+| players.min | int | Minimum player count |
+| players.max | int | Maximum player count |
+| max_game_plies | int | Maximum plies before forced termination (used by dirichlet_on_first_n_plies sentinel) |
+| variants | object | Per-variant dimensions (keyed by variant_id) |
+| variants.<v>.feature_dim | int | Input feature dimension for this variant (0 for variable-length token encoders) |
+| variants.<v>.action_space | int | Action space size for this variant |
+| variants.<v>.num_players | int | Player count for this variant |
+| web_variants | object | Optional. Registered variant web games use per player count, e.g. `{"2": "splendor_tok"}`; its model is `games/<base>/model/<variant>_2p.onnx` (platform/model_paths.py). Default `<game_id>_<N>p`, else `<game_id>` |
+
+Variant naming: base `<game_id>` for 2p, `<game_id>_3p`/`<game_id>_4p` for multi.
+
+---
+
 ## mcts.json — MCTS Baseline (Flat, No Profile Names)
 
 Shared knobs every profile inherits. All fields are optional (fall back to _BASE_DICT in mcts_profile.py).
@@ -63,7 +90,7 @@ are always resolved from the base file).
 |-------|------|-------------|
 | algorithm | "alphazero" \| "ppo" \| "klent" | Optional (default `"alphazero"`). Selects MCTS self-play, on-policy PPO, or KLENT (with `training.ppo` / `training.klent` blocks and optional nested `cpo` block; see `docs/TRAINING_ALGORITHMS.md`). Note: `value_target_td_lambda` is banned in AlphaZero. |
 | optimizer | object | Optional (default `{"type": "adamw"}`). For `token_transformer`, prefer `{"type": "muon", "momentum": 0.95, "ns_steps": 5}` (orthogonalizes 2D trunk weights via Muon, keeps 1D/embeddings/heads on AdamW). |
-| selfplay_search | object | (AlphaZero only, optional) Override self-play search algorithm (`gumbel`, `turn_gumbel`, etc.); validated by `training/search_schema.py`. Pair with `mcts_selfplay_overrides` (e.g. `{"simulations": 200}`). |
+| selfplay_search | object | (AlphaZero only, optional — **DO NOT set to `"gumbel"` / `"turn_gumbel"` in training!**) Legacy self-play search override validated by `training/search_schema.py`. All production MCTS training, warmup, and search fine-tuning MUST leave this unset (default `"puct"` with KataGo `root_policy_temperature` + `dirichlet_shaped`). |
 | train_devices / on_policy_amp / on_policy_microbatch_size / async_selfplay | list / string / int / bool | (`klent` / `ppo` only, optional) Shared on-policy runtime knobs: CUDA train GPU list, bf16 AMP (`"auto"`/`"bf16"`/`"fp32"`), length-bucketed microbatch size (default `512`), and 1-step lag async multi-GPU selfplay. |
 | steps | int | Total training steps |
 | episodes_per_step | int | Self-play episodes per step |
