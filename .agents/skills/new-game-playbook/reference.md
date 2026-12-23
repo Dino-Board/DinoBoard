@@ -218,21 +218,25 @@ DINO_PREFER_FP16=1 CUDA_VISIBLE_DEVICES=0 python scripts/search_arena.py match \
 2. **扫 `m`**：扫 **`m ∈ {8, 16}`**（极小分支补 `4`，极大分支补 `32`；按需亦可测非 2 的幂如 `12`）→ 锁定 **`m_1s*`**；
 3. **扫 `w`**（仅随机/隐藏信息游戏）：围绕 `√S_1s` 扫相邻 3 档 2 的整次幂 **`{w0/2, w0, 2*w0}`** → 锁定 **`w_1s*`**。
 
-#### 3. `3.0s` 生产档映射与终审验收（预算 `S_3s`，vs AlphaGo 基准 `puct = 1.4`）
+#### 3. `3.0s` 生产档映射与等墙钟 `PUCT=1.4` 硬性守门终审（一票否决权）
 1. **映射参数至 `S_3s`**：
    - **`c`**：直接沿用 `c*`（`1.0s → 3.0s` 仅 3× 跨度，几乎无漂移）；
    - **`m`**：取 `m_3s = max(16, m_1s*)`（高预算下 `m=16` 为工整的 4 轮淘汰赛甜点，必要时复核相邻档位）；
    - **`w`**：按 **`w_3s ≈ w_1s* × √3`** 取最近的 2 的整次幂（不完美信息游戏顺带复核相邻一档 2 的幂）。
-2. **200 局等 `3.0s` 墙钟终审配对赛（必须换全新互斥 `--seed` 段，防对 Step 2 调参种子过拟合）**：
-   - **候选方**：满配裸 `gumbel (c*, m_3s*, w_3s*, lb_gumbel*)`
-   - **基准方**：AlphaGo 原文 **`puct (c_puct=1.4, w=w_3s*, lb_puct*)`**（若有旧线上配置可顺带加测一组）
+2. **等 `3.0s` 墙钟硬性守门配对赛（必须换全新互斥 `--seed` 段，基准方 `PUCT` 同样配满 `w_3s*` 与 `lb_puct*`）**：
+   - **为什么绝不能跳过 `PUCT=1.4` 守门**：Step 2 内部扫出的 `+60 ~ +100 Elo` 只代表 Gumbel **自身参数修正后的局部最优**，**完全不能证明它强于等墙钟 `PUCT`**！一旦模型先验偏尖（如低 `c_scale` / 零 Dirichlet 噪声训出的模型，或低 `alpha` 模型）且游戏包含多步确定性战术算路，Gumbel 内节点有界 $\sigma(\hat{Q})$（`±c_scale` logit）会锁死对手反制分支，被无界 $\sqrt{N}/(1+N_a)$ 的 `PUCT=1.4` 大幅反杀（`azul_tok` 实测：Gumbel 内部扫 `c=0.5, w=128` 虽比原 Gumbel 涨 `+100+ Elo`，但在 `3.0s` 守门赛中 `96k` Gumbel 对等墙钟 `119k` `PUCT (c=1.4, w=128, lb=128)` 仅得 **`28.1%` / `-163.0 Elo`**！若不设 `PUCT` 守门直接切 Gumbel，线上将血亏 `160+ Elo`）。
+   - **候选方**：满配裸 `gumbel (S_3s_gumbel, c*, m_3s*, w_3s*, lb_gumbel*)`
+   - **守门基准方**：AlphaGo 原文 **`puct (S_3s_puct, c_puct=1.4, w=w_3s*, lb_puct*)`**（必须同样给 `puct` 配上扫出的最优 `w_3s*` 与 `lb_puct*` 等墙钟模拟数，公平对决！）
    ```bash
    DINO_PREFER_FP16=1 CUDA_VISIBLE_DEVICES=0 python scripts/search_arena.py match \
      --game <game_id> --agents agents_3s.json \
      --anchor puct_3s_14 --names puct_3s_14 gumbel_3s_tuned \
      --games-per-pair 200 --seed 888000 --threads 4 --out runs/<id>_3s_final.json
    ```
-3. **验收上线**：满配裸 `gumbel` 显著领先基准 `puct (c_puct=1.4)`，且 4070 Ti SUPER 单桌实测步时贴合 `3.0s`（生产存在多桌并发时对 `simulations` 预留 10–15% 耗时余量），落盘至 `games/<id>/config/mcts.json` 并同步线上服务（`bga-dinoboard` / `DinoBoard-service`）。
+3. **双分支准入判决与上线落盘**：
+   - **分支 A（`gumbel_3s_tuned` 显著击败或战平 `puct_3s_14`）**：裸 `gumbel` 准予作为 `games/<id>/config/online_search.json` 的 `default` 线上算法上线；
+   - **分支 B（`gumbel_3s_tuned` 输给 `puct_3s_14`）**：**`PUCT=1.4` 守门触发否决！** 严禁将线上切为 Gumbel；必须将升级后的 **`puct (c_puct=1.4, w=w_3s*, lb_puct*, tail_solve_enabled=true)`** 设为 `online_search.json` 默认线上配置（把调参挖出的 `world_cap` 跨回合树复用、`lb_puct*` 等跨算法红利吃干榨净），同时将最优 Gumbel 参数存为 `gumbel_tuned_ref` 备查。
+   - 生产存在多桌并发时对 `simulations` 预留 10–15% 耗时余量，落盘至 `games/<id>/config/{online_search.json, mcts.json}`（保持 `web.json` 为 `100` 次纯单叶 `PUCT` 不动）并同步线上服务（`bga-dinoboard` / `DinoBoard-service`）。
    - *AlphaZero 自弈备注*：低 sim 自弈训练仍维持 `gumbel_c_scale ≈ 1.0`，避免 `policy_kl` 过小引发熵坍缩。
 
 ---
@@ -269,5 +273,6 @@ DINO_PREFER_FP16=1 CUDA_VISIBLE_DEVICES=0 python scripts/search_arena.py match \
 3. **大 Batch 并发（`lb=128`）下内部节点「无假分分流」与指数级剪枝**：
    - PUCT 并发 128 个叶子靠 Virtual Loss 临时给在途边硬扣 `-1` 假分，并发越大 Q 失真越严重；
    - Gumbel 内部节点（`gumbel_interior_edge`）按 \(\pi' = \text{softmax}(\log P + \sigma(Q))\) 计算目标访问比例，直接挑「当前（含在途）占比缺口最大」的边派兵——**不污染 Q 值**，且一旦深算证实某条边是臭棋，`softmax` 会指数级瞬断供兵，不像 PUCT 的 \(\sqrt{N}/(1+N_a)\) 总忍不住回头摸死胡同。
-4. **为什么过去会有「高预算 PUCT 更强」的旧印象？**
-   - 纯属历史配置偏差：过去裸 Gumbel 既没开 `gumbel_batch_slices=true`（吞吐慢 3.7×），又在分母固定 `2.0` 的情况下沿用了过小的 `c_scale=0.1~0.3`（内部节点几乎翻不动先验）。一旦补齐合批并把默认 `c_scale` 放到通用标尺 `1.0` 附近，裸 Gumbel 的上述结构优势在大预算下就会全面兑现。
+4. **为什么过去会有「高预算 PUCT 更强」的旧印象？以及什么时候 `puct=1.4` 确实会反杀裸 `gumbel`（守门员边界条件）？**
+   - **在先验平滑健康（`Logit(max-med) ∈ [1.8, 4.8]`）的随机/重策游戏（如 `burgundy` MCTS 网）上**：过去裸 Gumbel 吃亏多因没开 `gumbel_batch_slices=true` 或误设了过小的 `c_scale=0.1~0.3`；补齐合批并放开 `c_scale` 后，裸 Gumbel 凭借根节点 Sequential Halving + Slice-Aligned CRN 通常领先 PUCT `+60~80 Elo`。
+   - **但在「先验过尖 + 多步确定性硬战术博弈」边界下，`puct=1.4` 会大幅反杀最优 `gumbel`**：当模型先验被训得极尖（如 `azul_tok` 用 `gumbel_c_scale=0.22 + 0 Dirichlet` 训练，或低 `alpha` 未经搜索微调的网络）时，Gumbel 的 `top-m` 只能解救根节点（`depth = 0`），而 `depth >= 1` 所有内节点确定性追踪 $\pi' = \operatorname{softmax}(\log P + \sigma(\hat{Q}))$，对未访问冷门反制招的抬升渐近有界（$\le c_{\text{scale}}$ logit，`c=0.5` 时仅 `+0.5` logit），在花砖一轮 9 步完全确定性拿砖算路中会永久漏算对手低先验卡砖/塞地板强招；反观 `PUCT (c_puct=1.4)` 在每个内节点都有无界的 $\sqrt{N}/(1+N_a)$ 探索项强行破锁，且大 `lb=128` 吞吐更快（`azul_tok` `3.0s` 等墙钟实测：`PUCT=1.4` 领先最优 Gumbel **`+163.0 Elo`**）。这正是 **Step 3 强制以等墙钟满配 `PUCT=1.4` 作为最终上线守门员**的第一性原理依据。
