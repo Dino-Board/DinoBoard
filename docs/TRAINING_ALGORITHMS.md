@@ -2,7 +2,7 @@
 
 DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算法，通过 `train.json` 中的 `training.algorithm` 字段切换：
 
-- **`"alphazero"`**（默认）：MCTS 搜索自弈（PUCT 或 Gumbel）+ 经验回放池监督训练
+- **`"alphazero"`**（默认）：MCTS 搜索自弈（**强制使用 PUCT**，严禁用 Gumbel 自弈训练）+ 经验回放池监督训练
 - **`"ppo"`**：无搜索纯策略采样自弈 + On-Policy GAE 裁剪策略梯度（支持多卡、bf16 AMP、异步 1-step lag 自弈）
 - **`"klent"`**：无搜索改进策略采样自弈 + On-Policy 解析逆向 KL/熵正则 + 显式动作价值头 \(Q(s, a)\)（ICML 2026，[arXiv:2602.10894](https://arxiv.org/abs/2602.10894)）
 
@@ -10,7 +10,10 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 
 > **严禁自举价值目标（TD(λ) 禁令）**：在 AlphaZero 自弈训练中，价值头**必须始终监督纯终局真实胜负 `z`**。`value_target_td_lambda` 已在框架中被彻底删除并显式拦截——在 60–150+ ply 的长局桌游中，任何 `TD(λ) < 1` 都会导致开局终局权重衰减至 `<0.1%`，引发严重的**自举价值塌缩**（训练 `v_loss` 假跌、独立终局 `v_MSE` 与相关性恶化）。详见 `docs/EXTENDING_NETWORK_AND_SEARCH.md`。
 
-> **搜索选型与 `world_cap` / `gumbel_c_scale` 规则**：训练期定期评测默认用零调参 **`PUCT (c_puct=1.4, fpu_reduction=0.2)`**（随机游戏 `world_cap ≈ √S_bench`，每 12h 测 200 局占 ~1% 耗时）。AlphaZero 自弈可通过 `scripts/search_arena.py` 在目标模拟预算下实测对比 **PUCT** 与 **Gumbel / `turn_gumbel`**（片内对齐 CRN 修复后 `world_cap` 按 **`K ∝ √sims`** 缩放，严禁对随机游戏设 `world_cap=1`；低模拟数 Gumbel 自弈时 **`gumbel_c_scale` 务必保持 `~1.0` 防止熵坍缩**）。发版大预算部署（`3.0s/步`）默认锁死**裸 `gumbel`**（`gumbel_batch_slices=true`、`turn_dag_share=false`，以 `gumbel_c_scale ≈ 1.0` 为通用标尺在 `1.0s` 档单变量调优并在 `3.0s` 终审对照 `puct=1.4`；`0.1–0.3` 仅适用于 `~100` sim 网页推理）。详见 `new-game-playbook` Step 7 与 [`docs/experiments/crn_gumbel_4games_tuning/README.md`](experiments/crn_gumbel_4games_tuning/README.md)。
+> **搜索选型铁律（MCTS 训练强制纯 PUCT · 严禁 Gumbel 训练 · 线上 `3.0s` 强制 PUCT=1.4 守门）**：
+> 1. **MCTS 自弈训练 / 热启动 / 搜索微调（严禁 Gumbel 训练！）**：凡 `algorithm: "alphazero"` 的带搜索训练一律**强制使用默认 `PUCT`**（配 KataGo `root_policy_temperature: 1.25 -> 1.1` + `dirichlet_shaped: true` + `fpu_reduction: 0.2`，随机游戏 `world_cap ≈ √sims` 且严禁 `world_cap=1`），**严禁设置 `selfplay_search.algorithm: "gumbel"` / `"turn_gumbel"`**（Gumbel 策略目标 $\log\pi + \sigma(\hat{Q})$ 无有限熵不动点、硬禁根节点温度与 Dirichlet 噪声，长训必引发先验慢性过尖与内节点有界 $\sigma(\hat{Q})$ 战术锁死）。
+> 2. **训练期定期评测**：一律用零调参 **`PUCT (c_puct=1.4, fpu_reduction=0.2)`**（重策游戏推荐 `simulations: 2000~4000, world_cap: 64, eval_leaf_batch_size: 16` 原生全卡加速）。
+> 3. **发版大预算部署（`3.0s/步`）**：在 `1.0s` 档对裸 `gumbel`（`gumbel_batch_slices=true`、`turn_dag_share=false`）扫 `c → m → w` 后，**必须在 `3.0s` 等墙钟、全新留出种子下由满配 `puct (c_puct=1.4, w=w_3s*, lb_puct*)` 硬性守门**——赢/平才上 `gumbel`，若输给 `puct=1.4`（如 `azul_tok` 实测 `-163 Elo`）则由升级后的 `puct=1.4` 守门上线！详见 `new-game-playbook` Step 7。
 
 ---
 
@@ -40,7 +43,7 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 
 ## 二、配置方式 1：`alphazero`（MCTS 自弈，默认）
 
-不写 `training.algorithm` 或设为 `"alphazero"` 即走标准 AlphaZero 流程。自弈默认使用 PUCT，也可通过 `training.selfplay_search` 切换为 **Gumbel MuZero 自弈**。
+不写 `training.algorithm` 或设为 `"alphazero"` 即走标准 AlphaZero 流程。**生产训练、冷启动热身与搜索微调一律强制使用默认 `PUCT`（严禁配置 `training.selfplay_search` 切换为 Gumbel 自弈）**。
 
 ### 2.1 PUCT 自弈（含 KataGo 常用稳定项）
 
@@ -106,33 +109,11 @@ DinoBoard 的统一训练入口 `python -m training.cli` 支持三种训练算�
 }
 ```
 
-### 2.2 切换为 Gumbel / `turn_gumbel` 自弈（`training.selfplay_search`）
+### 2.2 【历史废弃 · 生产严禁】`training.selfplay_search` Gumbel 自弈说明
 
-在目标自弈模拟预算下经 `scripts/search_arena.py` 验证优于 PUCT 时，可在 `training` 下增加 `selfplay_search` 与 `mcts_selfplay_overrides`（并关闭 `playout_cap`）：
-
-```json
-"training": {
-  "algorithm": "alphazero",
-  "mcts_selfplay_overrides": {
-    "simulations": 200
-  },
-  "selfplay_search": {
-    "algorithm": "gumbel",
-    "gumbel_num_considered": 16,
-    "gumbel_c_visit": 50.0,
-    "gumbel_c_scale": 1.0
-  },
-  "selfplay_concurrency": {
-    "enabled": true,
-    "leaf_batch_size": 64,
-    "evaluator": { "batch_size": 1024, "batch_timeout_us": 30, "max_queue_size": 1048576 }
-  }
-}
-```
-
-- Gumbel 自弈会在根节点加入 Gumbel 噪声执行 Sequential Halving，并以改进策略 \(\pi_{\text{improved}}\) 作为浮点策略监督目标。
-- **经验规则（`gumbel_c_scale` 训练 vs 推理分化）**：**训练阶段 `gumbel_c_scale` 不要太小**（低模拟数自弈下建议保持 `~1.0`；若降到 `0.5` 或 `0.1`，搜索纠偏信号 `policy_kl` 会大幅缩水，引发网络自锐化 / 熵坍缩与强度回退）。而在**高模拟数推理/部署阶段**，`gumbel_c_scale` 可以调小（甚至 `0.1`），避免 `max_n` 很大时 `(c_visit + max_n) * c_scale` 过度放大早期 Q 噪声。
-- 关键防过拟合/防锁死旋钮（`opening_exploration`、`midgame_start`、指数半衰期温度、shaped Dirichlet 噪声等）详见 `.agents/skills/training/exploration.md` 与 `katago-techniques.md`。
+> **禁令警告**：生产与常规实验的 MCTS 训练/微调**严禁配置 `"selfplay_search": {"algorithm": "gumbel" | "turn_gumbel"}`**！
+> - **根因**：Gumbel 蒸馏目标 $\operatorname{softmax}(\log \pi_t + \sigma(\hat{Q}))$ 在旧 $\log \pi_t$ 前无 $<1$ 阻尼因子（无有限熵不动点），且 C++ 引擎在 Gumbel 下禁用 `root_policy_temperature` 与 `dirichlet_shaped`；中高模拟数（如 `800 sims`）下压小 `c_scale` 又会同步锁死 `depth >= 1` 内节点的战术反制探索（`azul_tok` 20k 步训练后在 `3.0s` 线上预算反输 `PUCT=1.4` 达 `163 Elo`）。
+> - `selfplay_search` 字段仅保留供引擎底层向后兼容与算法对比消融测试；一切正式 MCTS 训练请严格使用 2.1 节的 **KataGo-PUCT**。
 
 ---
 
