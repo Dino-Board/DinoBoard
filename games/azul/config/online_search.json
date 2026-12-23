@@ -11,17 +11,19 @@
       "budget_mode": "wall_clock_ms",
       "time_limit_ms": 3000,
       "simulation_ceiling": 1000000,
-      "world_cap": 0,
+      "world_cap": 128,
       "c_puct": 1.4,
       "fpu_reduction": null,
       "opponent_selection": "puct",
       "temperature": 0.0,
       "gpu": {
-        "leaf_batch_size": 64,
+        "leaf_batch_size": 128,
+        "sims_per_sec": 39600,
         "prefer_fp16": true
       },
       "cpu": {
         "leaf_batch_size": 32,
+        "sims_per_sec": 2400,
         "intra_op_num_threads": 8
       },
       "search": {},
@@ -31,7 +33,45 @@
         "tail_solve_node_budget": 1000000,
         "tail_solve_auxiliary_weight": 0.01
       },
-      "notes": "Timed 3.0s PUCT on token transformer (`azul_tok_2p.onnx`) with exact endgame tail solver."
+      "notes": "Optimal 3.0s production search for `azul_tok_2p.onnx`: timed PUCT (`c_puct=1.4, world_cap=128, leaf_batch_size=128`, ~119k sims/3s) beats best tuned 3.0s Gumbel (`c_scale=0.5, m=16, w=128, lb=64`, 96k sims) by +163.0 Elo (71.9%, 56W-21L-3D) because `azul_tok_2p.onnx` was trained with zero Dirichlet noise + `c_scale=0.22` (over-sharp prior causes interior-node bounded sigma(Q) lockup across Azul's 9-ply deterministic round tactics)."
+    },
+    "gumbel_tuned_ref": {
+      "status": "tuned_3s_gumbel",
+      "variant": "azul_tok",
+      "model": "games/azul/model/azul_tok_2p.onnx",
+      "budget_mode": "fixed_simulations",
+      "simulations_3s": 96000,
+      "time_limit_ms": 0,
+      "world_cap": 128,
+      "c_puct": 1.4,
+      "fpu_reduction": null,
+      "opponent_selection": "puct",
+      "temperature": 0.0,
+      "gpu": {
+        "leaf_batch_size": 64,
+        "sims_per_sec": 32000,
+        "prefer_fp16": true
+      },
+      "cpu": {
+        "leaf_batch_size": 32,
+        "sims_per_sec": 2100,
+        "intra_op_num_threads": 8
+      },
+      "search": {
+        "algorithm": "gumbel",
+        "gumbel_num_considered": 16,
+        "gumbel_c_visit": 50.0,
+        "gumbel_c_scale": 0.5,
+        "gumbel_batch_slices": true,
+        "gumbel_noise": false
+      },
+      "endgame_solver": {
+        "tail_solve_enabled": true,
+        "tail_solve_depth_limit": 20,
+        "tail_solve_node_budget": 1000000,
+        "tail_solve_auxiliary_weight": 0.01
+      },
+      "notes": "Best Gumbel parameters found in c->m->w sweep (`c*=0.5` +65.9 Elo vs c=1.0; `m*=16`; `w_1s*=64 -> w_3s*=128` +102 Elo vs w=0; `lb*=64` exp/sim=0.9851), kept as non-default reference since equal-3.0s PUCT=1.4 (`default`) leads by +163.0 Elo on this sharp-prior checkpoint."
     }
   }
 }

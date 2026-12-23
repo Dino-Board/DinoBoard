@@ -1,4 +1,7 @@
 {
+  "world_cap": 128,
   "c_puct": 1.4,
+  "tail_solve_depth_limit": 20,
+  "tail_solve_node_budget": 1000000,
   "tail_solve_auxiliary_weight": 0.01
 }
