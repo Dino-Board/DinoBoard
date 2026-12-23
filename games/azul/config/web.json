@@ -4,19 +4,22 @@
     "tail_solve_enabled": true,
     "tail_solve_depth_limit": 20,
     "tail_solve_node_budget": 1000000,
-    "world_cap": 0
+    "world_cap": 0,
+    "search": {}
   },
   "web_casual": {
     "simulations": 100,
     "tail_solve_depth_limit": 20,
     "tail_solve_node_budget": 1000000,
-    "world_cap": 0
+    "world_cap": 0,
+    "search": {}
   },
   "analysis": {
     "simulations": 100,
     "tail_solve_enabled": true,
     "tail_solve_depth_limit": 20,
     "tail_solve_node_budget": 1000000,
-    "world_cap": 0
+    "world_cap": 0,
+    "search": {}
   }
 }
