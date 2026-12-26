@@ -75,8 +75,6 @@ algorithm walkthrough.
 | The White Castle | random + hidden info | ✗ | ✗ | ✗ | — |
 
 > Cell legend: ✓ = trained network available (or built-in Web UI), ✗ = supported variant (C++ rules engine & encoder ready) without a trained network yet, — = not supported / no built-in Web UI.
->
-> Notable variants & models: **Splendor** includes 4p 2v2 partnership (`splendor_tok_v2_4p_2v2` + belief); **Harmonies** supports Side A/B mix & Nature's Pulse (`harmonies_mix` / `harmonies_pulse`); **Carcassonne** ships `carcassonne_rtok_v2` with an exact endgame solver; **Ark Nova** covers Marine Worlds (`arknova_mw`) and BGA maps with a 3-layer `type_pool` encoder and autoregressive Transformer belief; **The Castles of Burgundy** supports both 2019 and 2011 1st editions (`burgundy_v2_fix`); **Forest Shuffle**, **7 Wonders Duel**, and **Sea Salt & Paper** (`base`/`salt`/`pepper`/`full`) train unified expansion-mix networks; **Wingspan** supports BGA competitive and `wingspan_full180`.
 
 ---
 
