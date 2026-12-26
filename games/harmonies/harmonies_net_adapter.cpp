@@ -248,12 +248,12 @@ const std::array<std::array<int, kTowerTypes>, kTowerTypes>& tower_distance() {
 
 // piece_distance()[card - 1][piece][tower] = tokens still needed on a hex of
 // that tower type to satisfy the piece (kInf if it never can).
-using PieceDistance = std::array<std::array<std::array<int, kTowerTypes>, kMaxPiecesPerCard>, kAnimalCards>;
+using PieceDistance = std::array<std::array<std::array<int, kTowerTypes>, kMaxPiecesPerCard>, kNumAllCards>;
 const PieceDistance& piece_distance() {
   static const auto table = [] {
     PieceDistance t{};
     const auto& d = tower_distance();
-    for (int c = 0; c < kAnimalCards; ++c) {
+    for (int c = 0; c < kNumAllCards; ++c) {
       for (int i = 0; i < kCards[c].pattern_size; ++i) {
         for (int from = 0; from < kTowerTypes; ++from) {
           int best = kInf;
@@ -283,7 +283,8 @@ int target_tower(const CardPiece& piece) {
 }
 
 // Every in-bounds way to lay a card's pattern on the board: the rules'
-// anchoring (anchor piece on `anchor`, one of the 6 rotations).
+// anchoring (anchor piece on `anchor`, D6 symmetries: 6 rotations for achiral
+// cards, 12 rotations+reflections for chiral Pulse cards).
 struct Placement {
   int anchor = 0;
   int n = 0;
@@ -294,12 +295,13 @@ template <int Side>
 const std::vector<Placement>& card_placements(int card_id) {
   using Geo = Board<Side>;
   static const auto table = [] {
-    std::array<std::vector<Placement>, kAnimalCards> t;
-    for (int c = 0; c < kAnimalCards; ++c) {
+    std::array<std::vector<Placement>, kNumAllCards> t;
+    for (int c = 0; c < kNumAllCards; ++c) {
       const auto& card = kCards[c];
       const auto& ap = card.pieces[card.anchor_index];
+      const int n_tf = card.is_chiral ? kNumTransforms : 6;
       for (int a = 0; a < Geo::kHexes; ++a) {
-        for (int r = 0; r < 6; ++r) {
+        for (int r = 0; r < n_tf; ++r) {
           const auto* m = kTransforms[r];
           const int aq = m[0] * ap.dq + m[1] * ap.dr;
           const int ar = m[2] * ap.dq + m[3] * ap.dr;

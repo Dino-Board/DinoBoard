@@ -7,7 +7,11 @@
 namespace board_ai::harmonies {
 
 constexpr int kMaxPiecesPerCard = 8;
-constexpr int kNumCards = 32;
+constexpr int kNumBaseCards = 32;
+constexpr int kNumPulseCards = 10;
+constexpr int kNumAllCards = 42;
+constexpr int kNumCards = kNumBaseCards;  // backward-compat alias for legacy 32-card templates
+constexpr int kNumTransforms = 12;
 constexpr int kMaxScoresPerCard = 6;
 
 struct CardPiece {
@@ -21,24 +25,32 @@ struct CardData {
   std::uint8_t pattern_size;
   std::uint8_t anchor_index;
   std::uint8_t num_cubes;       // == len(scores)
+  bool is_pulse;
+  bool is_chiral;
   std::int16_t scores[kMaxScoresPerCard];  // score at each cube placement; scores[num_cubes-1] = on completion
   CardPiece pieces[kMaxPiecesPerCard];
 };
 
-// 6 rotations (60-deg increments). Each row: (a, b, c, d) acting as
-//   (q', r') = (a*q + b*r, c*q + d*r)
-constexpr std::int8_t kTransforms[6][4] = {
-    {1, 0, 0, 1},
-    {0, -1, 1, 1},
-    {-1, -1, 1, 0},
-    {-1, 0, 0, -1},
-    {0, 1, -1, -1},
-    {1, 1, -1, 0},
+// D6 hex symmetries: 6 pure rotations (0..5) + 6 reflected rotations (6..11).
+// Each row: (a, b, c, d) acting as (q', r') = (a*q + b*r, c*q + d*r).
+constexpr std::int8_t kTransforms[kNumTransforms][4] = {
+    {1, 0, 0, 1},  // rot0
+    {0, -1, 1, 1},  // rot60
+    {-1, -1, 1, 0},  // rot120
+    {-1, 0, 0, -1},  // rot180
+    {0, 1, -1, -1},  // rot240
+    {1, 1, -1, 0},  // rot300
+    {0, 1, 1, 0},  // mirror+rot0
+    {-1, 0, 1, 1},  // mirror+rot60
+    {-1, -1, 0, 1},  // mirror+rot120
+    {0, -1, -1, 0},  // mirror+rot180
+    {1, 0, -1, -1},  // mirror+rot240
+    {1, 1, 0, -1},  // mirror+rot300
 };
 
-constexpr CardData kCards[kNumCards] = {
+constexpr CardData kCards[kNumAllCards] = {
     // id=1 Bee (yellow)
-    { 4, 0, 2,
+    { 4, 0, 2, false, false,
       { 8, 18, 0, 0, 0, 0 },
       {
         { 0, 0, 0x0200, 1 },  // ['Brown', 'Green', None]
@@ -52,7 +64,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=2 Frog (blue)
-    { 2, 1, 5,
+    { 2, 1, 5, false, false,
       { 2, 4, 6, 10, 15, 0 },
       {
         { 0, 0, 0x0010, 0 },  // ['Green', None, None]
@@ -66,7 +78,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=3 Arctic Fox (yellow)
-    { 3, 0, 3,
+    { 3, 0, 3, false, false,
       { 5, 10, 17, 0, 0, 0 },
       {
         { 0, 0, 0x0020, 1 },  // ['Yellow', None, None]
@@ -80,7 +92,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=4 Stingray (blue)
-    { 3, 0, 3,
+    { 3, 0, 3, false, false,
       { 4, 10, 16, 0, 0, 0 },
       {
         { 0, 0, 0x0002, 1 },  // ['Blue', None, None]
@@ -94,7 +106,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=5 Ladybug (yellow)
-    { 2, 0, 5,
+    { 2, 0, 5, false, false,
       { 2, 5, 8, 12, 17, 0 },
       {
         { 0, 0, 0x0020, 1 },  // ['Yellow', None, None]
@@ -108,7 +120,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=6 Fox (gray)
-    { 3, 2, 3,
+    { 3, 2, 3, false, false,
       { 4, 9, 16, 0, 0, 0 },
       {
         { 0, 0, 0x0004, 0 },  // ['Gray', None, None]
@@ -122,7 +134,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=7 Boar (green)
-    { 2, 0, 3,
+    { 2, 0, 3, false, false,
       { 4, 8, 13, 0, 0, 0 },
       {
         { 0, 0, 0x0200, 1 },  // ['Brown', 'Green', None]
@@ -136,7 +148,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=8 Kingfisher (green)
-    { 3, 0, 3,
+    { 3, 0, 3, false, false,
       { 5, 11, 18, 0, 0, 0 },
       {
         { 0, 0, 0x0800, 1 },  // ['Brown', 'Brown', 'Green']
@@ -150,7 +162,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=9 Flamingo (blue)
-    { 3, 0, 3,
+    { 3, 0, 3, false, false,
       { 4, 10, 16, 0, 0, 0 },
       {
         { 0, 0, 0x0002, 1 },  // ['Blue', None, None]
@@ -164,7 +176,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=10 Parrot (green)
-    { 3, 0, 3,
+    { 3, 0, 3, false, false,
       { 4, 9, 14, 0, 0, 0 },
       {
         { 0, 0, 0x0200, 1 },  // ['Brown', 'Green', None]
@@ -178,7 +190,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=11 Bat (gray)
-    { 2, 0, 4,
+    { 2, 0, 4, false, false,
       { 3, 6, 10, 15, 0, 0 },
       {
         { 0, 0, 0x0004, 1 },  // ['Gray', None, None]
@@ -192,7 +204,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=12 Gecko (red)
-    { 3, 2, 3,
+    { 3, 2, 3, false, false,
       { 5, 10, 16, 0, 0, 0 },
       {
         { 0, 0, 0x0020, 0 },  // ['Yellow', None, None]
@@ -206,7 +218,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=13 Crocodile (blue)
-    { 3, 1, 3,
+    { 3, 1, 3, false, false,
       { 4, 9, 15, 0, 0, 0 },
       {
         { 0, 0, 0x0002, 0 },  // ['Blue', None, None]
@@ -220,7 +232,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=14 Wolf (green)
-    { 3, 0, 3,
+    { 3, 0, 3, false, false,
       { 4, 10, 16, 0, 0, 0 },
       {
         { 0, 0, 0x0800, 1 },  // ['Brown', 'Brown', 'Green']
@@ -234,7 +246,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=15 Rabbit (green)
-    { 3, 1, 3,
+    { 3, 1, 3, false, false,
       { 5, 10, 17, 0, 0, 0 },
       {
         { 0, 0, 0x0010, 0 },  // ['Green', None, None]
@@ -248,7 +260,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=16 Marmot (green)
-    { 3, 0, 2,
+    { 3, 0, 2, false, false,
       { 5, 11, 0, 0, 0, 0 },
       {
         { 0, 0, 0x0010, 1 },  // ['Green', None, None]
@@ -262,7 +274,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=17 Llama (yellow)
-    { 3, 1, 2,
+    { 3, 1, 2, false, false,
       { 5, 12, 0, 0, 0, 0 },
       {
         { 0, 0, 0x0020, 0 },  // ['Yellow', None, None]
@@ -276,7 +288,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=18 Crow (yellow)
-    { 3, 0, 2,
+    { 3, 0, 2, false, false,
       { 4, 9, 0, 0, 0, 0 },
       {
         { 0, 0, 0x0020, 1 },  // ['Yellow', None, None]
@@ -290,7 +302,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=19 Eagle (gray)
-    { 2, 0, 2,
+    { 2, 0, 2, false, false,
       { 5, 11, 0, 0, 0, 0 },
       {
         { 0, 0, 0x1000, 1 },  // ['Gray', 'Gray', 'Gray']
@@ -304,7 +316,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=20 Otter (blue)
-    { 3, 2, 3,
+    { 3, 2, 3, false, false,
       { 5, 10, 16, 0, 0, 0 },
       {
         { 0, 0, 0x0010, 0 },  // ['Green', None, None]
@@ -318,7 +330,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=21 Mouse (red)
-    { 3, 0, 3,
+    { 3, 0, 3, false, false,
       { 5, 10, 17, 0, 0, 0 },
       {
         { 0, 0, 0x0080, 1 },  // [['Brown', 'Gray', 'Red'], 'Red', None]
@@ -332,7 +344,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=22 Owl (gray)
-    { 3, 0, 2,
+    { 3, 0, 2, false, false,
       { 5, 11, 0, 0, 0, 0 },
       {
         { 0, 0, 0x0400, 1 },  // ['Gray', 'Gray', None]
@@ -346,7 +358,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=23 Panther (yellow)
-    { 3, 2, 2,
+    { 3, 2, 2, false, false,
       { 5, 11, 0, 0, 0, 0 },
       {
         { 0, 0, 0x0200, 0 },  // ['Brown', 'Green', None]
@@ -360,7 +372,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=24 Hedgehog (red)
-    { 3, 0, 2,
+    { 3, 0, 2, false, false,
       { 5, 12, 0, 0, 0, 0 },
       {
         { 0, 0, 0x0080, 1 },  // [['Brown', 'Gray', 'Red'], 'Red', None]
@@ -374,7 +386,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=25 Meerkat (gray)
-    { 2, 0, 4,
+    { 2, 0, 4, false, false,
       { 2, 5, 9, 14, 0, 0 },
       {
         { 0, 0, 0x0004, 1 },  // ['Gray', None, None]
@@ -388,7 +400,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=26 Salmon (blue)
-    { 2, 0, 4,
+    { 2, 0, 4, false, false,
       { 3, 6, 10, 16, 0, 0 },
       {
         { 0, 0, 0x0002, 1 },  // ['Blue', None, None]
@@ -402,7 +414,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=27 Raccoon (yellow)
-    { 4, 0, 2,
+    { 4, 0, 2, false, false,
       { 6, 12, 0, 0, 0, 0 },
       {
         { 0, 0, 0x0020, 1 },  // ['Yellow', None, None]
@@ -416,7 +428,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=28 Duck (blue)
-    { 2, 0, 4,
+    { 2, 0, 4, false, false,
       { 2, 4, 8, 13, 0, 0 },
       {
         { 0, 0, 0x0002, 1 },  // ['Blue', None, None]
@@ -430,7 +442,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=29 Penguin (gray)
-    { 3, 0, 3,
+    { 3, 0, 3, false, false,
       { 4, 10, 16, 0, 0, 0 },
       {
         { 0, 0, 0x0004, 1 },  // ['Gray', None, None]
@@ -444,7 +456,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=30 Peacock (red)
-    { 3, 0, 3,
+    { 3, 0, 3, false, false,
       { 5, 10, 17, 0, 0, 0 },
       {
         { 0, 0, 0x0080, 1 },  // [['Brown', 'Gray', 'Red'], 'Red', None]
@@ -458,7 +470,7 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=31 Koala (green)
-    { 2, 0, 4,
+    { 2, 0, 4, false, false,
       { 3, 6, 10, 15, 0, 0 },
       {
         { 0, 0, 0x0200, 1 },  // ['Brown', 'Green', None]
@@ -472,12 +484,152 @@ constexpr CardData kCards[kNumCards] = {
       }
     },
     // id=32 Squirrel (red)
-    { 2, 0, 3,
+    { 2, 0, 3, false, false,
       { 4, 9, 15, 0, 0, 0 },
       {
         { 0, 0, 0x0080, 1 },  // [['Brown', 'Gray', 'Red'], 'Red', None]
         { -1, 0, 0x0800, 0 },  // ['Brown', 'Brown', 'Green']
         { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+      }
+    },
+    // id=33 Piranha (blue) [Pulse, chiral]
+    { 3, 0, 2, true, true,
+      { 6, 13, 0, 0, 0, 0 },
+      {
+        { 0, 0, 0x0002, 1 },  // ['Blue', None, None]
+        { -1, 0, 0x0800, 0 },  // ['Brown', 'Brown', 'Green']
+        { -2, 1, 0x0020, 0 },  // ['Yellow', None, None]
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+      }
+    },
+    // id=34 Axolotl (blue) [Pulse, chiral]
+    { 3, 0, 2, true, true,
+      { 7, 16, 0, 0, 0, 0 },
+      {
+        { 0, 0, 0x0002, 1 },  // ['Blue', None, None]
+        { 0, -1, 0x0200, 0 },  // ['Brown', 'Green', None]
+        { 1, -1, 0x0400, 0 },  // ['Gray', 'Gray', None]
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+      }
+    },
+    // id=35 Robin (red) [Pulse, chiral]
+    { 3, 0, 3, true, true,
+      { 4, 10, 17, 0, 0, 0 },
+      {
+        { 0, 0, 0x0080, 1 },  // [['Brown', 'Gray', 'Red'], 'Red', None]
+        { -1, 0, 0x0010, 0 },  // ['Green', None, None]
+        { -1, 1, 0x0004, 0 },  // ['Gray', None, None]
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+      }
+    },
+    // id=36 Seagull (red) [Pulse, chiral]
+    { 3, 0, 2, true, true,
+      { 5, 11, 0, 0, 0, 0 },
+      {
+        { 0, 0, 0x0080, 1 },  // [['Brown', 'Gray', 'Red'], 'Red', None]
+        { -1, 0, 0x0020, 0 },  // ['Yellow', None, None]
+        { -2, 1, 0x0002, 0 },  // ['Blue', None, None]
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+      }
+    },
+    // id=37 Tiger (green) [Pulse, chiral]
+    { 3, 0, 3, true, true,
+      { 3, 10, 16, 0, 0, 0 },
+      {
+        { 0, 0, 0x0010, 1 },  // ['Green', None, None]
+        { -1, 0, 0x0004, 0 },  // ['Gray', None, None]
+        { -2, 1, 0x0002, 0 },  // ['Blue', None, None]
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+      }
+    },
+    // id=38 Chameleon (green) [Pulse, chiral]
+    { 3, 0, 3, true, true,
+      { 4, 8, 15, 0, 0, 0 },
+      {
+        { 0, 0, 0x0010, 1 },  // ['Green', None, None]
+        { -1, 1, 0x0002, 0 },  // ['Blue', None, None]
+        { 1, 0, 0x0020, 0 },  // ['Yellow', None, None]
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+      }
+    },
+    // id=39 Camel (gray) [Pulse, chiral]
+    { 3, 0, 3, true, true,
+      { 4, 9, 16, 0, 0, 0 },
+      {
+        { 0, 0, 0x0004, 1 },  // ['Gray', None, None]
+        { -1, 1, 0x0080, 0 },  // [['Brown', 'Gray', 'Red'], 'Red', None]
+        { 1, 0, 0x0020, 0 },  // ['Yellow', None, None]
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+      }
+    },
+    // id=40 Yak (gray) [Pulse, achiral]
+    { 3, 0, 2, true, false,
+      { 7, 16, 0, 0, 0, 0 },
+      {
+        { 0, 0, 0x0400, 1 },  // ['Gray', 'Gray', None]
+        { -1, 0, 0x0002, 0 },  // ['Blue', None, None]
+        { 1, 0, 0x0020, 0 },  // ['Yellow', None, None]
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+      }
+    },
+    // id=41 Giant Panda (yellow) [Pulse, chiral]
+    { 3, 0, 2, true, true,
+      { 5, 13, 0, 0, 0, 0 },
+      {
+        { 0, 0, 0x0020, 1 },  // ['Yellow', None, None]
+        { -1, 0, 0x0800, 0 },  // ['Brown', 'Brown', 'Green']
+        { -1, 1, 0x0004, 0 },  // ['Gray', None, None]
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+        { 0, 0, 0x0000, 0 },
+      }
+    },
+    // id=42 Beetle (yellow) [Pulse, achiral]
+    { 3, 0, 2, true, false,
+      { 5, 12, 0, 0, 0, 0 },
+      {
+        { 0, 0, 0x0020, 1 },  // ['Yellow', None, None]
+        { -1, 0, 0x0080, 0 },  // [['Brown', 'Gray', 'Red'], 'Red', None]
+        { 1, 0, 0x0004, 0 },  // ['Gray', None, None]
         { 0, 0, 0x0000, 0 },
         { 0, 0, 0x0000, 0 },
         { 0, 0, 0x0000, 0 },

@@ -6,6 +6,7 @@ add_library(game_splendor STATIC
     heuristic/splendor_rule_heuristic.cpp
     splendor_v2_state.cpp
     splendor_v2_rules.cpp
+    splendor_v2_belief.cpp
     splendor_v2_net_adapter.cpp
     splendor_v2_register.cpp
     heuristic/splendor_v2_rule_heuristic.cpp

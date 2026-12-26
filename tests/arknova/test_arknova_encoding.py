@@ -44,7 +44,9 @@ RARE = {("decision", "turn_borrowed"), ("decision", "extra_from_opponent"), ("de
         ("decision", "my_draft_kept"), ("card", "wave"), ("card", "reef"), ("project", "plan_bonus"),
         ("decision", "free_build_extra_appeal"), ("decision", "from_gray"),
         ("decision", "shark_appeal"), ("decision", "shark_appeal_odd"),
-        ("reward", "determination")}
+        ("reward", "determination"),
+        # Marine Worlds expansion-only features (verified active in test_arknova_mw.py)
+        ("player", "reef_dwellers_count"), ("player", "reef_cascade_value"), ("card", "wave_flush_risk")}
 
 
 def test_every_token_decodes_to_the_state():
@@ -60,7 +62,7 @@ def test_every_token_decodes_to_the_state():
     # project in a private list, greedy 49 and 50 end-of-game appeal, random 39 Constriction.
     for seed in (19, 12, 9, 31, 0, 36, 48, 8, 58, 39, 6, 22, 218, 10, 80, 188):
         checks.check_episode(ck, seed, "random", stride=5, perspective_every=6)
-    for seed in (21, 25, 49, 50, 69, 47):
+    for seed in (0, 21, 25, 49, 50, 69, 47):
         checks.check_episode(ck, seed, "greedy", stride=3, perspective_every=8)
     assert ck.decisions > 600
     assert not ck.unchecked(), f"features never compared: {ck.unchecked()}"
@@ -76,7 +78,7 @@ def test_dominance_offers_only_the_primates_project():
     table, idx = cards(), card_index()
     dominance = next(c["id_str"] for c in table if "DOMINANCE" in c["abilities"])
     ck = checks.Checker()
-    episode = checks.Episode(191, "greedy")
+    episode = checks.Episode(32, "greedy")
     found = 0
     for n, sample, me, state, core, legal in episode.steps():
         toks = decode(sample["features"])
@@ -198,8 +200,8 @@ def test_layout_is_what_the_network_is_built_from():
     assert tl["num_token_types"] == len(lay.type_names) == 9
     assert tl["num_pointer_heads"] == lay.raw["num_heads"] == 6
     widest = max(o + w for feats in lay.features.values() for o, w in feats.values())
-    assert lay.rel_key == lay.header + widest == 250 and lay.rel_link == 251 and lay.rel_count == 4
-    assert lay.rel_max_id == 120
+    assert lay.rel_key == lay.header + widest == 251 and lay.rel_link == 252 and lay.rel_count == 4
+    assert lay.rel_max_id == 160
     assert lay.token_dim == ((lay.header + widest + 5 + 7) // 8) * 8 and lay.token_dim % 8 == 0
     for name, feats in lay.features.items():  # contiguous, in order, no overlap
         at = 0
@@ -414,22 +416,28 @@ def test_relation_bias_animal_enclosure_graph():
                     assert toks[0]["marine_worlds"] == 1.0 or toks[1]["draft_phase"].any()
                 my_keys = {t.rel_key for t in toks if t.type == "enclosure" and t["mine"] == 1.0}
                 opp_keys = {t.rel_key for t in toks if t.type == "enclosure" and t["opponent"] == 1.0}
+                proj_keys = {t.rel_key for t in toks if t.type == "project" and t.rel_key > 0}
+                final_keys = {t.rel_key for t in toks if t.type == "card" and t["my_final"] == 1.0 and t.rel_key > 0}
+                my_allowed = my_keys | proj_keys | final_keys
                 assert all(1 <= k <= 58 for k in my_keys) and all(59 <= k <= 116 for k in opp_keys)
+                assert all(121 <= k <= 132 for k in proj_keys) and all(140 <= k <= 145 for k in final_keys)
                 for t in toks:
-                    assert 0 <= t.rel_key <= 120 and all(1 <= lk <= 120 for lk in t.rel_links)
+                    assert 0 <= t.rel_key <= 160 and all(1 <= lk <= 160 for lk in t.rel_links)
                     if t.type == "enclosure" and t["opponent"] == 1.0:
                         assert t.board_group in (0, 2)
                         opp_enc_seen += t.board_group == 2
                     if t.type == "card" and t.rel_links:
                         if t["my_zoo"] == 1.0:
-                            housed_edges += len(t.rel_links)
-                            cross_player_edges += len(set(t.rel_links) - my_keys)
+                            housed_edges += len(set(t.rel_links) & my_keys)
+                            cross_player_edges += len(set(t.rel_links) - my_allowed)
                         elif t["opp_zoo"] == 1.0:
                             housed_edges += len(t.rel_links)
                             cross_player_edges += len(set(t.rel_links) - opp_keys)
                         else:
-                            candidate_edges += len(t.rel_links)
-                            cross_player_edges += len(set(t.rel_links) - my_keys)
+                            candidate_edges += len(set(t.rel_links) & my_keys)
+                            cross_player_edges += len(set(t.rel_links) - my_allowed)
+                    elif t.type in ("project", "enclosure") and t.rel_links:
+                        cross_player_edges += len(set(t.rel_links) - final_keys)
     assert housed_edges > 0 and candidate_edges > 0 and cross_player_edges == 0
     assert opp_enc_seen > 0 and mw_steps > 20
 

@@ -1,19 +1,19 @@
 {
   "type": "autoregressive",
-  "architecture": [
-    256,
-    256,
-    256,
-    256
-  ],
+  "backbone": "token_transformer",
+  "card_tokens": 30,
+  "num_tokens": 96,
+  "token_dim": 48,
+  "d_model": 256,
+  "num_layers": 4,
+  "num_heads": 8,
+  "ffn_dim": 512,
   "head": [
     256,
     256
   ],
+  "prefix_card_pool": true,
   "activation": "relu",
-  "batch_norm": true,
-  "residual": true,
-  "block_size": 2,
   "training": {
     "loss": "sequence_nll"
   }

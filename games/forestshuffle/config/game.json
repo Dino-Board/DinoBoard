@@ -1,7 +1,7 @@
 {
   "game_id": "forestshuffle",
-  "display_name": "森森不息（双扩：高山+林缘）",
-  "display_name_en": "Forest Shuffle (Alpine + Woodland Edge)",
+  "display_name": "森森不息（基础/高山/林缘自由开关）",
+  "display_name_en": "Forest Shuffle (Base / Alpine / Woodland Edge)",
   "victory_mode": "winner_takes_all",
   "players": {
     "min": 2,
@@ -10,6 +10,83 @@
   "max_game_plies": 600,
   "variants": {
     "forestshuffle": {
+      "feature_dim": 0,
+      "action_space": 682,
+      "num_players": 2,
+      "belief_feature_dim": 928,
+      "belief_logit_count": 233
+    },
+    "forestshuffle_both": {
+      "feature_dim": 0,
+      "action_space": 682,
+      "num_players": 2,
+      "belief_feature_dim": 928,
+      "belief_logit_count": 233
+    },
+    "forestshuffle_base": {
+      "feature_dim": 0,
+      "action_space": 682,
+      "num_players": 2,
+      "belief_feature_dim": 928,
+      "belief_logit_count": 233
+    },
+    "forestshuffle_alpine": {
+      "feature_dim": 0,
+      "action_space": 682,
+      "num_players": 2,
+      "belief_feature_dim": 928,
+      "belief_logit_count": 233
+    },
+    "forestshuffle_woodland": {
+      "feature_dim": 0,
+      "action_space": 682,
+      "num_players": 2,
+      "belief_feature_dim": 928,
+      "belief_logit_count": 233
+    },
+    "forestshuffle_mix": {
+      "feature_dim": 0,
+      "action_space": 682,
+      "num_players": 2,
+      "belief_feature_dim": 928,
+      "belief_logit_count": 233
+    },
+    "forestshuffle_v1": {
+      "feature_dim": 0,
+      "action_space": 682,
+      "num_players": 2,
+      "belief_feature_dim": 928,
+      "belief_logit_count": 233
+    },
+    "forestshuffle_v1_both": {
+      "feature_dim": 0,
+      "action_space": 682,
+      "num_players": 2,
+      "belief_feature_dim": 928,
+      "belief_logit_count": 233
+    },
+    "forestshuffle_v1_base": {
+      "feature_dim": 0,
+      "action_space": 682,
+      "num_players": 2,
+      "belief_feature_dim": 928,
+      "belief_logit_count": 233
+    },
+    "forestshuffle_v1_alpine": {
+      "feature_dim": 0,
+      "action_space": 682,
+      "num_players": 2,
+      "belief_feature_dim": 928,
+      "belief_logit_count": 233
+    },
+    "forestshuffle_v1_woodland": {
+      "feature_dim": 0,
+      "action_space": 682,
+      "num_players": 2,
+      "belief_feature_dim": 928,
+      "belief_logit_count": 233
+    },
+    "forestshuffle_v1_mix": {
       "feature_dim": 0,
       "action_space": 682,
       "num_players": 2,

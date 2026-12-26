@@ -1,0 +1,44 @@
+{
+  "game_id": "terraformingmars",
+  "display_name": "殖民火星",
+  "display_name_en": "Terraforming Mars",
+  "victory_mode": "winner_takes_all",
+  "players": {
+    "min": 2,
+    "max": 2
+  },
+  "max_game_plies": 2000,
+  "web_variants": {
+    "2": "terraformingmars"
+  },
+  "variants": {
+    "terraformingmars": {
+      "feature_dim": 0,
+      "action_space": 1360,
+      "num_players": 2,
+      "belief_feature_dim": 14592,
+      "belief_logit_count": 215
+    },
+    "terraformingmars_2p": {
+      "feature_dim": 0,
+      "action_space": 1360,
+      "num_players": 2,
+      "belief_feature_dim": 14592,
+      "belief_logit_count": 215
+    },
+    "terraformingmars_arena": {
+      "feature_dim": 0,
+      "action_space": 1360,
+      "num_players": 2,
+      "belief_feature_dim": 14592,
+      "belief_logit_count": 215
+    },
+    "terraformingmars_base": {
+      "feature_dim": 0,
+      "action_space": 1360,
+      "num_players": 2,
+      "belief_feature_dim": 14592,
+      "belief_logit_count": 215
+    }
+  }
+}

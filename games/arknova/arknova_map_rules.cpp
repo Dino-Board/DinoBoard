@@ -37,7 +37,7 @@ void option_cards(const State& s, const Option& o, std::vector<CardIdx>& out) {
     case Head::take:
       if (s.top().kind != FrameKind::ab_snap) out.push_back(o.a[0]);
       break;
-    case Head::play: out.push_back(o.a[0]); break;
+    case Head::play: case Head::play_split: out.push_back(o.a[0]); break;
     case Head::support: case Head::release: case Head::play_project: case Head::play_release:
     case Head::play_project_display: case Head::play_release_display:
       if (o.head != Head::play_project_display && o.head != Head::play_release_display) out.push_back(o.a[0]);
@@ -95,11 +95,13 @@ int map_outdoor_extra_size(const Player& pl, BuildingKind kind, CellMask cells) 
              : 0;
 }
 
-void map_after_build(State& s, int p, int building, Chance& ch) {
+void map_after_build(State& s, int p, int building, Chance& ch, CellMask added_mask) {
   Player& pl = s.players[p];
   Building& b = pl.zoo.buildings[building];
   if (rule_is(pl, MapRule::kHollywood) && !pl.no_placement_bonuses) {
-    for (int i = popcount(b.cells & pl.zoo.def().rule_cells); i > 0; --i) sr::reveal_until(s, p, is_sponsor, ch);
+    for (int i = popcount(b.cells & added_mask & pl.zoo.def().rule_cells); i > 0; --i) {
+      sr::reveal_until(s, p, is_sponsor, ch);
+    }
   }
   if (int extra = map_outdoor_extra_size(pl, b.kind, b.cells); extra > 0) {
     pl.zoo.buildings[building].extra_size = static_cast<std::int8_t>(extra);
@@ -136,19 +138,22 @@ void map_break_income(State& s, int p) { gain(s, p, EffectKind::kEffMoney, map_b
 
 bool harbor_active(const Player& pl) { return rule_is(pl, MapRule::kHarbor) && any_rule_cell_covered(pl); }
 
-namespace {
 bool harbor_allowed_frame(FrameKind k) {
   switch (k) {
     case FrameKind::turn:
     case FrameKind::extra_action:
     case FrameKind::multiplier_repeat:
     case FrameKind::act_animals:
+    case FrameKind::act_animals_bonus:
     case FrameKind::act_association:
     case FrameKind::act_build:
     case FrameKind::free_build:
     case FrameKind::sponsor_building:
     case FrameKind::okapi_stable:
     case FrameKind::act_sponsors:
+    case FrameKind::paid_sponsor:
+    case FrameKind::person_sponsor:
+    case FrameKind::act_cards_clever:
     case FrameKind::take_card:
     case FrameKind::upgrade:
     case FrameKind::upgrade_or_worker:
@@ -160,12 +165,13 @@ bool harbor_allowed_frame(FrameKind k) {
     case FrameKind::clever:
     case FrameKind::ab_pouch:
     case FrameKind::ab_project:
+    case FrameKind::ab_increase_size:
+    case FrameKind::continent_marker:
       return true;
     default:
       return false;
   }
 }
-}  // namespace
 
 void harbor_options(State& s, std::vector<Option>& out) {
   const int p = s.top().player;

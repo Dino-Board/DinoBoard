@@ -55,7 +55,9 @@ from .cpo import (
     compute_discrete_jsd,
     compute_ess_and_is_dev,
     parse_cpo_config,
+    resolve_cpo_sample_behavior_id,
 )
+from .game_ids import is_team_2v2_game
 from .model import TokenTransformerPVNet, padded_token_count
 from .on_policy_runtime import (
     DEFAULT_VAR_TOKEN_MICROBATCH_CAP,
@@ -68,6 +70,7 @@ from .on_policy_runtime import (
     resolve_devices,
     stack_bool_masks,
 )
+from .selfplay_eval import rotate_z_values
 
 _KLENT_KEYS = {
     "alpha", "beta", "epochs", "minibatch_size",
@@ -325,11 +328,14 @@ class KlentTrainer:
         microbatch_cap: int = DEFAULT_VAR_TOKEN_MICROBATCH_CAP,
         augmenter: Any = None,
         augment_rng: np.random.Generator | None = None,
+        game_id: str = "",
+        team_2v2: bool = False,
     ):
         self.cfg = cfg
         self.current_alpha = float(cfg.alpha)
         self.current_kl_to_leader = float(cfg.cpo.kl_to_leader) if cfg.cpo is not None else 0.0
         self.num_players = num_players
+        self.team_2v2 = bool(team_2v2 or is_team_2v2_game(game_id)) and self.num_players == 4
         self.action_space = action_space
         self.devices = resolve_devices(device, devices)
         self.device = self.devices[0]
@@ -936,12 +942,14 @@ class KlentTrainer:
         keep_indices: list[int] = []
         keep_actions: list[int] = []
         keep_g: list[float] = []
+        keep_vt: list[list[float]] = []
         keep_scores: list[list[float]] = []
 
         for start, end, ep in ep_slices:
             latest_seat = ep["latest_seat"]
+            z_ep = ep["terminal_z_values"]
             players = [int(flat_samples[i]["player"]) for i in range(start, end)]
-            g_vals = klent_terminal_targets(players, ep["terminal_z_values"])
+            g_vals = klent_terminal_targets(players, z_ep)
             score_cache: dict[int, list[float]] = {}
             for offset, g in enumerate(g_vals):
                 idx = start + offset
@@ -951,6 +959,7 @@ class KlentTrainer:
                 keep_indices.append(idx)
                 keep_actions.append(int(flat_samples[idx]["action_id"]))
                 keep_g.append(g)
+                keep_vt.append(rotate_z_values(z_ep, p, self.num_players))
                 if self.score_head is not None and self.score_targets is not None:
                     if p not in score_cache:
                         score_cache[p] = self.score_targets(ep, p)
@@ -975,11 +984,7 @@ class KlentTrainer:
             raw_feats_keep, feats_fixed_keep, mask_keep, actions_keep
         )
         g_keep = torch.as_tensor(keep_g, dtype=torch.float32)
-        if self.num_players == 2:
-            vt_keep = torch.stack((g_keep, -g_keep), dim=1)
-        else:
-            other_col = (-g_keep / max(1, self.num_players - 1)).unsqueeze(1).expand(-1, self.num_players - 1)
-            vt_keep = torch.cat((g_keep.unsqueeze(1), other_col), dim=1)
+        vt_keep = torch.as_tensor(keep_vt, dtype=torch.float32)
         score_keep = (
             torch.as_tensor(keep_scores, dtype=torch.float32)
             if self.score_head is not None else None
@@ -1954,26 +1959,23 @@ class KlentTrainer:
             players = [int(flat_samples[i]["player"]) for i in range(start, end)]
             g_vals = klent_terminal_targets(players, ep["terminal_z_values"])
 
-            if cpo_aid >= 0 and opp_is_leader and latest_seat is not None:
-                z_f = float(ep["terminal_z_values"][int(latest_seat)])
-                f_vs_l_wins += 0.5 * (z_f + 1.0)
-                f_vs_l_games += 1
+            if cpo_aid >= 0 and opp_is_leader:
+                eval_seat = latest_seat
+                if eval_seat is None and isinstance(ep.get("cpo_seat_policy_ids"), (list, tuple)):
+                    sp_ids = ep["cpo_seat_policy_ids"]
+                    eval_seat = next((i for i, pid in enumerate(sp_ids) if pid == cpo_aid), None)
+                if eval_seat is not None:
+                    z_f = float(ep["terminal_z_values"][int(eval_seat)])
+                    f_vs_l_wins += 0.5 * (z_f + 1.0)
+                    f_vs_l_games += 1
 
             score_cache: dict[int, list[float]] = {}
             for offset, g in enumerate(g_vals):
                 idx = start + offset
                 p = players[offset]
-                if cpo_aid == -1:
-                    if latest_seat is not None and p != latest_seat:
-                        continue
-                    beh_id = -1
-                else:
-                    if latest_seat is None or p == latest_seat:
-                        beh_id = cpo_aid
-                    elif opp_is_leader:
-                        beh_id = -1
-                    else:
-                        continue
+                beh_id = resolve_cpo_sample_behavior_id(ep, p, cpo_aid, opp_is_leader)
+                if beh_id is None:
+                    continue
                 k_pos = len(keep_indices)
                 keep_indices.append(idx)
                 keep_actions.append(int(flat_samples[idx]["action_id"]))
@@ -2315,6 +2317,8 @@ class KlentTrainer:
                 v_next = v_curr
         if self.num_players == 2:
             vt_keep = torch.stack((v_target_l, -v_target_l), dim=1)
+        elif self.team_2v2 and self.num_players == 4:
+            vt_keep = torch.stack((v_target_l, -v_target_l, v_target_l, -v_target_l), dim=1)
         else:
             other_col = (-v_target_l / max(1, self.num_players - 1)).unsqueeze(1).expand(-1, self.num_players - 1)
             vt_keep = torch.cat((v_target_l.unsqueeze(1), other_col), dim=1)

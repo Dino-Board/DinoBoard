@@ -36,6 +36,10 @@ struct GreedyWeights {
   double sponsor_level = 0.8;  // lasting effects of a sponsor in play, per level
   double slot = 0.15;          // per slot step of an action card
   double idle_enclosure = 0.45;  // share of its cost kept by an empty enclosure nothing fits
+  double pavilion_penalty = 0.15;       // mild cost on 1st pavilion; ramps sharply from 3rd pavilion onward
+  double pavilion_penalty_step = 0.55;  // additional marginal penalty per extra pavilion
+  double pavilion_penalty_cap = 2.20;   // max per-pavilion base penalty before animal-deficit surcharge
+  bool legacy_eval = false;             // true reproduces pre-upgrade valuation for A/B benchmarking
 };
 
 // bot.evaluate: value of the position for player p.
@@ -43,7 +47,7 @@ double greedy_evaluate(const State& s, int p, const GreedyWeights& w = GreedyWei
 
 class ArknovaGreedyHeuristic final : public IHeuristic {
  public:
-  explicit ArknovaGreedyHeuristic(std::string name) : name_(std::move(name)) {}
+  explicit ArknovaGreedyHeuristic(std::string name, GreedyWeights w = {}) : name_(std::move(name)), w_(w) {}
 
   std::string name() const override { return name_; }
   HeuristicResult pick(IGameState& masked_state, const IBeliefTracker* tracker, const IGameRules& rules,
@@ -55,10 +59,11 @@ class ArknovaGreedyHeuristic final : public IHeuristic {
 };
 
 struct LookaheadConfig {
-  int depth = 3;     // own turns searched
-  int width = 8;     // lines kept per depth
-  int variants = 10; // second steps tried per turn option (best of each kind)
-  int follow = 8;    // options compared at each later step of a simulated turn
+  int depth = 3;         // own turns searched
+  int width = 8;         // lines kept per depth
+  int variants = 10;     // second steps tried per turn option (best of each kind)
+  int follow = 8;        // options compared at each later step of a simulated turn
+  int max_per_root = 0;  // per-root beam diversity cap: 0 = auto (max(1, width/3)), < 0 = unlimited
 };
 
 // LookaheadBot with reply=False and open_info=False: a beam over the mover's next `depth` whole

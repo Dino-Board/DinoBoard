@@ -44,8 +44,8 @@ def test_token_dim_256_aligned():
     assert tl["token_dim"] == lay.token_dim == 256
     assert tl["token_dim"] % 8 == 0
     assert lay.header == 7
-    assert lay.rel_key == 250 and lay.rel_link == 251 and lay.rel_count == 4
-    assert max(o + w for feats in lay.features.values() for o, w in feats.values()) == 243
+    assert lay.rel_key == 251 and lay.rel_link == 252 and lay.rel_count == 4
+    assert max(o + w for feats in lay.features.values() for o, w in feats.values()) == 244
 
 
 def test_linked_slots_hand_boost_and_snapping_abilities():
@@ -183,7 +183,7 @@ def test_decision_token_subframes():
     assert np.isclose(d_hyp["list_len"], 0.1)
     assert np.isclose(d_hyp["hypnosis_reach"], 4.0 / 5.0)
 
-    # 5. free_build_extra_appeal (live Landscape Gardener 276 in arknova_mw + direct frame check)
+    # 5. free_build_extra_appeal (live Landscape Gardener 276 has extra_appeal=False per BGA + direct frame check)
     st_lg = json.loads(json.dumps(st_mw))
     p = st_lg["current"]
     pl = st_lg["players"][p]
@@ -205,9 +205,17 @@ def test_decision_token_subframes():
             gs_lg.apply_action(atom)
     core_lg = json.loads(gs_lg.get_state_dict()["core_json"])
     assert core_lg["stack"][-1]["kind"] == "free_build"
-    assert core_lg["stack"][-1]["data"].get("extra_appeal") is True
+    assert not core_lg["stack"][-1]["data"].get("extra_appeal")
     toks_lg = decode(gs_lg._encode(p)["features"])
-    assert _by_type(toks_lg, "decision")[0]["free_build_extra_appeal"] == 1.0
+    assert _by_type(toks_lg, "decision")[0]["free_build_extra_appeal"] == 0.0
+
+    for extra_app in (True, False):
+        st_fb = json.loads(json.dumps(st_mw))
+        st_fb["stack"] = [
+            {"kind": "turn", "player": p, "data": {}},
+            {"kind": "free_build", "player": p, "data": {"kinds": [["pavilion", 1]], "extra_appeal": extra_app}},
+        ]
+        assert _by_type(_encode(st_fb, "arknova_mw", p)[0], "decision")[0]["free_build_extra_appeal"] == float(extra_app)
 
     # 6. paid_sponsor (from_gray=True via live gray_tile:0 flip vs from_gray=False)
     st_gray = json.loads(json.dumps(st_mw))
@@ -419,3 +427,235 @@ def test_project_deficits_opp_readiness_display_opp_bnp_and_human():
     assert by_c[idx[human_sp["id_str"]]]["human"] == 1.0
     assert by_c[idx[nonhuman_sp["id_str"]]]["human"] == 0.0
     assert by_c[idx[plain_a["id_str"]]]["human"] == 0.0
+
+
+def test_e4a_features_and_multi_category_relation_bias():
+    table, idx = cards(), card_index()
+    st = _mw_turn_state(7, "plan1a")
+    me = st["current"]
+    opp = 1 - me
+    pl = st["players"][me]
+    opl = st["players"][opp]
+
+    # Clear boards for clean deterministic checks
+    pl["zoo_cards"], opl["zoo_cards"] = [], []
+    pl["buildings"], opl["buildings"] = [], []
+    pl["housing"], opl["housing"] = {}, {}
+    pl["partner_zoos"], opl["partner_zoos"] = [], []
+    pl["universities"], opl["universities"] = [], []
+    pl["conservation"], pl["appeal"], pl["money"], pl["xtokens"] = 2, 10, 40, 2
+    pl["slots"] = ["animals", "build", "cards", "sponsors", "association"]
+    pl["action_tokens"] = {"sponsors": ["multiplier", "multiplier"], "animals": ["constriction"]}
+    pl["hand"] = ["241", "242"]
+    pl["final_cards"] = ["5", "1"]  # id 5 = projects_supported, id 1 = large animals
+    st["final_card_discarded"] = False
+    # Place a 4-space empty enclosure + occupied enclosure + a kiosk
+    pl["buildings"] = [
+        {"id": 0, "kind": "enclosure", "size": 4, "cells": [[0, 2], [0, 3], [1, 2], [1, 3]],
+         "occupied": False, "used": 0, "name": None, "extra_size": 0},
+        {"id": 1, "kind": "pavilion", "size": 1, "cells": [[2, 1]],
+         "occupied": False, "used": 0, "name": None, "extra_size": 0},
+    ]
+    # Add a release project & a reef card in zoo + waves in display
+    rel_p = next(c for c in table if c["proj_category"] == "kProjRelease" and not c["marine_world"])
+    st["base_projects"] = ["103", rel_p["id_str"]]
+    st["projects"] = []
+    st["project_tokens"] = {"103": {}, rel_p["id_str"]: {}}
+    reef_c = next(c for c in table if c["reef"] == "kReefConservation1")
+    pl["zoo_cards"] = ["241", "242", reef_c["id_str"]]
+    st["display"][0] = next(c["id_str"] for c in table if c["type"] == "animal" and c["wave"])
+    st["display"][1] = next(c["id_str"] for c in table if c["type"] == "animal" and not c["wave"])
+    st["display"][2] = next(c["id_str"] for c in table if c["type"] == "animal" and c["wave"] and c["id_str"] != st["display"][0])
+    st["break_pos"] = 5
+
+    toks, gs = _encode(st, "arknova_mw", me)
+    me_tok = next(t for t in _by_type(toks, "player") if t["me"] == 1.0)
+    assert me_tok["conservation_region_3x"] == 1.0
+    assert np.isclose(me_tok["multipliers_on_cards"], 2 / 5)
+    assert np.isclose(me_tok["poison_on_cards"], 1 / 5)
+    assert np.isclose(me_tok["reef_dwellers_count"], 1 / 6)
+    assert np.isclose(me_tok["reef_cascade_value"], 3 / 10)
+    assert me_tok["plain_cells_left"] > 0.0
+
+    # ActionCard new features (kAnimals=0, kBuild=1, kCards=2, kAssociation=3, kSponsors=4)
+    acts = {t.entity - layout().entities["action_card"][0]: t for t in _by_type(toks, "action_card") if t["mine"] == 1.0}
+    assert np.isclose(acts[0]["is_constricted_or_venomed"], 1.0)  # animals constricted
+    assert np.isclose(acts[4]["shift_cards_ahead"], 3 / 4)       # sponsors at slot index 3 (strength 4)
+    assert np.isclose(acts[3]["break_money_if_sponsors"], 0.0)   # association != sponsors
+    assert np.isclose(acts[4]["break_money_if_sponsors"], 4 / 10)  # sponsors eff=4
+    assert np.isclose(acts[4]["max_strength_with_x"], min(10, 4 + 2) / 10)
+
+    # RelationBias IDs: Projects 121..132, FinalCards 140..145, Enclosure links to FinalCard 1
+    p103 = next(t for t in _by_type(toks, "project") if t.card() == idx["103"])
+    prel = next(t for t in _by_type(toks, "project") if t.card() == idx[rel_p["id_str"]])
+    assert p103.rel_key == 121 and prel.rel_key == 122
+    f5 = next(t for t in _by_type(toks, "card") if t["my_final"] == 1.0 and t.card() == idx["5"])
+    f1 = next(t for t in _by_type(toks, "card") if t["my_final"] == 1.0 and t.card() == idx["1"])
+    assert f5.rel_key == 140 and f1.rel_key == 141
+    assert 140 in p103.rel_links and 140 in prel.rel_links
+    enc0 = next(t for t in _by_type(toks, "enclosure") if t["mine"] == 1.0 and t.rel_key == 1)
+    assert 141 in enc0.rel_links
+
+    # Opponent hidden final_cards invariance: changing opp final card must NOT change my encoding
+    opp_fc_before = list(opl["final_cards"])
+    opl["final_cards"] = ["4", "8"] if opp_fc_before != ["4", "8"] else ["6", "9"]
+    toks_opp_changed, _ = _encode(st, "arknova_mw", me)
+    assert np.array_equal(np.stack([t.f for t in toks]), np.stack([t.f for t in toks_opp_changed]))
+
+    # PublicMemory mem_* populated via encode_state_for_perspective(..., tracker_perspective=0)
+    ep = engine.run_heuristic_episode(game_id=GAME, seed=6, temperature=0.0, max_game_plies=120, heuristic_selector="greedy")
+    last = ep["samples"][-1]
+    ltoks = decode(last["features"])
+    lme = next(t for t in _by_type(ltoks, "player") if t["me"] == 1.0)
+    assert lme["mem_active_discards"] >= 0.0 and lme["mem_public_takes"] >= 0.0
+
+
+def test_three_layer_value_hacking_and_order_invariance():
+    idx = card_index()
+    st_base = _mw_turn_state(7, "plan1a")
+    me = st_base["current"]
+    opp = 1 - me
+    for p in (me, opp):
+        pl0 = st_base["players"][p]
+        pl0["zoo_cards"] = []
+        pl0["buildings"] = []
+        pl0["housing"] = {}
+        pl0["partner_zoos"] = []
+        pl0["universities"] = []
+        pl0["action_tokens"] = {}
+        pl0["card_tokens"] = {}
+        pl0["upgraded"] = []
+        pl0["tucked"] = []
+        pl0["public_hand"] = []
+    st_base["end_by"] = None
+    st_base["final_turns"] = 0
+
+    # (a) 1 vs 2 vs 4 competing size-4 playable animals on 1 empty size-4 enclosure + 22 money
+    # + permutation order invariance & project synergy selection ("453" Primate beats bare-appeal "412")
+    st_a = json.loads(json.dumps(st_base))
+    pl = st_a["players"][me]
+    pl["money"], pl["xtokens"], pl["appeal"], pl["conservation"], pl["reputation"] = 22, 0, 10, 2, 5
+    pl["partner_zoos"] = ["africa", "americas", "europe"]
+    pl["universities"] = ["science2"]
+    pl["slots"] = ["cards", "build", "sponsors", "association", "animals"]
+    pl["final_cards"] = ["5"]
+    pl["buildings"] = [
+        {"id": 0, "kind": "enclosure", "size": 4, "cells": [[0, 2], [0, 3], [1, 2], [1, 3]],
+         "occupied": False, "used": 0, "name": None, "extra_size": 0},
+    ]
+    st_a["base_projects"] = ["108"]  # Primates
+    st_a["projects"] = []
+    st_a["project_tokens"] = {"108": {}}
+    competing_animals = ["417", "495", "412", "453"]
+    for k in (1, 2, 4):
+        pl["hand"] = competing_animals[:k]
+        toks, _ = _encode(st_a, "arknova_mw", me)
+        hand_toks = [t for t in _by_type(toks, "card") if t["my_hand"] == 1.0]
+        assert len(hand_toks) == k
+        for t in hand_toks:
+            assert t["affordable"] == 1.0 and t["has_place"] == 1.0 and t["req_ok"] == 1.0
+        assert np.isclose(sum(t["in_budget_plan"] for t in hand_toks), 1.0)
+
+    chosen_cards = set()
+    for order in (
+        ["417", "495", "412", "453"],
+        ["453", "412", "495", "417"],
+        ["412", "453", "417", "495"],
+        ["495", "417", "453", "412"],
+    ):
+        pl["hand"] = list(order)
+        toks, _ = _encode(st_a, "arknova_mw", me)
+        hand_toks = [t for t in _by_type(toks, "card") if t["my_hand"] == 1.0]
+        assert all(t["affordable"] == 1.0 and t["has_place"] == 1.0 for t in hand_toks)
+        assert np.isclose(sum(t["in_budget_plan"] for t in hand_toks), 1.0)
+        chosen = [t.card() for t in hand_toks if t["in_budget_plan"] == 1.0]
+        assert len(chosen) == 1
+        chosen_cards.add(chosen[0])
+    assert chosen_cards == {idx["453"]}
+
+    # (b) 2 competing hand endgame sponsors when only 1 sponsor action/budget fits:
+    # both keep factual affordable == 1.0, only in_budget_plan == 1.0 carries nonzero yield,
+    # and player.hand_endgame_cp does not double-count.
+    st_b = json.loads(json.dumps(st_base))
+    pl_b = st_b["players"][me]
+    pl_b["money"], pl_b["xtokens"], pl_b["appeal"], pl_b["conservation"], pl_b["reputation"] = 25, 0, 20, 4, 9
+    pl_b["partner_zoos"] = ["africa", "americas", "europe"]
+    pl_b["universities"] = ["science2", "hand", "science_rep"]
+    pl_b["slots"] = ["cards", "build", "animals", "association", "sponsors"]
+    pl_b["final_cards"] = ["5"]
+    st_b["base_projects"] = []
+    st_b["projects"] = []
+    st_b["project_tokens"] = {}
+    st_b["end_by"] = opp
+    st_b["final_turns"] = 1
+
+    pl_b["hand"] = ["209"]
+    toks_1, _ = _encode(st_b, "arknova_mw", me)
+    me_1 = next(t for t in _by_type(toks_1, "player") if t["me"] == 1.0)
+    single_eg_cp = float(me_1["hand_endgame_cp"])
+    assert single_eg_cp > 0.0
+
+    pl_b["hand"] = ["203", "209"]
+    toks_2, _ = _encode(st_b, "arknova_mw", me)
+    me_2 = next(t for t in _by_type(toks_2, "player") if t["me"] == 1.0)
+    spon_toks = [t for t in _by_type(toks_2, "card") if t["my_hand"] == 1.0]
+    assert len(spon_toks) == 2
+    for t in spon_toks:
+        assert t["affordable"] == 1.0 and t["req_ok"] == 1.0 and t["has_place"] == 1.0
+    assert np.isclose(sum(t["in_budget_plan"] for t in spon_toks), 1.0)
+    alloc_s = next(t for t in spon_toks if t["in_budget_plan"] == 1.0)
+    unalloc_s = next(t for t in spon_toks if t["in_budget_plan"] == 0.0)
+    assert np.any(alloc_s["yield"] > 0.0)
+    assert np.all(unalloc_s["yield"] == 0.0)
+    assert np.isclose(float(me_2["hand_endgame_cp"]), float(alloc_s["yield"][0]) * 4.0 / 6.0)
+    assert np.isclose(float(me_2["hand_endgame_cp"]), single_eg_cp)
+
+    # (c) 1 remaining association worker with 2+ supportable projects:
+    # both keep factual can_me nonzero, while sum(p["in_budget_plan"]) == 1.0.
+    st_c = json.loads(json.dumps(st_base))
+    pl_c = st_c["players"][me]
+    pl_c["money"], pl_c["xtokens"], pl_c["workers"] = 20, 0, 1
+    pl_c["partner_zoos"] = ["africa", "americas"]
+    pl_c["zoo_cards"] = ["495", "412"]  # +1 africa, +1 americas => 2 icons each
+    pl_c["slots"] = ["cards", "build", "animals", "sponsors", "association"]
+    pl_c["hand"] = []
+    st_c["base_projects"] = ["103", "104"]  # Africa & Americas base projects
+    st_c["projects"] = []
+    st_c["project_tokens"] = {"103": {}, "104": {}}
+    toks_c, _ = _encode(st_c, "arknova_mw", me)
+    proj_toks = [p for p in _by_type(toks_c, "project") if p["in_play"] == 1.0]
+    assert len(proj_toks) == 2
+    for p in proj_toks:
+        assert np.any(p["can_me"] > 0.0)
+    assert np.isclose(sum(p["in_budget_plan"] for p in proj_toks), 1.0)
+
+    # (d) end_by >= 0 (rem_turns == 1) strictly caps allocated plays to at most 1 main action.
+    st_d = json.loads(json.dumps(st_c))
+    pl_d = st_d["players"][me]
+    pl_d["money"], pl_d["xtokens"], pl_d["appeal"], pl_d["conservation"] = 22, 1, 15, 4
+    pl_d["universities"] = ["science2", "hand", "science_rep"]
+    pl_d["buildings"] = [
+        {"id": 0, "kind": "enclosure", "size": 4, "cells": [[0, 2], [0, 3], [1, 2], [1, 3]],
+         "occupied": False, "used": 0, "name": None, "extra_size": 0},
+    ]
+    pl_d["slots"] = ["cards", "build", "animals", "sponsors", "association"]  # anim=3 (+1x->4 => 1 play), spon=4, assoc=5
+    pl_d["hand"] = ["453", "203"]  # playable size-4 animal + playable level-4 endgame sponsor
+    st_d["base_projects"] = ["103"]  # supportable Africa project
+
+    st_d["end_by"] = None
+    st_d["final_turns"] = 0
+    toks_mid, _ = _encode(st_d, "arknova_mw", me)
+    mid_alloc = sum(t["in_budget_plan"] for t in _by_type(toks_mid, "card") if t["my_hand"] == 1.0) + sum(
+        p["in_budget_plan"] for p in _by_type(toks_mid, "project") if p["in_play"] == 1.0
+    )
+    assert np.isclose(mid_alloc, 3.0)
+
+    st_d["end_by"] = opp
+    st_d["final_turns"] = 1
+    toks_end, _ = _encode(st_d, "arknova_mw", me)
+    end_cards = [t for t in _by_type(toks_end, "card") if t["my_hand"] == 1.0]
+    end_projs = [p for p in _by_type(toks_end, "project") if p["in_play"] == 1.0]
+    assert all(t["affordable"] == 1.0 and t["has_place"] == 1.0 for t in end_cards)
+    assert all(np.any(p["can_me"] > 0.0) for p in end_projs)
+    end_alloc = sum(t["in_budget_plan"] for t in end_cards) + sum(p["in_budget_plan"] for p in end_projs)
+    assert end_alloc <= 1.0 and np.isclose(end_alloc, 1.0)

@@ -27,12 +27,12 @@ namespace board_ai::tickettoride {
 class TicketToRideTokenEncoder final : public IFeatureEncoder {
  public:
   static constexpr int kHeader = 4;        // [valid, entity_id, anchor_id(1-based), token_type]
-  static constexpr int kFeatures = 40;     // type-specific features [4..43]
-  static constexpr int kRelKeyCol = 44;
-  static constexpr int kRelLinkCol = 45;
+  static constexpr int kFeatures = 56;     // type-specific features [4..59]
+  static constexpr int kRelKeyCol = 60;
+  static constexpr int kRelLinkCol = 61;
   static constexpr int kRelLinkCount = 3;
   static constexpr int kRelMaxId = kNumCities + kNumCardTypes;  // 45
-  static constexpr int kTokenDim = kHeader + kFeatures + 1 + kRelLinkCount;  // 48 (FP16 8-aligned)
+  static constexpr int kTokenDim = kHeader + kFeatures + 1 + kRelLinkCount;  // 64 (FP16 8-aligned)
 
   static constexpr int kTypeGlobal = 0;
   static constexpr int kTypePlayer = 1;

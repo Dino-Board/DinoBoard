@@ -9,6 +9,22 @@
       "simulations": 1000,
       "c_puct": 1.6,
       "leaf_batch_size": 8
+    },
+    "tok_v1_teacher": {
+      "type": "mcts_pv",
+      "model_path": "games/splendor/model/splendor_tok_v1_on_v2_2p.onnx",
+      "simulations": 800,
+      "c_puct": 1.6,
+      "world_cap": 64,
+      "leaf_batch_size": 16
+    },
+    "tok_v1_bench": {
+      "type": "mcts_pv",
+      "model_path": "games/splendor/model/splendor_tok_v1_on_v2_2p.onnx",
+      "simulations": 3000,
+      "c_puct": 1.6,
+      "world_cap": 64,
+      "leaf_batch_size": 16
     }
   },
   "selectors": {
@@ -19,6 +35,28 @@
     "web": {
       "name": "rule_v1",
       "temperature": 0.0
+    }
+  },
+  "variants": {
+    "splendor_v2_4p_2v2": {
+      "eval_vs_heuristic": {
+        "name": "rule_v1",
+        "temperature": 0.0
+      },
+      "web": {
+        "name": "rule_v1",
+        "temperature": 0.0
+      }
+    },
+    "splendor_tok_v2_4p_2v2": {
+      "eval_vs_heuristic": {
+        "name": "rule_v1",
+        "temperature": 0.0
+      },
+      "web": {
+        "name": "rule_v1",
+        "temperature": 0.0
+      }
     }
   }
 }

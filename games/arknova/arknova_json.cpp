@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <deque>
 #include <cstring>
 #include <map>
 #include <stdexcept>
@@ -348,14 +349,23 @@ const std::vector<Field>& frame_fields(FrameKind k) {
         {"bonus_used", 'B', sponsors_bonus_used, 0}}},
       // Marine Worlds choice frames
       {FrameKind::setup_draft, {{"round", 'I', 0, 0}, {"done", 'I', 1, 0}}},
+      {FrameKind::rep_bonus_tile, {{"overflow", 'I', 0, 0}}},
       {FrameKind::ab_trade, {{"side2", 'B', 0, 0}}},
       {FrameKind::ab_glide, {{"left", 'I', fd::left, 0}, {"icons", 'I', 1, 0}}},
       {FrameKind::ab_glide_bonus, {{"left", 'I', fd::left, 0}}},
       {FrameKind::ab_scuba, {{"cards", 'L', fd::cards_n, fd::cards_list}}},
       {FrameKind::ab_symbiosis, {{"self", 'C', 0, 0}}},
       {FrameKind::ab_reef, {{"cards", 'L', fd::cards_n, fd::cards_list}}},
-      {FrameKind::ab_recon_remove, {{"left", 'I', 0, 0}, {"n", 'I', 1, 0}}},
-      {FrameKind::ab_recon_place, {{"n", 'I', 0, 0}}},
+      {FrameKind::ab_recon_remove,
+       {{"left", 'I', 0, 0}, {"n", 'I', 1, 0},
+        {"b0_kind", 'I', 3, 0}, {"b0_size", 'I', 4, 0}, {"b0_occupied", 'I', 5, 0}, {"b0_used", 'I', 6, 0}, {"b0_name", 'I', 7, 0},
+        {"b1_kind", 'I', 8, 0}, {"b1_size", 'I', 9, 0}, {"b1_occupied", 'I', 10, 0}, {"b1_used", 'I', 11, 0}, {"b1_name", 'I', 12, 0},
+        {"b2_kind", 'I', 13, 0}, {"b2_size", 'I', 14, 0}, {"b2_occupied", 'I', 15, 0}, {"b2_used", 'I', 16, 0}, {"b2_name", 'I', 17, 0}}},
+      {FrameKind::ab_recon_place,
+       {{"n", 'I', 0, 0}, {"free_pav", 'I', 1, 0}, {"free_kiosk", 'I', 2, 0},
+        {"b0_kind", 'I', 3, 0}, {"b0_size", 'I', 4, 0}, {"b0_occupied", 'I', 5, 0}, {"b0_used", 'I', 6, 0}, {"b0_name", 'I', 7, 0},
+        {"b1_kind", 'I', 8, 0}, {"b1_size", 'I', 9, 0}, {"b1_occupied", 'I', 10, 0}, {"b1_used", 'I', 11, 0}, {"b1_name", 'I', 12, 0},
+        {"b2_kind", 'I', 13, 0}, {"b2_size", 'I', 14, 0}, {"b2_occupied", 'I', 15, 0}, {"b2_used", 'I', 16, 0}, {"b2_name", 'I', 17, 0}}},
       {FrameKind::act_animals_bonus, {{"mode", 'I', 0, 0}, {"val", 'I', 1, 0}}},
       {FrameKind::act_sponsors_bonus, {{"variant", 'I', 0, 0}, {"side2", 'B', 1, 0}, {"stage", 'I', 2, 0}}},
       {FrameKind::act_build_extra, {{"kind", 'I', 0, 0}, {"cost", 'I', 1, 0}}},
@@ -608,12 +618,20 @@ void write_player(Writer& w, const Player& pl) {
   w.key("final_cards"); w_cards(w, pl.final_cards, pl.final_cards + pl.n_final);
   w.key("housing");
   w.begin('{');
-  for (int i = 0; i < pl.n_housing; ++i) {
-    w.key(card_id_string(pl.housing[i].card));
-    w.begin('[');
-    w_num(w, pl.housing[i].building);
-    w_num(w, pl.housing[i].used);
-    w.end(']');
+  {
+    std::array<std::uint8_t, kCardSlots> seen_housing{};
+    for (int i = 0; i < pl.n_housing; ++i) {
+      const CardIdx hc = pl.housing[i].card;
+      if (hc >= 0 && hc < kCardSlots) {
+        if (seen_housing[static_cast<std::size_t>(hc)]) continue;
+        seen_housing[static_cast<std::size_t>(hc)] = 1;
+      }
+      w.key(card_id_string(hc));
+      w.begin('[');
+      w_num(w, pl.housing[i].building);
+      w_num(w, pl.housing[i].used);
+      w.end(']');
+    }
   }
   w.end('}');
   w.key("action_tokens");
@@ -640,6 +658,19 @@ void write_player(Writer& w, const Player& pl) {
   }
   w.end('}');
   w.key("tucked"); w_cards(w, pl.tucked, pl.tucked + pl.n_tucked);
+  {
+    std::vector<CardIdx> kt, mt;
+    for (int c = 0; c < num_cards(); ++c) {
+      if (pl.known_tucked[c]) kt.push_back(static_cast<CardIdx>(c));
+      if (pl.maybe_tucked[c]) mt.push_back(static_cast<CardIdx>(c));
+    }
+    if (!kt.empty()) {
+      w.key("known_tucked"); w_cards(w, kt.begin(), kt.end());
+    }
+    if (!mt.empty()) {
+      w.key("maybe_tucked"); w_cards(w, mt.begin(), mt.end());
+    }
+  }
   w.key("map_pack");
   w.begin('{');
   w.key("continent_markers");
@@ -707,6 +738,10 @@ void write_player(Writer& w, const Player& pl) {
     w.begin('[');
     for (int i = 0; i < 3; ++i) w_num(w, pl.draft_kept[i]);
     w.end(']');
+    w.key("draft_seen");
+    w.begin('[');
+    for (int i = 0; i < 4; ++i) w_num(w, pl.draft_seen[i]);
+    w.end(']');
     // Lossless multi-aquarium housing list when any animal occupies >1 aquarium
     w.key("housing_list");
     w.begin('[');
@@ -750,9 +785,11 @@ void read_player(Player& pl, const J& v, int map) {
     pl.workers_out[name_index(kv.first, kTaskNames, kNumTasks, "task")] = static_cast<std::int8_t>(kv.second.i());
   }
   for (const J& c : v.at("partner_zoos").list()) {
+    if (pl.n_partner_zoos >= kMaxPartnerZoos) throw std::runtime_error("arknova json: too many partner zoos");
     pl.partner_zoos[pl.n_partner_zoos++] = static_cast<std::int8_t>(name_index(c.str(), kContinentNames, kNumContinents, "continent"));
   }
   for (const J& u : v.at("universities").list()) {
+    if (pl.n_universities >= kMaxPlayerUniversities) throw std::runtime_error("arknova json: too many universities");
     pl.universities[pl.n_universities++] =
         static_cast<std::int8_t>(name_index(u.str(), kUniversityNames, kNumUniversities, "university"));
   }
@@ -760,20 +797,35 @@ void read_player(Player& pl, const J& v, int map) {
   if (tokens.size() != kNumMapTokens) throw std::runtime_error("arknova json: map token count");
   for (int i = 0; i < kNumMapTokens; ++i) pl.tokens[i] = tokens[i].boolean();
   for (CardIdx c : parse_cards(v.at("hand"))) {
-    pl.hand[c] = 1;
+    if (c >= 0 && c < num_cards()) pl.hand[c] = 1;
     ++pl.hand_size;
   }
+  if (const J* hs = v.find("hand_size"); hs && hs->t == J::kNum) {
+    pl.hand_size = static_cast<std::int16_t>(std::clamp(std::max<int>(pl.hand_size, static_cast<int>(hs->i())), 0, num_cards()));
+  }
   for (CardIdx c : parse_cards(v.at("public_hand"))) {
-    if (pl.hand[c]) pl.hand_known[c] = 1;
+    if (c >= 0 && c < num_cards() && pl.hand[c]) pl.hand_known[c] = 1;
   }
   pl.n_zoo_cards = fill_list(pl.zoo_cards, parse_cards(v.at("zoo_cards")), "zoo cards");
   pl.n_final = fill_list(pl.final_cards, parse_cards(v.at("final_cards")), "final cards");
   for (const auto& kv : v.at("housing").obj) {
-    if (pl.n_housing >= kMaxHousing) throw std::runtime_error("arknova json: too many housed animals");
-    HousingEntry& h = pl.housing[pl.n_housing++];
-    h.card = card_by_id(std::stoi(kv.first));
-    h.building = static_cast<std::int8_t>(kv.second.list().at(0).i());
-    h.used = static_cast<std::int8_t>(kv.second.list().at(1).i());
+    const CardIdx cid = card_by_id(std::stoi(kv.first));
+    const auto& lst = kv.second.list();
+    if (!lst.empty() && lst[0].t == J::kArr) {
+      for (const J& e : lst) {
+        if (pl.n_housing >= kMaxHousing) throw std::runtime_error("arknova json: too many housed animals");
+        HousingEntry& h = pl.housing[pl.n_housing++];
+        h.card = cid;
+        h.building = static_cast<std::int8_t>(e.list().at(0).i());
+        h.used = static_cast<std::int8_t>(e.list().at(1).i());
+      }
+    } else {
+      if (pl.n_housing >= kMaxHousing) throw std::runtime_error("arknova json: too many housed animals");
+      HousingEntry& h = pl.housing[pl.n_housing++];
+      h.card = cid;
+      h.building = static_cast<std::int8_t>(lst.at(0).i());
+      h.used = static_cast<std::int8_t>(lst.at(1).i());
+    }
   }
   for (const auto& kv : v.at("action_tokens").obj) {
     int a = action_index(kv.first);
@@ -790,7 +842,14 @@ void read_player(Player& pl, const J& v, int map) {
   }
   pl.n_tucked = fill_list(pl.tucked, parse_cards(v.at("tucked")), "tucked cards");
   if (const J* kt = v.find("known_tucked")) {
-    for (CardIdx c : parse_cards(*kt)) pl.known_tucked[c] = 1;
+    for (CardIdx c : parse_cards(*kt)) {
+      if (c >= 0 && c < num_cards()) pl.known_tucked[c] = 1;
+    }
+  }
+  if (const J* mt = v.find("maybe_tucked")) {
+    for (CardIdx c : parse_cards(*mt)) {
+      if (c >= 0 && c < num_cards()) pl.maybe_tucked[c] = 1;
+    }
   }
   // The Zoo Map Packs' fields: required on their maps, optional elsewhere (all at their defaults).
   const J* pack = v.find("map_pack");
@@ -851,6 +910,11 @@ void read_player(Player& pl, const J& v, int map) {
         pl.draft_kept[i] = static_cast<std::int8_t>(dk->list()[i].i());
       }
     }
+    if (const J* ds = mwj->find("draft_seen")) {
+      for (int i = 0; i < 4 && i < static_cast<int>(ds->list().size()); ++i) {
+        pl.draft_seen[i] = static_cast<std::int8_t>(ds->list()[i].i());
+      }
+    }
     pl.n_draft_pool = pl.n_draft_kept = 0;
     for (int i = 0; i < 3; ++i) {
       if (pl.draft_pool[i] >= 0) ++pl.n_draft_pool;
@@ -902,9 +966,27 @@ std::string state_to_json(const State& s) {
   }
   w.end('}');
   w.key("deck"); w_cards(w, s.deck.begin(), s.deck.end());
-  std::vector<CardIdx> discard = s.discard;
-  std::sort(discard.begin(), discard.end());
-  w.key("discard"); w_cards(w, discard.begin(), discard.end());
+  bool all_public_known = true;
+  for (std::size_t i = 0; i < s.discard.size(); ++i) {
+    const std::uint8_t vis = i < s.discard_vis.size() ? s.discard_vis[i] : kDiscardVisPublic;
+    if (s.discard[i] < 0 || vis != kDiscardVisPublic) {
+      all_public_known = false;
+      break;
+    }
+  }
+  if (all_public_known) {
+    std::vector<CardIdx> discard = s.discard;
+    std::sort(discard.begin(), discard.end());
+    w.key("discard"); w_cards(w, discard.begin(), discard.end());
+  } else {
+    w.key("discard"); w_cards(w, s.discard.begin(), s.discard.end());
+    w.key("discard_vis");
+    w.begin('[');
+    for (std::size_t i = 0; i < s.discard.size(); ++i) {
+      w_num(w, i < s.discard_vis.size() ? s.discard_vis[i] : kDiscardVisPublic);
+    }
+    w.end(']');
+  }
   if (!s.discard_next.empty()) {
     w.key("discard_next"); w_cards(w, s.discard_next.begin(), s.discard_next.end());
   }
@@ -1048,8 +1130,8 @@ void state_from_json(State& s, const std::string& json) {
     if (s.discard[i] == kNoCard) s.discard_vis[i] = kDiscardVisNone;
   }
   if (const J* dvis = v.find("discard_vis")) {
-    if (dvis->list().size() != s.discard.size()) throw std::runtime_error("arknova json: discard_vis size");
-    for (std::size_t i = 0; i < s.discard.size(); ++i) {
+    const std::size_t n = std::min(dvis->list().size(), s.discard.size());
+    for (std::size_t i = 0; i < n; ++i) {
       s.discard_vis[i] = static_cast<std::uint8_t>(dvis->list()[i].i() & 0x3);
     }
   }
@@ -1101,6 +1183,7 @@ void state_from_json(State& s, const std::string& json) {
     const J* tiles = v.at("bonus_tiles").find(std::to_string(kConservationTileSpaces[t]));
     if (!tiles) continue;
     for (const J& name : tiles->list()) {
+      if (s.n_bonus_tiles[t] >= 2) throw std::runtime_error("arknova json: too many bonus tiles");
       s.bonus_tiles[t][s.n_bonus_tiles[t]++] =
           static_cast<std::int8_t>(name_index(name.str(), kBonusTileNames, kNumBonusTiles, "bonus tile"));
     }
@@ -1177,15 +1260,14 @@ void state_from_json(State& s, const std::string& json) {
     for (int i = 0; i < s.n_projects; ++i) mark_card(s.projects[i]);
     for (const Player& pl : s.players) {
       for (int c = 0; c < num_cards(); ++c) {
-        if (pl.hand[c]) mark_card(c);
+        if (pl.hand[c] || pl.known_tucked[c]) mark_card(c);
       }
       for (int i = 0; i < pl.n_zoo_cards; ++i) mark_card(pl.zoo_cards[i]);
       for (int i = 0; i < pl.n_tucked; ++i) mark_card(pl.tucked[i]);
       for (int i = 0; i < pl.n_stored; ++i) mark_card(pl.stored[i]);
       for (int i = 0; i < pl.n_rescued; ++i) mark_card(pl.rescued[i]);
     }
-    for (int i = 0; i < s.stack_n; ++i) {
-      const Frame& f = s.stack[i];
+    auto mark_frame_cards = [&](const Frame& f) {
       for (const Field& fl : frame_fields(f.kind)) {
         if (fl.type == 'C' || fl.type == 'O') {
           mark_card(f.d[fl.off]);
@@ -1193,6 +1275,10 @@ void state_from_json(State& s, const std::string& json) {
           for (int j = 0; j < f.d[fl.off]; ++j) mark_card(f.d[fl.off2 + j]);
         }
       }
+    };
+    for (int i = 0; i < s.stack_n; ++i) mark_frame_cards(s.stack[i]);
+    for (int d = 0; d < s.turn_depth; ++d) {
+      for (int i = 0; i < s.turns[d].n_after; ++i) mark_frame_cards(s.turns[d].after[i]);
     }
     std::vector<CardIdx> unplaced_regular;
     for (int c = 0; c < num_cards(); ++c) {
@@ -1208,11 +1294,42 @@ void state_from_json(State& s, const std::string& json) {
           throw std::runtime_error("arknova json: no unplaced regular card for null discard slot");
         }
         s.discard[i] = unplaced_regular[next_unplaced++];
+        s.discard_vis[i] = kDiscardVisNone;
       }
     }
     if (unknown_discard > 0) {
+      std::size_t hidden_opp_needed = 0;
+      for (const Player& pl : s.players) {
+        int known_hand = 0;
+        for (int c = 0; c < num_cards(); ++c) {
+          if (pl.hand[c]) ++known_hand;
+        }
+        int known_tucked_total = 0;
+        for (int i = 0; i < pl.n_tucked; ++i) {
+          if (pl.tucked[i] >= 0) ++known_tucked_total;
+        }
+        for (int c = 0; c < num_cards(); ++c) {
+          if (!pl.known_tucked[c]) continue;
+          bool in_tucked = false;
+          for (int i = 0; i < pl.n_tucked; ++i) {
+            if (pl.tucked[i] == c) {
+              in_tucked = true;
+              break;
+            }
+          }
+          if (!in_tucked) ++known_tucked_total;
+        }
+        int known_stored = 0;
+        for (int i = 0; i < pl.n_stored; ++i) {
+          if (pl.stored[i] >= 0) ++known_stored;
+        }
+        hidden_opp_needed += static_cast<std::size_t>(std::max(0, static_cast<int>(pl.hand_size) - known_hand));
+        hidden_opp_needed += static_cast<std::size_t>(std::max(0, static_cast<int>(pl.n_tucked) - known_tucked_total));
+        hidden_opp_needed += static_cast<std::size_t>(std::max(0, static_cast<int>(pl.n_stored) - known_stored));
+      }
       const std::size_t avail_unplaced = unplaced_regular.size() - next_unplaced;
-      if (avail_unplaced >= static_cast<std::size_t>(unknown_discard)) {
+      const std::size_t free_unplaced = avail_unplaced > hidden_opp_needed ? avail_unplaced - hidden_opp_needed : 0;
+      if (free_unplaced >= static_cast<std::size_t>(unknown_discard)) {
         for (int k = 0; k < unknown_discard; ++k) {
           s.discard.push_back(unplaced_regular[next_unplaced++]);
           s.discard_vis.push_back(kDiscardVisNone);
@@ -1305,14 +1422,26 @@ void state_from_json(State& s, const std::string& json) {
 }
 
 namespace {
+struct TrackerMemEntry {
+  std::uint64_t fp = 0;
+  std::shared_ptr<const ArknovaPublicMemory> mem;
+  std::uint64_t seq = 0;
+};
 std::mutex& tracker_mem_mutex() {
   static std::mutex m;
   return m;
 }
-std::unordered_map<const State*, std::pair<std::uint64_t, std::shared_ptr<const ArknovaPublicMemory>>>&
-tracker_mem_map() {
-  static std::unordered_map<const State*, std::pair<std::uint64_t, std::shared_ptr<const ArknovaPublicMemory>>> mp;
+std::unordered_map<const State*, TrackerMemEntry>& tracker_mem_map() {
+  static std::unordered_map<const State*, TrackerMemEntry> mp;
   return mp;
+}
+std::deque<std::pair<const State*, std::uint64_t>>& tracker_mem_fifo() {
+  static std::deque<std::pair<const State*, std::uint64_t>> q;
+  return q;
+}
+std::uint64_t& tracker_mem_seq() {
+  static std::uint64_t seq = 0;
+  return seq;
 }
 }  // namespace
 
@@ -1342,11 +1471,19 @@ void store_parsed_tracker_memory(const State* core_ptr, std::uint64_t fp,
                                  std::shared_ptr<const ArknovaPublicMemory> mem) {
   std::lock_guard<std::mutex> lk(tracker_mem_mutex());
   auto& mp = tracker_mem_map();
+  auto& q = tracker_mem_fifo();
   if (!mem) {
     mp.erase(core_ptr);
   } else {
-    if (mp.size() > 256) mp.clear();
-    mp[core_ptr] = {fp, std::move(mem)};
+    const std::uint64_t seq = ++tracker_mem_seq();
+    mp[core_ptr] = TrackerMemEntry{fp, std::move(mem), seq};
+    q.emplace_back(core_ptr, seq);
+    while ((mp.size() > 256 || q.size() > 1024) && !q.empty()) {
+      auto [old_ptr, old_seq] = q.front();
+      q.pop_front();
+      auto it = mp.find(old_ptr);
+      if (it != mp.end() && it->second.seq == old_seq) mp.erase(it);
+    }
   }
 }
 
@@ -1354,8 +1491,8 @@ std::shared_ptr<const ArknovaPublicMemory> lookup_parsed_tracker_memory(const St
   std::lock_guard<std::mutex> lk(tracker_mem_mutex());
   const auto& mp = tracker_mem_map();
   auto it = mp.find(core_ptr);
-  if (it == mp.end() || it->second.first != fp) return nullptr;
-  return it->second.second;
+  if (it == mp.end() || it->second.fp != fp) return nullptr;
+  return it->second.mem;
 }
 
 // ---- option keys ---------------------------------------------------------------------------

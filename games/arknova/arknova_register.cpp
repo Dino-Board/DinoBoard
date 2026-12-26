@@ -58,8 +58,11 @@ AnyMap serialize_arknova(const IGameState& state) {
   m["num_players"] = std::any(kPlayers);
   m["scores"] = std::any(std::vector<int>{st.core.scores[0], st.core.scores[1]});
   std::string prefix;
+  const bool top_glide = st.core.stack_n > 0 && st.core.top().kind == FrameKind::ab_glide;
   for (ActionId a : st.prefix) {
-    const ActionId pub_a = (a >= atom::kDraftCard && a < atom::kDraftCard + kDraftCards) ? atom::kHiddenHandCard : a;
+    const bool draft_atom = a >= atom::kDraftCard && a < atom::kDraftCard + kDraftCards;
+    const bool hidden_disc = !top_glide && a >= atom::kHandDiscard && a < atom::kHandDiscard + kCardSlots;
+    const ActionId pub_a = (draft_atom || hidden_disc) ? atom::kHiddenHandCard : a;
     prefix += (prefix.empty() ? "" : " ") + atom_name(pub_a);
   }
   m["prefix"] = std::any(prefix);
@@ -90,13 +93,21 @@ std::vector<board_ai::PublicEvent> extract_arknova_events_only(const IGameState&
   const State& sa = after.core;
   std::vector<board_ai::PublicEvent> events;
 
+  const int actor = before.current_player();
   const ActionId pub_act = ArknovaRules().public_action(state_before, action);
   if (pub_act == atom::kHiddenHandCard && sb.stack_n > 0) {
     const FrameKind fk = sb.top().kind;
     const bool harbor = !before.prefix.empty() && before.prefix.back() == atom::kHarbor;
-    if (harbor || (fk != FrameKind::setup_draft && fk != FrameKind::ab_pouch && fk != FrameKind::ab_store &&
-                   fk != FrameKind::ab_pilfer && fk != FrameKind::ab_pilfer_pick)) {
-      const int actor = before.current_player();
+    if (fk == FrameKind::ab_glide) {
+      const int c = action - atom::kHandDiscard;
+      if (actor >= 0 && actor < kPlayers && c >= 0 && c < num_cards()) {
+        AnyMap m;
+        m["actor"] = std::any(actor);
+        m["card"] = std::any(c);
+        events.emplace_back("public_discard", std::move(m));
+      }
+    } else if (harbor || (fk != FrameKind::setup_draft && fk != FrameKind::ab_pouch && fk != FrameKind::ab_store &&
+                          fk != FrameKind::ab_pilfer && fk != FrameKind::ab_pilfer_pick)) {
       if (actor >= 0 && actor < kPlayers) {
         AnyMap m;
         m["actor"] = std::any(actor);
@@ -104,6 +115,15 @@ std::vector<board_ai::PublicEvent> extract_arknova_events_only(const IGameState&
         m["hand_before"] = std::any(static_cast<int>(sb.players[actor].hand_size));
         events.emplace_back("dark_discard", std::move(m));
       }
+    }
+  } else if (actor >= 0 && actor < kPlayers && action >= atom::kDisplayDiscard &&
+             action < atom::kDisplayDiscard + kDisplaySize) {
+    const CardIdx disp_c = sb.display[action - atom::kDisplayDiscard];
+    if (disp_c >= 0 && disp_c < num_cards()) {
+      AnyMap m;
+      m["actor"] = std::any(actor);
+      m["card"] = std::any(static_cast<int>(disp_c));
+      events.emplace_back("public_discard", std::move(m));
     }
   }
 
@@ -239,6 +259,37 @@ board_ai::GameBundle make_arknova(const std::string& game_id, std::uint64_t seed
   };
   b.install_event_protocol(extract_arknova_events_only,
                            []() -> const board_ai::viz::VisibilitySchema& { return ArknovaState::schema(); });
+  auto base_extractor = std::move(b.public_event_extractor);
+  auto base_applier = std::move(b.public_state_applier);
+  b.public_event_extractor = [base_extractor = std::move(base_extractor)](
+                                 const IGameState& before, ActionId action, const IGameState& after,
+                                 int perspective) -> board_ai::PublicEventTrace {
+    board_ai::PublicEventTrace out = base_extractor(before, action, after, perspective);
+    const auto& ast = board_ai::checked_cast<ArknovaState>(after);
+    if (perspective == ast.current_player() && !ast.prefix.empty()) {
+      out.public_snapshot["mover_prefix"] = std::any(std::vector<int>(ast.prefix.begin(), ast.prefix.end()));
+    }
+    return out;
+  };
+  b.public_state_applier = [base_applier = std::move(base_applier)](
+                               IGameState& state, const AnyMap& snap, int receiver_seat) {
+    auto pit = snap.find("mover_prefix");
+    if (pit == snap.end()) {
+      base_applier(state, snap, receiver_seat);
+      return;
+    }
+    AnyMap clean_snap = snap;
+    clean_snap.erase("mover_prefix");
+    base_applier(state, clean_snap, receiver_seat);
+    auto& ast = board_ai::checked_cast<ArknovaState>(state);
+    if (receiver_seat == ast.current_player()) {
+      const std::vector<int> pv =
+          board_ai::viz::detail::any_to_int_vec(pit->second, "arknova mover_prefix");
+      if (pv.size() == ast.prefix.size()) {
+        for (std::size_t i = 0; i < pv.size(); ++i) ast.prefix[i] = pv[i];
+      }
+    }
+  };
   b.external_state_loader = load_ark_nova_ai_state;
   b.external_option_lister = ark_nova_ai_options;
   b.external_rules_switch = [](bool enabled) { g_upstream_rules = enabled; };

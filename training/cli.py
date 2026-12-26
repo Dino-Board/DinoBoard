@@ -341,6 +341,18 @@ def find_belief_config(game_id: str) -> tuple[dict | None, Path | None]:
     with open(path, "r", encoding="utf-8") as f:
         cfg = json.load(f)
 
+    variants = cfg.pop("variants", None)
+    if variants is not None:
+        if not isinstance(variants, dict):
+            raise ValueError(
+                f"{path}: 'variants' must be an object, got {type(variants).__name__}."
+            )
+        if game_id in variants:
+            v_cfg = variants[game_id]
+            if not isinstance(v_cfg, dict):
+                raise ValueError(f"{path}: variants.{game_id} must be an object.")
+            cfg = deep_merge(cfg, v_cfg)
+
     validate_belief_config(cfg, where=str(path))
 
     # Forbid PV-side training knobs in belief.json. These have moved to

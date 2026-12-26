@@ -1,0 +1,14 @@
+Total=1200 Passed=1200 Failed=0 PassRate=100.0% ElapsedMs=164345
+Coverage: PlayedCards=215/215 Preludes=35/35 ActivatedCards=36 Corps=18/18 Milestones=20/20 Awards=20/20
+  Arena_M0: 240/240 (Failed=0)
+  Arena_M1: 240/240 (Failed=0)
+  Arena_M2: 240/240 (Failed=0)
+  Arena_M3: 240/240 (Failed=0)
+  Base+CE_NoDraft: 40/40 (Failed=0)
+  Base-only: 40/40 (Failed=0)
+  BeginnerCorp: 40/40 (Failed=0)
+  CoverageBias: 120/120 (Failed=0)
+MissingCards(0): 
+MissingPreludes(0): 
+MissingCorps(0): 
+

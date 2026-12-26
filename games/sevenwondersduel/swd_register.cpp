@@ -12,10 +12,10 @@
 #include "core/swd_core_rules.h"
 #include "heuristic/swd_rule_heuristic.h"
 #include "swd_actions.h"
-#include "swd_belief.h"
-#include "swd_encoder.h"
 #include "swd_rules.h"
 #include "swd_state.h"
+#include "swd_v2_belief.h"
+#include "swd_v2_encoder.h"
 
 namespace {
 
@@ -36,8 +36,8 @@ bool is_identity_visible(const SevenWondersDuelState& st,
   return packed != kNoPrivateSlot && packed != kHiddenPrivateSlot;
 }
 
-int pyramid_slot_index(int age, int pos) {
-  static const std::array<std::vector<int>, 3> kAgePos = {{
+int pyramid_slot_index(int age, int pos, bool has_agora) {
+  static const std::array<std::vector<int>, 3> kAgoraAgePos = {{
       {1105, 1107, 1109, 1204, 1206, 1208, 1210, 1303, 1305, 1307, 1309, 1311,
        1402, 1404, 1406, 1408, 1410, 1412, 1501, 1503, 1505, 1507, 1509, 1511, 1513},
       {2101, 2103, 2105, 2107, 2109, 2111, 2113, 2202, 2204, 2206, 2208, 2210, 2212,
@@ -45,8 +45,17 @@ int pyramid_slot_index(int age, int pos) {
       {3106, 3108, 3205, 3207, 3209, 3304, 3306, 3308, 3310, 3403, 3405, 3407, 3409, 3411,
        3504, 3506, 3508, 3510, 3605, 3607, 3609, 3706, 3708},
   }};
+  static const std::array<std::vector<int>, 3> kBaseAgePos = {{
+      {1105, 1107, 1204, 1206, 1208, 1303, 1305, 1307, 1309, 1402,
+       1404, 1406, 1408, 1410, 1501, 1503, 1505, 1507, 1509, 1511},
+      {2101, 2103, 2105, 2107, 2109, 2111, 2202, 2204, 2206, 2208,
+       2210, 2303, 2305, 2307, 2309, 2404, 2406, 2408, 2505, 2507},
+      {3105, 3107, 3204, 3206, 3208, 3303, 3305, 3307, 3309, 3404,
+       3408, 3503, 3505, 3507, 3509, 3604, 3606, 3608, 3705, 3707},
+  }};
   if (age < 1 || age > 3) return -1;
-  const auto& vec = kAgePos[static_cast<std::size_t>(age - 1)];
+  const auto& table = has_agora ? kAgoraAgePos : kBaseAgePos;
+  const auto& vec = table[static_cast<std::size_t>(age - 1)];
   for (std::size_t i = 0; i < vec.size(); ++i) {
     if (vec[i] == pos) return static_cast<int>(i);
   }
@@ -102,34 +111,36 @@ std::vector<int> live_score_categories(const core::DuelStateData& d, int player)
       }
     }
   }
-  for (std::int16_t id = 1; id <= static_cast<std::int16_t>(kBuildings.size()); ++id) {
-    if (!is_built(MaterialKind::kBuilding, id, player)) continue;
-    const auto& bd = kBuildings[static_cast<std::size_t>(id - 1)];
-    if (bd.guild_reward_wonders) {
-      sc[3] += 2 * std::max(wonder_counts[0], wonder_counts[1]);
-    }
-    if (bd.guild_reward_coin_triplets) {
-      sc[3] += std::max(d.players[0].coins / 3, d.players[1].coins / 3);
-    }
-    if (bd.guild_reward_building_types_mask != 0) {
-      int c0 = 0, c1 = 0;
-      for (std::size_t t = 0; t < kBtCount; ++t) {
-        if ((bd.guild_reward_building_types_mask & (1U << t)) != 0) {
-          c0 += bld_counts[0][t];
-          c1 += bld_counts[1][t];
-        }
+  if (!d.has_pantheon()) {
+    for (std::int16_t id = 1; id <= static_cast<std::int16_t>(kBuildings.size()); ++id) {
+      if (!is_built(MaterialKind::kBuilding, id, player)) continue;
+      const auto& bd = kBuildings[static_cast<std::size_t>(id - 1)];
+      if (bd.guild_reward_wonders) {
+        sc[3] += 2 * std::max(wonder_counts[0], wonder_counts[1]);
       }
-      sc[3] += std::max(c0, c1);
+      if (bd.guild_reward_coin_triplets) {
+        sc[3] += std::max(d.players[0].coins / 3, d.players[1].coins / 3);
+      }
+      if (bd.guild_reward_building_types_mask != 0) {
+        int c0 = 0, c1 = 0;
+        for (std::size_t t = 0; t < kBtCount; ++t) {
+          if ((bd.guild_reward_building_types_mask & (1U << t)) != 0) {
+            c0 += bld_counts[0][t];
+            c1 += bld_counts[1][t];
+          }
+        }
+        sc[3] += std::max(c0, c1);
+      }
     }
-  }
-  sc[3] += grand_temples >= 3 ? 21 : grand_temples == 2 ? 12 : grand_temples == 1 ? 5 : 0;
-
-  for (std::int16_t id = 1; id <= static_cast<std::int16_t>(kDivinities.size()); ++id) {
-    if (is_owned(MaterialKind::kDivinity, id, player)) {
-      sc[4] += kDivinities[static_cast<std::size_t>(id - 1)].item.victory_points;
+  } else {
+    sc[3] += grand_temples >= 3 ? 21 : grand_temples == 2 ? 12 : grand_temples == 1 ? 5 : 0;
+    for (std::int16_t id = 1; id <= static_cast<std::int16_t>(kDivinities.size()); ++id) {
+      if (is_owned(MaterialKind::kDivinity, id, player)) {
+        sc[4] += kDivinities[static_cast<std::size_t>(id - 1)].item.victory_points;
+      }
     }
+    sc[4] += d.players[static_cast<std::size_t>(player)].astarte_coins;
   }
-  sc[4] += d.players[static_cast<std::size_t>(player)].astarte_coins;
 
   int prog_cnt = 0;
   for (std::int16_t id = 1; id <= static_cast<std::int16_t>(kProgressTokens.size()); ++id) {
@@ -139,7 +150,7 @@ std::vector<int> live_score_categories(const core::DuelStateData& d, int player)
     }
   }
   if (is_owned(MaterialKind::kProgress, 6, player)) sc[6] += 3 * prog_cnt;
-  if (is_owned(MaterialKind::kProgress, 13, player)) {
+  if (d.has_pantheon() && is_owned(MaterialKind::kProgress, 13, player)) {
     int tok_cnt = 0;
     for (std::int16_t id = 1; id <= static_cast<std::int16_t>(kMythologyTokens.size()); ++id) {
       if (is_owned(MaterialKind::kMythology, id, player)) ++tok_cnt;
@@ -159,11 +170,13 @@ std::vector<int> live_score_categories(const core::DuelStateData& d, int player)
       sc[8] = dist >= 6 ? 10 : dist >= 3 ? 5 : 2;
     }
   }
-  static constexpr std::array<int, 6> kChPts{{1, 2, 3, 3, 2, 1}};
-  for (std::size_t c = 0; c < 6; ++c) {
-    if (d.senate_influence[static_cast<std::size_t>(player)][c] >
-        d.senate_influence[static_cast<std::size_t>(1 - player)][c]) {
-      sc[9] += kChPts[c];
+  if (d.has_agora()) {
+    static constexpr std::array<int, 6> kChPts{{1, 2, 3, 3, 2, 1}};
+    for (std::size_t c = 0; c < 6; ++c) {
+      if (d.senate_influence[static_cast<std::size_t>(player)][c] >
+          d.senate_influence[static_cast<std::size_t>(1 - player)][c]) {
+        sc[9] += kChPts[c];
+      }
     }
   }
   return sc;
@@ -179,6 +192,9 @@ AnyMap serialize_swd(const IGameState& state) {
   m["is_terminal"] = std::any(state.is_terminal());
   m["winner"] = std::any(state.winner());
   m["num_players"] = std::any(kPlayers);
+  m["expansion_mask"] = std::any(static_cast<int>(d.expansion_mask));
+  m["has_pantheon"] = std::any(d.has_pantheon());
+  m["has_agora"] = std::any(d.has_agora());
   m["age"] = std::any(static_cast<int>(d.tracks.age));
   m["conflict_position"] = std::any(static_cast<int>(d.tracks.conflict_position));
   m["game_start_player"] = std::any(static_cast<int>(d.tracks.game_start_player));
@@ -353,6 +369,11 @@ AnyMap serialize_swd(const IGameState& state) {
     const bool snake = (pl.flags & static_cast<MaterialFlags>(MaterialFlag::kSnakeMarked)) != 0;
     const bool locked = vis && ((pl.flags & static_cast<MaterialFlags>(MaterialFlag::kLocked)) != 0);
 
+    // Excluded materials (disabled expansion)
+    if (pl.zone == Zone::kExcluded) {
+      continue;
+    }
+
     // Count decks/boxes
     if (pl.zone == Zone::kDeck) {
       if (ref->kind == MaterialKind::kDivinity) {
@@ -382,13 +403,13 @@ AnyMap serialize_swd(const IGameState& state) {
     // Pyramid draft pool
     if (pl.zone == Zone::kDraftPool && ref->kind == MaterialKind::kBuilding) {
       const int display_age = (cur_age == 0) ? 1 : cur_age;
-      if (auto dp = DecodeDraftPosition(pl.position)) {
+      if (auto dp = DecodeDraftPosition(pl.position, d.has_agora())) {
         if (dp->age == display_age) {
           AnyMap cm;
           cm["pos"] = std::any(static_cast<int>(pl.position));
           cm["row"] = std::any(static_cast<int>(dp->row));
           cm["col"] = std::any(static_cast<int>(dp->column));
-          const int sidx = pyramid_slot_index(display_age, pl.position);
+          const int sidx = pyramid_slot_index(display_age, pl.position, d.has_agora());
           cm["slot_idx"] = std::any(sidx);
           cm["face_up"] = std::any(face_up);
           cm["exposed"] = std::any(is_exposed[mi]);
@@ -682,14 +703,16 @@ std::vector<float> extract_final_scores(const IGameState& state) {
   return {s0, s1};
 }
 
-// 10 official BGA score categories per seat:
-// [blue, green, yellow, purple, grand_temple, divinity, wonder, progress, coin, military_senate]
+// 10-category score breakdown per seat (aligned with kTokPlayer live_cats and CivilianScore):
+// [Blue, Green, Yellow, Purple+GrandTemple, Divinity+Astarte, Wonder, Progress, Coins, Military, Senate].
+// Uses live_score_categories so immediate supremacy wins (Military/Scientific/Political) still report
+// current board category scores for smooth auxiliary head supervision.
 std::vector<float> extract_score_breakdown(const IGameState& state) {
   const auto& d = board_ai::checked_cast<SevenWondersDuelState>(state).synced_core().Data();
   std::vector<float> out;
   out.reserve(20);
   for (int p = 0; p < kPlayers; ++p) {
-    const auto sc = core::rules::ScoreCategories(d, p);
+    const auto sc = live_score_categories(d, p);
     for (int v : sc) out.push_back(static_cast<float>(v));
   }
   return out;
@@ -713,21 +736,27 @@ std::map<std::string, double> extract_episode_stats(
   stats["win_political"] = (has_t && d.terminal.reason == core::TerminalReason::kPolitical) ? 1.0 : 0.0;
   stats["win_civilian"] = (has_t && d.terminal.reason == core::TerminalReason::kCivilian) ? 1.0 : 0.0;
   stats["wonders_built"] = static_cast<double>(core::rules::BuiltWonderCount(d));
+  stats["expansion_mask"] = static_cast<double>(d.expansion_mask);
+  stats["has_pantheon"] = d.has_pantheon() ? 1.0 : 0.0;
+  stats["has_agora"] = d.has_agora() ? 1.0 : 0.0;
   return stats;
 }
 
-board_ai::GameBundle make_sevenwondersduel(std::uint64_t seed) {
+board_ai::GameBundle make_swd_bundle(const std::string& game_id, SwdMixMode mode,
+                                     std::uint64_t seed) {
   board_ai::GameBundle b;
-  b.game_id = "sevenwondersduel";
-  auto s = std::make_unique<SevenWondersDuelState>();
+  b.game_id = game_id;
+  auto s = std::make_unique<SevenWondersDuelState>(mode);
   s->reset_with_seed(seed);
   b.state = std::move(s);
   b.rules = std::make_unique<SevenWondersDuelRules>();
   b.value_model = std::make_unique<board_ai::DefaultStateValueModel>();
-  b.encoder = std::make_unique<SevenWondersDuelTokenEncoder>();
-  b.belief_tracker = std::make_unique<SevenWondersDuelBeliefTracker>();
-  b.belief_feature_extractor = std::make_unique<SevenWondersDuelBeliefFeatureExtractor>();
-  b.belief_label_extractor = std::make_unique<SevenWondersDuelBeliefLabelExtractor>();
+  b.encoder = std::make_unique<SevenWondersDuelV2TokenEncoder>();
+  b.belief_tracker = std::make_unique<SevenWondersDuelV2BeliefTracker>();
+  if (mode != SwdMixMode::kFixedBase) {
+    b.belief_feature_extractor = std::make_unique<SevenWondersDuelV2BeliefFeatureExtractor>();
+    b.belief_label_extractor = std::make_unique<SevenWondersDuelV2BeliefLabelExtractor>();
+  }
   b.state_serializer = serialize_swd;
   b.action_descriptor = describe_swd;
   b.heuristics.register_named("rule_v1", std::make_unique<SevenWondersDuelRuleHeuristic>("rule_v1"));
@@ -743,6 +772,23 @@ board_ai::GameBundle make_sevenwondersduel(std::uint64_t seed) {
   return b;
 }
 
-board_ai::GameRegistrar reg_swd("sevenwondersduel", make_sevenwondersduel);
+board_ai::GameRegistrar reg_swd("sevenwondersduel", [](std::uint64_t seed) {
+  return make_swd_bundle("sevenwondersduel", SwdMixMode::kFixedPA, seed);
+});
+board_ai::GameRegistrar reg_swd_mix("sevenwondersduel_mix", [](std::uint64_t seed) {
+  return make_swd_bundle("sevenwondersduel_mix", SwdMixMode::kMixAll, seed);
+});
+board_ai::GameRegistrar reg_swd_base("sevenwondersduel_base", [](std::uint64_t seed) {
+  return make_swd_bundle("sevenwondersduel_base", SwdMixMode::kFixedBase, seed);
+});
+board_ai::GameRegistrar reg_swd_pantheon("sevenwondersduel_pantheon", [](std::uint64_t seed) {
+  return make_swd_bundle("sevenwondersduel_pantheon", SwdMixMode::kFixedPantheon, seed);
+});
+board_ai::GameRegistrar reg_swd_agora("sevenwondersduel_agora", [](std::uint64_t seed) {
+  return make_swd_bundle("sevenwondersduel_agora", SwdMixMode::kFixedAgora, seed);
+});
+board_ai::GameRegistrar reg_swd_pa("sevenwondersduel_pa", [](std::uint64_t seed) {
+  return make_swd_bundle("sevenwondersduel_pa", SwdMixMode::kFixedPA, seed);
+});
 
 }  // namespace

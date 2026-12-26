@@ -120,6 +120,7 @@ struct SplendorV2Data {
   int winner = -1;
   bool terminal = false;
   bool shared_victory = false;
+  bool team_2v2 = false;
   std::array<int, Cfg::kPlayers> scores{};
 
   std::array<std::int8_t, kTokenTypes> bank{};
@@ -157,7 +158,8 @@ class SplendorV2PersistentState {
   explicit SplendorV2PersistentState(
       std::shared_ptr<const SplendorV2PersistentNode<NPlayers>> node);
 
-  static SplendorV2PersistentState root_from_state(std::mt19937_64& rng);
+  static SplendorV2PersistentState root_from_state(
+      std::mt19937_64& rng, bool team_2v2 = false);
 
   bool valid() const { return static_cast<bool>(node_); }
   const SplendorV2Data<NPlayers>& data() const;
@@ -179,8 +181,9 @@ struct SplendorV2State final : public CloneableState<SplendorV2State<NPlayers>> 
   using Cfg = SplendorV2Config<NPlayers>;
   SplendorV2PersistentState<NPlayers> persistent{};
   std::vector<SplendorV2UndoFrame<NPlayers>> undo_stack{};
+  bool team_2v2 = false;
 
-  SplendorV2State();
+  explicit SplendorV2State(bool team_2v2_mode = false);
 
   static const viz::VisibilitySchema& schema();
 

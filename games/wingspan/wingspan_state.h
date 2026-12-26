@@ -135,6 +135,8 @@ struct WingspanData {
   std::int8_t bonus_deck_size = 0;
   std::int8_t bonus_discard_size = 0;
   std::array<std::int8_t, kNumBirds> bird_known_discarded{};
+  std::array<std::int8_t, kNumBirds> bird_known_tucked{};
+  std::array<std::int8_t, kNumBonuses> bonus_known_discarded{};
 
   // Public per-player supplies, 3x5 tableau, and non-leaking score counters
   std::array<std::array<std::int8_t, kNumFoods>, kNumPlayers> food{};
@@ -146,6 +148,8 @@ struct WingspanData {
   std::array<std::array<std::array<std::int8_t, kMaxHabitatSlots>, kNumHabitats>, kNumPlayers> pink_used{};
   std::array<std::int8_t, kNumPlayers> hand_count{};
   std::array<std::int8_t, kNumPlayers> bonus_count{};
+  std::array<std::array<std::int8_t, kNumBirds>, kNumPlayers> hand_known_public{};
+  std::array<std::array<std::int8_t, kNumBirds>, kNumPlayers> hand_maybe_public{};
   std::array<int, kNumPlayers> public_vp{};
   std::array<int, kNumPlayers> final_vp{};
 

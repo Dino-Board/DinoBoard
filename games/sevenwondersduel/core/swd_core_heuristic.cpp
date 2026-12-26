@@ -44,8 +44,8 @@ MaterialIndex Material(MaterialKind kind, std::int16_t id) {
   return *material;
 }
 
-int CountOwned(const DuelStateData& data, MaterialKind kind,
-               Player player) {
+[[maybe_unused]] int CountOwned(const DuelStateData& data, MaterialKind kind,
+                                Player player) {
   int count = 0;
   const std::size_t category = static_cast<std::size_t>(kind);
   const std::size_t begin = kMaterialOffsets[category];
@@ -206,7 +206,8 @@ double EconomyStrength(
         if (target.linked_building == id && target.age > age) {
           const MaterialPlacement& tp =
               data.materials[Material(MaterialKind::kBuilding, target.item.id)];
-          if (tp.zone != Zone::kDiscard && tp.zone != Zone::kPlayerArea) {
+          if (tp.zone != Zone::kDiscard && tp.zone != Zone::kPlayerArea &&
+              tp.zone != Zone::kExcluded) {
             ++active_chain_links;
           }
         }
@@ -640,11 +641,69 @@ double BuildingCardValue(const DuelStateData& data, Player player,
   if (building.item.resource_choice_mask != 0) {
     value += econ_scale * 5.0;
   }
-  if (building.subtype == generated::BuildingSubtype::kPolitician) {
-    value += 3.2;
+  if (building.coins_per_building_type != generated::BuildingType::kNone) {
+    value += 0.35 * building.coins_per_building_amount *
+             rules::BuiltBuildingCount(data, player,
+                                       building.coins_per_building_type);
   }
-  if (building.subtype == generated::BuildingSubtype::kConspirator) {
-    value += 2.5;
+  if (building.coins_per_wonder > 0) {
+    int own_wonders = 0;
+    for (std::int16_t wid = 1; wid <= 16; ++wid) {
+      if (ConstructedBy(data, Material(MaterialKind::kWonder, wid), player)) {
+        ++own_wonders;
+      }
+    }
+    value += 0.35 * building.coins_per_wonder * own_wonders;
+  }
+  if (!data.has_pantheon() && building.age == 4) {
+    if (building.guild_reward_wonders) {
+      std::array<int, 2> wcounts{};
+      for (std::int16_t wid = 1; wid <= 16; ++wid) {
+        for (Player c = 0; c < 2; ++c) {
+          if (ConstructedBy(data, Material(MaterialKind::kWonder, wid), c)) {
+            ++wcounts[c];
+          }
+        }
+      }
+      value += vp_mult * (2 * std::max(wcounts[0], wcounts[1])) + 1.5;
+    }
+    if (building.guild_reward_coin_triplets) {
+      const int c0 = std::max(0, data.players[0].coins) / 3;
+      const int c1 = std::max(0, data.players[1].coins) / 3;
+      value += vp_mult * std::max(c0, c1) + 1.5;
+    }
+    if (building.guild_reward_building_types_mask != 0) {
+      std::array<int, 2> mcounts{};
+      for (int t = static_cast<int>(generated::BuildingType::kBrown);
+           t <= static_cast<int>(generated::BuildingType::kSenator); ++t) {
+        if ((building.guild_reward_building_types_mask & (1U << t)) == 0) {
+          continue;
+        }
+        const auto btype = static_cast<generated::BuildingType>(t);
+        mcounts[0] += rules::BuiltBuildingCount(data, 0, btype);
+        mcounts[1] += rules::BuiltBuildingCount(data, 1, btype);
+      }
+      const int best_match = std::max(mcounts[0], mcounts[1]);
+      value += (0.35 + vp_mult) * best_match + 1.5;
+    }
+  } else if (data.has_pantheon() && building.age == 6) {
+    int own_temples = 0;
+    for (std::int16_t bid = 87; bid <= 91; ++bid) {
+      if (ConstructedBy(data, Material(MaterialKind::kBuilding, bid), player)) {
+        ++own_temples;
+      }
+    }
+    const int marginal_vp =
+        own_temples == 0 ? 5 : (own_temples == 1 ? 7 : (own_temples == 2 ? 9 : 0));
+    value += vp_mult * marginal_vp;
+  }
+  if (data.has_agora()) {
+    if (building.subtype == generated::BuildingSubtype::kPolitician) {
+      value += 3.2;
+    }
+    if (building.subtype == generated::BuildingSubtype::kConspirator) {
+      value += 2.5;
+    }
   }
   if (payment.chain_free) value += 2.0;
   const int coins = std::max(0, data.players[player].coins);
@@ -689,7 +748,7 @@ int OrientedConflict(const DuelStateData& data) {
 }
 
 double MinervaValueForPlayerZero(const DuelStateData& data) {
-  if (!data.tracks.minerva_position ||
+  if (!data.has_pantheon() || !data.tracks.minerva_position ||
       (data.tracks.game_start_player != 0 &&
        data.tracks.game_start_player != 1)) {
     return 0;
@@ -706,6 +765,35 @@ double MinervaValueForPlayerZero(const DuelStateData& data) {
          (4.0 + 4.0 * proximity);
 }
 
+double NonAgoraMilitaryTokenPressureForPlayerZero(const DuelStateData& data) {
+  if (data.has_agora() ||
+      (data.tracks.game_start_player != 0 &&
+       data.tracks.game_start_player != 1)) {
+    return 0.0;
+  }
+  const int c = OrientedConflict(data);
+  const std::size_t p0_t2 = data.tracks.game_start_player == 0 ? 2 : 1;
+  const std::size_t p0_t5 = data.tracks.game_start_player == 0 ? 3 : 0;
+  const std::size_t p1_t2 = data.tracks.game_start_player == 0 ? 1 : 2;
+  const std::size_t p1_t5 = data.tracks.game_start_player == 0 ? 0 : 3;
+  const int c0 = std::max(0, data.players[0].coins);
+  const int c1 = std::max(0, data.players[1].coins);
+  double bonus = 0.0;
+  if (data.tracks.military_tokens[p0_t2] == MilitaryTokenState::kAvailable && c < 3) {
+    bonus += 0.65 * std::min(2, c1) / static_cast<double>(3 - c);
+  }
+  if (data.tracks.military_tokens[p0_t5] == MilitaryTokenState::kAvailable && c < 6) {
+    bonus += 0.65 * std::min(5, c1) / static_cast<double>(6 - c);
+  }
+  if (data.tracks.military_tokens[p1_t2] == MilitaryTokenState::kAvailable && c > -3) {
+    bonus -= 0.65 * std::min(2, c0) / static_cast<double>(c + 3);
+  }
+  if (data.tracks.military_tokens[p1_t5] == MilitaryTokenState::kAvailable && c > -6) {
+    bonus -= 0.65 * std::min(5, c0) / static_cast<double>(c + 6);
+  }
+  return bonus;
+}
+
 EvaluationBreakdown PlayerZeroValue(const DuelStateData& data) {
   EvaluationBreakdown value;
   if (data.terminal.reason != TerminalReason::kNone &&
@@ -716,8 +804,13 @@ EvaluationBreakdown PlayerZeroValue(const DuelStateData& data) {
   const int conflict = OrientedConflict(data);
   const int science0 = rules::DistinctScientificSymbols(data, 0);
   const int science1 = rules::DistinctScientificSymbols(data, 1);
-  const int chambers0 = CountControlledChambers(data, 0);
-  const int chambers1 = CountControlledChambers(data, 1);
+  double political_threat = 0.0;
+  if (data.has_agora()) {
+    const int chambers0 = CountControlledChambers(data, 0);
+    const int chambers1 = CountControlledChambers(data, 1);
+    political_threat =
+        ThreatProgress(chambers0, 6) - ThreatProgress(chambers1, 6);
+  }
   value.immediate_threat =
       8000 *
       ClampUnit(
@@ -725,8 +818,7 @@ EvaluationBreakdown PlayerZeroValue(const DuelStateData& data) {
           ThreatProgress(std::max(0, -conflict), 9) +
           ThreatProgress(science0, 6) -
           ThreatProgress(science1, 6) +
-          ThreatProgress(chambers0, 6) -
-          ThreatProgress(chambers1, 6));
+          political_threat);
 
   const std::vector<MaterialIndex> available =
       rules::AvailableDraftBuildings(data, data.tracks.age);
@@ -747,28 +839,35 @@ EvaluationBreakdown PlayerZeroValue(const DuelStateData& data) {
       75 * std::copysign(
                std::pow(std::abs(military_position), 1.7),
                military_position) +
-      MinervaValueForPlayerZero(data);
+      MinervaValueForPlayerZero(data) +
+      NonAgoraMilitaryTokenPressureForPlayerZero(data);
   value.science =
       90.0 * std::tanh(
                  (ScienceStrength(data, 0) -
                   ScienceStrength(data, 1)) /
                  28.0);
   value.politics =
-      70.0 * std::tanh(
-                 (PoliticsStrength(data, 0) -
-                  PoliticsStrength(data, 1)) /
-                 24.0);
+      data.has_agora()
+          ? 70.0 * std::tanh(
+                       (PoliticsStrength(data, 0) -
+                        PoliticsStrength(data, 1)) /
+                       24.0)
+          : 0.0;
 
   value.pantheon =
-      45.0 * std::tanh(
-                 (PantheonStrength(data, 0) -
-                  PantheonStrength(data, 1)) /
-                 20.0);
+      data.has_pantheon()
+          ? 45.0 * std::tanh(
+                       (PantheonStrength(data, 0) -
+                        PantheonStrength(data, 1)) /
+                       20.0)
+          : 0.0;
   value.conspiracy =
-      40.0 * std::tanh(
-                 (ConspiracyValue(data, 0) -
-                  ConspiracyValue(data, 1)) /
-                 10.0);
+      data.has_agora()
+          ? 40.0 * std::tanh(
+                       (ConspiracyValue(data, 0) -
+                        ConspiracyValue(data, 1)) /
+                       10.0)
+          : 0.0;
   value.wonders =
       65.0 * std::tanh(
                  (WonderValue(data, 0) -
@@ -858,9 +957,10 @@ bool DuelHeuristic::HasImmediateWinPotential(
     return true;
   }
   if (OwnedBy(data, Material(MaterialKind::kProgress, 9), player) ||
-      rules::ControlsDecree(data, player, 16) ||
-      IsUnconstructedWonder(data, 13, player) ||
-      IsUnconstructedWonder(data, 16, player)) {
+      (data.has_agora() &&
+       (rules::ControlsDecree(data, player, 16) ||
+        IsUnconstructedWonder(data, 13, player))) ||
+      (data.has_pantheon() && IsUnconstructedWonder(data, 16, player))) {
     return true;
   }
 
@@ -868,12 +968,14 @@ bool DuelHeuristic::HasImmediateWinPotential(
       player == data.tracks.game_start_player
           ? data.tracks.conflict_position
           : -data.tracks.conflict_position;
-  const int military_gain = DecreeInPlay(data, 9) ? 8 : 4;
+  const int military_gain =
+      (data.has_agora() && DecreeInPlay(data, 9)) ? 8 : 4;
   const bool military = conflict + military_gain >= 9;
   const bool science =
       rules::DistinctScientificSymbols(data, player) + 3 >= 6;
   const bool politics =
-      CountControlledChambers(data, player) + 3 >= 6;
+      data.has_agora() &&
+      (CountControlledChambers(data, player) + 3 >= 6);
   return military || science || politics;
 }
 

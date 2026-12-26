@@ -657,3 +657,396 @@ def test_bga_rule_diff_regressions_rep15_paid_sponsor_and_mid_multiplier():
         done_k = next((k for k in opts_b if json.loads(k)[0] in ("done", "skip", "no")), opts_b[0])
         _step_key(gs3b, done_k)
     assert "multiplier" in _core(gs3b)["players"][p3]["action_tokens"].get("build", [])
+
+
+def test_rep15_multi_overflow_and_orphan_flock_release():
+    """Regression tests for BGA Marine Worlds rule_diffs (tables 966245118, 966490426, 966268709):
+    1) Gaining +2 reputation at Reputation 15 while rep_bonus_tile is available pushes ONLY ONE
+       rep_bonus_tile frame; declining ("no") awards +2 Appeal at once, taking the tile awards
+       the tile + 1 Appeal for the second overflow point.
+    2) Gaining +3 reputation from Reputation 14 reaches 15 (+1 X-token) and coalesces the 2
+       overflow points into a single rep_bonus_tile frame (round-tripping cleanly via JSON).
+    3) Releasing an orphaned FLOCK_ANIMAL (in zoo_cards without a housing entry after its host
+       Herbivore was released on BGA) succeeds cleanly without engine_error.
+    """
+    # 1a. At Rep 15, take conservation tile reputation2 -> single rep_bonus_tile frame -> "no" gives +2 appeal
+    st = _core(_play_to_turn(seed=801))
+    p = st["current"]
+    pl = st["players"][p]
+    pl["reputation"] = 15
+    pl["appeal"] = 50
+    pl["upgraded"] = ["cards"]
+    st["marine_worlds"]["rep_bonus_tile"] = "xtoken3"
+    st["bonus_tiles"] = {"5": ["reputation2"], "8": []}
+    st["stack"] = [
+        {"kind": "turn", "player": p, "data": {}},
+        {"kind": "conservation_tile", "player": p, "data": {"space": 5}},
+    ]
+    gs = engine.GameSession(GAME, 0, "")
+    gs.load_external_state(json.dumps(st))
+    _step_key(gs, '["tile","reputation2"]')
+    mid = _core(gs)
+    rep_frames = [fr for fr in mid["stack"] if fr["kind"] == "rep_bonus_tile"]
+    assert len(rep_frames) == 1, f"Expected single rep_bonus_tile frame, got {mid['stack']}"
+    assert rep_frames[0]["data"] == {"overflow": 2}
+
+    # Verify JSON round-trip preserves overflow=2
+    gs_rt = engine.GameSession(GAME, 0, "")
+    gs_rt.load_external_state(json.dumps(mid))
+    _step_key(gs_rt, '["no"]')
+    after_no = _core(gs_rt)
+    assert after_no["stack"][-1]["kind"] == "turn"
+    assert after_no["players"][p]["appeal"] == 52
+    assert after_no["marine_worlds"]["rep_bonus_tile"] == "xtoken3"
+
+    # 1b. Taking the tile on overflow=2 claims the tile AND awards +1 appeal for the remaining overflow point
+    gs_yes = engine.GameSession(GAME, 0, "")
+    gs_yes.load_external_state(json.dumps(mid))
+    _step_key(gs_yes, '["tile","xtoken3"]')
+    after_yes = _core(gs_yes)
+    assert after_yes["stack"][-1]["kind"] == "turn"
+    assert after_yes["players"][p]["appeal"] == 51
+    assert after_yes["marine_worlds"]["rep_bonus_tile"] is None
+
+    # 2. Single-point overflow still serializes empty data {} for 100% fixture compatibility
+    import copy
+    st_one = copy.deepcopy(st)
+    st_one["players"][p]["reputation"] = 14
+    st_one["players"][p]["xtokens"] = 1
+    gs_one = engine.GameSession(GAME, 0, "")
+    gs_one.load_external_state(json.dumps(st_one))
+    _step_key(gs_one, '["tile","reputation2"]')
+    mid_one = _core(gs_one)
+    assert mid_one["players"][p]["reputation"] == 15
+    assert mid_one["players"][p]["xtokens"] == 2
+    assert mid_one["stack"][-1] == {"kind": "rep_bonus_tile", "player": p, "data": {}}
+
+    # 3. Orphaned FLOCK_ANIMAL (429 Grevy's Zebra, Africa Herbivore size 2) in zoo_cards without housing
+    st_fl = _core(_play_to_turn(seed=802))
+    pf = st_fl["current"]
+    plf = st_fl["players"][pf]
+    plf["workers"] = 3
+    plf["workers_out"] = {}
+    plf["tokens"] = [True] * 7
+    plf["appeal"] = 20
+    plf["zoo_cards"] = ["429"]
+    plf["housing"] = {}
+    plf["buildings"] = [{"id": 0, "kind": "enclosure", "size": 4, "cells": [[0, 0], [0, 1], [1, 0], [1, 1]],
+                         "occupied": False, "used": 0, "name": None, "extra_size": 0}]
+    for z in ("deck", "discard", "display"):
+        st_fl[z] = [c for c in st_fl[z] if c not in ("429", "116")]
+    st_fl["players"][1 - pf]["hand"] = [c for c in st_fl["players"][1 - pf]["hand"] if c not in ("429", "116")]
+    plf["hand"] = [c for c in plf["hand"] if c not in ("429", "116")]
+    plf["slots"] = ["animals", "build", "cards", "sponsors", "association"]
+    plf["marine_worlds"]["action_variant"] = [0, 0, 0, 0, 0]
+    st_fl["projects"] = ["116"]
+    st_fl["project_tokens"] = {"116": {}}
+    st_fl["stack"] = [{"kind": "turn", "player": pf, "data": {}}]
+    gs_fl = engine.GameSession(GAME, 0, "")
+    gs_fl.load_external_state(json.dumps(st_fl))
+    _step_key(gs_fl, '["act","association",0]')
+    rel_opt = next(k for k, _ in gs_fl.external_options() if json.loads(k)[0] == "release" and json.loads(k)[-1] == "429")
+    _step_key(gs_fl, rel_opt)
+    after_fl = _core(gs_fl)
+    assert "429" not in after_fl["players"][pf]["zoo_cards"]
+    assert "429" in after_fl["discard"]
+
+    # 3b. Releasing the host Herbivore (427, size 4) of a Flock-shared enclosure flips b0 unoccupied
+    #     and orphans Flock animal 429 in zoo_cards without housing; releasing 429 then succeeds.
+    st_fl2 = copy.deepcopy(st_fl)
+    plf2 = st_fl2["players"][pf]
+    plf2["zoo_cards"] = ["427", "429"]
+    plf2["housing"] = {"427": [0, 0], "429": [0, 0]}
+    plf2["marine_worlds"].pop("housing_list", None)
+    plf2["buildings"][0]["occupied"] = True
+    for z in ("deck", "discard", "display"):
+        st_fl2[z] = [c for c in st_fl2[z] if c != "427"]
+    st_fl2["players"][1 - pf]["hand"] = [c for c in st_fl2["players"][1 - pf]["hand"] if c != "427"]
+    plf2["hand"] = [c for c in plf2["hand"] if c != "427"]
+    gs_fl2 = engine.GameSession(GAME, 0, "")
+    gs_fl2.load_external_state(json.dumps(st_fl2))
+    _step_key(gs_fl2, '["act","association",0]')
+    rel_host = next(k for k, _ in gs_fl2.external_options() if json.loads(k)[0] == "release" and json.loads(k)[-1] == "427")
+    _step_key(gs_fl2, rel_host)
+    mid_fl2 = _core(gs_fl2)
+    assert mid_fl2["players"][pf]["buildings"][0]["occupied"] is False
+    assert "429" in mid_fl2["players"][pf]["zoo_cards"]
+    assert "429" not in mid_fl2["players"][pf]["housing"]
+
+
+def test_mw_build4_covered_water_and_rock_excluded_from_terrain_adjacency():
+    """Marine Worlds Build 4 / covered terrain rule (table 966987172 regression):
+    Once a water or rock space is covered by a building, it no longer counts as water/rock terrain
+    for adjacent enclosure requirements (e.g. 487 European Grass Snake / 488 Slow Worm enc_water=1),
+    aquarium / unique building placement requirements, or encoder water/rock adjacency features."""
+    from arknova_reference import decode
+
+    host = engine.ExternalHost(GAME, 909, "plan6a")
+    rng = random.Random(909)
+    while not host.is_terminal:
+        st = json.loads(host.state_json())
+        if st["stack"] and st["stack"][-1]["kind"] == "turn":
+            break
+        host.step(rng.choice(host.options())[0])
+
+    p = st["current"]
+    pl = st["players"][p]
+    pl["money"] = 40
+    pl["upgraded"] = ["build"]
+    pl["slots"] = ["cards", "sponsors", "association", "build", "animals"]
+    pl["marine_worlds"]["action_variant"] = [0, 4, 0, 0, 0]
+    for z in ("deck", "discard", "display"):
+        st[z] = [c for c in st[z] if c not in ("487", "488", "219")]
+    st["players"][1 - p]["hand"] = [c for c in st["players"][1 - p]["hand"] if c not in ("487", "488", "219")]
+    pl["zoo_cards"] = []
+    pl["housing"] = {}
+    pl["hand"] = ["487", "488"]
+
+    # Case 1: Before covering water [0, 1] on plan6a, size-1 enclosure at [0, 2] IS water-adjacent,
+    # so 487 (size 1, enc_water=1) is playable and Animals action is offered.
+    pl["buildings"] = [
+        {"id": 0, "kind": "enclosure", "size": 1, "cells": [[0, 2]], "occupied": False, "used": 0, "name": None, "extra_size": 0},
+    ]
+    st["stack"] = [{"kind": "turn", "player": p, "data": {}}]
+    gs_open = engine.GameSession(GAME, 0, "")
+    gs_open.load_external_state(json.dumps(st))
+    open_opts = [json.loads(k) for k, _ in gs_open.external_options()]
+    assert ["act", "animals", 0] in open_opts
+
+    # Case 2: Cover water cell [0, 1] with a pavilion (and cover water cell [7, -2] with a petting_zoo
+    # next to size-3 enclosure [[5, -2], [5, -1], [6, -2]], mirroring live table 966987172).
+    pl["buildings"] = [
+        {"id": 0, "kind": "petting_zoo", "size": 3, "cells": [[7, -3], [7, -2], [8, -2]], "occupied": False, "used": 0, "name": None, "extra_size": 0},
+        {"id": 1, "kind": "enclosure", "size": 3, "cells": [[5, -2], [5, -1], [6, -2]], "occupied": False, "used": 0, "name": None, "extra_size": 0},
+        {"id": 2, "kind": "enclosure", "size": 1, "cells": [[0, 2]], "occupied": False, "used": 0, "name": None, "extra_size": 0},
+        {"id": 3, "kind": "pavilion", "size": 1, "cells": [[0, 1]], "occupied": False, "used": 0, "name": None, "extra_size": 0},
+    ]
+    gs_cov = engine.GameSession(GAME, 0, "")
+    gs_cov.load_external_state(json.dumps(st))
+    cov_opts = [json.loads(k) for k, _ in gs_cov.external_options()]
+    assert not any(o[0] == "act" and o[1] == "animals" for o in cov_opts), f"Animals falsely offered: {cov_opts}"
+
+    # Also verify small_aquarium (requires adjacent uncovered water) cannot be placed at [[0, 3], [0, 4]]
+    # or [[6, -1], [7, -1]] using the covered water cells [0, 1] or [7, -2].
+    _step_key(gs_cov, '["act","build",0]')
+    build_opts = [json.loads(k) for k, _ in gs_cov.external_options()]
+    aq_cells = [o[3] for o in build_opts if o[0] == "build" and o[1] == "small_aquarium"]
+    assert [[6, -1], [7, -1]] not in aq_cells
+    assert [[8, -3], [8, -4]] not in aq_cells
+
+    # Verify encoder parity: enclosure tokens for buildings 1 and 2 report water == 0 and matches_hand_animal == 0.
+    gs_enc = engine.GameSession(GAME, 0, "")
+    gs_enc.load_external_state(json.dumps(st))
+    toks = decode(gs_enc._encode(p)["features"])
+    my_encs = [t for t in toks if t.type == "enclosure" and t["mine"] == 1.0]
+    assert len(my_encs) == 3  # petting_zoo + 2 enclosures
+    for t in my_encs:
+        if t.pos in ((5, -2), (0, 2)):
+            assert t["water"] == 0.0
+            assert t["matches_hand_animal"] == 0.0
+    cell_02 = next(t for t in toks if t.type == "cell" and t.pos == (0, 2))
+    assert cell_02["water_neighbors"] == 0.0
+
+    # Case 3: S219 Diversity Researcher ignores terrain requirements, restoring playability.
+    pl["zoo_cards"] = ["219"]
+    gs_219 = engine.GameSession(GAME, 0, "")
+    gs_219.load_external_state(json.dumps(st))
+    opts_219 = [json.loads(k) for k, _ in gs_219.external_options()]
+    assert ["act", "animals", 0] in opts_219
+
+
+def test_mw_s280_reconstruction_multi_remove_special_place_back_no_corrupt():
+    """S280 Reconstruction regression (seed=30002 OOB known_tucked corruption):
+    Removing 3 occupied buildings (parking animals at negative sentinels -10, -11, -12) and
+    re-placing special enclosures (small_aquarium and reptile_house) with spare capacity while
+    compatible animals (533 Blackside Hawkfish, 552 Green Sea Turtle) are still parked at -10
+    must never push move_animals, must keep encoder features clean mid-reconstruction, and must
+    not corrupt known_tucked or belief tracker randomize_unseen / beam_3x8 search."""
+    import numpy as np
+
+    host = engine.ExternalHost(GAME, 302, "plan1a")
+    rng = random.Random(302)
+    while not host.is_terminal:
+        st = json.loads(host.state_json())
+        if st["stack"] and st["stack"][-1]["kind"] == "turn":
+            break
+        host.step(rng.choice(host.options())[0])
+
+    # Use Build II on plan1a to pick guaranteed-legal disjoint placements for 3 special enclosures.
+    p = st["current"]
+    pl = st["players"][p]
+    pl["money"] = 80
+    pl["upgraded"] = ["build", "sponsors"]
+    pl["slots"] = ["animals", "cards", "association", "sponsors", "build"]
+    pl["marine_worlds"]["action_variant"] = [0, 0, 0, 0, 0]
+    used_cards = ("280", "490", "529", "533", "552")
+    # Preserve exact 263-regular-card conservation when relocating used_cards into hand/zoo_cards.
+    for q in (0, 1):
+        kept = []
+        for c in st["players"][q]["hand"]:
+            if c in used_cards:
+                continue
+            if q == p:
+                st["deck"].append(c)
+            else:
+                kept.append(c)
+        st["players"][q]["hand"] = kept
+    for z in ("deck", "discard"):
+        st[z] = [c for c in st[z] if c not in used_cards]
+    st["display"] = [st["deck"].pop() if c in used_cards else c for c in st["display"]]
+
+    gs_b = engine.GameSession(GAME, 0, "")
+    gs_b.load_external_state(json.dumps(st))
+    _step_key(gs_b, '["act","build",0]')
+    laq_k = next(k for k, _ in gs_b.external_options() if json.loads(k)[:2] == ["build", "large_aquarium"])
+    laq_cells = json.loads(laq_k)[3]
+    _step_key(gs_b, laq_k)
+    # Build reptile_house and small_aquarium on fresh Build turns so cells are 100% map-legal & disjoint.
+    st_mid = _core(gs_b)
+    st_mid["current"] = p
+    st_mid["players"][p]["slots"] = ["animals", "cards", "association", "sponsors", "build"]
+    st_mid["players"][p]["buildings"] = [{"id": 0, "kind": "large_aquarium", "size": 5, "cells": laq_cells,
+                                          "occupied": False, "used": 3, "name": None, "extra_size": 0}]
+    st_mid["stack"] = [{"kind": "turn", "player": p, "data": {}}]
+    gs_b2 = engine.GameSession(GAME, 0, "")
+    gs_b2.load_external_state(json.dumps(st_mid))
+    _step_key(gs_b2, '["act","build",0]')
+    rh_k = next(k for k, _ in gs_b2.external_options() if json.loads(k)[:2] == ["build", "reptile_house"])
+    rh_cells = json.loads(rh_k)[3]
+    st_mid["players"][p]["buildings"].append({"id": 1, "kind": "reptile_house", "size": 5, "cells": rh_cells,
+                                              "occupied": False, "used": 2, "name": None, "extra_size": 0})
+    gs_b3 = engine.GameSession(GAME, 0, "")
+    gs_b3.load_external_state(json.dumps(st_mid))
+    _step_key(gs_b3, '["act","build",0]')
+    saq_k = next(k for k, _ in gs_b3.external_options() if json.loads(k)[:2] == ["build", "small_aquarium"])
+    saq_cells = json.loads(saq_k)[3]
+
+    # Assemble controlled pre-S280 state: building 0 houses 533 (Aquarium=1) + 552 (Aquarium=2, ReptileHouse=2),
+    # building 1 (reptile_house, free=3) houses 490, building 2 (small_aquarium, free=1) houses 529.
+    st["players"][p]["buildings"] = [
+        {"id": 0, "kind": "large_aquarium", "size": 5, "cells": laq_cells, "occupied": False, "used": 3, "name": None, "extra_size": 0},
+        {"id": 1, "kind": "reptile_house", "size": 5, "cells": rh_cells, "occupied": False, "used": 2, "name": None, "extra_size": 0},
+        {"id": 2, "kind": "small_aquarium", "size": 2, "cells": saq_cells, "occupied": False, "used": 1, "name": None, "extra_size": 0},
+    ]
+    st["players"][p]["zoo_cards"] = ["533", "552", "490", "529"]
+    st["players"][p]["housing"] = {"533": [0, 1], "552": [0, 2], "490": [1, 2], "529": [2, 1]}
+    st["players"][p]["marine_worlds"]["housing_list"] = [["533", 0, 1], ["552", 0, 2], ["490", 1, 2], ["529", 2, 1]]
+    st["players"][p]["hand"] = ["280"]
+    st["players"][p]["slots"] = ["animals", "cards", "association", "build", "sponsors"]
+    st["stack"] = [{"kind": "turn", "player": p, "data": {}}]
+
+    gs = engine.GameSession(GAME, 0, "")
+    gs.load_external_state(json.dumps(st))
+
+    def _assert_clean_mid_state():
+        for obs in (0, 1):
+            enc = np.asarray(gs._encode(obs)["features"], dtype=np.float32)
+            assert enc.size > 0 and enc.size % 256 == 0 and np.all(np.isfinite(enc))
+            bf = np.asarray(gs.belief_features(obs), dtype=np.float32)
+            assert bf.shape == (19712,) and np.all(np.isfinite(bf))
+            # 17 total MW endgame cards minus observer's 2 own final_cards == 15 unseen endgame cards.
+            unseen_end = int(round(float(bf.reshape(308, 64)[:304, 35].sum())))
+            assert unseen_end == 15, f"known_tucked corrupted unseen endgame pool to {unseen_end}"
+        assert gs.get_heuristic_action("beam_3x8")["action"] in gs.get_legal_actions()
+
+    _step_key(gs, '["act","sponsors",0]')
+    _step_key(gs, '["play","280"]')
+
+    # Remove all 3 buildings -> parks 533 & 552 at -10, 490 at -11, 529 at -12.
+    for _ in range(3):
+        assert _core(gs)["stack"][-1]["kind"] == "ab_recon_remove"
+        _step_key(gs, '["recon_remove",0]')
+        _assert_clean_mid_state()
+
+    # Place back small_aquarium (idx=2) and reptile_house (idx=1) while 533 & 552 remain parked at -10.
+    for expected_kind in ("small_aquarium", "reptile_house", "large_aquarium"):
+        stack_kinds = [fr["kind"] for fr in _core(gs)["stack"]]
+        assert "move_animals" not in stack_kinds, f"Unexpected move_animals pushed: {stack_kinds}"
+        assert stack_kinds[-1] == "ab_recon_place"
+        place_k = next(k for k, _ in gs.external_options() if json.loads(k)[:2] == ["place", expected_kind])
+        _step_key(gs, place_k)
+        assert "move_animals" not in [fr["kind"] for fr in _core(gs)["stack"]]
+        _assert_clean_mid_state()
+
+    # Finish optional free pavilion / kiosk frames and verify housing + randomized final-card sampling stay valid.
+    while _core(gs)["stack"] and _core(gs)["stack"][-1]["kind"] != "turn":
+        opts = [k for k, _ in gs.external_options()]
+        _step_key(gs, '["skip"]' if '["skip"]' in opts else opts[0])
+    after = _core(gs)
+    assert after["players"][p]["marine_worlds"]["no_placement_bonuses"] is True
+    assert set(after["players"][p]["housing"]) == {"533", "552", "490", "529"}
+    assert all(0 <= v[0] < len(after["players"][p]["buildings"]) for v in after["players"][p]["housing"].values())
+    _assert_clean_mid_state()
+
+
+
+
+def test_mw_scuba_dive_x_counts_sea_and_reptile_icons():
+    """#551/#552 Scuba Dive X: X = Sea Animal icons + Reptile icons in own zoo (BGA verified;
+    previously hardcoded to 3). Zoo 533 + 529 (sea) + playing 552 (sea+reptile) -> X = 4."""
+    host = engine.ExternalHost(GAME, 551, "plan1a")
+    rng = random.Random(551)
+    while not host.is_terminal:
+        st = json.loads(host.state_json())
+        if st["stack"] and st["stack"][-1]["kind"] == "turn":
+            break
+        host.step(rng.choice(host.options())[0])
+    p = st["current"]
+    pl = st["players"][p]
+    pl["money"] = 80
+    pl["slots"] = ["cards", "association", "sponsors", "build", "animals"]
+    pl["marine_worlds"]["action_variant"] = [0, 0, 0, 0, 0]
+    used_cards = ("529", "533", "552")
+    for q in (0, 1):
+        kept = []
+        for c in st["players"][q]["hand"]:
+            if c in used_cards:
+                continue
+            if q == p:
+                st["deck"].append(c)
+            else:
+                kept.append(c)
+        st["players"][q]["hand"] = kept
+    for z in ("deck", "discard"):
+        st[z] = [c for c in st[z] if c not in used_cards]
+    st["display"] = [st["deck"].pop() if c in used_cards else c for c in st["display"]]
+
+    # Find guaranteed-legal large_aquarium cells via a Build action.
+    st_b = json.loads(json.dumps(st))
+    st_b["players"][p]["slots"] = ["animals", "cards", "association", "sponsors", "build"]
+    gs_b = engine.GameSession(GAME, 0, "")
+    gs_b.load_external_state(json.dumps(st_b))
+    _step_key(gs_b, '["act","build",0]')
+    laq_k = next(k for k, _ in gs_b.external_options() if json.loads(k)[:2] == ["build", "large_aquarium"])
+    laq_cells = json.loads(laq_k)[3]
+
+    pl["buildings"] = [{"id": 0, "kind": "large_aquarium", "size": 5, "cells": laq_cells,
+                        "occupied": False, "used": 2, "name": None, "extra_size": 0}]
+    pl["zoo_cards"] = ["533", "529"]
+    pl["housing"] = {"533": [0, 1], "529": [0, 1]}
+    pl["marine_worlds"]["housing_list"] = [["533", 0, 1], ["529", 0, 1]]
+    pl["hand"] = ["552"]
+    st["stack"] = [{"kind": "turn", "player": p, "data": {}}]
+
+    gs = engine.GameSession(GAME, 0, "")
+    gs.load_external_state(json.dumps(st))
+    before = _core(gs)
+    n_discard0 = len(before["discard"])
+    n_deck0 = len(before["deck"])
+    _step_key(gs, '["act","animals",0]')
+    if _core(gs)["stack"][-1]["kind"] == "act_animals":
+        play_k = next(k for k, _ in gs.external_options() if json.loads(k)[:2] == ["play", "552"])
+        _step_key(gs, play_k)
+    after = _core(gs)
+    zoo = after["players"][p]["zoo_cards"]
+    assert "552" in zoo
+    tbl = {str(c["id"]): c for c in cards() if c.get("id") is not None}
+    expected = sum(tbl[c]["tags"]["sea_animal"] + tbl[c]["tags"]["reptile"] for c in zoo)
+    assert expected == 4
+    scuba = [f for f in after["stack"] if f["kind"] == "ab_scuba"]
+    in_frame = len(scuba[-1]["data"]["cards"]) if scuba else 0
+    discarded = len(after["discard"]) - n_discard0
+    # Exactly X cards revealed from the deck (pre-fix: hardcoded 3). Revealed sponsors may be taken/played
+    # via the ab_scuba choice, the rest are discarded.
+    assert n_deck0 - len(after["deck"]) == expected
+    assert in_frame + discarded <= expected, (in_frame, discarded, scuba)

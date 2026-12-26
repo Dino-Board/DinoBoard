@@ -22,6 +22,7 @@ DinoBoard's discrete-action two-player/multiplayer board game selfplay:
 from __future__ import annotations
 
 import math
+import random
 from dataclasses import dataclass
 from typing import Any
 
@@ -248,6 +249,7 @@ class CpoFollowerHeads(nn.Module):
         with_q_heads: bool,
         zero_init_q: bool = True,
         init_noise_std: float = 0.02,
+        leader_q_head: nn.Module | None = None,
     ):
         super().__init__()
         self.num_followers = int(num_followers)
@@ -296,7 +298,16 @@ class CpoFollowerHeads(nn.Module):
                 self.q_global_heads = nn.ModuleList([
                     nn.Linear(d_model, self.action_space) for _ in range(self.num_followers)
                 ])
-                if zero_init_q:
+                l_q_ptr = getattr(leader_q_head, "pointer_head", None)
+                l_q_glb = getattr(leader_q_head, "global_head", None)
+                if isinstance(l_q_ptr, nn.Linear) and isinstance(l_q_glb, nn.Linear):
+                    with torch.no_grad():
+                        for i in range(self.num_followers):
+                            self.q_pointer_heads[i].weight.copy_(l_q_ptr.weight)
+                            self.q_pointer_heads[i].bias.copy_(l_q_ptr.bias)
+                            self.q_global_heads[i].weight.copy_(l_q_glb.weight)
+                            self.q_global_heads[i].bias.copy_(l_q_glb.bias)
+                elif zero_init_q:
                     for i in range(self.num_followers):
                         nn.init.zeros_(self.q_pointer_heads[i].weight)
                         nn.init.zeros_(self.q_pointer_heads[i].bias)
@@ -329,7 +340,13 @@ class CpoFollowerHeads(nn.Module):
                 self.q_heads = nn.ModuleList([
                     nn.Linear(d_model, self.action_space) for _ in range(self.num_followers)
                 ])
-                if zero_init_q:
+                l_qh = getattr(leader_q_head, "head", None)
+                if isinstance(l_qh, nn.Linear) and l_qh.in_features == d_model:
+                    with torch.no_grad():
+                        for i in range(self.num_followers):
+                            self.q_heads[i].weight.copy_(l_qh.weight)
+                            self.q_heads[i].bias.copy_(l_qh.bias)
+                elif zero_init_q:
                     for i in range(self.num_followers):
                         nn.init.zeros_(self.q_heads[i].weight)
                         nn.init.zeros_(self.q_heads[i].bias)
@@ -866,3 +883,60 @@ def compute_discrete_jsd(f_logits: torch.Tensor, mask: torch.Tensor) -> torch.Te
     p_bar = log_p_bar.exp()
     h_bar = -torch.where(mask, p_bar * log_p_bar, torch.zeros_like(p_bar)).sum(dim=-1)  # [B]
     return (h_bar - h_each.mean(dim=1)).clamp_min(0.0)
+
+
+def cpo_seat_policy_ids(
+    num_players: int,
+    *,
+    cpo_agent_id: int,
+    opp_is_leader: bool,
+    team_2v2: bool = False,
+    rng: random.Random | None = None,
+    team_0_is_learner: bool | None = None,
+    latest_seat: int | None = None,
+) -> list[int | None]:
+    """Assign per-seat CPO policy ids (`-1`=Leader, `0..K-1`=Follower, `None`=pool opp).
+
+    For 4-player 2v2 (`team_2v2=True` and `num_players == 4`), teammates `(0, 2)`
+    and `(1, 3)` share the same policy so partner play stays coherent and
+    `vs_leader` pits Follower team vs Leader team (randomly flipping sides when
+    neither `team_0_is_learner` nor `latest_seat` is fixed).
+    """
+    if team_2v2 and num_players == 4:
+        if cpo_agent_id == -1 and not opp_is_leader and team_0_is_learner is None and latest_seat is None:
+            return [-1, -1, -1, -1]
+        if team_0_is_learner is not None:
+            learner_team = 0 if team_0_is_learner else 1
+        elif latest_seat is not None:
+            learner_team = int(latest_seat) % 2
+        else:
+            learner_team = (rng if rng is not None else random).randrange(2)
+        learner_id = int(cpo_agent_id)
+        opp_id: int | None = -1 if opp_is_leader else None
+        return [learner_id if (s % 2 == learner_team) else opp_id for s in range(4)]
+
+    if latest_seat is None:
+        return [int(cpo_agent_id)] * num_players
+    opp_id = -1 if opp_is_leader else None
+    return [int(cpo_agent_id) if s == int(latest_seat) else opp_id for s in range(num_players)]
+
+
+def resolve_cpo_sample_behavior_id(
+    ep: dict[str, Any],
+    seat: int,
+    cpo_aid: int,
+    opp_is_leader: bool,
+) -> int | None:
+    """Resolve behavior agent id (`-1`=Leader, `0..K-1`=Follower, `None`=skip) for `seat`."""
+    seat_policies = ep.get("cpo_seat_policy_ids")
+    if seat_policies is not None:
+        raw = seat_policies[seat]
+        return None if raw is None else int(raw)
+    latest_seat = ep.get("latest_seat")
+    if cpo_aid == -1:
+        if latest_seat is not None and seat != latest_seat:
+            return None
+        return -1
+    if latest_seat is None or seat == latest_seat:
+        return cpo_aid
+    return -1 if opp_is_leader else None

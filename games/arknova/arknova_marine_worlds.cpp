@@ -263,14 +263,17 @@ void rep_tile_options(State& s, int, std::vector<Option>& out) {
 }
 
 void rep_tile_apply(State& s, int fi, const Option& o, Chance& ch) {
-  int p = frame(s, fi).player;
+  const Frame f = frame(s, fi);
+  const int p = f.player;
+  const int overflow = (f.d[0] != kNull && f.d[0] > 1) ? f.d[0] : 1;
   pop(s, fi);
   if (o.head == Head::tile && s.rep_bonus_tile >= 0) {
     auto tile = static_cast<BonusTile>(s.rep_bonus_tile);
     s.rep_bonus_tile = -1;
+    if (overflow > 1) gain(s, p, EffectKind::kEffAppeal, overflow - 1);
     award_bonus_tile(s, p, tile, ch);
   } else {
-    gain(s, p, EffectKind::kEffAppeal, 1);
+    gain(s, p, EffectKind::kEffAppeal, overflow);
   }
 }
 
@@ -521,7 +524,8 @@ void increase_size_options(State& s, int fi, std::vector<Option>& out) {
     for (const ShapePosition& pos : shape_positions(shape, zoo.map)) {
       if ((pos.cells & bb.cells) != bb.cells) continue;
       if (pos.cells & other_owned) continue;
-      if (!pos.plain && !any_terrain) continue;
+      CellMask added_cells = pos.cells & ~bb.cells;
+      if ((added_cells & ~zoo.def().buildable) && !any_terrain) continue;
       if (pos.has_build2 && !build2) continue;
       Option o = opt(Head::enlarge, b);
       o.cells = pos.cells;
@@ -548,7 +552,7 @@ void increase_size_apply(State& s, int fi, const Option& o, Chance& ch) {
     pl.zoo.cell_owner[c] = static_cast<std::int8_t>(b);
     if (md.cells[c].bonus != kPBNone) bonuses.push_back(md.cells[c].bonus);
   }
-  after_build_hooks(s, p, b, ch);
+  after_build_hooks(s, p, b, ch, added_mask);
   map_quarters_changed(s, p, ch);
   if (bb.occupied) gain(s, p, EffectKind::kEffAppeal, 2);
   if (!pl.full_cover_scored && md.rule != MapRule::kDrawingBoard && pl.zoo.is_fully_covered()) {
@@ -565,11 +569,81 @@ void increase_size_apply(State& s, int fi, const Option& o, Chance& ch) {
 
 // ---- 11. Reconstruction (S280, ab_recon_remove & ab_recon_place) ------------------------
 
+namespace {
+
+bool recon_entry_occupied(const Frame& f, int slot) {
+  int off = kReconEntries + slot * kReconStride;
+  return f.d[off + 2] != 0 || f.d[off + 3] > 0;
+}
+
+PlacementQuery recon_query(const State& s, const Player& pl, const Frame& f, int slot, Shape& card_sh) {
+  int off = kReconEntries + slot * kReconStride;
+  auto kind = static_cast<BuildingKind>(f.d[off + 0]);
+  int size = f.d[off + 1];
+  CardIdx name = f.d[off + 4];
+  PlacementQuery q;
+  q.kind = kind;
+  q.size = size;
+  q.build2 = pl.is_upgraded(kBuild);
+  q.adjacent = false;  // Reconstruction allows separating buildings
+  q.ignore_unique_limit = true;
+  q.any_terrain = sr::ignores_terrain(pl);
+  if (kind == BuildingKind::kUnique && name != kNoCard) {
+    card_sh = card_shape(name);
+    q.shape = &card_sh;
+    const BuildingSpec& spec = card(name).building;
+    q.need_rock = spec.rock;
+    q.need_water = (s.marine_worlds && card(name).id == 250) ? 2 : spec.water;
+    q.min_border = spec.min_border;
+    if (card(name).id == 279) q.water_only = true;
+  }
+  return q;
+}
+
+bool recon_can_place_remaining(const State& s, const Player& pl, const Zoo& zoo, const Frame& f, int max_slot,
+                               bool occupied_only) {
+  int slot = max_slot;
+  while (slot >= 0 && occupied_only && !recon_entry_occupied(f, slot)) --slot;
+  if (slot < 0) return true;
+  int off = kReconEntries + slot * kReconStride;
+  CardIdx name = f.d[off + 4];
+  Shape card_sh;
+  PlacementQuery q = recon_query(s, pl, f, slot, card_sh);
+  std::vector<CellMask> cands = zoo.legal_placements(q);
+  if (cands.empty()) return false;
+  int next_slot = slot - 1;
+  while (next_slot >= 0 && occupied_only && !recon_entry_occupied(f, next_slot)) --next_slot;
+  if (next_slot < 0) return true;
+  for (CellMask cells : cands) {
+    if (zoo.n_buildings >= kMaxBuildings) break;
+    Zoo trial = zoo;
+    trial.place(q.kind, q.size, cells, name, nullptr);
+    if (recon_can_place_remaining(s, pl, trial, f, next_slot, occupied_only)) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
 void recon_remove_options(State& s, int fi, std::vector<Option>& out) {
   const Frame& f = frame(s, fi);
   const Player& pl = s.players[f.player];
   if (f.d[kReconCount] < 3) {
     for (int b = 0; b < pl.zoo.n_buildings; ++b) {
+      const Building& saved = pl.zoo.buildings[b];
+      if (saved.occupied || saved.used > 0) {
+        Frame trial_f = f;
+        int slot = trial_f.d[kReconCount]++;
+        int off = kReconEntries + slot * kReconStride;
+        trial_f.d[off + 0] = static_cast<std::int16_t>(saved.kind);
+        trial_f.d[off + 1] = saved.size;
+        trial_f.d[off + 2] = saved.occupied ? 1 : 0;
+        trial_f.d[off + 3] = saved.used;
+        trial_f.d[off + 4] = saved.name;
+        Zoo trial_zoo = pl.zoo;
+        trial_zoo.remove(b);
+        if (!recon_can_place_remaining(s, pl, trial_zoo, trial_f, slot, /*occupied_only=*/true)) continue;
+      }
       out.push_back(opt(Head::recon_remove, b));
     }
   }
@@ -629,23 +703,24 @@ void recon_place_options(State& s, int fi, std::vector<Option>& out) {
   int size = f.d[off + 1];
   CardIdx name = f.d[off + 4];
   Shape card_sh;
-  PlacementQuery q;
-  q.kind = kind;
-  q.size = size;
-  q.build2 = pl.is_upgraded(kBuild);
-  q.adjacent = false;  // Reconstruction allows separating buildings
-  q.ignore_unique_limit = true;
-  q.any_terrain = sr::ignores_terrain(pl);
-  if (kind == BuildingKind::kUnique && name != kNoCard) {
-    card_sh = card_shape(name);
-    q.shape = &card_sh;
-    const BuildingSpec& spec = card(name).building;
-    q.need_rock = spec.rock;
-    q.need_water = (s.marine_worlds && card(name).id == 250) ? 2 : spec.water;
-    q.min_border = spec.min_border;
-    if (card(name).id == 279) q.water_only = true;
+  PlacementQuery q = recon_query(s, pl, f, idx, card_sh);
+  std::vector<CellMask> all_cands = pl.zoo.legal_placements(q);
+  std::vector<CellMask> filtered;
+  if (idx > 0 && !all_cands.empty()) {
+    auto filter_with = [&](bool occupied_only) {
+      std::vector<CellMask> keep;
+      for (CellMask cells : all_cands) {
+        Zoo trial = pl.zoo;
+        trial.place(q.kind, q.size, cells, name, nullptr);
+        if (recon_can_place_remaining(s, pl, trial, f, idx - 1, occupied_only)) keep.push_back(cells);
+      }
+      return keep;
+    };
+    filtered = filter_with(false);
+    if (filtered.empty()) filtered = filter_with(true);
   }
-  for (CellMask cells : pl.zoo.legal_placements(q)) {
+  const std::vector<CellMask>& cands = filtered.empty() ? all_cands : filtered;
+  for (CellMask cells : cands) {
     Option o = opt(Head::place, static_cast<int>(kind), size);
     o.cells = cells;
     out.push_back(o);
@@ -667,22 +742,43 @@ void recon_place_apply(State& s, int fi, const Option& o, Chance& ch) {
   --f.d[kReconPlaceN];
   bool done = f.d[kReconPlaceN] <= 0;
   if (done) pop(s, fi);
+  const auto parked = static_cast<std::int8_t>(-10 - idx);
   if (o.head == Head::place) {
     int b = pl.zoo.place(kind, size, o.cells, name, nullptr);
     pl.zoo.buildings[b].occupied = occupied;
     pl.zoo.buildings[b].used = used;
+    pl.zoo.buildings[b].extra_size = static_cast<std::int8_t>(map_outdoor_extra_size(pl, kind, o.cells));
     for (int h = 0; h < pl.n_housing; ++h) {
-      if (pl.housing[h].building == static_cast<std::int8_t>(-10 - idx)) {
+      if (pl.housing[h].building == parked) {
         pl.housing[h].building = static_cast<std::int8_t>(b);
       }
     }
-    after_build_hooks(s, p, b, ch);
-    map_quarters_changed(s, p, ch);
+  } else {
+    // Defensive invariant: never leave an animal in pl.zoo_cards without valid housing.
+    for (int h = pl.n_housing - 1; h >= 0; --h) {
+      if (pl.housing[h].building != parked) continue;
+      CardIdx animal = pl.housing[h].card;
+      for (int i = h + 1; i < pl.n_housing; ++i) pl.housing[i - 1] = pl.housing[i];
+      --pl.n_housing;
+      bool still_housed = false;
+      for (int i = 0; i < pl.n_housing; ++i) {
+        if (pl.housing[i].card == animal) {
+          still_housed = true;
+          break;
+        }
+      }
+      if (!still_housed) {
+        remove_zoo_card(pl, animal);
+        pl.appeal = static_cast<std::int16_t>(std::max(0, pl.appeal - card(animal).appeal));
+        push_discard(s, animal, kDiscardVisPublic);
+      }
+    }
   }
   if (done) {
     // Also may place 1 pavilion and/or 1 kiosk for free (no placement bonuses since no_placement_bonuses is set).
     push_free_kiosk(s, p);
     push_free_pavilion(s, p);
+    map_quarters_changed(s, p, ch);
   }
 }
 
@@ -912,19 +1008,64 @@ bool reef_effect_feasible(const State& s, int p, ReefKind rk) {
   }
 }
 
+namespace {
+
+bool reef_can_auto_resolve(const State& s, int p, ReefKind rk, bool has_trade) {
+  const Player& pl = s.players[p];
+  switch (rk) {
+    case ReefKind::kReefMoney3:
+    case ReefKind::kReefAppeal2:
+      return true;
+    case ReefKind::kReefInventive1:
+      return pl.xtokens < kMaxXtokens || !has_trade;
+    case ReefKind::kReefReputation1: {
+      if (pl.reputation >= kReputationMax) return true;
+      if (pl.reputation >= kReputationCapWithoutCardsII && !pl.is_upgraded(kCards)) return true;
+      int next = pl.reputation + 1;
+      if (next == 5 || next == 8 || next == 10 || next == 11 || next == 13 || next == 14) return false;
+      if ((next == 12 || next == 15) && pl.xtokens >= kMaxXtokens && has_trade) return false;
+      return true;
+    }
+    case ReefKind::kReefConservation1: {
+      if (pl.conservation >= kConservationMax) return true;
+      int next = pl.conservation + 1;
+      return next != kConservationTileSpaces[0] && next != kConservationTileSpaces[1] &&
+             next != kConservationUpgradeOrWorker && next != kConservationFinalCardDiscard;
+    }
+    case ReefKind::kReefMark:
+    case ReefKind::kReefBoostSponsors:
+    case ReefKind::kReefClever:
+      return s.turn_depth > 0;
+    default:
+      return false;
+  }
+}
+
+}  // namespace
+
 void push_reef_triggers(State& s, int p, CardIdx /*played_card*/, Chance& ch) {
   const Player& pl = s.players[p];
-  std::vector<CardIdx> reefs;
+  bool has_trade = false;
+  for (int i = 0; i < pl.n_zoo_cards; ++i) {
+    if (card(pl.zoo_cards[i]).reef == ReefKind::kReefTrade) {
+      has_trade = true;
+      break;
+    }
+  }
+  std::vector<CardIdx> deferred_reefs;
   for (int i = 0; i < pl.n_zoo_cards; ++i) {
     CardIdx c = pl.zoo_cards[i];
     ReefKind rk = card(c).reef;
     if (rk == ReefKind::kReefNone || rk == ReefKind::kReefHelpful) continue;
-    if (!g_upstream_rules && !reef_effect_feasible(s, p, rk)) continue;
-    // BGA auto-resolves unconditional +3 money (A534) immediately without prompting in resolveChoice.
-    if (!g_upstream_rules && rk == ReefKind::kReefMoney3) {
-      resolve_reef_effect(s, p, rk, ch);
+    if (!g_upstream_rules && reef_can_auto_resolve(s, p, rk, has_trade)) {
+      if (reef_effect_feasible(s, p, rk)) resolve_reef_effect(s, p, rk, ch);
       continue;
     }
+    deferred_reefs.push_back(c);
+  }
+  std::vector<CardIdx> reefs;
+  for (CardIdx c : deferred_reefs) {
+    if (!g_upstream_rules && !reef_effect_feasible(s, p, card(c).reef)) continue;
     reefs.push_back(c);
   }
   if (reefs.empty()) return;
@@ -1015,7 +1156,7 @@ void push_symbiosis(State& s, int p, CardIdx self_card) {
   frame(s, fi).d[kSymbiosisSelf] = self_card;
 }
 
-void push_expedition(State& s, int p, Chance& ch) {
+void push_expedition(State& s, int p, Chance& /*ch*/) {
   if (!g_upstream_rules) {
     const Player& pl = s.players[p];
     bool has_human = false;
@@ -1026,10 +1167,7 @@ void push_expedition(State& s, int p, Chance& ch) {
         break;
       }
     }
-    if (!has_human) {
-      if (!s.deck.empty() || !s.discard.empty()) push_scuba_dive(s, p, 3, ch);
-      return;
-    }
+    if (!has_human && s.deck.empty() && s.discard.empty()) return;
   }
   push(s, FrameKind::ab_expedition, p);
 }

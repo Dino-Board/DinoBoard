@@ -80,7 +80,7 @@ def _load_game_sources() -> list[str]:
             continue
         gid = game["id"]
         for src in game["sources"]:
-            out.append(f"games/{gid}/{src}")
+            out.append(os.path.normpath(f"games/{gid}/{src}"))
     return out
 
 

@@ -325,8 +325,8 @@ class GameSessionWrapper {
 
   // Test support: the encoder's features and legal mask of the session state
   // from `perspective`, through the same masked path search uses (without a
-  // belief tracker, so only for encoders that do not read one).
-  py::dict _encode(int perspective) {
+  // belief tracker by default, or with `bt_` when `use_tracker=true`).
+  py::dict _encode(int perspective, bool use_tracker = false) {
     if (perspective < 0 || perspective >= bundle_->state->num_players()) {
       throw std::runtime_error("_encode: perspective out of range");
     }
@@ -334,7 +334,8 @@ class GameSessionWrapper {
     {
       py::gil_scoped_release release;
       const auto legal = bundle_->rules->legal_actions(*bundle_->state);
-      if (!bundle_->encoder->encode(*bundle_->state, perspective, nullptr, legal, &features, &legal_mask)) {
+      const IBeliefTracker* tracker = use_tracker ? bt_ : nullptr;
+      if (!bundle_->encoder->encode(*bundle_->state, perspective, tracker, legal, &features, &legal_mask)) {
         throw std::runtime_error("_encode: encoder produced an invalid feature length");
       }
     }
@@ -1404,6 +1405,7 @@ void register_session_bindings(py::module_& m) {
       .def("apply_initial_observation", &GameSessionWrapper::apply_initial_observation,
            py::arg("perspective_player"), py::arg("initial_observation"))
       .def("_encode", &GameSessionWrapper::_encode, py::arg("perspective"),
+           py::arg("use_tracker") = false,
            "Test hook: encoder features + legal mask of the session state.")
       .def("_force_write_field", &GameSessionWrapper::_force_write_field,
            py::arg("name"), py::arg("idx"), py::arg("value"),

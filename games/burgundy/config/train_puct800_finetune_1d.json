@@ -20,8 +20,8 @@
     "steps": 25050,
     "episodes_per_step": 128,
     "batch_size": 4096,
-    "target_replay_ratio": 1.5,
-    "replay_buffer_size": 262144,
+    "target_replay_ratio": 0.85,
+    "replay_buffer_size": 1310720,
     "learning_rate": 9e-06,
     "lr_schedule": {
       "type": "cosine",

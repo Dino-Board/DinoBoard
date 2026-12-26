@@ -255,9 +255,12 @@ void remove_reserved_at(SplendorV2Data<NPlayers>& d, int player, int idx) {
   d.reserved_size[static_cast<size_t>(player)] -= 1;
 }
 
-template <int NPlayers>
+template <int NPlayers, bool Team2v2 = false>
 void update_terminal(SplendorV2Data<NPlayers>& d, int actor) {
   using Cfg = SplendorV2Config<NPlayers>;
+  if constexpr (NPlayers == 4 && Team2v2) {
+    d.team_2v2 = true;
+  }
   if (d.final_round_remaining < 0 && d.player_points[actor] >= kTargetPoints) {
     const int fp = static_cast<int>(d.first_player);
     d.final_round_remaining = (fp + Cfg::kPlayers - 1 - actor) % Cfg::kPlayers;
@@ -266,6 +269,43 @@ void update_terminal(SplendorV2Data<NPlayers>& d, int actor) {
   }
   if (d.plies >= kMaxPlies || d.final_round_remaining == 0) {
     d.terminal = true;
+    if constexpr (NPlayers == 4) {
+      if (Team2v2 || d.team_2v2) {
+        int best_pts = -1;
+        int best_cards = kMaxPlies;
+        for (int p = 0; p < 4; ++p) {
+          const int pts = d.player_points[p];
+          const int cards = d.player_cards_count[p];
+          if (pts > best_pts || (pts == best_pts && cards < best_cards)) {
+            best_pts = pts;
+            best_cards = cards;
+          }
+        }
+        bool team0_top = false;
+        bool team1_top = false;
+        for (int p = 0; p < 4; ++p) {
+          if (d.player_points[p] == best_pts && d.player_cards_count[p] == best_cards) {
+            if ((p & 1) == 0) {
+              team0_top = true;
+            } else {
+              team1_top = true;
+            }
+          }
+        }
+        d.winner = -1;
+        d.scores.fill(0);
+        if (team0_top && !team1_top) {
+          d.shared_victory = true;
+          d.scores = {1, -1, 1, -1};
+        } else if (team1_top && !team0_top) {
+          d.shared_victory = true;
+          d.scores = {-1, 1, -1, 1};
+        } else {
+          d.shared_victory = false;
+        }
+        return;
+      }
+    }
     int best_pts = -1;
     int best_cards = kMaxPlies;
     int winner = -1;
@@ -298,26 +338,26 @@ void update_terminal(SplendorV2Data<NPlayers>& d, int actor) {
   }
 }
 
-template <int NPlayers>
+template <int NPlayers, bool Team2v2 = false>
 void finalize_turn(SplendorV2Data<NPlayers>& d, int actor) {
   using Cfg = SplendorV2Config<NPlayers>;
   set_stage(d, SplendorV2TurnStage::kNormal);
   d.pending_returns = 0;
   clear_pending_nobles(d);
   clear_pending_buy(d);
-  update_terminal(d, actor);
+  update_terminal<NPlayers, Team2v2>(d, actor);
   d.current_player = (actor + 1) % Cfg::kPlayers;
 }
 
 }  // namespace
 
-template <int NPlayers>
-bool SplendorV2Rules<NPlayers>::is_terminal_data(const SplendorV2Data<NPlayers>& data) {
+template <int NPlayers, bool Team2v2>
+bool SplendorV2Rules<NPlayers, Team2v2>::is_terminal_data(const SplendorV2Data<NPlayers>& data) {
   return data.terminal;
 }
 
-template <int NPlayers>
-std::vector<ActionId> SplendorV2Rules<NPlayers>::legal_actions_data(
+template <int NPlayers, bool Team2v2>
+std::vector<ActionId> SplendorV2Rules<NPlayers, Team2v2>::legal_actions_data(
     const SplendorV2Data<NPlayers>& d) {
   std::vector<ActionId> out;
   if (d.terminal) return out;
@@ -454,10 +494,13 @@ std::vector<ActionId> SplendorV2Rules<NPlayers>::legal_actions_data(
   return out;
 }
 
-template <int NPlayers>
-SplendorV2Data<NPlayers> SplendorV2Rules<NPlayers>::apply_action_copy(
+template <int NPlayers, bool Team2v2>
+SplendorV2Data<NPlayers> SplendorV2Rules<NPlayers, Team2v2>::apply_action_copy(
     const SplendorV2Data<NPlayers>& src, ActionId action, std::mt19937_64& rng) {
   SplendorV2Data<NPlayers> d = src;
+  if constexpr (NPlayers == 4 && Team2v2) {
+    d.team_2v2 = true;
+  }
   if (d.terminal) return d;
 
   const auto& cards = splendor_card_pool();
@@ -512,7 +555,7 @@ SplendorV2Data<NPlayers> SplendorV2Rules<NPlayers>::apply_action_copy(
     update_pending_returns_state(d, player);
     if (d.pending_returns > 0) return d;
     if (bought_card && populate_pending_nobles(d, player)) return d;
-    finalize_turn(d, player);
+    finalize_turn<NPlayers, Team2v2>(d, player);
     return d;
   }
 
@@ -591,7 +634,7 @@ SplendorV2Data<NPlayers> SplendorV2Rules<NPlayers>::apply_action_copy(
     if (d.pending_returns <= 0) {
       d.pending_returns = 0;
       set_stage(d, SplendorV2TurnStage::kNormal);
-      finalize_turn(d, player);
+      finalize_turn<NPlayers, Team2v2>(d, player);
     }
     return d;
   }
@@ -612,7 +655,7 @@ SplendorV2Data<NPlayers> SplendorV2Rules<NPlayers>::apply_action_copy(
       clear_pending_nobles(d);
     }
     d.plies += 1;
-    finalize_turn(d, player);
+    finalize_turn<NPlayers, Team2v2>(d, player);
     return d;
   }
 
@@ -728,19 +771,19 @@ SplendorV2Data<NPlayers> SplendorV2Rules<NPlayers>::apply_action_copy(
   d.plies += 1;
   update_pending_returns_state(d, player);
   if (d.pending_returns > 0) return d;
-  finalize_turn(d, player);
+  finalize_turn<NPlayers, Team2v2>(d, player);
   return d;
 }
 
-template <int NPlayers>
-bool SplendorV2Rules<NPlayers>::validate_action(const IGameState& state, ActionId action) const {
+template <int NPlayers, bool Team2v2>
+bool SplendorV2Rules<NPlayers, Team2v2>::validate_action(const IGameState& state, ActionId action) const {
   const auto* s = &checked_cast<SplendorV2State<NPlayers>>(state);
   const auto legal = legal_actions_data(s->persistent.data());
   return std::find(legal.begin(), legal.end(), action) != legal.end();
 }
 
-template <int NPlayers>
-std::vector<ActionId> SplendorV2Rules<NPlayers>::legal_actions(const IGameState& state) const {
+template <int NPlayers, bool Team2v2>
+std::vector<ActionId> SplendorV2Rules<NPlayers, Team2v2>::legal_actions(const IGameState& state) const {
   const auto* s = &checked_cast<SplendorV2State<NPlayers>>(state);
   return legal_actions_data(s->persistent.data());
 }
@@ -783,8 +826,8 @@ static void apply_splendor_v2_viz_transition(
   }
 }
 
-template <int NPlayers>
-void SplendorV2Rules<NPlayers>::do_action_fast_impl(
+template <int NPlayers, bool Team2v2>
+void SplendorV2Rules<NPlayers, Team2v2>::do_action_fast_impl(
     IGameState& state, ActionId action, std::mt19937_64& rng) const {
   auto* s = &checked_cast<SplendorV2State<NPlayers>>(state);
   if (validate_action(*s, action)) {
@@ -800,8 +843,8 @@ void SplendorV2Rules<NPlayers>::do_action_fast_impl(
   }
 }
 
-template <int NPlayers>
-UndoToken SplendorV2Rules<NPlayers>::do_action_deterministic_impl(
+template <int NPlayers, bool Team2v2>
+UndoToken SplendorV2Rules<NPlayers, Team2v2>::do_action_deterministic_impl(
     IGameState& state, ActionId action) const {
   auto* s = &checked_cast<SplendorV2State<NPlayers>>(state);
   UndoToken t{};
@@ -831,8 +874,8 @@ UndoToken SplendorV2Rules<NPlayers>::do_action_deterministic_impl(
   return t;
 }
 
-template <int NPlayers>
-void SplendorV2Rules<NPlayers>::undo_action_impl(
+template <int NPlayers, bool Team2v2>
+void SplendorV2Rules<NPlayers, Team2v2>::undo_action_impl(
     IGameState& state, const UndoToken& token) const {
   auto* s = &checked_cast<SplendorV2State<NPlayers>>(state);
   if (s->undo_stack.empty()) return;
@@ -843,8 +886,9 @@ void SplendorV2Rules<NPlayers>::undo_action_impl(
   (void)token;
 }
 
-template class SplendorV2Rules<2>;
-template class SplendorV2Rules<3>;
-template class SplendorV2Rules<4>;
+template class SplendorV2Rules<2, false>;
+template class SplendorV2Rules<3, false>;
+template class SplendorV2Rules<4, false>;
+template class SplendorV2Rules<4, true>;
 
 }  // namespace board_ai::splendor_v2

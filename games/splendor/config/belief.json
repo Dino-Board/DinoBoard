@@ -1,0 +1,49 @@
+{
+  "type": "autoregressive",
+  "backbone": "token_transformer",
+  "card_tokens": 90,
+  "num_tokens": 136,
+  "token_dim": 32,
+  "d_model": 128,
+  "num_layers": 3,
+  "num_heads": 4,
+  "ffn_dim": 256,
+  "head": [
+    192,
+    128
+  ],
+  "activation": "relu",
+  "training": {
+    "loss": "sequence_nll"
+  },
+  "variants": {
+    "splendor_tok_v2_3p": {
+      "num_tokens": 156,
+      "model_path": "games/splendor/model/splendor_belief_tok_v2_3p.onnx"
+    },
+    "splendor_tok_v2_4p": {
+      "num_tokens": 176,
+      "d_model": 384,
+      "num_layers": 9,
+      "num_heads": 6,
+      "ffn_dim": 960,
+      "head": [
+        384,
+        256
+      ],
+      "model_path": "games/splendor/model/splendor_belief_tok_v2_4p.onnx"
+    },
+    "splendor_tok_v2_4p_2v2": {
+      "num_tokens": 176,
+      "d_model": 384,
+      "num_layers": 9,
+      "num_heads": 6,
+      "ffn_dim": 960,
+      "head": [
+        384,
+        256
+      ],
+      "model_path": "games/splendor/model/splendor_belief_tok_v2_4p_2v2.onnx"
+    }
+  }
+}

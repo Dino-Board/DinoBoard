@@ -8,20 +8,21 @@
 
 namespace board_ai::wingspan {
 
-// 96-dim FP16-aligned variable-length Token Transformer + RelationBias encoder for Wingspan (2P).
+// 112-dim FP16-aligned variable-length Token Transformer + RelationBias encoder for Wingspan (2P).
 //
-// Per-token layout (kTokenDim = 96, exact multiple of 8 for FP16 Tensor Cores):
-//   [0..3]   Header (4):
-//              [0] = 1.0f (valid flag)
-//              [1] = entity_id  (0=none, 1..180=Bird, 181..206=Bonus, 207..222=Goal,
-//                                223..227=FoodType, 228..233=DieFace)
-//              [2] = anchor_id  (0=unanchored, 1 + anchor_idx = 1-based anchor)
-//              [3] = token_type (0..10)
-//   [4..89]  Domain & tactical features (86 floats, perspective-rotated, zero hidden leakage,
-//            including tracker-aware known opp hand, setup partial commits, feeder reroll unlock,
-//            exact predator math, breakpoints, egg-cap bottleneck, and marginal lay/pay egg deltas)
-//   [90]     rel_key        (0..64; 0 = none)
-//   [91..95] rel_links[0..4] (5 relation links in 0..64; 0 = none)
+// Per-token layout (kTokenDim = 112, exact multiple of 8 for FP16 Tensor Cores):
+//   [0..3]     Header (4):
+//                [0] = 1.0f (valid flag)
+//                [1] = entity_id  (0=none, 1..180=Bird, 181..206=Bonus, 207..222=Goal,
+//                                  223..227=FoodType, 228..233=DieFace)
+//                [2] = anchor_id  (0=unanchored, 1 + anchor_idx = 1-based anchor)
+//                [3] = token_type (0..10)
+//   [4..104]   Domain & tactical features (101 floats, perspective-rotated, zero hidden leakage,
+//              including survival-aware known+maybe opp hand, exact analytical white bonus EV,
+//              unseen bird/bonus pool stats, tray threat & feeder free-reroll gifting, full-game
+//              projected VP, 2P green goal zero-out trap, and subphase/interrupt disambiguation)
+//   [105]      rel_key        (0..64; 0 = none)
+//   [106..111] rel_links[0..5] (6 relation links in 0..64; 0 = none)
 //
 // Relation ID namespace (kRelMaxId = 64, strictly seat-disjoint habitats):
 //   1..3   = me Habitat 0..2 (Forest, Grassland, Wetland)
@@ -48,12 +49,12 @@ class WingspanEncoder final : public IFeatureEncoder {
   };
 
   static constexpr int kHeaderDim = 4;
-  static constexpr int kFeatureDim = 86;
-  static constexpr int kRelKeyCol = kHeaderDim + kFeatureDim;    // 90
-  static constexpr int kRelLinkCol = kRelKeyCol + 1;             // 91
-  static constexpr int kRelLinkCount = 5;                        // [91..95]
+  static constexpr int kFeatureDim = 101;
+  static constexpr int kRelKeyCol = kHeaderDim + kFeatureDim;    // 105
+  static constexpr int kRelLinkCol = kRelKeyCol + 1;             // 106
+  static constexpr int kRelLinkCount = 6;                        // [106..111]
   static constexpr int kRelMaxId = 64;
-  static constexpr int kTokenDim = kRelLinkCol + kRelLinkCount;  // 96 (% 8 == 0)
+  static constexpr int kTokenDim = kRelLinkCol + kRelLinkCount;  // 112 (% 8 == 0)
 
   // Entity ID layout
   static constexpr int kEntNone = 0;

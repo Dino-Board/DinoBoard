@@ -349,14 +349,26 @@ struct PlayerEvalSummary {
   // 4) Remaining action cubes latent engine yield
   int eff_cubes_in_round = 0;
   int total_rem_turns_game = 0;
+  int row_rem_fut_turns = 0;
   float best_row_yield = 0.0f;
   float remaining_engine_vp = 0.0f;
   float full_game_engine_vp = 0.0f;
 
-  // 5) Total projected VP
+  // 5) Total projected VP & advanced engine rates
   float total_projected_vp = 0.0f;
+  float true_full_game_projected_vp = 0.0f;
+  float food_gen_rate = 0.0f;
+  float card_draw_rate = 0.0f;
+  float tuck_cache_uncapped_rate = 0.0f;
+  float egg_cap_overflow_risk = 0.0f;
+  float expected_pink_triggers_left = 0.0f;
+  bool has_forest_food_brown = false;
+  int predator_count = 0;
   int playable_hand_birds = 0;
+  int planned_hand_birds = 0;
 };
+
+inline int rem_future_main_turns(const WingspanData& d, const PlayerEvalSummary& s_p, int p) noexcept;
 
 PlayerEvalSummary summarize_player_board(const WingspanState& st, int p,
                                          const std::array<std::int8_t, kNumFoods>& eff_food,
@@ -366,6 +378,9 @@ PlayerEvalSummary summarize_player_board(const WingspanState& st, int p,
   for (int f = 0; f < kNumFoods; ++f) s.total_food += std::max<int>(0, eff_food[at(f)]);
 
   float grass_brown_eggs = 0.0f;
+  float forest_brown_food = 0.0f;
+  float wetland_brown_draw = 0.0f;
+  std::array<float, kNumHabitats> row_uncapped_vp{};
   for (int h = 0; h < kNumHabitats; ++h) {
     const int n = d.hab_count[at(p)][at(h)];
     s.total_birds += n;
@@ -375,6 +390,7 @@ PlayerEvalSummary summarize_player_board(const WingspanState& st, int p,
       const int b = d.slot_bird[at(p)][at(h)][at(c)];
       if (b < 0) continue;
       const auto& sp = kBirdSpecs[at(b)];
+      if (sp.is_predator) s.predator_count++;
       const int eg = d.slot_eggs[at(p)][at(h)][at(c)];
       const int ca = d.slot_cached[at(p)][at(h)][at(c)];
       const int tu = d.slot_tucked[at(p)][at(h)][at(c)];
@@ -393,6 +409,28 @@ PlayerEvalSummary summarize_player_board(const WingspanState& st, int p,
       if (sp.power_color == kColorBrown && sp.power_kind != kPowerNone) {
         s.color_counts[0]++;
         s.row_brown_count[at(h)]++;
+        const auto pk = sp.power_kind;
+        const float amt = std::max(1.0f, static_cast<float>(sp.power_amount));
+        if (h == kHabForest &&
+            (pk == kPowerGainFoodSupply || pk == kPowerGainDieAny || pk == kPowerAllPlayersGainFood ||
+             pk == kPowerEachPlayerGainsDieChooseOrder || pk == kPowerTradeWildFood ||
+             pk == kPowerDiscardEggForWild || pk == kPowerTuckFromHandThenGainFoodSupply ||
+             pk == kPowerTuckFromHandThenGainFoodChoice || pk == kPowerGainFoodFeeder ||
+             pk == kPowerGainFoodFeederChoice)) {
+          s.has_forest_food_brown = true;
+          forest_brown_food += 0.75f * amt;
+        }
+        if (h == kHabWetland &&
+            (pk == kPowerDrawCards || pk == kPowerDrawCardsThenDiscardEot || pk == kPowerAllPlayersDraw ||
+             pk == kPowerFewestWetlandDrawsCard || pk == kPowerDiscardEggForCards ||
+             pk == kPowerTuckFromHandThenDraw)) {
+          wetland_brown_draw += amt;
+        }
+        if (pk == kPowerCacheFoodSupply || pk == kPowerRollNotInFeederCache || pk == kPowerPredatorHunt ||
+            pk == kPowerGainFoodFeederMayCache ||
+            (pk >= kPowerTuckFromDeckPaid && pk <= kPowerTuckFromHandThenGainFoodChoice)) {
+          row_uncapped_vp[at(h)] += per_activation_power_ev(sp, pred_ctx);
+        }
         if (h == kHabGrassland &&
             (sp.power_kind >= kPowerLayEggOnThis && sp.power_kind <= kPowerAllPlayersLayEggOnNest)) {
           grass_brown_eggs += std::max(1.0f, static_cast<float>(sp.power_amount));
@@ -415,6 +453,14 @@ PlayerEvalSummary summarize_player_board(const WingspanState& st, int p,
       s.row_brown_ev[at(h)] += static_cast<float>(repeat_brown_cnt) * std::max(0.4f, best_repeatable);
     }
   }
+  const int n_forest = std::clamp<int>(d.hab_count[at(p)][kHabForest], 0, kMaxHabitatSlots);
+  const int n_wetland = std::clamp<int>(d.hab_count[at(p)][kHabWetland], 0, kMaxHabitatSlots);
+  const float forest_trade = (kHabitatCanTrade[kHabForest][at(n_forest)] != 0 && d.hand_count[at(p)] >= 1) ? 0.6f : 0.0f;
+  const float wetland_trade = (kHabitatCanTrade[kHabWetland][at(n_wetland)] != 0 && s.total_eggs >= 1) ? 0.6f : 0.0f;
+  s.food_gen_rate = static_cast<float>(kHabitatBaseYield[kHabForest][at(n_forest)]) + forest_trade + forest_brown_food;
+  s.card_draw_rate = static_cast<float>(kHabitatBaseYield[kHabWetland][at(n_wetland)]) + wetland_trade + wetland_brown_draw;
+  s.tuck_cache_uncapped_rate = std::max({row_uncapped_vp[0], row_uncapped_vp[1], row_uncapped_vp[2]});
+
   const int n_grass = std::clamp<int>(d.hab_count[at(p)][kHabGrassland], 0, kMaxHabitatSlots);
   const float grass_trade = (kHabitatCanTrade[kHabGrassland][at(n_grass)] != 0 && s.total_food >= 1) ? 1.0f : 0.0f;
   s.grassland_egg_yield = static_cast<float>(kHabitatBaseYield[kHabGrassland][at(n_grass)]) + grass_trade + grass_brown_eggs;
@@ -503,7 +549,8 @@ float estimate_opp_public_bonus_vp(const WingspanData& d, int me, int opp_total_
 }
 
 void finalize_eval_pair(const WingspanState& st, int me, const WingspanBeliefMemory* mem,
-                        PlayerEvalSummary& me_s, PlayerEvalSummary& opp_s,
+                        const PredatorContext& pred_ctx, PlayerEvalSummary& me_s,
+                        PlayerEvalSummary& opp_s,
                         std::array<float, kNumBonuses>* opp_bonus_weights) noexcept {
   const auto& d = st.data;
   const int opp = 1 - me;
@@ -598,23 +645,78 @@ void finalize_eval_pair(const WingspanState& st, int me, const WingspanBeliefMem
     }
     s.remaining_engine_vp = static_cast<float>(s.eff_cubes_in_round) * s.best_row_yield;
     s.full_game_engine_vp = static_cast<float>(s.total_rem_turns_game) * s.best_row_yield;
+    s.row_rem_fut_turns = rem_future_main_turns(d, s, p);
     s.total_projected_vp = static_cast<float>(s.public_vp_total) + s.unrealized_goals_vp +
                            s.unrealized_bonus_vp + s.remaining_engine_vp;
+    s.true_full_game_projected_vp = static_cast<float>(s.public_vp_total) + s.unrealized_goals_vp +
+                                    s.unrealized_bonus_vp + s.full_game_engine_vp;
+    const float sum_rev = std::max(0.5f, s.row_total_ev[0] + s.row_total_ev[1] + s.row_total_ev[2]);
+    const float exp_grass_acts = std::max(0.28f * static_cast<float>(s.total_rem_turns_game),
+                                          static_cast<float>(s.total_rem_turns_game) * (s.row_total_ev[kHabGrassland] / sum_rev));
+    s.egg_cap_overflow_risk = std::clamp((s.grassland_egg_yield * exp_grass_acts - static_cast<float>(s.rem_egg_cap)) / 10.0f,
+                                         0.0f, 2.5f);
   };
   fill_engine(me, me_s);
   fill_engine(opp, opp_s);
 
+  auto fill_pink_ev = [&](int p, PlayerEvalSummary& s, const PlayerEvalSummary& oth_s) {
+    const int q = 1 - p;
+    const float q_rem = static_cast<float>(oth_s.total_rem_turns_game);
+    if (q_rem <= 0.0f) return;
+    float pink_ev = 0.0f;
+    for (int h = 0; h < kNumHabitats; ++h) {
+      for (int c = 0; c < d.hab_count[at(p)][at(h)]; ++c) {
+        const int b = d.slot_bird[at(p)][at(h)][at(c)];
+        if (b < 0) continue;
+        const auto& sp = kBirdSpecs[at(b)];
+        if (sp.power_color != kColorPink || sp.power_kind == kPowerNone) continue;
+        const bool pk_used = (d.pink_used[at(p)][at(h)][at(c)] != 0);
+        float p_trig = 0.20f;
+        if (sp.power_kind == kPowerPinkLayEggOnNest) {
+          p_trig = std::clamp(0.22f + 0.07f * static_cast<float>(d.hab_count[at(q)][kHabGrassland]), 0.20f, 0.55f);
+        } else if (sp.power_kind == kPowerPinkGainFoodCache) {
+          p_trig = 0.26f;
+        } else if (sp.power_kind == kPowerPinkPredatorFeeder) {
+          p_trig = (oth_s.predator_count > 0) ? 0.34f : 0.06f;
+        } else if (sp.power_kind == kPowerPinkPlayBirdGainFood || sp.power_kind == kPowerPinkPlayBirdTuck) {
+          int open_slots = 0;
+          for (int th = 0; th < kNumHabitats; ++th) {
+            if (sp.power_habitat == kHabNone || static_cast<int>(sp.power_habitat) == th) {
+              open_slots += std::max(0, kMaxHabitatSlots - static_cast<int>(d.hab_count[at(q)][at(th)]));
+            }
+          }
+          p_trig = (open_slots > 0) ? std::min(0.32f, 0.08f * static_cast<float>(open_slots)) : 0.0f;
+        }
+        const float cap_trigs = static_cast<float>(s.total_rem_turns_game + (pk_used ? 0 : 1));
+        pink_ev += std::min(cap_trigs, p_trig * q_rem) * per_activation_power_ev(sp, pred_ctx);
+      }
+    }
+    s.expected_pink_triggers_left = pink_ev;
+  };
+  fill_pink_ev(me, me_s, opp_s);
+  fill_pink_ev(opp, opp_s, me_s);
+
   if (d.phase != kPhaseSetup && !d.terminal) {
+    const auto forced_h = (d.turn_owner == me && d.phase == kPhasePowerPlayAdditionalBird)
+                              ? static_cast<Habitat>(d.pending_forced_hab)
+                              : kHabNone;
     for (int b = 0; b < kNumBirds; ++b) {
-      if (d.hand_has_bird[at(me)][at(b)] == 1 && can_play_bird_anywhere(st, me, b)) {
+      if (d.hand_has_bird[at(me)][at(b)] == 1 && can_play_bird_anywhere(st, me, b, forced_h)) {
         me_s.playable_hand_birds++;
       }
+    }
+    if (d.turn_owner == me &&
+        (d.phase == kPhasePlayChooseHabitat || d.phase == kPhasePlayPayFood || d.phase == kPhasePlayPayEggs) &&
+        d.pending_bird >= 0 && d.pending_bird < kNumBirds &&
+        d.hand_has_bird[at(me)][at(d.pending_bird)] == 0) {
+      me_s.playable_hand_birds++;
     }
   }
 }
 
 void write_bird_static_features(float* f, const BirdSpec& sp, int round_clamped,
-                                const PredatorContext& pred_ctx) noexcept {
+                                const PredatorContext& pred_ctx,
+                                float holder_white_bonus_ev = 0.0f) noexcept {
   f[0] = static_cast<float>(sp.vp) / 10.0f;
   f[1] = static_cast<float>(sp.egg_limit) / 6.0f;
   f[2] = (sp.wingspan_cm <= 0) ? 0.0f : std::min(2.5f, static_cast<float>(sp.wingspan_cm) / 100.0f);
@@ -688,6 +790,729 @@ void write_bird_static_features(float* f, const BirdSpec& sp, int round_clamped,
   f[84] = (popcount_u8(sp.habitat_mask) == 1) ? 1.0f : 0.0f;  // Single-habitat (Forester/Prairie/Wetland)
   const int qual_bn_cnt = popcount_u32(sp.bonus_mask) + (sp.egg_limit >= 4 ? 1 : 0) + (sp.egg_limit >= 1 ? 1 : 0);
   f[85] = static_cast<float>(qual_bn_cnt) / 10.0f;
+  f[86] = (sp.power_kind == kPowerDrawBonusKeep) ? (holder_white_bonus_ev / 8.0f) : 0.0f;
+}
+
+bool can_reach_food_with_feeder_supply(const WingspanData& d, int p,
+                                       const std::array<std::int8_t, kNumFoods>& have,
+                                       const BirdSpec& sp,
+                                       const std::array<int, kNumDieFaces>& feeder_face_cnt) noexcept {
+  int def0 = 0, ovp0 = 0;
+  eval_food_cost_fit(have, sp, &def0, &ovp0);
+  if (def0 == 0) return true;
+  if (d.feeder_count <= 0) return false;
+  const int col_f = std::clamp<int>(d.hab_count[at(p)][kHabForest], 0, kMaxHabitatSlots);
+  const int max_take = std::min<int>(
+      std::max<int>(0, d.feeder_count),
+      kHabitatBaseYield[kHabForest][at(col_f)] +
+          ((kHabitatCanTrade[kHabForest][at(col_f)] != 0 && d.hand_count[at(p)] >= 1) ? 1 : 0));
+  if (max_take <= 0) return false;
+  const int dual = feeder_face_cnt[at(kDieInvOrSeed)];
+  for (int k = 0; k <= dual; ++k) {
+    std::array<int, kNumFoods> avail{};
+    for (int fd = 0; fd < kNumFoods; ++fd) avail[at(fd)] = feeder_face_cnt[at(fd)];
+    avail[kFoodInvertebrate] += k;
+    avail[kFoodSeed] += (dual - k);
+    auto aug = have;
+    int rem = max_take;
+    if (sp.is_or_cost) {
+      for (int fd = 0; fd < kNumFoods && rem > 0; ++fd) {
+        if (sp.food_cost[at(fd)] > 0 && avail[at(fd)] > 0) {
+          aug[at(fd)]++;
+          avail[at(fd)]--;
+          rem--;
+          break;
+        }
+      }
+    } else {
+      for (int fd = 0; fd < kNumFoods && rem > 0; ++fd) {
+        const int need = std::max(0, static_cast<int>(sp.food_cost[at(fd)]) - std::max<int>(0, aug[at(fd)]));
+        const int take = std::min({rem, need, avail[at(fd)]});
+        aug[at(fd)] = static_cast<std::int8_t>(aug[at(fd)] + take);
+        avail[at(fd)] -= take;
+        rem -= take;
+      }
+    }
+    for (int fd = 0; fd < kNumFoods && rem > 0; ++fd) {
+      const int take = std::min(rem, avail[at(fd)]);
+      aug[at(fd)] = static_cast<std::int8_t>(aug[at(fd)] + take);
+      rem -= take;
+    }
+    int def1 = 0, ovp1 = 0;
+    eval_food_cost_fit(aug, sp, &def1, &ovp1);
+    if (def1 == 0) return true;
+  }
+  return false;
+}
+
+bool is_premier_engine_bird(const BirdSpec& sp, const PredatorContext& pred_ctx) noexcept {
+  const int b = sp.id;
+  if (b == kBannedChihuahuanRaven || b == kBannedCommonRaven || b == kBannedFranklinsGull ||
+      b == kBannedKilldeer || b == kBannedWoodDuck) {
+    return true;
+  }
+  if (sp.power_color == kColorPink && sp.power_kind != kPowerNone) return true;
+  if (sp.power_kind == kPowerRepeatBrownPower || sp.power_kind == kPowerPlayAdditionalBird ||
+      sp.power_kind == kPowerPlayAdditionalBirdHere || sp.power_kind == kPowerDrawBonusKeep) {
+    return true;
+  }
+  return (sp.power_color == kColorBrown && per_activation_power_ev(sp, pred_ctx) >= 1.20f);
+}
+
+struct VirtualFoodPool {
+  std::array<int, kNumFoods> specific{};
+  int any_food = 0;
+
+  void eval_fit(const BirdSpec& sp, int* out_def, int* out_ovp) const noexcept {
+    int tot = any_food;
+    for (int f = 0; f < kNumFoods; ++f) tot += std::max(0, specific[at(f)]);
+    if (sp.total_food_cost <= 0) {
+      *out_def = 0;
+      *out_ovp = 0;
+      return;
+    }
+    if (sp.is_or_cost) {
+      bool has_exact = (any_food > 0);
+      for (int f = 0; f < kNumFoods; ++f) {
+        if (sp.food_cost[at(f)] > 0 && specific[at(f)] > 0) has_exact = true;
+      }
+      if (has_exact) {
+        *out_def = 0;
+        *out_ovp = 0;
+      } else if (tot >= 2) {
+        *out_def = 0;
+        *out_ovp = 1;
+      } else {
+        *out_def = 1;
+        *out_ovp = 0;
+      }
+      return;
+    }
+    int rem_spec = 0;
+    int unmet = 0;
+    for (int f = 0; f < kNumFoods; ++f) {
+      const int req = sp.food_cost[at(f)];
+      const int hv = std::max(0, specific[at(f)]);
+      const int use = std::min(req, hv);
+      unmet += (req - use);
+      rem_spec += (hv - use);
+    }
+    const int use_any_spec = std::min(unmet, any_food);
+    unmet -= use_any_spec;
+    const int rem_any = any_food - use_any_spec;
+    const int rem_tot = rem_spec + rem_any;
+    const int tokens_needed = 2 * unmet + static_cast<int>(sp.wild_food_cost);
+    if (rem_tot >= tokens_needed) {
+      *out_def = 0;
+      *out_ovp = unmet;
+    } else {
+      *out_def = std::max(1, (tokens_needed - rem_tot + 1) / 2);
+      *out_ovp = unmet;
+    }
+  }
+
+  void spend_for_bird(const BirdSpec& sp, int gained_food) noexcept {
+    any_food += std::max(0, gained_food);
+    if (sp.total_food_cost <= 0) return;
+    auto spend_from_rem = [&](int n) noexcept {
+      const int ua = std::min(n, any_food);
+      any_food -= ua;
+      n -= ua;
+      while (n > 0) {
+        int best_f = -1, best_v = 0;
+        for (int f = 0; f < kNumFoods; ++f) {
+          if (specific[at(f)] > best_v) {
+            best_v = specific[at(f)];
+            best_f = f;
+          }
+        }
+        if (best_f < 0) break;
+        specific[at(best_f)]--;
+        n--;
+      }
+    };
+    if (sp.is_or_cost) {
+      int best_f = -1, best_v = 0;
+      for (int f = 0; f < kNumFoods; ++f) {
+        if (sp.food_cost[at(f)] > 0 && specific[at(f)] > best_v) {
+          best_v = specific[at(f)];
+          best_f = f;
+        }
+      }
+      if (best_f >= 0) {
+        specific[at(best_f)]--;
+      } else if (any_food > 0) {
+        any_food--;
+      } else {
+        spend_from_rem(2);
+      }
+      return;
+    }
+    int unmet = 0;
+    for (int f = 0; f < kNumFoods; ++f) {
+      const int req = sp.food_cost[at(f)];
+      const int use = std::min(req, std::max(0, specific[at(f)]));
+      specific[at(f)] -= use;
+      unmet += (req - use);
+    }
+    const int ua_spec = std::min(unmet, any_food);
+    any_food -= ua_spec;
+    unmet -= ua_spec;
+    spend_from_rem(2 * unmet + static_cast<int>(sp.wild_food_cost));
+  }
+};
+
+struct BirdAllocResult {
+  bool allocated_now = false;
+  bool allocated_horizon = false;
+  float dedup_b_delta = 0.0f;
+  float dedup_cur_swing = 0.0f;
+  float dedup_net_vp = 0.0f;
+  bool dedup_cur_g = false;
+  int dedup_fut_g = 0;
+  bool dedup_unlocks_tier = false;
+};
+
+struct GreedyVirtualEnv {
+  std::array<int, kNumHabitats> hab_count{};
+  VirtualFoodPool food{};
+  int eggs = 0;
+  int rem_egg_cap = 0;
+  int turns_rem = 0;
+  float one_time_egg_jump_rem = 0.0f;
+  int free_play_any = 0;
+  std::array<int, kNumHabitats> free_play_hab{};
+  std::array<int, kNumBonuses> bonus_qual{};
+  std::array<int, kNumRounds> goal_prog{};
+  std::array<int, kNumRounds> opp_goal_prog{};
+};
+
+inline int rem_future_main_turns(const WingspanData& d, const PlayerEvalSummary& s_p, int p) noexcept {
+  if (d.terminal) return 0;
+  if (d.phase == kPhaseSetup) return kTotalTurnsPerPlayer;
+  if (d.phase == kPhaseMainTurn) return s_p.total_rem_turns_game;
+  return std::max(0, s_p.total_rem_turns_game - (d.turn_owner == p ? 1 : 0));
+}
+
+inline bool player_has_play_opp(const WingspanData& d, const PlayerEvalSummary& s_p, int p) noexcept {
+  if (d.terminal) return false;
+  if (rem_future_main_turns(d, s_p, p) > 0) return true;
+  if (d.turn_owner == p && d.phase == kPhasePowerPlayAdditionalBird) return true;
+  if (d.turn_owner == p &&
+      (d.phase == kPhasePlayChooseHabitat || d.phase == kPhasePlayPayFood || d.phase == kPhasePlayPayEggs) &&
+      d.pending_bird >= 0) {
+    return true;
+  }
+  return false;
+}
+
+inline bool tray_draw_and_play_budget(const WingspanData& d, const PlayerEvalSummary& s_p, int p,
+                                      int* out_free_draws, int* out_fut_after) noexcept {
+  *out_free_draws = 0;
+  *out_fut_after = 0;
+  if (d.terminal) return false;
+  if (d.phase == kPhaseSetup) {
+    *out_fut_after = kTotalTurnsPerPlayer;
+    return true;
+  }
+  const int fut = rem_future_main_turns(d, s_p, p);
+  const bool in_wetland_draw =
+      (d.turn_owner == p && (d.phase == kPhaseDrawCards || d.phase == kPhaseTradePayEgg));
+  if (in_wetland_draw) {
+    *out_free_draws = std::max<int>(1, d.pending_count);
+    *out_fut_after = fut;
+    return fut >= 1;
+  }
+  *out_fut_after = fut;
+  return fut >= 2;
+}
+
+inline void eval_bird_marginal_in_env(const WingspanData& d, int seat, int round_clamped,
+                                      const BirdSpec& sp, int h,
+                                      const std::array<bool, kNumBonuses>& active_bonus,
+                                      const GreedyVirtualEnv& env,
+                                      float* out_b_delta, float* out_cur_swing, float* out_fut_swing,
+                                      bool* out_cur_g, int* out_fut_g, bool* out_unlocks_tier) noexcept {
+  float bd = 0.0f;
+  for (int bn = 0; bn < kNumBonuses; ++bn) {
+    if (!active_bonus[at(bn)]) continue;
+    const auto& bs = kBonusSpecs[at(bn)];
+    const int q0 = env.bonus_qual[at(bn)];
+    if (bs.kind == kBonusBirdMask) {
+      if (bs.MatchesBird(sp.id)) {
+        bd += static_cast<float>(bs.ScoreCount(q0 + 1) - bs.ScoreCount(q0));
+      }
+    } else if (bs.kind == kBonusMinHabitatBirds) {
+      auto nh = env.hab_count;
+      nh[at(h)]++;
+      const int q1 = std::min({nh[0], nh[1], nh[2]});
+      if (q1 > q0) bd += static_cast<float>(bs.ScoreCount(q1) - bs.ScoreCount(q0));
+    }
+  }
+  bool cg = false;
+  int fg = 0;
+  float csw = 0.0f, fsw = 0.0f;
+  if (!d.terminal) {
+    for (int r = round_clamped; r < kNumRounds; ++r) {
+      const int gid = d.round_goals[at(r)];
+      if (gid < 0 || gid >= kNumGoals) continue;
+      const auto& gs = kGoalSpecs[at(gid)];
+      if (!bird_can_help_goal(gs, sp, h)) continue;
+      const int p0 = (seat == 0) ? env.goal_prog[at(r)] : env.opp_goal_prog[at(r)];
+      const int p1 = (seat == 0) ? env.opp_goal_prog[at(r)] : env.goal_prog[at(r)];
+      const auto [v0, v1] = ScoreGoal2P(d.goal_board_type, r, gid, p0, p1);
+      const auto [n0, n1] =
+          ScoreGoal2P(d.goal_board_type, r, gid, p0 + (seat == 0 ? 1 : 0), p1 + (seat == 1 ? 1 : 0));
+      const float imm_w = (gs.kind == kGoalBirdsInHabitat || gs.kind == kGoalTotalBirds) ? 1.0f : 0.55f;
+      const int base_diff = (seat == 0) ? (v0 - v1) : (v1 - v0);
+      const int next_diff = (seat == 0) ? (n0 - n1) : (n1 - n0);
+      const float sw = imm_w * static_cast<float>(next_diff - base_diff);
+      if (r == round_clamped) {
+        cg = true;
+        csw += sw;
+      } else {
+        fg++;
+        fsw += sw;
+      }
+    }
+  }
+  const int col = env.hab_count[at(h)];
+  *out_b_delta = bd;
+  *out_cur_swing = csw;
+  *out_fut_swing = fsw;
+  *out_cur_g = cg;
+  *out_fut_g = fg;
+  *out_unlocks_tier = (col == 0 || col == 1 || col == 3);
+}
+
+inline void advance_env_for_bird(const WingspanData& d, int round_clamped, const BirdSpec& sp, int h,
+                                 const std::array<bool, kNumBonuses>& active_bonus,
+                                 GreedyVirtualEnv& env) noexcept {
+  env.hab_count[at(h)]++;
+  for (int bn = 0; bn < kNumBonuses; ++bn) {
+    if (!active_bonus[at(bn)]) continue;
+    const auto& bs = kBonusSpecs[at(bn)];
+    if (bs.kind == kBonusBirdMask && bs.MatchesBird(sp.id)) {
+      env.bonus_qual[at(bn)]++;
+    } else if (bs.kind == kBonusMinHabitatBirds) {
+      env.bonus_qual[at(bn)] = std::min({env.hab_count[0], env.hab_count[1], env.hab_count[2]});
+    }
+  }
+  if (!d.terminal) {
+    for (int r = round_clamped; r < kNumRounds; ++r) {
+      const int gid = d.round_goals[at(r)];
+      if (gid >= 0 && gid < kNumGoals && bird_can_help_goal(kGoalSpecs[at(gid)], sp, h)) {
+        env.goal_prog[at(r)]++;
+      }
+    }
+  }
+  if (sp.power_kind == kPowerPlayAdditionalBird) {
+    env.free_play_any++;
+  } else if (sp.power_kind == kPowerPlayAdditionalBirdHere) {
+    env.free_play_hab[at(h)]++;
+  }
+}
+
+inline float egg_goal_step(const GoalSpec& gs, const std::array<int, kNumHabitats>& row_eggs,
+                           const BirdSpec& sp, int h, int eg, int room, bool is_lay) noexcept {
+  if (is_lay && room <= 0) return 0.0f;
+  if (!is_lay && eg <= 0) return 0.0f;
+  switch (gs.kind) {
+    case kGoalBirdsInHabitat:
+    case kGoalTotalBirds:
+      return 0.0f;
+    case kGoalEggsInNest:
+      return NestMatches(sp.nest, gs.target_nest) ? 1.0f : 0.0f;
+    case kGoalEggsInHabitat:
+      return (h == static_cast<int>(gs.target_habitat)) ? 1.0f : 0.0f;
+    case kGoalNestBirdsWithEggs:
+      if (!NestMatches(sp.nest, gs.target_nest)) return 0.0f;
+      return is_lay ? (eg == 0 ? 1.0f : 0.0f) : (eg == 1 ? 1.0f : 0.0f);
+    case kGoalSetsOfEggs3Habitats: {
+      const int min_re = std::min({row_eggs[0], row_eggs[1], row_eggs[2]});
+      if (row_eggs[at(h)] != min_re) return 0.0f;
+      if (!is_lay) return 1.0f;
+      int n_min = 0;
+      for (int hh = 0; hh < kNumHabitats; ++hh) {
+        if (row_eggs[at(hh)] == min_re) ++n_min;
+      }
+      return (n_min == 1) ? 1.0f : 0.5f;
+    }
+  }
+  return 0.0f;
+}
+
+inline BirdAllocResult reserve_inflight_bird_in_env(const WingspanData& d, int seat, int round_clamped,
+                                                    int bird_id, const PredatorContext& pred_ctx,
+                                                    const std::array<bool, kNumBonuses>& active_bonus,
+                                                    GreedyVirtualEnv& env) noexcept {
+  BirdAllocResult res{};
+  if (bird_id < 0 || bird_id >= kNumBirds) return res;
+  const auto& sp = kBirdSpecs[at(bird_id)];
+  int h = d.pending_hab;
+  if (h < 0 || h >= kNumHabitats || !sp.CanLiveIn(static_cast<Habitat>(h)) ||
+      env.hab_count[at(h)] >= kMaxHabitatSlots) {
+    h = -1;
+    int best_egg = 99;
+    for (int hh = 0; hh < kNumHabitats; ++hh) {
+      if (sp.CanLiveIn(static_cast<Habitat>(hh)) && env.hab_count[at(hh)] < kMaxHabitatSlots) {
+        const int ec = kPlayBirdEggCost[at(env.hab_count[at(hh)])];
+        if (ec < best_egg) {
+          best_egg = ec;
+          h = hh;
+        }
+      }
+    }
+  }
+  if (h < 0) return res;
+  float fut_sw = 0.0f;
+  eval_bird_marginal_in_env(d, seat, round_clamped, sp, h, active_bonus, env, &res.dedup_b_delta,
+                            &res.dedup_cur_swing, &fut_sw, &res.dedup_cur_g, &res.dedup_fut_g,
+                            &res.dedup_unlocks_tier);
+  const float rem_rounds_est = static_cast<float>(std::max(1, kNumRounds - round_clamped));
+  res.dedup_net_vp = static_cast<float>(sp.vp) + res.dedup_b_delta + res.dedup_cur_swing +
+                     0.5f * fut_sw + (is_premier_engine_bird(sp, pred_ctx) ? 1.5f : 0.0f) +
+                     0.4f * rem_rounds_est * per_activation_power_ev(sp, pred_ctx);
+  if (d.phase == kPhasePlayChooseHabitat) {
+    env.food.spend_for_bird(sp, 0);
+    const int ec = kPlayBirdEggCost[at(env.hab_count[at(h)])];
+    const int spent_e = std::min(env.eggs, ec);
+    env.eggs -= spent_e;
+    env.rem_egg_cap += spent_e;
+  } else if (d.phase == kPhasePlayPayFood) {
+    for (int fd = 0; fd < kNumFoods; ++fd) {
+      const int rem_f = std::max<int>(0, d.pending_food_rem[at(fd)]);
+      env.food.specific[at(fd)] = std::max(0, env.food.specific[at(fd)] - rem_f);
+    }
+    int rem_w = std::max<int>(0, d.pending_wild_rem);
+    while (rem_w > 0) {
+      int bf = -1, bv = 0;
+      for (int fd = 0; fd < kNumFoods; ++fd) {
+        if (env.food.specific[at(fd)] > bv) {
+          bv = env.food.specific[at(fd)];
+          bf = fd;
+        }
+      }
+      if (bf < 0) break;
+      env.food.specific[at(bf)]--;
+      rem_w--;
+    }
+    const int ec = kPlayBirdEggCost[at(env.hab_count[at(h)])];
+    const int spent_e = std::min(env.eggs, ec);
+    env.eggs -= spent_e;
+    env.rem_egg_cap += spent_e;
+  } else if (d.phase == kPhasePlayPayEggs) {
+    const int ec = std::max<int>(0, d.pending_count);
+    const int spent_e = std::min(env.eggs, ec);
+    env.eggs -= spent_e;
+    env.rem_egg_cap += spent_e;
+  }
+  env.rem_egg_cap += sp.egg_limit;
+  advance_env_for_bird(d, round_clamped, sp, h, active_bonus, env);
+  res.allocated_now = true;
+  res.allocated_horizon = true;
+  return res;
+}
+
+inline void allocate_greedy_candidates(const WingspanData& d, const PlayerEvalSummary& s_p, int p,
+                                       int round_clamped, const PredatorContext& pred_ctx,
+                                       const std::array<bool, kNumBonuses>& active_bonus,
+                                       GreedyVirtualEnv env, int free_draws, bool horizon_mode,
+                                       bool is_tray_mode, const std::vector<int>& birds,
+                                       const std::vector<float>& weights,
+                                       std::vector<BirdAllocResult>* out_results,
+                                       GreedyVirtualEnv* out_end_env = nullptr) {
+  const std::size_t n = birds.size();
+  out_results->assign(n, BirdAllocResult{});
+  std::vector<bool> used(n, false);
+  const float rem_rounds_est = static_cast<float>(std::max(1, kNumRounds - round_clamped));
+  const int forced_h_now =
+      (!horizon_mode && !is_tray_mode && d.phase == kPhasePowerPlayAdditionalBird && d.turn_owner == p)
+          ? static_cast<int>(d.pending_forced_hab)
+          : -1;
+
+  int local_turns_rem = env.turns_rem;
+  float local_egg_jump = env.one_time_egg_jump_rem;
+  int allocated_count = 0;
+  while (allocated_count < static_cast<int>(n)) {
+    int best_ci = -1;
+    int best_bird_id = -1;
+    int best_vp = 0;
+    int best_food_cost = 0;
+    int best_h = -1;
+    int best_t_need = 0;
+    int best_t_food = 0;
+    int best_forest_gain = 1;
+    int best_t_egg = 0;
+    int best_grass_gain = 2;
+    int best_egg_cost = 0;
+    bool best_used_free = false;
+    float best_score = -1e9f;
+    float best_rank = -1e9f;
+    BirdAllocResult best_res{};
+
+    auto is_better_candidate = [&](float rank_vp, const BirdSpec& sp, int b, int h) noexcept -> bool {
+      if (best_ci < 0) return true;
+      if (rank_vp > best_rank + 1e-6f) return true;
+      if (rank_vp < best_rank - 1e-6f) return false;
+      if (static_cast<int>(sp.vp) != best_vp) return static_cast<int>(sp.vp) > best_vp;
+      if (static_cast<int>(sp.total_food_cost) != best_food_cost) {
+        return static_cast<int>(sp.total_food_cost) < best_food_cost;
+      }
+      if (b != best_bird_id) return b < best_bird_id;
+      return h < best_h;
+    };
+
+    const int f_col = std::clamp(env.hab_count[kHabForest], 0, kMaxHabitatSlots);
+    const int forest_gain =
+        std::max<int>(1, kHabitatBaseYield[kHabForest][at(f_col)] + (s_p.has_forest_food_brown ? 1 : 0));
+    const int g_col = std::clamp(env.hab_count[kHabGrassland], 0, kMaxHabitatSlots);
+    const int grass_gain =
+        std::max<int>(kHabitatBaseYield[kHabGrassland][at(g_col)], static_cast<int>(std::floor(s_p.grassland_egg_yield)));
+    const int draw_cost = (is_tray_mode && free_draws <= 0) ? 1 : 0;
+
+    for (std::size_t ci = 0; ci < n; ++ci) {
+      if (used[ci]) continue;
+      const int b = birds[ci];
+      if (b < 0 || b >= kNumBirds) continue;
+      const auto& sp = kBirdSpecs[at(b)];
+      int food_def = 0, overpay = 0;
+      env.food.eval_fit(sp, &food_def, &overpay);
+      if (!horizon_mode && food_def > 0) continue;
+      const int t_food = (food_def == 0) ? 0 : (food_def + forest_gain - 1) / forest_gain;
+
+      for (int h = 0; h < kNumHabitats; ++h) {
+        if (!sp.CanLiveIn(static_cast<Habitat>(h))) continue;
+        if (env.hab_count[at(h)] >= kMaxHabitatSlots) continue;
+        if (allocated_count == 0 && forced_h_now >= 0 && forced_h_now < kNumHabitats && h != forced_h_now) continue;
+
+        const int egg_cost = kPlayBirdEggCost[at(env.hab_count[at(h)])];
+        const int egg_def = std::max(0, egg_cost - env.eggs);
+        if (!horizon_mode && egg_def > 0) continue;
+        if (egg_def > env.rem_egg_cap) continue;
+        const int t_egg = (egg_def == 0) ? 0 : (egg_def + grass_gain - 1) / grass_gain;
+
+        const bool has_free =
+            (!is_tray_mode) && (env.free_play_hab[at(h)] > 0 || env.free_play_any > 0);
+        const int play_cost = has_free ? 0 : 1;
+        const int t_need = draw_cost + t_food + t_egg + play_cost;
+        if (t_need > local_turns_rem) continue;
+
+        float bd = 0.0f, csw = 0.0f, fsw = 0.0f;
+        bool cg = false, ut = false;
+        int fg = 0;
+        eval_bird_marginal_in_env(d, p, round_clamped, sp, h, active_bonus, env, &bd, &csw, &fsw, &cg,
+                                  &fg, &ut);
+        const float w = (ci < weights.size()) ? weights[ci] : 1.0f;
+        const float net_vp =
+            w * (static_cast<float>(sp.vp) + bd + csw + 0.5f * fsw +
+                 (is_premier_engine_bird(sp, pred_ctx) ? 1.5f : 0.0f) +
+                 0.4f * rem_rounds_est * per_activation_power_ev(sp, pred_ctx) -
+                 0.8f * static_cast<float>(t_food + t_egg + overpay + draw_cost));
+        const float rank_vp =
+            (t_need == 0) ? (1000.0f + net_vp) : (net_vp / static_cast<float>(t_need));
+
+        if (is_better_candidate(rank_vp, sp, b, h)) {
+          best_ci = static_cast<int>(ci);
+          best_bird_id = b;
+          best_vp = static_cast<int>(sp.vp);
+          best_food_cost = static_cast<int>(sp.total_food_cost);
+          best_h = h;
+          best_t_need = t_need;
+          best_t_food = t_food;
+          best_forest_gain = forest_gain;
+          best_t_egg = t_egg;
+          best_grass_gain = grass_gain;
+          best_egg_cost = egg_cost;
+          best_used_free = has_free;
+          best_score = net_vp;
+          best_rank = rank_vp;
+          best_res.allocated_now = !horizon_mode;
+          best_res.allocated_horizon = horizon_mode;
+          best_res.dedup_b_delta = bd;
+          best_res.dedup_cur_swing = csw;
+          best_res.dedup_net_vp = net_vp;
+          best_res.dedup_cur_g = cg;
+          best_res.dedup_fut_g = fg;
+          best_res.dedup_unlocks_tier = ut;
+        }
+      }
+    }
+    if (best_ci < 0) break;
+    if (best_t_need == 0 && best_score < 0.0f) break;
+    if (best_t_need > 0 &&
+        (best_score / static_cast<float>(best_t_need)) < (s_p.best_row_yield + local_egg_jump)) {
+      if (local_turns_rem > 0) {
+        local_turns_rem--;
+        local_egg_jump = 0.0f;
+        continue;
+      }
+      break;
+    }
+
+    used[static_cast<std::size_t>(best_ci)] = true;
+    allocated_count++;
+    (*out_results)[static_cast<std::size_t>(best_ci)] = best_res;
+
+    const auto& win_sp = kBirdSpecs[at(birds[static_cast<std::size_t>(best_ci)])];
+    env.turns_rem -= best_t_need;
+    local_turns_rem -= best_t_need;
+    if (is_tray_mode && free_draws > 0) free_draws--;
+    if (best_used_free) {
+      if (env.free_play_hab[at(best_h)] > 0) env.free_play_hab[at(best_h)]--;
+      else if (env.free_play_any > 0) env.free_play_any--;
+    }
+    env.food.spend_for_bird(win_sp, best_t_food * best_forest_gain);
+    const int laid = std::min(env.rem_egg_cap, best_t_egg * best_grass_gain);
+    env.eggs += laid - best_egg_cost;
+    env.rem_egg_cap += -laid + best_egg_cost + win_sp.egg_limit;
+    advance_env_for_bird(d, round_clamped, win_sp, best_h, active_bonus, env);
+  }
+  if (out_end_env) *out_end_env = env;
+}
+
+inline void compute_dedup_board_egg_deltas(
+    const WingspanState& st, const PlayerEvalSummary& s_p, int p, int round_clamped,
+    bool is_me, const std::array<bool, kNumBonuses>& active_bonus,
+    const std::array<int, kNumBonuses>& bonus_qual,
+    const std::array<bool, kActionSpace>& is_legal_now,
+    std::array<std::array<float, kMaxHabitatSlots>, kNumHabitats>* out_goal_delta,
+    std::array<std::array<float, kMaxHabitatSlots>, kNumHabitats>* out_bonus_delta,
+    int fut_turns_override = -1,
+    float* out_total_jump_vp = nullptr) noexcept {
+  out_goal_delta->fill({});
+  out_bonus_delta->fill({});
+  if (out_total_jump_vp) *out_total_jump_vp = 0.0f;
+  const auto& d = st.data;
+  if (d.terminal || d.phase == kPhaseSetup) return;
+
+  int cur_lay = 0;
+  if (fut_turns_override < 0) {
+    if ((d.phase == kPhaseLayEggs || d.phase == kPhasePowerLayEggs) && d.turn_owner == p) {
+      cur_lay = std::max<int>(0, d.pending_count);
+    } else if (d.phase == kPhasePinkResolve && st.current_player() == p &&
+               d.pink_q_len > 0 && d.pink_q_kind[0] == kPowerPinkLayEggOnNest) {
+      cur_lay = 1;
+    }
+  }
+  const int fut_turns = (fut_turns_override >= 0) ? fut_turns_override : s_p.row_rem_fut_turns;
+  if (fut_turns <= 0 && cur_lay == 0) return;
+
+  const int per_turn = std::max(1, static_cast<int>(std::ceil(s_p.grassland_egg_yield)));
+  const int budget = std::min(s_p.rem_egg_cap, cur_lay + fut_turns * per_turn);
+  if (budget <= 0) return;
+
+  std::array<std::array<int, kMaxHabitatSlots>, kNumHabitats> v_eggs{};
+  std::array<std::array<bool, kMaxHabitatSlots>, kNumHabitats> claimed{};
+  for (int h = 0; h < kNumHabitats; ++h) {
+    for (int c = 0; c < d.hab_count[at(p)][at(h)]; ++c) {
+      v_eggs[at(h)][at(c)] = d.slot_eggs[at(p)][at(h)][at(c)];
+    }
+  }
+  std::array<int, kNumHabitats> v_row_eggs = s_p.row_eggs;
+  std::array<int, kNumRounds> v_gprog{};
+  std::array<int, kNumRounds> opp_gprog{};
+  for (int r = round_clamped; r < kNumRounds; ++r) {
+    const int gid = d.round_goals[at(r)];
+    if (gid >= 0 && gid < kNumGoals) {
+      v_gprog[at(r)] = st.eval_goal_progress(p, gid);
+      opp_gprog[at(r)] = st.eval_goal_progress(1 - p, gid);
+    }
+  }
+  std::array<int, kNumBonuses> v_bqual = bonus_qual;
+  const bool restrict_to_legal =
+      (is_me && fut_turns == 0 &&
+       (d.phase == kPhaseLayEggs || d.phase == kPhasePowerLayEggs || d.phase == kPhasePinkResolve));
+
+  for (int step = 0; step < budget; ++step) {
+    int best_h = -1, best_c = -1;
+    float best_score = 0.0f, best_g = 0.0f, best_b = 0.0f;
+    for (int h = 0; h < kNumHabitats; ++h) {
+      for (int c = 0; c < d.hab_count[at(p)][at(h)]; ++c) {
+        const int b = d.slot_bird[at(p)][at(h)][at(c)];
+        if (b < 0 || b >= kNumBirds) continue;
+        const auto& sp = kBirdSpecs[at(b)];
+        const int eg = v_eggs[at(h)][at(c)];
+        const int room = std::max(0, static_cast<int>(sp.egg_limit) - eg);
+        if (room <= 0) continue;
+        const int slot = h * kMaxHabitatSlots + c;
+        if (restrict_to_legal && !is_legal_now[at(kActSlotBase + slot)]) continue;
+
+        float gd = 0.0f;
+        for (int r = round_clamped; r < kNumRounds; ++r) {
+          const int gid = d.round_goals[at(r)];
+          if (gid < 0 || gid >= kNumGoals) continue;
+          const auto& gs = kGoalSpecs[at(gid)];
+          const float l_step = egg_goal_step(gs, v_row_eggs, sp, h, eg, room, true);
+          if (l_step <= 0.0f) continue;
+          const int p0 = (p == 0) ? v_gprog[at(r)] : opp_gprog[at(r)];
+          const int p1 = (p == 0) ? opp_gprog[at(r)] : v_gprog[at(r)];
+          const auto [v0, v1] = ScoreGoal2P(d.goal_board_type, r, gid, p0, p1);
+          const int inc = (l_step >= 0.99f) ? 1 : 0;
+          const auto [n0, n1] =
+              ScoreGoal2P(d.goal_board_type, r, gid, p0 + (p == 0 ? inc : 0), p1 + (p == 1 ? inc : 0));
+          const int gain = (p == 0) ? ((n0 - n1) - (v0 - v1)) : ((n1 - n0) - (v1 - v0));
+          const float r_w = (r == round_clamped) ? 1.0f : 0.55f;
+          gd += r_w * std::max(l_step, static_cast<float>(gain));
+        }
+
+        float bd = 0.0f;
+        if (is_me) {
+          for (int bn = 0; bn < kNumBonuses; ++bn) {
+            if (!active_bonus[at(bn)]) continue;
+            const auto& bs = kBonusSpecs[at(bn)];
+            const int q = v_bqual[at(bn)];
+            if (bs.kind == kBonusBirdsWith1PlusEggs && eg == 0) {
+              bd += std::max(0.6f, static_cast<float>(bs.ScoreCount(q + 1) - bs.ScoreCount(q)));
+            } else if (bs.kind == kBonusBirdsWith4PlusEggs && sp.egg_limit >= 4 && eg < 4) {
+              bd += (eg == 3) ? std::max(1.0f, static_cast<float>(bs.ScoreCount(q + 1) - bs.ScoreCount(q)))
+                              : 0.30f;
+            }
+          }
+        }
+        const float tot = gd + bd;
+        if (tot > best_score + 1e-6f ||
+            (tot > 0.0f && std::abs(tot - best_score) <= 1e-6f && best_h >= 0 &&
+             !claimed[at(h)][at(c)] && claimed[at(best_h)][at(best_c)])) {
+          best_h = h;
+          best_c = c;
+          best_score = tot;
+          best_g = gd;
+          best_b = bd;
+        }
+      }
+    }
+    if (best_h < 0 || best_score <= 0.0f) break;
+    if (out_total_jump_vp) *out_total_jump_vp += best_score;
+    if (!claimed[at(best_h)][at(best_c)]) {
+      (*out_goal_delta)[at(best_h)][at(best_c)] = best_g;
+      (*out_bonus_delta)[at(best_h)][at(best_c)] = best_b;
+      claimed[at(best_h)][at(best_c)] = true;
+    }
+    const int prev_eg = v_eggs[at(best_h)][at(best_c)];
+    v_eggs[at(best_h)][at(best_c)]++;
+    v_row_eggs[at(best_h)]++;
+    const int b = d.slot_bird[at(p)][at(best_h)][at(best_c)];
+    const auto& sp = kBirdSpecs[at(b)];
+    for (int r = round_clamped; r < kNumRounds; ++r) {
+      const int gid = d.round_goals[at(r)];
+      if (gid < 0 || gid >= kNumGoals) continue;
+      const auto& gs = kGoalSpecs[at(gid)];
+      if (gs.kind == kGoalSetsOfEggs3Habitats) {
+        v_gprog[at(r)] = std::min({v_row_eggs[0], v_row_eggs[1], v_row_eggs[2]});
+      } else if (egg_goal_step(gs, v_row_eggs, sp, best_h, prev_eg, 1, true) >= 0.99f) {
+        v_gprog[at(r)]++;
+      }
+    }
+    if (is_me) {
+      for (int bn = 0; bn < kNumBonuses; ++bn) {
+        if (!active_bonus[at(bn)]) continue;
+        const auto& bs = kBonusSpecs[at(bn)];
+        if (bs.kind == kBonusBirdsWith1PlusEggs && prev_eg == 0) v_bqual[at(bn)]++;
+        else if (bs.kind == kBonusBirdsWith4PlusEggs && prev_eg == 3) v_bqual[at(bn)]++;
+      }
+    }
+  }
 }
 
 }  // namespace
@@ -762,7 +1587,7 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
   PlayerEvalSummary me_eval = summarize_player_board(st, me, eff_me_food, pred_ctx);
   PlayerEvalSummary opp_eval = summarize_player_board(st, opp, d.food[at(opp)], pred_ctx);
   std::array<float, kNumBonuses> opp_bonus_weights{};
-  finalize_eval_pair(st, me, mem, me_eval, opp_eval, &opp_bonus_weights);
+  finalize_eval_pair(st, me, mem, pred_ctx, me_eval, opp_eval, &opp_bonus_weights);
 
   const ArmedPinkSummary me_pink = summarize_armed_pink(d, me);
   const ArmedPinkSummary opp_pink = summarize_armed_pink(d, opp);
@@ -803,6 +1628,391 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
   }
 
   std::array<bool, kNumAnchors> anchor_used{};
+
+  // Public-only unseen bonus set from `me`'s perspective + exact white draw-2-keep-1 EV[me/opp].
+  std::vector<int> unseen_bonuses;
+  unseen_bonuses.reserve(kNumBonuses);
+  for (int bn = 0; bn < kNumBonuses; ++bn) {
+    if (!d.is_bonus_enabled(bn)) continue;
+    if (d.bonus_has_card[at(me)][at(bn)] == 1) continue;
+    if (d.bonus_known_discarded[at(bn)] == 1 || d.seen_discarded_bonuses[at(me)][at(bn)] == 1) continue;
+    bool me_offer = false;
+    for (int i = 0; i < kStartDealBonuses; ++i) if (d.setup_dealt_bonuses[at(me)][at(i)] == bn) me_offer = true;
+    for (int i = 0; i < kMaxBonusDrawChoices; ++i) if (d.pending_bonus_choices[at(me)][at(i)] == bn) me_offer = true;
+    if (!me_offer) unseen_bonuses.push_back(bn);
+  }
+
+  // Public survival-aware opponent hand entries (known_opp_birds + top survival maybe_opp_birds).
+  struct OppPublicHandEntry {
+    int bird = -1;
+    bool is_certain = false;
+    float survival_prob = 1.0f;
+    int tucks_since_take = 0;
+  };
+  std::vector<OppPublicHandEntry> opp_pub_hand;
+  for (int ob : ubi.known_opp_birds) {
+    opp_pub_hand.push_back({ob, true, 1.0f, 0});
+  }
+  {
+    std::vector<OppPublicHandEntry> maybe_entries;
+    maybe_entries.reserve(ubi.maybe_opp_birds.size());
+    for (int mb : ubi.maybe_opp_birds) {
+      const float sp_prob = mem ? std::clamp(static_cast<float>(mem->maybe_survival_permille[at(opp)][at(mb)]) / 1000.0f, 0.0f, 1.0f)
+                                : 0.75f;
+      const int tucks = mem ? std::max(0, mem->tucks_since_take[at(opp)][at(mb)]) : 0;
+      if (sp_prob > 0.01f) maybe_entries.push_back({mb, false, sp_prob, tucks});
+    }
+    std::sort(maybe_entries.begin(), maybe_entries.end(), [](const OppPublicHandEntry& a, const OppPublicHandEntry& b) {
+      if (a.survival_prob != b.survival_prob) return a.survival_prob > b.survival_prob;
+      return a.bird < b.bird;
+    });
+    const int rem_slots = std::max(0, static_cast<int>(d.hand_count[at(opp)]) - static_cast<int>(ubi.known_opp_birds.size()));
+    const int take_m = std::min<int>(rem_slots, static_cast<int>(maybe_entries.size()));
+    for (int i = 0; i < take_m; ++i) opp_pub_hand.push_back(maybe_entries[at(i)]);
+  }
+
+  const bool me_inflight_active =
+      (d.phase != kPhaseSetup && !d.terminal && d.turn_owner == me &&
+       (d.phase == kPhasePlayChooseHabitat || d.phase == kPhasePlayPayFood || d.phase == kPhasePlayPayEggs) &&
+       d.pending_bird >= 0 && d.pending_bird < kNumBirds);
+  const bool me_has_inflight_bird =
+      me_inflight_active && (d.hand_has_bird[at(me)][at(d.pending_bird)] == 0);
+  const bool opp_inflight_active =
+      (d.phase != kPhaseSetup && !d.terminal && d.turn_owner == opp &&
+       (d.phase == kPhasePlayChooseHabitat || d.phase == kPhasePlayPayFood || d.phase == kPhasePlayPayEggs) &&
+       d.pending_bird >= 0 && d.pending_bird < kNumBirds);
+
+  std::vector<int> me_hand_birds;
+  std::array<int, kNumBirds> me_hand_idx{};
+  me_hand_idx.fill(-1);
+  std::vector<BirdAllocResult> me_hand_res;
+  BirdAllocResult inflight_res_me{};
+
+  std::array<int, kNumBirds> opp_hand_idx{};
+  opp_hand_idx.fill(-1);
+  std::vector<BirdAllocResult> opp_hand_res;
+  BirdAllocResult inflight_res_opp{};
+
+  bool me_can_draw_play_tray = (d.phase == kPhaseSetup);
+  bool opp_can_draw_play_tray = (d.phase == kPhaseSetup);
+  bool me_can_play_display = (d.phase == kPhaseSetup);
+  bool opp_can_play_display = (d.phase == kPhaseSetup);
+  std::vector<BirdAllocResult> me_tray_res(kTraySize);
+  std::vector<BirdAllocResult> opp_tray_res(kTraySize);
+  std::vector<BirdAllocResult> me_disp_res(kMaxDisplayBirds);
+  std::vector<BirdAllocResult> opp_disp_res(kMaxDisplayBirds);
+
+  if (d.phase != kPhaseSetup) {
+    for (int b = 0; b < kNumBirds; ++b) {
+      if (d.hand_has_bird[at(me)][at(b)] == 1 && !(me_inflight_active && b == d.pending_bird)) {
+        me_hand_idx[at(b)] = static_cast<int>(me_hand_birds.size());
+        me_hand_birds.push_back(b);
+      }
+    }
+    me_hand_res.assign(me_hand_birds.size(), BirdAllocResult{});
+    opp_hand_res.assign(opp_pub_hand.size(), BirdAllocResult{});
+
+    if (!d.terminal) {
+      auto init_env_for_seat = [&](int p, const PlayerEvalSummary& s_p, bool is_me,
+                                   const std::array<bool, kNumBonuses>& p_active_bonus,
+                                   const std::array<std::int8_t, kNumFoods>& p_food,
+                                   const std::array<int, kNumBonuses>& p_bonus_qual) -> GreedyVirtualEnv {
+        GreedyVirtualEnv env{};
+        for (int h = 0; h < kNumHabitats; ++h) env.hab_count[at(h)] = d.hab_count[at(p)][at(h)];
+        for (int fd = 0; fd < kNumFoods; ++fd) env.food.specific[at(fd)] = std::max<int>(0, p_food[at(fd)]);
+        env.eggs = s_p.total_eggs;
+        env.rem_egg_cap = s_p.rem_egg_cap;
+        env.turns_rem = rem_future_main_turns(d, s_p, p);
+        if (env.turns_rem > 0) {
+          std::array<std::array<float, kMaxHabitatSlots>, kNumHabitats> tmp_g{};
+          std::array<std::array<float, kMaxHabitatSlots>, kNumHabitats> tmp_b{};
+          float jump_vp = 0.0f;
+          compute_dedup_board_egg_deltas(st, s_p, p, round_clamped, is_me, p_active_bonus, p_bonus_qual,
+                                         is_legal_now, &tmp_g, &tmp_b, /*fut_turns_override=*/1, &jump_vp);
+          env.one_time_egg_jump_rem = jump_vp;
+        }
+        if (d.turn_owner == p && d.phase == kPhasePowerPlayAdditionalBird) {
+          if (d.pending_forced_hab >= 0 && d.pending_forced_hab < kNumHabitats) {
+            env.free_play_hab[at(d.pending_forced_hab)] = 1;
+          } else {
+            env.free_play_any = 1;
+          }
+        }
+        env.bonus_qual = p_bonus_qual;
+        for (int r = round_clamped; r < kNumRounds; ++r) {
+          const int gid = d.round_goals[at(r)];
+          if (gid >= 0 && gid < kNumGoals) {
+            env.goal_prog[at(r)] = st.eval_goal_progress(p, gid);
+            env.opp_goal_prog[at(r)] = st.eval_goal_progress(1 - p, gid);
+          }
+        }
+        return env;
+      };
+
+      // 1) Me greedy allocation (in-flight -> Level A now -> Level B horizon -> Tray/Display)
+      GreedyVirtualEnv env_me = init_env_for_seat(me, me_eval, /*is_me=*/true, me_active_bonus, eff_me_food, me_bonus_qual);
+      if (me_inflight_active) {
+        inflight_res_me =
+            reserve_inflight_bird_in_env(d, me, round_clamped, d.pending_bird, pred_ctx, me_active_bonus, env_me);
+      }
+      GreedyVirtualEnv me_after_now{};
+      std::vector<float> me_weights(me_hand_birds.size(), 1.0f);
+      std::vector<BirdAllocResult> me_now_res;
+      allocate_greedy_candidates(d, me_eval, me, round_clamped, pred_ctx, me_active_bonus, env_me, 0,
+                                 /*horizon_mode=*/false, /*is_tray_mode=*/false, me_hand_birds,
+                                 me_weights, &me_now_res, &me_after_now);
+      std::vector<int> rem_me_birds;
+      std::vector<int> rem_me_orig;
+      std::vector<float> rem_me_weights;
+      for (std::size_t i = 0; i < me_hand_birds.size(); ++i) {
+        if (me_now_res[i].allocated_now) {
+          me_hand_res[i] = me_now_res[i];
+          me_hand_res[i].allocated_horizon = true;
+        } else {
+          rem_me_birds.push_back(me_hand_birds[i]);
+          rem_me_orig.push_back(static_cast<int>(i));
+          rem_me_weights.push_back(1.0f);
+        }
+      }
+      GreedyVirtualEnv me_end_env = me_after_now;
+      if (!rem_me_birds.empty()) {
+        std::vector<BirdAllocResult> me_hor_res;
+        allocate_greedy_candidates(d, me_eval, me, round_clamped, pred_ctx, me_active_bonus, me_after_now,
+                                   0, /*horizon_mode=*/true, /*is_tray_mode=*/false, rem_me_birds,
+                                   rem_me_weights, &me_hor_res, &me_end_env);
+        for (std::size_t si = 0; si < rem_me_orig.size(); ++si) {
+          me_hand_res[static_cast<std::size_t>(rem_me_orig[si])] = me_hor_res[si];
+        }
+      }
+
+      int me_tray_free_draws = 0, me_tray_fut_after = 0;
+      me_can_draw_play_tray =
+          tray_draw_and_play_budget(d, me_eval, me, &me_tray_free_draws, &me_tray_fut_after);
+      if (me_can_draw_play_tray && me_end_env.turns_rem >= (me_tray_free_draws > 0 ? 1 : 2)) {
+        std::vector<int> tray_vec(d.tray_birds.begin(), d.tray_birds.end());
+        std::vector<float> tray_w(tray_vec.size(), 1.0f);
+        allocate_greedy_candidates(d, me_eval, me, round_clamped, pred_ctx, me_active_bonus, me_end_env,
+                                   me_tray_free_draws, /*horizon_mode=*/true, /*is_tray_mode=*/true,
+                                   tray_vec, tray_w, &me_tray_res);
+      } else {
+        me_can_draw_play_tray = false;
+      }
+      me_can_play_display = (d.phase == kPhaseDraftDisplay && me_end_env.turns_rem >= 1);
+      if (me_can_play_display) {
+        std::vector<int> disp_vec(d.display_birds.begin(), d.display_birds.end());
+        std::vector<float> disp_w(disp_vec.size(), 1.0f);
+        allocate_greedy_candidates(d, me_eval, me, round_clamped, pred_ctx, me_active_bonus, me_end_env, 1,
+                                   /*horizon_mode=*/true, /*is_tray_mode=*/true, disp_vec, disp_w,
+                                   &me_disp_res);
+      }
+
+      // 2) Opp symmetric greedy allocation (known + maybe_public survival-weighted)
+      std::array<bool, kNumBonuses> opp_no_bonus{};
+      std::array<int, kNumBonuses> opp_zero_bqual{};
+      GreedyVirtualEnv env_opp = init_env_for_seat(opp, opp_eval, /*is_me=*/false, opp_no_bonus, d.food[at(opp)], opp_zero_bqual);
+      if (opp_inflight_active) {
+        inflight_res_opp =
+            reserve_inflight_bird_in_env(d, opp, round_clamped, d.pending_bird, pred_ctx, opp_no_bonus, env_opp);
+      }
+      std::vector<int> opp_birds_vec;
+      std::vector<std::size_t> opp_orig_idx;
+      std::vector<float> opp_weights;
+      for (std::size_t i = 0; i < opp_pub_hand.size(); ++i) {
+        const int ob = opp_pub_hand[i].bird;
+        if (opp_inflight_active && ob == d.pending_bird) continue;
+        opp_hand_idx[at(ob)] = static_cast<int>(i);
+        opp_birds_vec.push_back(ob);
+        opp_orig_idx.push_back(i);
+        opp_weights.push_back(opp_pub_hand[i].survival_prob);
+      }
+      GreedyVirtualEnv opp_after_now{};
+      std::vector<BirdAllocResult> opp_now_res;
+      allocate_greedy_candidates(d, opp_eval, opp, round_clamped, pred_ctx, opp_no_bonus, env_opp, 0,
+                                 /*horizon_mode=*/false, /*is_tray_mode=*/false, opp_birds_vec,
+                                 opp_weights, &opp_now_res, &opp_after_now);
+      std::vector<int> rem_opp_birds;
+      std::vector<std::size_t> rem_opp_orig;
+      std::vector<float> rem_opp_weights;
+      for (std::size_t si = 0; si < opp_birds_vec.size(); ++si) {
+        if (opp_now_res[si].allocated_now) {
+          opp_hand_res[opp_orig_idx[si]] = opp_now_res[si];
+          opp_hand_res[opp_orig_idx[si]].allocated_horizon = true;
+        } else {
+          rem_opp_birds.push_back(opp_birds_vec[si]);
+          rem_opp_orig.push_back(opp_orig_idx[si]);
+          rem_opp_weights.push_back(opp_weights[si]);
+        }
+      }
+      GreedyVirtualEnv opp_end_env = opp_after_now;
+      if (!rem_opp_birds.empty()) {
+        std::vector<BirdAllocResult> opp_hor_res;
+        allocate_greedy_candidates(d, opp_eval, opp, round_clamped, pred_ctx, opp_no_bonus, opp_after_now,
+                                   0, /*horizon_mode=*/true, /*is_tray_mode=*/false, rem_opp_birds,
+                                   rem_opp_weights, &opp_hor_res, &opp_end_env);
+        for (std::size_t si = 0; si < rem_opp_orig.size(); ++si) {
+          opp_hand_res[rem_opp_orig[si]] = opp_hor_res[si];
+        }
+      }
+
+      int opp_tray_free_draws = 0, opp_tray_fut_after = 0;
+      opp_can_draw_play_tray =
+          tray_draw_and_play_budget(d, opp_eval, opp, &opp_tray_free_draws, &opp_tray_fut_after);
+      if (opp_can_draw_play_tray && opp_end_env.turns_rem >= (opp_tray_free_draws > 0 ? 1 : 2)) {
+        std::vector<int> tray_vec(d.tray_birds.begin(), d.tray_birds.end());
+        std::vector<float> tray_w(tray_vec.size(), 1.0f);
+        allocate_greedy_candidates(d, opp_eval, opp, round_clamped, pred_ctx, opp_no_bonus, opp_end_env,
+                                   opp_tray_free_draws, /*horizon_mode=*/true, /*is_tray_mode=*/true,
+                                   tray_vec, tray_w, &opp_tray_res);
+      } else {
+        opp_can_draw_play_tray = false;
+      }
+      opp_can_play_display = (d.phase == kPhaseDraftDisplay && opp_end_env.turns_rem >= 1);
+      if (opp_can_play_display) {
+        std::vector<int> disp_vec(d.display_birds.begin(), d.display_birds.end());
+        std::vector<float> disp_w(disp_vec.size(), 1.0f);
+        allocate_greedy_candidates(d, opp_eval, opp, round_clamped, pred_ctx, opp_no_bonus, opp_end_env,
+                                   1, /*horizon_mode=*/true, /*is_tray_mode=*/true, disp_vec, disp_w,
+                                   &opp_disp_res);
+      }
+
+      // Cross-category shared T_rem deduction: subtract cubes committed to hand birds
+      auto apply_hand_row_cube_deduction = [&](PlayerEvalSummary& s_p, const GreedyVirtualEnv& start_env,
+                                               const GreedyVirtualEnv& end_env) {
+        const int hand_used = std::max(0, start_env.turns_rem - end_env.turns_rem);
+        const int rem_fut = std::max(0, end_env.turns_rem);
+        const int rem_round = std::min(rem_fut, std::max(0, s_p.eff_cubes_in_round - hand_used));
+        const int rem_game = std::max(0, s_p.total_rem_turns_game - hand_used);
+        s_p.row_rem_fut_turns = rem_fut;
+        s_p.remaining_engine_vp = static_cast<float>(rem_round) * s_p.best_row_yield;
+        s_p.full_game_engine_vp = static_cast<float>(rem_game) * s_p.best_row_yield;
+        s_p.total_projected_vp = static_cast<float>(s_p.public_vp_total) + s_p.unrealized_goals_vp +
+                                 s_p.unrealized_bonus_vp + s_p.remaining_engine_vp;
+        s_p.true_full_game_projected_vp = static_cast<float>(s_p.public_vp_total) + s_p.unrealized_goals_vp +
+                                          s_p.unrealized_bonus_vp + s_p.full_game_engine_vp;
+      };
+      apply_hand_row_cube_deduction(me_eval, env_me, me_end_env);
+      apply_hand_row_cube_deduction(opp_eval, env_opp, opp_end_env);
+    }
+
+    // 3) Recompute Layer-2 planned_hand_birds and Layer-3 realizable bonus summaries
+    // (preserving me_eval.playable_hand_birds as Layer-1 objective count!)
+    me_eval.planned_hand_birds = (me_inflight_active && inflight_res_me.allocated_horizon) ? 1 : 0;
+    for (const auto& hr : me_hand_res) {
+      if (hr.allocated_horizon) me_eval.planned_hand_birds++;
+    }
+    me_eval.hand_matching_bonus_birds = 0;
+    me_eval.tray_matching_bonus_birds = 0;
+    me_eval.bonus_unlock_plus1_vp = 0.0f;
+    me_eval.bonus_unlock_plus2_vp = 0.0f;
+    for (int bn = 0; bn < kNumBonuses; ++bn) {
+      if (d.bonus_has_card[at(me)][at(bn)] != 1) continue;
+      const auto& bs = kBonusSpecs[at(bn)];
+      const int qual = count_qualifying_for_bonus(d, me, bn);
+      const int cur_vp = bs.ScoreCount(qual);
+      int hand_m = 0;
+      for (std::size_t i = 0; i < me_hand_birds.size(); ++i) {
+        if (me_hand_res[i].allocated_horizon && bird_can_help_bonus(bs, kBirdSpecs[at(me_hand_birds[i])])) {
+          hand_m++;
+        }
+      }
+      if (me_inflight_active && inflight_res_me.allocated_horizon &&
+          bird_can_help_bonus(bs, kBirdSpecs[at(d.pending_bird)])) {
+        hand_m++;
+      }
+      int tray_m = 0;
+      if (me_can_draw_play_tray) {
+        for (int i = 0; i < kTraySize; ++i) {
+          const int tb = d.tray_birds[at(i)];
+          if (tb >= 0 && me_tray_res[at(i)].allocated_horizon &&
+              bird_can_help_bonus(bs, kBirdSpecs[at(tb)])) {
+            tray_m++;
+          }
+        }
+      }
+      me_eval.hand_matching_bonus_birds += hand_m;
+      me_eval.tray_matching_bonus_birds += tray_m;
+      const int avail = hand_m + tray_m;
+      if (avail >= 1) me_eval.bonus_unlock_plus1_vp += static_cast<float>(bs.ScoreCount(qual + 1) - cur_vp);
+      if (avail >= 2) me_eval.bonus_unlock_plus2_vp += static_cast<float>(bs.ScoreCount(qual + 2) - cur_vp);
+    }
+  }
+
+  // Compute Layer-3 white_draw2_keep1_bonus_ev using ONLY board + in_budget_plan (allocated_horizon) hand birds
+  // (or setup kept birds during kPhaseSetup) so unallocated dead hoard birds never nudge f[86]/f[65]/f[71]/f[78].
+  std::array<float, kNumPlayers> white_draw2_keep1_bonus_ev{};
+  if (!unseen_bonuses.empty()) {
+    const float rem_frac_me = std::clamp(static_cast<float>(me_eval.total_rem_turns_game) / 26.0f, 0.0f, 1.0f);
+    const float rem_frac_opp = std::clamp(static_cast<float>(opp_eval.total_rem_turns_game) / 26.0f, 0.0f, 1.0f);
+    std::vector<float> vals_me(unseen_bonuses.size(), 0.0f);
+    std::vector<float> vals_opp(unseen_bonuses.size(), 0.0f);
+    for (std::size_t ui = 0; ui < unseen_bonuses.size(); ++ui) {
+      const int bn = unseen_bonuses[ui];
+      const auto& bs = kBonusSpecs[at(bn)];
+      const int q_me = count_qualifying_for_bonus(d, me, bn);
+      const int cur_me = bs.ScoreCount(q_me);
+      int hm_me = 0;
+      if (d.phase == kPhaseSetup) {
+        const int c0 = d.pending_commits[at(me)][0];
+        for (int i = 0; i < kStartDealBirds; ++i) {
+          if (c0 > 0 && (((c0 - 1) >> i) & 1) == 0) continue;
+          const int sb = d.setup_dealt_birds[at(me)][at(i)];
+          if (sb >= 0 && bird_can_help_bonus(bs, kBirdSpecs[at(sb)])) ++hm_me;
+        }
+      } else {
+        for (std::size_t i = 0; i < me_hand_birds.size(); ++i) {
+          if (me_hand_res[i].allocated_horizon &&
+              bird_can_help_bonus(bs, kBirdSpecs[at(me_hand_birds[i])])) {
+            ++hm_me;
+          }
+        }
+        if (me_inflight_active && inflight_res_me.allocated_horizon &&
+            bird_can_help_bonus(bs, kBirdSpecs[at(d.pending_bird)])) {
+          ++hm_me;
+        }
+      }
+      const int pot_me = bs.ScoreCount(q_me + std::min(2, hm_me));
+      vals_me[ui] = std::max(
+          static_cast<float>(cur_me),
+          static_cast<float>(cur_me) * (1.0f - 0.35f * rem_frac_me) +
+              std::max(static_cast<float>(pot_me), kBonusGmExpectedVp[at(bn)]) * (0.35f * rem_frac_me));
+
+      const int q_opp = count_qualifying_for_bonus(d, opp, bn);
+      const int cur_opp = bs.ScoreCount(q_opp);
+      float hm_opp = 0.0f;
+      if (d.phase != kPhaseSetup) {
+        for (std::size_t i = 0; i < opp_pub_hand.size(); ++i) {
+          if (opp_hand_res[i].allocated_horizon &&
+              bird_can_help_bonus(bs, kBirdSpecs[at(opp_pub_hand[i].bird)])) {
+            hm_opp += opp_pub_hand[i].survival_prob;
+          }
+        }
+        if (opp_inflight_active && inflight_res_opp.allocated_horizon &&
+            bird_can_help_bonus(bs, kBirdSpecs[at(d.pending_bird)])) {
+          hm_opp += 1.0f;
+        }
+      }
+      const int pot_opp = bs.ScoreCount(q_opp + std::min(2, static_cast<int>(std::lround(hm_opp))));
+      vals_opp[ui] = std::max(
+          static_cast<float>(cur_opp),
+          static_cast<float>(cur_opp) * (1.0f - 0.35f * rem_frac_opp) +
+              std::max(static_cast<float>(pot_opp), kBonusGmExpectedVp[at(bn)]) * (0.35f * rem_frac_opp));
+    }
+    auto avg_max_pair = [](const std::vector<float>& v) noexcept -> float {
+      const std::size_t m = v.size();
+      if (m == 0) return 0.0f;
+      if (m == 1) return v[0];
+      double sum = 0.0;
+      for (std::size_t i = 0; i < m; ++i) {
+        for (std::size_t j = i + 1; j < m; ++j) {
+          sum += static_cast<double>(std::max(v[i], v[j]));
+        }
+      }
+      return static_cast<float>(sum / static_cast<double>(m * (m - 1) / 2));
+    };
+    white_draw2_keep1_bonus_ev[at(me)] = avg_max_pair(vals_me);
+    white_draw2_keep1_bonus_ev[at(opp)] = avg_max_pair(vals_opp);
+  }
+
   out->reserve(64 * static_cast<std::size_t>(kTokenDim));
   auto push_tok = [&](TokenType tok_type, int entity_id, int anchor_idx_or_neg1) -> float* {
     const std::size_t start = out->size();
@@ -873,8 +2083,23 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
       } else {
         f[68] = 1.0f;
       }
+      f[85] = mem ? (static_cast<float>(mem->setup_commits[at(opp)]) / 3.0f) : 0.0f;
     } else {
+      f[66] = st.can_reroll_feeder() ? 1.0f : 0.0f;
+      f[67] = (d.pending_can_reroll > 0) ? 1.0f : 0.0f;
+      f[68] = (d.pending_forced_hab >= 0 && d.pending_forced_hab < kNumHabitats)
+                  ? 1.0f
+                  : ((d.pending_hab_filter >= 0 && d.pending_hab_filter < kNumHabitats) ? -1.0f : 0.0f);
       f[69] = std::clamp((me_eval.total_projected_vp - opp_eval.total_projected_vp) / 40.0f, -2.5f, 2.5f);
+      if (d.pink_q_len > 0 && d.pink_q_kind[0] >= kPowerPinkLayEggOnNest &&
+          d.pink_q_kind[0] <= kPowerPinkGainFoodCache) {
+        f[85] = static_cast<float>(d.pink_q_kind[0] - kPowerPinkLayEggOnNest + 1) / 5.0f;
+      }
+      if (d.phase != kPhasePowerMayCache && d.pink_q_len > 1 &&
+          d.pink_q_kind[1] >= kPowerPinkLayEggOnNest &&
+          d.pink_q_kind[1] <= kPowerPinkGainFoodCache) {
+        f[50] = static_cast<float>(d.pink_q_kind[1] - kPowerPinkLayEggOnNest + 1) / 5.0f;
+      }
     }
     if (d.pending_hab >= 0 && d.pending_hab < kNumHabitats) f[70 + d.pending_hab] = 1.0f;
     const int eff_fhab = (d.pending_forced_hab >= 0 && d.pending_forced_hab < kNumHabitats)
@@ -888,10 +2113,32 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
     }
     f[83] = (d.pending_second_actor >= 0) ? ((d.pending_second_actor == me) ? 1.0f : -1.0f) : 0.0f;
     f[84] = pred_ctx.roll_hit_prob;
-    if (d.pink_q_len > 0 && d.pink_q_kind[0] >= kPowerPinkLayEggOnNest &&
-        d.pink_q_kind[0] <= kPowerPinkGainFoodCache) {
-      f[85] = static_cast<float>(d.pink_q_kind[0] - kPowerPinkLayEggOnNest + 1) / 5.0f;
+
+    // f[86..100]: unseen bird pool & unseen bonus deck composition
+    f[86] = pred_ctx.hunt_hit_prob(50);
+    f[87] = pred_ctx.hunt_hit_prob(65);
+    f[88] = pred_ctx.hunt_hit_prob(75);
+    f[89] = pred_ctx.hunt_hit_prob(100);
+    if (!ubi.unseen_birds.empty()) {
+      std::array<int, kNumHabitats> uh{};
+      std::array<int, 5> un{};
+      int u_cheap = 0, u_egg4 = 0;
+      for (int bid : ubi.unseen_birds) {
+        const auto& usp = kBirdSpecs[at(bid)];
+        for (int h = 0; h < kNumHabitats; ++h) {
+          if (usp.CanLiveIn(static_cast<Habitat>(h))) uh[at(h)]++;
+        }
+        if (usp.nest >= 0 && usp.nest < 5) un[at(usp.nest)]++;
+        if (usp.total_food_cost <= 1) ++u_cheap;
+        if (usp.egg_limit >= 4) ++u_egg4;
+      }
+      const float inv_u = 1.0f / static_cast<float>(ubi.unseen_birds.size());
+      for (int h = 0; h < kNumHabitats; ++h) f[90 + h] = static_cast<float>(uh[at(h)]) * inv_u;
+      for (int n = 0; n < 5; ++n) f[93 + n] = static_cast<float>(un[at(n)]) * inv_u;
+      f[98] = static_cast<float>(u_cheap) * inv_u;
+      f[99] = static_cast<float>(u_egg4) * inv_u;
     }
+    f[100] = static_cast<float>(unseen_bonuses.size()) / 26.0f;
 
     if (!d.terminal && d.round >= 0 && d.round < kNumRounds) {
       add_unique_link(t + kRelLinkCol, rel_goal(d.round));
@@ -987,6 +2234,29 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
     f[72] = mem ? (static_cast<float>(mem->hidden_tucks[at(p)]) / 8.0f) : 0.0f;
     f[73] = mem ? (static_cast<float>(mem->hidden_discards[at(p)]) / 8.0f) : 0.0f;
     f[74] = std::clamp(static_cast<float>(s.rem_egg_cap) / std::max(1.0f, s.grassland_egg_yield), 0.0f, 5.0f) / 5.0f;
+    f[75] = s.true_full_game_projected_vp / 100.0f;
+    f[76] = std::clamp((s.true_full_game_projected_vp - oth.true_full_game_projected_vp) / 35.0f, -2.5f, 2.5f);
+    f[77] = std::clamp((s.full_game_engine_vp - oth.full_game_engine_vp) / 30.0f, -2.5f, 2.5f);
+    f[78] = white_draw2_keep1_bonus_ev[at(p)] / 8.0f;
+    f[79] = s.food_gen_rate / 4.0f;
+    f[80] = s.card_draw_rate / 4.0f;
+    f[81] = s.tuck_cache_uncapped_rate / 4.0f;
+    f[82] = s.egg_cap_overflow_risk;
+    f[83] = s.expected_pink_triggers_left / 6.0f;
+    const bool late_close = (!d.terminal && d.round == kNumRounds - 1 &&
+                             std::abs(s.true_full_game_projected_vp - oth.true_full_game_projected_vp) <= 3.0f);
+    f[84] = late_close ? std::clamp(static_cast<float>(s.total_food - oth.total_food) / 4.0f, -2.0f, 2.0f) : 0.0f;
+    if (!is_me && mem && mem->setup_sealed) {
+      for (int fd = 0; fd < kNumFoods; ++fd) {
+        f[85 + fd] = (((mem->setup_kept_food_mask[at(opp)] >> fd) & 1) != 0) ? 1.0f : 0.0f;
+      }
+    } else if (is_me) {
+      f[89] = static_cast<float>(s.planned_hand_birds) / 6.0f;
+    }
+    f[90] = (!is_me && mem) ? (static_cast<float>(mem->setup_commits[at(opp)]) / 3.0f) : 0.0f;
+    f[91] = is_me ? 0.0f : (static_cast<float>(opp_pub_hand.size() - ubi.known_opp_birds.size()) / 6.0f);
+    f[92] = s.has_forest_food_brown ? 1.0f : 0.0f;
+    f[93] = static_cast<float>(s.predator_count) / 4.0f;
 
     for (int h = 0; h < kNumHabitats; ++h) add_unique_link(t + kRelLinkCol, rel_hab(is_me, h));
   }
@@ -1031,6 +2301,45 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
       f[31] = is_past ? 0.0f : (static_cast<float>((p1_me - p1_opp) - (proj_me - proj_opp)) / 7.0f);
       f[32] = is_past ? 0.0f : (static_cast<float>((m1_opp - m1_me) - (proj_opp - proj_me)) / 7.0f);
       f[34] = (is_blue && p_me >= 5) ? 1.0f : 0.0f;
+      f[35] = (!is_blue && !is_past && p_me == 0) ? 1.0f : 0.0f;
+      f[36] = (!is_blue && !is_past && p_opp == 0) ? 1.0f : 0.0f;
+      if (!is_past) {
+        int turns_until = me_eval.eff_cubes_in_round;
+        for (int rr = round_clamped + 1; rr <= r; ++rr) turns_until += kTurnsPerRound[at(rr)];
+        f[37] = static_cast<float>(turns_until) / 15.0f;
+        bool hand_helps = false;
+        if (d.phase == kPhaseSetup) {
+          const int c0 = d.pending_commits[at(me)][0];
+          for (int i = 0; i < kStartDealBirds; ++i) {
+            if (c0 > 0 && (((c0 - 1) >> i) & 1) == 0) continue;
+            const int sb = d.setup_dealt_birds[at(me)][at(i)];
+            if (sb >= 0 && bird_can_help_goal(gs, kBirdSpecs[at(sb)])) { hand_helps = true; break; }
+          }
+        } else {
+          for (int b = 0; b < kNumBirds; ++b) {
+            if (d.hand_has_bird[at(me)][at(b)] == 1 &&
+                ((me_inflight_active && b == d.pending_bird && inflight_res_me.allocated_horizon) ||
+                 (me_hand_idx[at(b)] >= 0 && me_hand_res[at(me_hand_idx[at(b)])].allocated_horizon)) &&
+                bird_can_help_goal(gs, kBirdSpecs[at(b)])) {
+              hand_helps = true;
+              break;
+            }
+          }
+        }
+        bool tray_helps = false;
+        for (int i = 0; i < kTraySize; ++i) {
+          const int tb = d.tray_birds[at(i)];
+          if (tb >= 0 &&
+              (d.phase == kPhaseSetup || (me_can_draw_play_tray && me_tray_res[at(i)].allocated_horizon)) &&
+              bird_can_help_goal(gs, kBirdSpecs[at(tb)])) {
+            tray_helps = true;
+            break;
+          }
+        }
+        f[38] = hand_helps ? 1.0f : 0.0f;
+        f[39] = tray_helps ? 1.0f : 0.0f;
+        f[40] = (!is_blue && p_me == 0) ? (static_cast<float>(kGreenGoal2ndVp[at(r)]) / 7.0f) : 0.0f;
+      }
 
       if (gs.target_nest >= kNestBowl && gs.target_nest <= kNestWild) {
         add_unique_link(t + kRelLinkCol, rel_nest(gs.target_nest));
@@ -1080,13 +2389,21 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
       const bool row_act_pink = (h == kHabForest && oth_pink.on_gain_food) ||
                                 (h == kHabGrassland && oth_pink.on_lay_eggs);
       f[27] = row_act_pink ? 1.0f : 0.0f;
-      f[28] = (col < kMaxHabitatSlots && kHabitatBaseYield[at(h)][at(col + 1)] > kHabitatBaseYield[at(h)][at(col)]) ? 1.0f : 0.0f;
-      f[29] = (col < kMaxHabitatSlots && kHabitatCanTrade[at(h)][at(col + 1)] > kHabitatCanTrade[at(h)][at(col)]) ? 1.0f : 0.0f;
-      f[30] = (col < kMaxHabitatSlots - 1)
+      const bool has_play_opp = player_has_play_opp(d, s, p);
+      const int fut_main_turns = s.row_rem_fut_turns;
+      f[28] = (has_play_opp && col < kMaxHabitatSlots &&
+               kHabitatBaseYield[at(h)][at(col + 1)] > kHabitatBaseYield[at(h)][at(col)])
+                  ? 1.0f
+                  : 0.0f;
+      f[29] = (has_play_opp && col < kMaxHabitatSlots &&
+               kHabitatCanTrade[at(h)][at(col + 1)] > kHabitatCanTrade[at(h)][at(col)])
+                  ? 1.0f
+                  : 0.0f;
+      f[30] = (has_play_opp && col < kMaxHabitatSlots - 1)
                   ? static_cast<float>(kPlayBirdEggCost[at(col + 1)] - kPlayBirdEggCost[at(col)])
                   : 0.0f;
       const float exp_row_acts =
-          static_cast<float>(s.total_rem_turns_game) * (s.row_total_ev[at(h)] / sum_row_ev);
+          static_cast<float>(fut_main_turns) * (s.row_total_ev[at(h)] / sum_row_ev);
       f[31] = exp_row_acts / 12.0f;
       f[32] = std::clamp(static_cast<float>(s.rem_egg_cap) / std::max(1.0f, s.grassland_egg_yield), 0.0f, 5.0f) / 5.0f;
       f[33] = (p == d.turn_owner && d.pending_hab == h) ? 1.0f : 0.0f;
@@ -1115,13 +2432,13 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
     }
   }
 
-  // Precompute food demand across me's hand (or kept setup deal), opp's known hand, & face-up tray.
+  // Precompute food demand across me's hand (or kept setup deal), opp's known+maybe hand, & face-up tray.
   std::array<int, kNumFoods> hand_food_demand{};
   std::array<int, kNumFoods> hand_food_deficit{};
   std::array<int, kNumFoods> tray_food_demand{};
-  std::array<int, kNumFoods> opp_kh_food_demand{};
-  std::array<int, kNumFoods> opp_kh_food_deficit{};
-  auto accum_demand = [&](int b, int mode) {
+  std::array<float, kNumFoods> opp_kh_food_demand{};
+  std::array<float, kNumFoods> opp_kh_food_deficit{};
+  auto accum_demand = [&](int b, int mode, float weight = 1.0f) {
     if (b < 0 || b >= kNumBirds) return;
     const auto& sp = kBirdSpecs[at(b)];
     for (int fd = 0; fd < kNumFoods; ++fd) {
@@ -1133,9 +2450,10 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
         } else if (mode == 1) {
           tray_food_demand[at(fd)]++;
         } else {
-          opp_kh_food_demand[at(fd)]++;
+          opp_kh_food_demand[at(fd)] += weight;
           const int ohv = std::max<int>(0, d.food[at(opp)][at(fd)]);
-          opp_kh_food_deficit[at(fd)] += std::max(0, static_cast<int>(sp.food_cost[at(fd)]) - ohv);
+          opp_kh_food_deficit[at(fd)] +=
+              weight * static_cast<float>(std::max(0, static_cast<int>(sp.food_cost[at(fd)]) - ohv));
         }
       }
     }
@@ -1156,7 +2474,7 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
     }
   }
   for (int i = 0; i < kTraySize; ++i) accum_demand(d.tray_birds[at(i)], 1);
-  for (int ob : ubi.known_opp_birds) accum_demand(ob, 2);
+  for (const auto& oe : opp_pub_hand) accum_demand(oe.bird, 2, oe.survival_prob);
 
   int tot_spec_food_rem = 0;
   for (int fd = 0; fd < kNumFoods; ++fd) tot_spec_food_rem += std::max<int>(0, d.pending_food_rem[at(fd)]);
@@ -1193,8 +2511,14 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
     f[19] = (d.phase == kPhaseSetup && d.pending_commits[at(me)][1] > 0) ? static_cast<float>(me_cnt) : 0.0f;
     f[20] = static_cast<float>(tot_spec_food_rem) / 3.0f;
     f[21] = net_pay_tokens_rem / 4.0f;
-    f[22] = static_cast<float>(opp_kh_food_demand[at(fd)]) / 5.0f;
-    f[23] = static_cast<float>(opp_kh_food_deficit[at(fd)]) / 5.0f;
+    f[22] = opp_kh_food_demand[at(fd)] / 5.0f;
+    f[23] = opp_kh_food_deficit[at(fd)] / 5.0f;
+    const int avail_fd = single_f + dual_f;
+    const bool opp_starved = (opp_eval.total_food <= 1 && !opp_eval.has_forest_food_brown);
+    f[24] = opp_starved ? 1.0f : 0.0f;
+    f[25] = (avail_fd == 0) ? 1.0f : 0.0f;
+    f[26] = (avail_fd == 1) ? 1.0f : 0.0f;
+    f[27] = (avail_fd == 1 && opp_kh_food_deficit[at(fd)] > 0.0f) ? 1.0f : 0.0f;
 
     t[kRelKeyCol] = rel_food(fd);
   }
@@ -1209,6 +2533,12 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
     const int rem_after = (cnt > 0) ? std::max(0, static_cast<int>(d.feeder_count) - 1) : 0;
     const int distinct_after = distinct_feeder_faces - (cnt == 1 ? 1 : 0);
     const bool taking_unlocks_reroll = (cnt > 0) && (rem_after == 0 || distinct_after <= 1);
+    const int avail_fd0 = feeder_face_cnt[at(fd0)] +
+                          ((fd0 == kFoodInvertebrate || fd0 == kFoodSeed) ? feeder_face_cnt[at(kDieInvOrSeed)] : 0);
+    const int avail_fd1 = (fd1 >= 0) ? (feeder_face_cnt[at(fd1)] + feeder_face_cnt[at(kDieInvOrSeed)]) : 0;
+    const bool gifting_reroll =
+        taking_unlocks_reroll && !(d.phase == kPhaseGainFeederDie && d.pending_count > 1);
+    const bool opp_starved = (opp_eval.total_food <= 1 && !opp_eval.has_forest_food_brown);
 
     f[df] = 1.0f;
     f[6] = static_cast<float>(cnt) / 5.0f;
@@ -1226,8 +2556,15 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
     f[17] = taking_unlocks_reroll ? 1.0f : 0.0f;
     f[18] = (cnt > 0) ? (static_cast<float>(rem_after) / 5.0f) : 0.0f;
     f[19] = (cnt == 1 && d.feeder_count == 1) ? 1.0f : 0.0f;
-    f[20] = static_cast<float>(opp_kh_food_deficit[at(fd0)]) / 5.0f;
-    f[21] = (fd1 >= 0) ? (static_cast<float>(opp_kh_food_deficit[at(fd1)]) / 5.0f) : 0.0f;
+    f[20] = opp_kh_food_deficit[at(fd0)] / 5.0f;
+    f[21] = (fd1 >= 0) ? (opp_kh_food_deficit[at(fd1)] / 5.0f) : 0.0f;
+    f[22] = st.can_reroll_feeder() ? 1.0f : 0.0f;
+    f[23] = (d.pending_can_reroll > 0) ? 1.0f : 0.0f;
+    f[24] = gifting_reroll ? 1.0f : 0.0f;
+    f[25] = (cnt > 0 && avail_fd0 == 1) ? 1.0f : 0.0f;
+    f[26] = (fd1 >= 0 && cnt > 0 && avail_fd1 == 1) ? 1.0f : 0.0f;
+    f[27] = opp_starved ? 1.0f : 0.0f;
+    f[28] = (cnt > 0 && avail_fd0 == 1 && opp_kh_food_deficit[at(fd0)] > 0.0f) ? 1.0f : 0.0f;
 
     add_unique_link(t + kRelLinkCol, rel_food(fd0));
     if (fd1 >= 0) add_unique_link(t + kRelLinkCol, rel_food(fd1));
@@ -1362,7 +2699,7 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
                                : ((d.phase == kPhaseDraftDisplay) ? (kAnchorBirdBase + b) : -1);
     float* t = push_tok(kTokTrayOrDisplayBird, kEntBirdBase + b, anchor);
     float* f = t + kHeaderDim;
-    write_bird_static_features(f, sp, round_clamped, pred_ctx);
+    write_bird_static_features(f, sp, round_clamped, pred_ctx, white_draw2_keep1_bonus_ev[at(me)]);
 
     float b_delta = 0.0f, me_cur_swing = 0.0f, opp_cur_swing = 0.0f;
     int b_cnt = 0, first_bn = -1, fut_g = 0, first_gr = -1, opp_fut_g = 0, opp_fgr = -1;
@@ -1405,8 +2742,77 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
     f[60] = static_cast<float>(opp_min_egg_c) / 2.0f;
     f[61] = eval_opp_board_bonus_synergy(sp) / 4.0f;
     f[62] = static_cast<float>(me_food_def) / 3.0f;
+    bool opp_unlocks_row = false;
+    bool me_unlocks_row = false;
+    for (int h = 0; h < kNumHabitats; ++h) {
+      const auto hab = static_cast<Habitat>(h);
+      if (can_play_bird_in_hab(st, opp, b, hab)) f[63 + h] = 1.0f;
+      if (sp.CanLiveIn(hab)) {
+        const int oc = d.hab_count[at(opp)][at(h)];
+        if (oc < kMaxHabitatSlots &&
+            (kHabitatBaseYield[at(h)][at(oc + 1)] > kHabitatBaseYield[at(h)][at(oc)] ||
+             kHabitatCanTrade[at(h)][at(oc + 1)] > kHabitatCanTrade[at(h)][at(oc)])) {
+          opp_unlocks_row = true;
+        }
+        const int mc = d.hab_count[at(me)][at(h)];
+        if (mc < kMaxHabitatSlots &&
+            (kHabitatBaseYield[at(h)][at(mc + 1)] > kHabitatBaseYield[at(h)][at(mc)] ||
+             kHabitatCanTrade[at(h)][at(mc + 1)] > kHabitatCanTrade[at(h)][at(mc)])) {
+          me_unlocks_row = true;
+        }
+      }
+    }
+    f[66] = static_cast<float>(std::max(0, opp_min_egg_c - opp_eval.total_eggs)) / 2.0f;
+    f[67] = can_reach_food_with_feeder_supply(d, opp, d.food[at(opp)], sp, feeder_face_cnt) ? 1.0f : 0.0f;
+    f[68] = opp_unlocks_row ? 1.0f : 0.0f;
+    f[69] = is_premier_engine_bird(sp, pred_ctx) ? 1.0f : 0.0f;
+    f[70] = can_reach_food_with_feeder_supply(d, me, eff_me_food, sp, feeder_face_cnt) ? 1.0f : 0.0f;
+    f[71] = (sp.power_kind == kPowerDrawBonusKeep) ? (white_draw2_keep1_bonus_ev[at(opp)] / 8.0f) : 0.0f;
+    f[72] = me_unlocks_row ? 1.0f : 0.0f;
+
+    if (d.phase != kPhaseSetup) {
+      const bool me_ok =
+          is_tray ? (me_can_draw_play_tray && slot_idx >= 0 && slot_idx < kTraySize &&
+                     me_tray_res[at(slot_idx)].allocated_horizon)
+                  : (me_can_play_display && slot_idx >= 0 && slot_idx < kMaxDisplayBirds &&
+                     me_disp_res[at(slot_idx)].allocated_horizon);
+      const bool opp_ok =
+          is_tray ? (opp_can_draw_play_tray && slot_idx >= 0 && slot_idx < kTraySize &&
+                     opp_tray_res[at(slot_idx)].allocated_horizon)
+                  : (opp_can_play_display && slot_idx >= 0 && slot_idx < kMaxDisplayBirds &&
+                     opp_disp_res[at(slot_idx)].allocated_horizon);
+      // Layer 2: explicit tray plan flags (Layer-1 objective facts stay 100% intact)
+      f[87] = me_ok ? 1.0f : 0.0f;
+      f[88] = opp_ok ? 1.0f : 0.0f;
+      // Layer 3: strictly gated deduplicated preview yields
+      if (me_ok) {
+        const auto& mr = is_tray ? me_tray_res[at(slot_idx)] : me_disp_res[at(slot_idx)];
+        f[49] = mr.dedup_b_delta / 5.0f;
+        f[57] = mr.dedup_cur_swing / 7.0f;
+        f[86] = (sp.power_kind == kPowerDrawBonusKeep) ? (white_draw2_keep1_bonus_ev[at(me)] / 8.0f) : 0.0f;
+      } else {
+        f[49] = 0.0f;
+        f[57] = 0.0f;
+        f[86] = 0.0f;
+      }
+      if (opp_ok) {
+        const auto& orr = is_tray ? opp_tray_res[at(slot_idx)] : opp_disp_res[at(slot_idx)];
+        f[58] = orr.dedup_cur_swing / 7.0f;
+        f[71] = (sp.power_kind == kPowerDrawBonusKeep) ? (white_draw2_keep1_bonus_ev[at(opp)] / 8.0f) : 0.0f;
+      } else {
+        f[58] = 0.0f;
+        f[61] = 0.0f;
+        f[71] = 0.0f;
+      }
+    }
 
     populate_bird_rel_links(t, sp, first_bn, first_gr >= 0 ? first_gr : opp_fgr);
+    for (int h = 0; h < kNumHabitats; ++h) {
+      if (sp.CanLiveIn(static_cast<Habitat>(h))) {
+        add_unique_link(t + kRelLinkCol, rel_hab(false, h));
+        break;
+      }
+    }
   };
   for (int i = 0; i < kTraySize; ++i) emit_public_offer_bird(d.tray_birds[at(i)], i, true);
   for (int i = 0; i < kMaxDisplayBirds; ++i) emit_public_offer_bird(d.display_birds[at(i)], i, false);
@@ -1418,7 +2824,7 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
     const int anchor = (d.phase == kPhaseDraftDisplay || is_pending_play) ? -1 : (kAnchorBirdBase + b);
     float* t = push_tok(kTokHandBird, kEntBirdBase + b, anchor);
     float* f = t + kHeaderDim;
-    write_bird_static_features(f, sp, round_clamped, pred_ctx);
+    write_bird_static_features(f, sp, round_clamped, pred_ctx, white_draw2_keep1_bonus_ev[at(me)]);
 
     float b_delta = 0.0f, me_cur_swing = 0.0f;
     int b_cnt = 0, first_bn = -1, fut_g = 0, first_gr = -1, dummy_fg = 0, dummy_fgr = -1;
@@ -1482,19 +2888,47 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
     }
     f[68] = triggers_opp_play_pink ? 1.0f : 0.0f;
     f[69] = me_cur_swing / 7.0f;
+    f[70] = 0.0f;
+    f[71] = 0.0f;
+    f[72] = 0.0f;
+    f[73] = can_reach_food_with_feeder_supply(d, me, eff_me_food, sp, feeder_face_cnt) ? 1.0f : 0.0f;
+    f[87] = is_premier_engine_bird(sp, pred_ctx) ? 1.0f : 0.0f;
+
+    if (!in_setup) {
+      const BirdAllocResult ares =
+          (me_inflight_active && b == d.pending_bird)
+              ? inflight_res_me
+              : ((me_hand_idx[at(b)] >= 0) ? me_hand_res[at(me_hand_idx[at(b)])] : BirdAllocResult{});
+      // Layer 1 independent per-card facts (f[0..39, 47..55, 57..59, 61, 68, 73..85, 87]) stay intact!
+      // Layer 2 explicit budget plan flags
+      f[70] = ares.allocated_now ? 1.0f : 0.0f;
+      f[71] = ares.allocated_horizon ? 1.0f : 0.0f;
+      f[72] = ares.allocated_horizon ? 0.0f : 1.0f;
+      // Layer 3 strictly gated deduplicated preview yields
+      if (ares.allocated_horizon) {
+        f[56] = ares.dedup_b_delta / 5.0f;
+        f[60] = ares.dedup_unlocks_tier ? 1.0f : 0.0f;
+        f[62] = ares.dedup_net_vp / 10.0f;
+        f[69] = ares.dedup_cur_swing / 7.0f;
+        f[86] = (sp.power_kind == kPowerDrawBonusKeep) ? (white_draw2_keep1_bonus_ev[at(me)] / 8.0f) : 0.0f;
+      } else {
+        f[56] = 0.0f;
+        f[60] = 0.0f;
+        f[62] = 0.0f;
+        f[69] = 0.0f;
+        f[86] = 0.0f;
+      }
+    }
 
     populate_bird_rel_links(t, sp, first_bn, first_gr);
   };
-  const bool me_has_inflight_bird =
-      (d.turn_owner == me &&
-       (d.phase == kPhasePlayChooseHabitat || d.phase == kPhasePlayPayFood || d.phase == kPhasePlayPayEggs) &&
-       d.pending_bird >= 0 && d.pending_bird < kNumBirds &&
-       d.hand_has_bird[at(me)][at(d.pending_bird)] == 0);
   if (d.phase == kPhaseSetup) {
     for (int i = 0; i < kStartDealBirds; ++i) emit_hand_bird(d.setup_dealt_birds[at(me)][at(i)], true, i, false);
   } else {
     for (int b = 0; b < kNumBirds; ++b) {
-      if (d.hand_has_bird[at(me)][at(b)] == 1) emit_hand_bird(b, false, -1, false);
+      if (d.hand_has_bird[at(me)][at(b)] == 1) {
+        emit_hand_bird(b, false, -1, me_inflight_active && b == d.pending_bird);
+      }
     }
     if (me_has_inflight_bird) emit_hand_bird(d.pending_bird, false, -1, true);
   }
@@ -1534,15 +2968,25 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
         if (sb >= 0 && bird_can_help_bonus(bs, kBirdSpecs[at(sb)])) hand_m++;
       }
     } else {
-      for (int b = 0; b < kNumBirds; ++b) {
-        if (d.hand_has_bird[at(me)][at(b)] == 1 && bird_can_help_bonus(bs, kBirdSpecs[at(b)])) hand_m++;
+      for (std::size_t i = 0; i < me_hand_birds.size(); ++i) {
+        if (me_hand_res[i].allocated_horizon &&
+            bird_can_help_bonus(bs, kBirdSpecs[at(me_hand_birds[i])])) {
+          hand_m++;
+        }
       }
-      if (me_has_inflight_bird && bird_can_help_bonus(bs, kBirdSpecs[at(d.pending_bird)])) hand_m++;
+      if (me_inflight_active && inflight_res_me.allocated_horizon &&
+          bird_can_help_bonus(bs, kBirdSpecs[at(d.pending_bird)])) {
+        hand_m++;
+      }
     }
     int tray_m = 0;
     for (int i = 0; i < kTraySize; ++i) {
       const int tb = d.tray_birds[at(i)];
-      if (tb >= 0 && bird_can_help_bonus(bs, kBirdSpecs[at(tb)])) tray_m++;
+      if (tb >= 0 &&
+          (d.phase == kPhaseSetup || (me_can_draw_play_tray && me_tray_res[at(i)].allocated_horizon)) &&
+          bird_can_help_bonus(bs, kBirdSpecs[at(tb)])) {
+        tray_m++;
+      }
     }
 
     int next_need = 0;
@@ -1579,6 +3023,32 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
     f[21] = static_cast<float>(reach_vp) / 10.0f;
     f[22] = static_cast<float>(reach_vp - cur_vp) / 8.0f;
     f[23] = kBonusGmExpectedVp[at(bn)] / 8.0f;
+    int unseen_m = 0, disc_m = 0, opp_board_m = 0;
+    for (int bid : ubi.unseen_birds) {
+      if (bird_can_help_bonus(bs, kBirdSpecs[at(bid)])) ++unseen_m;
+    }
+    for (int bid : ubi.known_discarded_birds) {
+      if (bird_can_help_bonus(bs, kBirdSpecs[at(bid)])) ++disc_m;
+    }
+    if (bs.kind == kBonusBirdMask || bs.kind == kBonusBirdsWith4PlusEggs || bs.kind == kBonusBirdsWith1PlusEggs) {
+      for (int h = 0; h < kNumHabitats; ++h) {
+        for (int c = 0; c < d.hab_count[at(opp)][at(h)]; ++c) {
+          const int ob = d.slot_bird[at(opp)][at(h)][at(c)];
+          if (ob >= 0 && bird_can_help_bonus(bs, kBirdSpecs[at(ob)])) ++opp_board_m;
+        }
+      }
+    }
+    const float unseen_rate = ubi.unseen_birds.empty()
+                                  ? 0.0f
+                                  : (static_cast<float>(unseen_m) / static_cast<float>(ubi.unseen_birds.size()));
+    const float exp_future_m = unseen_rate * me_eval.card_draw_rate *
+                                   std::min(4.0f, 0.35f * static_cast<float>(me_eval.total_rem_turns_game)) +
+                               static_cast<float>(hand_m + tray_m);
+    f[24] = static_cast<float>(unseen_m) / 40.0f;
+    f[25] = unseen_rate;
+    f[26] = static_cast<float>(disc_m) / 15.0f;
+    f[27] = static_cast<float>(opp_board_m) / 8.0f;
+    f[28] = (next_need > 0) ? (std::clamp(exp_future_m / static_cast<float>(next_need), 0.0f, 2.0f) / 2.0f) : 1.0f;
 
     t[kRelKeyCol] = rel_bonus(bn);
     if (!d.terminal) {
@@ -1587,37 +3057,14 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
   }
 
   // --- 10. kTokBoardBird (occupied me board birds with slot anchors + occupied opp board birds) ---
-  auto egg_goal_step = [](const GoalSpec& gs, const PlayerEvalSummary& s, const BirdSpec& sp,
-                          int h, int eg, int room, bool is_lay) noexcept -> float {
-    if (is_lay && room <= 0) return 0.0f;
-    if (!is_lay && eg <= 0) return 0.0f;
-    switch (gs.kind) {
-      case kGoalBirdsInHabitat:
-      case kGoalTotalBirds:
-        return 0.0f;
-      case kGoalEggsInNest:
-        return NestMatches(sp.nest, gs.target_nest) ? 1.0f : 0.0f;
-      case kGoalEggsInHabitat:
-        return (h == static_cast<int>(gs.target_habitat)) ? 1.0f : 0.0f;
-      case kGoalNestBirdsWithEggs:
-        if (!NestMatches(sp.nest, gs.target_nest)) return 0.0f;
-        return is_lay ? (eg == 0 ? 1.0f : 0.0f) : (eg == 1 ? 1.0f : 0.0f);
-      case kGoalSetsOfEggs3Habitats: {
-        const int min_re = std::min({s.row_eggs[0], s.row_eggs[1], s.row_eggs[2]});
-        if (s.row_eggs[at(h)] != min_re) return 0.0f;
-        if (!is_lay) return 1.0f;
-        int n_min = 0;
-        for (int hh = 0; hh < kNumHabitats; ++hh) if (s.row_eggs[at(hh)] == min_re) ++n_min;
-        return (n_min == 1) ? 1.0f : 0.5f;
-      }
-    }
-    return 0.0f;
-  };
-
   for (int rel_seat = 0; rel_seat < kNumPlayers; ++rel_seat) {
     const bool is_me = (rel_seat == 0);
     const int p = is_me ? me : opp;
     const auto& s_p = is_me ? me_eval : opp_eval;
+    std::array<std::array<float, kMaxHabitatSlots>, kNumHabitats> dedup_lay_goal{};
+    std::array<std::array<float, kMaxHabitatSlots>, kNumHabitats> dedup_lay_bonus{};
+    compute_dedup_board_egg_deltas(st, s_p, p, round_clamped, is_me, me_active_bonus, me_bonus_qual,
+                                   is_legal_now, &dedup_lay_goal, &dedup_lay_bonus);
     for (int h = 0; h < kNumHabitats; ++h) {
       const int n = d.hab_count[at(p)][at(h)];
       for (int c = 0; c < n; ++c) {
@@ -1627,7 +3074,7 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
         const int slot = h * kMaxHabitatSlots + c;
         float* t = push_tok(kTokBoardBird, kEntBirdBase + b, is_me ? (kAnchorSlotBase + slot) : -1);
         float* f = t + kHeaderDim;
-        write_bird_static_features(f, sp, round_clamped, pred_ctx);
+        write_bird_static_features(f, sp, round_clamped, pred_ctx, 0.0f);
 
         const int eg = d.slot_eggs[at(p)][at(h)][at(c)];
         const int ca = d.slot_cached[at(p)][at(h)][at(c)];
@@ -1647,7 +3094,8 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
         }
         int g_matches = 0;
         int first_gr = -1;
-        float lay_goal_delta = 0.0f, pay_goal_loss = 0.0f;
+        const float lay_goal_delta = dedup_lay_goal[at(h)][at(c)];
+        float pay_goal_loss = 0.0f;
         if (!d.terminal) {
           for (int r = round_clamped; r < kNumRounds; ++r) {
             const int gid = d.round_goals[at(r)];
@@ -1657,19 +3105,8 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
               g_matches++;
               if (first_gr < 0) first_gr = r;
             }
-            const float l_step = egg_goal_step(gs, s_p, sp, h, eg, room, true);
-            const float p_step = egg_goal_step(gs, s_p, sp, h, eg, room, false);
+            const float p_step = egg_goal_step(gs, s_p.row_eggs, sp, h, eg, room, false);
             const float r_w = (r == round_clamped) ? 1.0f : 0.55f;
-            if (l_step > 0.0f) {
-              const int p0 = st.eval_goal_progress(0, gid);
-              const int p1 = st.eval_goal_progress(1, gid);
-              const auto [v0, v1] = ScoreGoal2P(d.goal_board_type, r, gid, p0, p1);
-              const int inc = (l_step >= 0.99f) ? 1 : 0;
-              const auto [n0, n1] =
-                  ScoreGoal2P(d.goal_board_type, r, gid, p0 + (p == 0 ? inc : 0), p1 + (p == 1 ? inc : 0));
-              const int gain = (p == 0) ? ((n0 - n1) - (v0 - v1)) : ((n1 - n0) - (v1 - v0));
-              lay_goal_delta += r_w * std::max(l_step, static_cast<float>(gain));
-            }
             if (p_step > 0.0f) {
               const int p0 = st.eval_goal_progress(0, gid);
               const int p1 = st.eval_goal_progress(1, gid);
@@ -1682,21 +3119,18 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
             }
           }
         }
-        float lay_bonus_delta = 0.0f, pay_bonus_loss = 0.0f;
+        const float lay_bonus_delta = is_me ? dedup_lay_bonus[at(h)][at(c)] : 0.0f;
+        float pay_bonus_loss = 0.0f;
         if (is_me) {
           for (int bn = 0; bn < kNumBonuses; ++bn) {
             if (!me_active_bonus[at(bn)]) continue;
             const auto& bs = kBonusSpecs[at(bn)];
             const int q = me_bonus_qual[at(bn)];
             if (bs.kind == kBonusBirdsWith1PlusEggs) {
-              if (room > 0 && eg == 0) {
-                lay_bonus_delta += std::max(0.6f, static_cast<float>(bs.ScoreCount(q + 1) - bs.ScoreCount(q)));
-              }
               if (eg == 1) {
                 pay_bonus_loss += std::max(0.6f, static_cast<float>(bs.ScoreCount(q) - bs.ScoreCount(std::max(0, q - 1))));
               }
             } else if (bs.kind == kBonusBirdsWith4PlusEggs && sp.egg_limit >= 4) {
-              if (room > 0 && eg < 4) lay_bonus_delta += (eg == 3) ? 1.0f : 0.30f;
               if (eg == 4) pay_bonus_loss += 1.0f;
             }
           }
@@ -1735,15 +3169,19 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
             break;
           }
         }
+        const bool in_egg_lay_plan = (lay_goal_delta > 0.0f || lay_bonus_delta > 0.0f);
         f[65] = (slot_leg && d.phase == kPhasePowerChooseRepeatTarget) ? 1.0f : 0.0f;
-        f[66] = (lay_goal_delta > 0.0f || lay_bonus_delta > 0.0f) ? 1.0f : 0.0f;
+        f[66] = in_egg_lay_plan ? 1.0f : 0.0f;
         f[67] = (is_me && d.pending_exclude_slot == slot) ? 1.0f : 0.0f;
         f[68] = (d.pink_q_len > 0 && d.pink_q_player[0] == p && d.pink_q_slot[0] == slot) ? 1.0f : 0.0f;
         f[69] = is_queued_pink ? 1.0f : 0.0f;
-        f[70] = lay_goal_delta / 4.0f;
-        f[71] = lay_bonus_delta / 3.0f;
+        f[70] = in_egg_lay_plan ? (lay_goal_delta / 4.0f) : 0.0f;
+        f[71] = in_egg_lay_plan ? (lay_bonus_delta / 3.0f) : 0.0f;
         f[72] = pay_goal_loss / 4.0f;
         f[73] = pay_bonus_loss / 3.0f;
+        f[87] = in_egg_lay_plan ? 1.0f : 0.0f;
+        f[88] = (p == d.turn_owner && d.active_slot == slot) ? 1.0f : 0.0f;
+        f[89] = (d.active_spec_bird == b) ? 1.0f : 0.0f;
 
         t[kRelKeyCol] = rel_hab(is_me, h);
         add_unique_link(t + kRelLinkCol, rel_hab(is_me, h));
@@ -1756,13 +3194,14 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
     }
   }
 
-  // --- 11. kTokOppKnownHandBird (tracker->known_hand(opp), unanchored, seat-disjoint opp rel_hab 4..6) ---
-  auto emit_opp_known_hand_bird = [&](int b, bool is_inflight) {
+  // --- 11. kTokOppKnownHandBird (known + maybe_public survival-aware, unanchored, opp rel_hab 4..6) ---
+  auto emit_opp_known_hand_bird = [&](int b, bool is_inflight, bool is_certain,
+                                      float survival_prob, int tucks_since_take) {
     if (b < 0 || b >= kNumBirds) return;
     const auto& sp = kBirdSpecs[at(b)];
     float* t = push_tok(kTokOppKnownHandBird, kEntBirdBase + b, -1);
     float* f = t + kHeaderDim;
-    write_bird_static_features(f, sp, round_clamped, pred_ctx);
+    write_bird_static_features(f, sp, round_clamped, pred_ctx, 0.0f);
 
     bool opp_cur_g = false;
     int opp_fut_g = 0, opp_fgr = -1;
@@ -1799,6 +3238,37 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
     f[58] = eval_opp_board_bonus_synergy(sp) / 4.0f;
     f[59] = (sp.power_color == kColorPink && sp.power_kind != kPowerNone) ? 1.0f : 0.0f;
     f[60] = opp_unlocks_tier ? 1.0f : 0.0f;
+    f[61] = is_certain ? 1.0f : 0.0f;
+    f[62] = (!is_certain && !is_inflight) ? 1.0f : 0.0f;
+    f[63] = survival_prob;
+    f[64] = static_cast<float>(tucks_since_take) / 4.0f;
+    f[65] = (sp.power_kind == kPowerDrawBonusKeep) ? (white_draw2_keep1_bonus_ev[at(opp)] / 8.0f) : 0.0f;
+    f[66] = can_reach_food_with_feeder_supply(d, opp, d.food[at(opp)], sp, feeder_face_cnt) ? 1.0f : 0.0f;
+    f[67] = 0.0f;
+    f[68] = 0.0f;
+    f[69] = is_premier_engine_bird(sp, pred_ctx) ? 1.0f : 0.0f;
+
+    if (d.phase != kPhaseSetup) {
+      const BirdAllocResult o_res =
+          is_inflight
+              ? inflight_res_opp
+              : ((opp_hand_idx[at(b)] >= 0) ? opp_hand_res[at(opp_hand_idx[at(b)])] : BirdAllocResult{});
+      // Layer 1 independent per-card facts (f[0..39, 44..55, 59, 61..64, 66, 69, 74..85]) stay intact!
+      // Layer 2 explicit budget plan flags
+      f[67] = o_res.allocated_horizon ? 1.0f : 0.0f;
+      f[68] = o_res.allocated_now ? 1.0f : 0.0f;
+      // Layer 3 strictly gated deduplicated preview yields
+      if (o_res.allocated_horizon) {
+        f[56] = o_res.dedup_cur_swing / 7.0f;
+        f[60] = o_res.dedup_unlocks_tier ? 1.0f : 0.0f;
+        f[65] = (sp.power_kind == kPowerDrawBonusKeep) ? (white_draw2_keep1_bonus_ev[at(opp)] / 8.0f) : 0.0f;
+      } else {
+        f[56] = 0.0f;
+        f[58] = 0.0f;
+        f[60] = 0.0f;
+        f[65] = 0.0f;
+      }
+    }
 
     t[kRelKeyCol] = rel_nest(sp.nest);
     for (int h = 0; h < kNumHabitats; ++h) {
@@ -1815,14 +3285,16 @@ void WingspanEncoder::encode_features(const IGameState& masked_state, int perspe
     }
     if (opp_fgr >= 0) add_unique_link(t + kRelLinkCol, rel_goal(opp_fgr));
   };
-  for (int ob : ubi.known_opp_birds) emit_opp_known_hand_bird(ob, false);
+  for (const auto& oe : opp_pub_hand) {
+    emit_opp_known_hand_bird(oe.bird, false, oe.is_certain, oe.survival_prob, oe.tucks_since_take);
+  }
   if (d.turn_owner == opp &&
       (d.phase == kPhasePlayChooseHabitat || d.phase == kPhasePlayPayFood || d.phase == kPhasePlayPayEggs) &&
       d.pending_bird >= 0 && d.pending_bird < kNumBirds) {
-    emit_opp_known_hand_bird(d.pending_bird, true);
+    emit_opp_known_hand_bird(d.pending_bird, true, true, 1.0f, 0);
   }
 
-  // Clamp continuous domain features [4..89] strictly to [-2.5f, +3.0f] for FP16 stability.
+  // Clamp continuous domain features [4..104] strictly to [-2.5f, +3.0f] for FP16 stability.
   const std::size_t n_toks = out->size() / static_cast<std::size_t>(kTokenDim);
   for (std::size_t ti = 0; ti < n_toks; ++ti) {
     float* tf = out->data() + ti * static_cast<std::size_t>(kTokenDim) + kHeaderDim;

@@ -230,7 +230,7 @@ HeuristicResult ForestShuffleRuleHeuristic::pick(IGameState& masked_state,
   const int p = d.current_player;
   const auto me = summarize_player(d, p);
   const auto opp = summarize_player(d, 1 - p);
-  const bool late_game = (d.winter_revealed >= 2) || (d.deck_size <= kWinter1DeckIdx);
+  const bool late_game = (d.winter_revealed >= 2) || (d.deck_size <= d.winter1_deck_idx());
 
   // Precompute hand symbol counts once for O(1) bonus availability checks!
   std::array<int, kNumTreeSyms> hand_sym_cnt{};

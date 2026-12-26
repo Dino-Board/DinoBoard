@@ -29,6 +29,8 @@ struct BeliefEntityLayout {
 struct BeliefSequenceLayout {
   int classes = 0;
   int segments = 0;
+  // Optional card-back group id per class (length == classes when non-empty).
+  std::vector<int> class_groups = {};
 };
 
 // Belief-network feature extractor.

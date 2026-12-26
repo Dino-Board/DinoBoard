@@ -170,13 +170,61 @@ void remove_zoo_card(Player& pl, CardIdx c) {
   --pl.n_zoo_cards;
 }
 
-void vacate_standard_enclosure(Player& pl, int h) {
+namespace {
+
+bool is_flock_animal(CardIdx c) {
+  const CardDef& d = card(c);
+  for (int i = 0; i < d.n_abilities; ++i) {
+    if (d.abilities[i].keyword == Keyword::kFLOCK_ANIMAL) return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+void vacate_standard_enclosure(Player& pl, int& h) {
   const int home = pl.housing[h].building;
+  if (home < 0 || home >= pl.zoo.n_buildings) engine_error("vacate_standard_enclosure: invalid building");
+  if (!g_upstream_rules) {
+    const bool leaver_flock = is_flock_animal(pl.housing[h].card);
+    bool home_has_keeper = false;
+    for (int i = 0; i < pl.n_housing; ++i) {
+      if (i == h || pl.housing[i].building != home) continue;
+      if (leaver_flock || !is_flock_animal(pl.housing[i].card)) {
+        home_has_keeper = true;
+        break;
+      }
+    }
+    // If a Flock guest leaves (or another non-Flock host remains), keep home occupied; if the host
+    // Herbivore leaves and only Flock guest(s) remain, orphan those guests and vacate the enclosure.
+    if (home_has_keeper) {
+      pl.zoo.buildings[home].occupied = true;
+      return;
+    }
+    for (int i = pl.n_housing - 1; i >= 0; --i) {
+      if (i == h || pl.housing[i].building != home) continue;
+      for (int j = i + 1; j < pl.n_housing; ++j) pl.housing[j - 1] = pl.housing[j];
+      --pl.n_housing;
+      if (i < h) --h;
+    }
+  }
   const CardDef& d = card(pl.housing[h].card);
+  const Building& home_b = pl.zoo.buildings[home];
+  auto can_move_to_home = [&](int b) {
+    if (g_upstream_rules || b == home) return true;
+    const int home_cap = effective_capacity(pl, home_b);
+    for (int i = 0; i < pl.n_housing; ++i) {
+      if (i == h || pl.housing[i].building != b) continue;
+      const CardDef& occ = card(pl.housing[i].card);
+      if (home_cap < occ.enc_standard || !terrain_ok(pl, home_b, occ)) return false;
+    }
+    return true;
+  };
   int fits = -1, sized = -1;
   for (int b = 0; b < pl.zoo.n_buildings; ++b) {
     const Building& bb = pl.zoo.buildings[b];
     if (bb.kind != BuildingKind::kEnclosure || !bb.occupied || effective_capacity(pl, bb) < d.enc_standard) continue;
+    if (!can_move_to_home(b)) continue;
     if (sized < 0 || effective_capacity(pl, bb) < effective_capacity(pl, pl.zoo.buildings[sized])) sized = b;
     if (terrain_ok(pl, bb, d) && (fits < 0 || effective_capacity(pl, bb) < effective_capacity(pl, pl.zoo.buildings[fits]))) fits = b;
   }
@@ -208,7 +256,7 @@ void release_animal(State& s, int p, CardIdx c) {
     for (int i = idx + 1; i < pl.n_housing; ++i) pl.housing[i - 1] = pl.housing[i];
     --pl.n_housing;
   }
-  if (!found) engine_error("release_animal: animal has no housing");
+  if (!found && !is_flock_animal(c)) engine_error("release_animal: animal has no housing");
   pl.appeal = static_cast<std::int16_t>(std::max(0, pl.appeal - card(c).appeal));
   push_discard(s, c, kDiscardVisPublic);
 }
@@ -288,12 +336,12 @@ std::vector<Play> plays(const State& s, int p, bool side2_flag, bool small_only 
         }
         Option o;
         o.head = src.split_head;
-        o.n = 5;
+        o.n = static_cast<std::int8_t>(1 + 2 * h.n_split);
         o.a[0] = static_cast<std::int16_t>(src.ref);
-        o.a[1] = static_cast<std::int16_t>(h.split_b[0]);
-        o.a[2] = static_cast<std::int16_t>(h.split_u[0]);
-        o.a[3] = static_cast<std::int16_t>(h.split_b[1]);
-        o.a[4] = static_cast<std::int16_t>(h.split_u[1]);
+        for (int k = 0; k < h.n_split; ++k) {
+          o.a[1 + 2 * k] = static_cast<std::int16_t>(h.split_b[k]);
+          o.a[2 + 2 * k] = static_cast<std::int16_t>(h.split_u[k]);
+        }
         pl_entry.key = o;
       } else {
         pl_entry.key = opt(src.head, src.ref, h.building);

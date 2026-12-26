@@ -44,7 +44,7 @@ constexpr int kMaxStack = 64;
 // (the Spotted Hyena Compound reveals one card per predator icon in the zoo); checked at startup.
 constexpr int kFrameData = 48;
 constexpr int kMaxTurnDepth = 4;
-constexpr int kMaxAfter = 8;
+constexpr int kMaxAfter = 16;
 constexpr int kMaxProjectsInPlay = kBaseProjects + kProjectsAboveBoard;
 constexpr int kMaxPlayerUniversities = 3;
 
@@ -281,7 +281,7 @@ struct State {
   ProjectTokens project_tokens[kMaxProjectsInPlay + 2];
   std::int8_t donations = 0;
   std::uint8_t partner_zoos_available = 0;  // bit per Continent
-  std::uint8_t universities_available = 0;  // bit per University
+  std::uint16_t universities_available = 0;  // bit per University
   std::int8_t n_bonus_tiles[2] = {};        // per conservation tile space (5, 8)
   std::int8_t bonus_tiles[2][2] = {};
   bool final_card_discarded = false;

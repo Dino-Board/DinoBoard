@@ -14,15 +14,15 @@
       "feature_dim": 0,
       "action_space": 283,
       "num_players": 2,
-      "belief_feature_dim": 2048,
-      "belief_logit_count": 26
+      "belief_feature_dim": 14720,
+      "belief_logit_count": 206
     },
     "wingspan_full180": {
       "feature_dim": 0,
       "action_space": 283,
       "num_players": 2,
-      "belief_feature_dim": 2048,
-      "belief_logit_count": 26
+      "belief_feature_dim": 14720,
+      "belief_logit_count": 206
     }
   }
 }

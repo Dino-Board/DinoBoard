@@ -1,0 +1,28 @@
+{
+  "game_id": "castlecombo",
+  "display_name": "城堡嘉年华",
+  "display_name_en": "Castle Combo (Base + Out of the Oubliette!)",
+  "victory_mode": "winner_takes",
+  "players": {
+    "min": 2,
+    "max": 2
+  },
+  "max_game_plies": 200,
+  "variants": {
+    "castlecombo": {
+      "num_players": 2,
+      "feature_dim": 0,
+      "action_space": 118
+    },
+    "castlecombo_base": {
+      "num_players": 2,
+      "feature_dim": 0,
+      "action_space": 118
+    },
+    "castlecombo_e": {
+      "num_players": 2,
+      "feature_dim": 0,
+      "action_space": 118
+    }
+  }
+}

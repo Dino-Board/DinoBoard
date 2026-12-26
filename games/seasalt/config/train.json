@@ -63,13 +63,17 @@
     "midgame_start": {
       "episode_ratio": 0.15,
       "min_plies": 24,
-      "max_plies": 120,
+      "max_plies": 260,
       "temperature": 0.75,
       "fork_min_choices": 3,
       "fork_max_choices": 8
     },
     "score_head": {
       "loss_weight": 0.5,
+      "scale": 30.0
+    },
+    "score_breakdown_head": {
+      "loss_weight": 0.25,
       "scale": 30.0
     },
     "ema": {

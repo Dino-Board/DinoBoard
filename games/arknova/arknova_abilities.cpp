@@ -561,7 +561,17 @@ void resolve_keyword(State& s, int p, Keyword k, int value, Chance& ch) {
     case Keyword::kMARK: gain(s, p, EffectKind::kEffMark, value > 0 ? value : 1); return;
     case Keyword::kMARKETING: gain(s, p, EffectKind::kEffSponsorForMoney, 1); return;
     case Keyword::kMONKEY_GANG: mw::reveal_until_icon_tuck_bottom(s, p, kIcon_primate, ch); return;
-    case Keyword::kSCUBA_DIVE: mw::push_scuba_dive(s, p, value > 0 ? value : 3, ch); return;
+    case Keyword::kSCUBA_DIVE: {
+      // #551 Loggerhead / #552 Green Sea Turtle: "Scuba Dive X" where X = Sea Animal icons + Reptile
+      // icons in own zoo (BGA verified, also when copied via #547 Symbiosis).
+      int n = value;
+      if (n <= 0) {
+        const IconCounts ic = icons(me);
+        n = ic[kIcon_sea_animal] + ic[kIcon_reptile];
+      }
+      mw::push_scuba_dive(s, p, n, ch);
+      return;
+    }
     case Keyword::kSEA_ANIMAL_MAGNET:
       for (int i = 0; i < kDisplaySize; ++i) {
         if (s.display[i] != kNoCard && is_animal(s.display[i]) && card(s.display[i]).tags[kIcon_sea_animal]) {
@@ -627,9 +637,6 @@ void resolve_interactive_abilities(State& s, int p, CardIdx c, Chance& ch) {
 
 void resolve_abilities(State& s, int p, CardIdx c, Chance& ch) {
   const CardDef& d = card(c);
-  if (s.marine_worlds && d.reef != ReefKind::kReefNone) {
-    mw::push_reef_triggers(s, p, c, ch);
-  }
   for (int i = d.n_abilities - 1; i >= 0; --i) {
     if (!g_upstream_rules && is_interactive_attack(d.abilities[i].keyword)) continue;
     FeedCause cause([&] {
@@ -641,6 +648,9 @@ void resolve_abilities(State& s, int p, CardIdx c, Chance& ch) {
     } else {
       resolve_keyword(s, p, d.abilities[i].keyword, d.abilities[i].value, ch);
     }
+  }
+  if (s.marine_worlds && d.reef != ReefKind::kReefNone) {
+    mw::push_reef_triggers(s, p, c, ch);
   }
 }
 

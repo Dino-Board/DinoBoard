@@ -308,3 +308,71 @@ def schedule_replay_batches(
     batches = max(0, int(math.floor(next_debt / eff_batch + 0.5)))
     next_debt -= batches * eff_batch
     return batches, next_debt
+
+
+_KLENT_Q_WARMSTART_KEYS = {"enabled", "loss_weight", "zero_init_q"}
+
+
+def parse_klent_q_warmstart(train_cfg: dict) -> dict[str, Any] | None:
+    """Parse optional `training.klent_q_warmstart` for Stage-0 AlphaZero warmstarts.
+
+    Trains a `KlentQHead` (and its EMA shadow when `training.ema` is enabled)
+    on full-root-action MCTS Completed-Q targets during `algorithm='alphazero'`
+    so a subsequent `--resume` / `--init-from` transition into `algorithm='klent'`
+    starts with calibrated counterfactual Q(s, a) across both visited and
+    unvisited actions instead of a zero-initialized Q-head wipeout shock.
+
+    Accepted forms:
+      - absent / None / False -> None (disabled)
+      - True -> {"loss_weight": 1.0, "zero_init_q": True}
+      - {"loss_weight": float > 0, "zero_init_q": bool (default True), "enabled": bool (default True)}
+    """
+    raw = train_cfg.get("klent_q_warmstart")
+    if raw is None or raw is False:
+        return None
+    algorithm = parse_algorithm(train_cfg)
+    if isinstance(raw, bool):
+        if algorithm != "alphazero":
+            raise ValueError(
+                f"training.klent_q_warmstart only applies to training.algorithm='alphazero' "
+                f"(got {algorithm!r}); KLENT trains klent_q_head natively via training.klent"
+            )
+        return {"loss_weight": 1.0, "zero_init_q": True}
+    if not isinstance(raw, dict):
+        raise ValueError(
+            f"training.klent_q_warmstart must be a bool or object, got {raw!r}"
+        )
+    extra = set(raw) - _KLENT_Q_WARMSTART_KEYS
+    if extra:
+        raise ValueError(
+            f"training.klent_q_warmstart has unknown keys {sorted(extra)}; "
+            f"allowed={sorted(_KLENT_Q_WARMSTART_KEYS)}"
+        )
+    enabled = raw.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ValueError(
+            f"training.klent_q_warmstart.enabled must be a bool, got {enabled!r}"
+        )
+    if not enabled:
+        return None
+    if algorithm != "alphazero":
+        raise ValueError(
+            f"training.klent_q_warmstart only applies to training.algorithm='alphazero' "
+            f"(got {algorithm!r}); KLENT trains klent_q_head natively via training.klent"
+        )
+    lw_raw = raw.get("loss_weight", 1.0)
+    if isinstance(lw_raw, bool) or not isinstance(lw_raw, (int, float)):
+        raise ValueError(
+            f"training.klent_q_warmstart.loss_weight must be a positive number, got {lw_raw!r}"
+        )
+    loss_weight = float(lw_raw)
+    if not (math.isfinite(loss_weight) and loss_weight > 0.0):
+        raise ValueError(
+            f"training.klent_q_warmstart.loss_weight must be finite > 0, got {loss_weight}"
+        )
+    zero_init_q = raw.get("zero_init_q", True)
+    if not isinstance(zero_init_q, bool):
+        raise ValueError(
+            f"training.klent_q_warmstart.zero_init_q must be a bool, got {zero_init_q!r}"
+        )
+    return {"loss_weight": loss_weight, "zero_init_q": zero_init_q}

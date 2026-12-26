@@ -27,8 +27,9 @@
     },
     "grad_clip_norm": 1.0,
     "weight_decay": 0.0001,
-    "train_batches_per_step": 10,
-    "replay_buffer_size": 500000,
+    "target_replay_ratio": 0.8,
+    "belief_target_replay_ratio": 0.8,
+    "replay_buffer_size": 1310720,
     "compact_replay": {
       "features_dtype": "float16"
     },
@@ -66,22 +67,59 @@
     "opponent_pool_enabled": true,
     "opponent_pool_self_ratio": 0.75,
     "opponent_pool_size": 20,
+    "opponent_pool_target_score": 0.55,
     "inference_precision": "fp16",
     "eval_benchmarks": [
       "heuristic_free"
     ],
+    "mcts_eval_overrides": {
+      "simulations": 2000,
+      "c_puct": 1.4,
+      "fpu_reduction": 0.2,
+      "world_cap": 64,
+      "temperature": 0.0,
+      "opponent_selection": "puct",
+      "search": {}
+    },
     "selfplay_concurrency": {
       "enabled": true,
       "leaf_batch_size": 16,
-      "opponent_pool_max_distinct": 2,
+      "eval_leaf_batch_size": 16,
+      "opponent_pool_max_distinct": 4,
       "evaluator": {
-        "batch_size": 256,
+        "batch_size": 1024,
         "batch_timeout_us": 30,
         "max_queue_size": 32768,
         "intra_op_num_threads": 1,
         "num_inference_threads": 8,
         "providers": []
       }
+    }
+  },
+  "mcts": {
+    "selfplay": {
+      "world_cap": 32,
+      "dirichlet_alpha": 0.0,
+      "dirichlet_total_alpha": 10.83,
+      "dirichlet_shaped": true,
+      "dirichlet_epsilon": 0.25,
+      "root_policy_temperature": {
+        "initial": 1.25,
+        "final": 1.1,
+        "halflife_plies": 18
+      },
+      "simulations": 400,
+      "temperature": 1.0,
+      "temperature_schedule": {
+        "enabled": true,
+        "initial": 0.8,
+        "final": 0.15,
+        "halflife_plies": 18
+      }
+    },
+    "eval": {
+      "simulations": 400,
+      "world_cap": 32
     }
   },
   "heuristic_guidance": {
@@ -93,8 +131,8 @@
   },
   "runtime": {
     "workers": 256,
-    "eval_every": 100,
-    "eval_games": 80,
+    "eval_every": 200,
+    "eval_games": 200,
     "save_every": 50,
     "seed": 20261219
   }

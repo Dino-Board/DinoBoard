@@ -200,7 +200,10 @@ class Mapper {
     private_list_offsets(f_.kind, &n_off, &list_off);
     if (n_off < 0) action_error("private card choice outside a private frame");
     for (int j = 0; j < f_.d[n_off]; ++j) {
-      if (f_.d[list_off + j] == c) return atom::kPrivate + j;
+      if (f_.d[list_off + j] == c) {
+        if (j >= kPrivateCards) action_error("private list longer than its slots");
+        return atom::kPrivate + j;
+      }
     }
     action_error("card not in the private list");
   }

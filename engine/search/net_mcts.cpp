@@ -673,6 +673,63 @@ ActionId choose_root_action(
                                    temperature, rng_seed, top_k, fallback_action);
 }
 
+void populate_root_completed_q(
+    NetMctsStats* stats,
+    int root_player,
+    std::optional<float> fpu_reduction,
+    std::optional<float> root_raw_value) {
+  if (!stats) return;
+  const size_t n = stats->root_actions.size();
+  stats->root_completed_q.assign(n, 0.0f);
+  if (n == 0) return;
+
+  constexpr double kDefaultCompletedQFpu = 0.20;
+  const double eff_fpu =
+      (fpu_reduction && std::isfinite(*fpu_reduction) && *fpu_reduction > 0.0f)
+          ? static_cast<double>(*fpu_reduction)
+          : kDefaultCompletedQFpu;
+
+  const bool has_visits = (stats->root_action_visits.size() == n);
+  const bool has_edges = (stats->root_edge_values.size() == n);
+  const bool has_priors = (stats->root_priors.size() == n);
+  const double uniform_p = 1.0 / static_cast<double>(n);
+
+  double sum_visits = 0.0;
+  double weighted_q = 0.0;
+  double visited_prior = 0.0;
+  for (size_t i = 0; i < n; ++i) {
+    const int vc = has_visits ? stats->root_action_visits[i] : 0;
+    if (vc > 0 && has_edges && root_player >= 0 &&
+        static_cast<size_t>(root_player) < stats->root_edge_values[i].size()) {
+      const double qi = std::clamp(
+          stats->root_edge_values[i][static_cast<size_t>(root_player)], -1.0, 1.0);
+      stats->root_completed_q[i] = static_cast<float>(qi);
+      sum_visits += static_cast<double>(vc);
+      weighted_q += static_cast<double>(vc) * qi;
+      visited_prior += has_priors ? static_cast<double>(stats->root_priors[i]) : uniform_p;
+    }
+  }
+
+  double v_node = 0.0;
+  if (stats->tail_solved) {
+    v_node = std::clamp(stats->best_action_value, -1.0, 1.0);
+  } else if (sum_visits > 0.0) {
+    v_node = std::clamp(weighted_q / sum_visits, -1.0, 1.0);
+  } else if (root_raw_value && std::isfinite(*root_raw_value)) {
+    v_node = std::clamp(static_cast<double>(*root_raw_value), -1.0, 1.0);
+  }
+
+  visited_prior = std::clamp(visited_prior, 0.0, 1.0);
+  const double unvisited_q =
+      std::clamp(v_node - eff_fpu * std::sqrt(visited_prior), -1.0, 1.0);
+  for (size_t i = 0; i < n; ++i) {
+    const int vc = has_visits ? stats->root_action_visits[i] : 0;
+    if (vc <= 0) {
+      stats->root_completed_q[i] = static_cast<float>(unvisited_q);
+    }
+  }
+}
+
 NetMcts::NetMcts(NetMctsConfig cfg) : cfg_(cfg) {
   if (cfg_.fpu_reduction &&
       !(std::isfinite(*cfg_.fpu_reduction) && *cfg_.fpu_reduction >= 0.0f)) {
@@ -946,6 +1003,7 @@ ActionId NetMcts::search_root(
         if (best_idx < stats->root_edge_values.size()) {
           stats->root_edge_values[best_idx] = rv;
         }
+        populate_root_completed_q(stats, actor, cfg_.fpu_reduction);
       }
       return ts.best_action;
     }
@@ -1069,6 +1127,7 @@ ActionId NetMcts::search_root(
       stats->root_values = rv;
       stats->root_edge_values = {rv};
       stats->network_evaluations = 1;
+      populate_root_completed_q(stats, root_player, cfg_.fpu_reduction, root_node.raw_value);
     }
     return root_node.edges[0].action;
   }
@@ -1082,7 +1141,11 @@ ActionId NetMcts::search_root(
   }
   if (stats) stats->root_priors = std::move(raw_root_priors);
   SearchContext ctx{root, rules, value_model, evaluator, cfg_, root_view, parent_seed, t0, stats};
-  return get_search_algorithm(cfg_.search_spec.algorithm).search(ctx);
+  const ActionId chosen = get_search_algorithm(cfg_.search_spec.algorithm).search(ctx);
+  if (stats) {
+    populate_root_completed_q(stats, root_player, cfg_.fpu_reduction, root_node.raw_value);
+  }
+  return chosen;
 }
 
 namespace {

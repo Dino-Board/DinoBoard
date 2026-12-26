@@ -144,6 +144,7 @@ std::optional<Player> DecreeController(const DuelStateData& data,
                                        std::int16_t id) {
   SPIEL_CHECK_GE(id, 1);
   SPIEL_CHECK_LE(id, static_cast<std::int16_t>(generated::kDecrees.size()));
+  if (!data.has_agora()) return std::nullopt;
   const MaterialPlacement& placement =
       data.materials[Material(MaterialKind::kDecree, id)];
   if (placement.zone != Zone::kBoard ||
@@ -457,7 +458,8 @@ std::vector<MaterialIndex> AvailableDraftBuildings(const DuelStateData& data,
     const MaterialPlacement& placement = data.materials[material];
     if (placement.zone != Zone::kDraftPool)
       continue;
-    const auto position = DecodeDraftPosition(placement.position);
+    const auto position =
+        DecodeDraftPosition(placement.position, data.has_agora());
     if (!position || position->age != age)
       continue;
     occupied[position->row][position->column] = true;
@@ -481,7 +483,8 @@ bool HasDraftBuildings(const DuelStateData& data, int age) {
     const MaterialPlacement& placement = data.materials[material];
     if (placement.zone != Zone::kDraftPool)
       continue;
-    const auto position = DecodeDraftPosition(placement.position);
+    const auto position =
+        DecodeDraftPosition(placement.position, data.has_agora());
     if (position && position->age == age)
       return true;
   }
@@ -672,32 +675,40 @@ std::array<int, 10> ScoreCategories(const DuelStateData& data,
         }
       }
     }
-    if (!IsConstructedBy(data, material, player)) {
-      continue;
-    }
-    if (building.guild_reward_wonders) {
-      scores[3] += 2 * std::max(wonder_counts[0], wonder_counts[1]);
-    }
-    if (building.guild_reward_coin_triplets) {
-      scores[3] +=
-          std::max(data.players[0].coins / 3, data.players[1].coins / 3);
-    }
-    if (building.guild_reward_building_types_mask != 0) {
-      std::array<int, 2> matching_counts{};
-      for (std::size_t type = 0; type < building_type_count; ++type) {
-        if ((building.guild_reward_building_types_mask & (1U << type)) != 0) {
-          matching_counts[0] += building_counts[0][type];
-          matching_counts[1] += building_counts[1][type];
-        }
-      }
-      scores[3] += std::max(matching_counts[0], matching_counts[1]);
-    }
   }
-  scores[3] += grand_temple_count >= 3   ? 21
-               : grand_temple_count == 2 ? 12
-               : grand_temple_count == 1 ? 5
-                                         : 0;
-  scores[4] += data.players[player].astarte_coins;
+  if (!data.has_pantheon()) {
+    for (std::int16_t id = 1;
+         id <= static_cast<std::int16_t>(generated::kBuildings.size()); ++id) {
+      const MaterialIndex material = Material(MaterialKind::kBuilding, id);
+      if (!IsConstructedBy(data, material, player)) {
+        continue;
+      }
+      const BuildingData& building = generated::kBuildings[id - 1];
+      if (building.guild_reward_wonders) {
+        scores[3] += 2 * std::max(wonder_counts[0], wonder_counts[1]);
+      }
+      if (building.guild_reward_coin_triplets) {
+        scores[3] +=
+            std::max(data.players[0].coins / 3, data.players[1].coins / 3);
+      }
+      if (building.guild_reward_building_types_mask != 0) {
+        std::array<int, 2> matching_counts{};
+        for (std::size_t type = 0; type < building_type_count; ++type) {
+          if ((building.guild_reward_building_types_mask & (1U << type)) != 0) {
+            matching_counts[0] += building_counts[0][type];
+            matching_counts[1] += building_counts[1][type];
+          }
+        }
+        scores[3] += std::max(matching_counts[0], matching_counts[1]);
+      }
+    }
+  } else {
+    scores[3] += grand_temple_count >= 3   ? 21
+                 : grand_temple_count == 2 ? 12
+                 : grand_temple_count == 1 ? 5
+                                           : 0;
+    scores[4] += data.players[player].astarte_coins;
+  }
   if (IsOwnedBy(data, Material(MaterialKind::kProgress, 6), player)) {
     int progress_count = 0;
     for (std::int16_t id = 1;
@@ -729,11 +740,13 @@ std::array<int, 10> ScoreCategories(const DuelStateData& data,
   }
   scores[7] = data.players[player].coins / 3;
   scores[8] = MilitaryVictoryPoints(data, player);
-  constexpr std::array<int, 6> chamber_points{{1, 2, 3, 3, 2, 1}};
-  for (std::size_t chamber = 0; chamber < chamber_points.size(); ++chamber) {
-    if (data.senate_influence[player][chamber] >
-        data.senate_influence[1 - player][chamber]) {
-      scores[9] += chamber_points[chamber];
+  if (data.has_agora()) {
+    constexpr std::array<int, 6> chamber_points{{1, 2, 3, 3, 2, 1}};
+    for (std::size_t chamber = 0; chamber < chamber_points.size(); ++chamber) {
+      if (data.senate_influence[player][chamber] >
+          data.senate_influence[1 - player][chamber]) {
+        scores[9] += chamber_points[chamber];
+      }
     }
   }
   return scores;
@@ -741,6 +754,7 @@ std::array<int, 10> ScoreCategories(const DuelStateData& data,
 
 bool ControlsAllSenateChambers(const DuelStateData& data, Player player) {
   CheckPlayer(player);
+  if (!data.has_agora()) return false;
   for (std::size_t chamber = 0; chamber < 6; ++chamber) {
     if (data.senate_influence[player][chamber] <=
         data.senate_influence[1 - player][chamber]) {
@@ -757,12 +771,14 @@ int CivilianScore(const DuelStateData& data, Player player) {
       static_cast<std::size_t>(BuildingType::kSenator) + 1;
   int score = StaticVictoryPoints(data, player) +
               data.players[player].coins / 3 +
-              data.players[player].astarte_coins +
+              (data.has_pantheon() ? data.players[player].astarte_coins : 0) +
               MilitaryVictoryPoints(data, player);
-  for (std::size_t chamber = 0; chamber < chamber_points.size(); ++chamber) {
-    if (data.senate_influence[player][chamber] >
-        data.senate_influence[1 - player][chamber]) {
-      score += chamber_points[chamber];
+  if (data.has_agora()) {
+    for (std::size_t chamber = 0; chamber < chamber_points.size(); ++chamber) {
+      if (data.senate_influence[player][chamber] >
+          data.senate_influence[1 - player][chamber]) {
+        score += chamber_points[chamber];
+      }
     }
   }
 
@@ -824,35 +840,37 @@ int CivilianScore(const DuelStateData& data, Player player) {
     }
   }
 
-  for (std::int16_t id = 1;
-       id <= static_cast<std::int16_t>(generated::kBuildings.size()); ++id) {
-    const MaterialIndex material = Material(MaterialKind::kBuilding, id);
-    if (!IsConstructedBy(data, material, player)) {
-      continue;
-    }
-    const BuildingData& building = generated::kBuildings[id - 1];
-    if (building.guild_reward_wonders) {
-      score += 2 * std::max(wonder_counts[0], wonder_counts[1]);
-    }
-    if (building.guild_reward_coin_triplets) {
-      score += std::max(data.players[0].coins / 3, data.players[1].coins / 3);
-    }
-    if (building.guild_reward_building_types_mask != 0) {
-      std::array<int, 2> matching_counts{};
-      for (std::size_t type = 0; type < building_type_count; ++type) {
-        if ((building.guild_reward_building_types_mask & (1U << type)) != 0) {
-          matching_counts[0] += building_counts[0][type];
-          matching_counts[1] += building_counts[1][type];
-        }
+  if (!data.has_pantheon()) {
+    for (std::int16_t id = 1;
+         id <= static_cast<std::int16_t>(generated::kBuildings.size()); ++id) {
+      const MaterialIndex material = Material(MaterialKind::kBuilding, id);
+      if (!IsConstructedBy(data, material, player)) {
+        continue;
       }
-      score += std::max(matching_counts[0], matching_counts[1]);
+      const BuildingData& building = generated::kBuildings[id - 1];
+      if (building.guild_reward_wonders) {
+        score += 2 * std::max(wonder_counts[0], wonder_counts[1]);
+      }
+      if (building.guild_reward_coin_triplets) {
+        score += std::max(data.players[0].coins / 3, data.players[1].coins / 3);
+      }
+      if (building.guild_reward_building_types_mask != 0) {
+        std::array<int, 2> matching_counts{};
+        for (std::size_t type = 0; type < building_type_count; ++type) {
+          if ((building.guild_reward_building_types_mask & (1U << type)) != 0) {
+            matching_counts[0] += building_counts[0][type];
+            matching_counts[1] += building_counts[1][type];
+          }
+        }
+        score += std::max(matching_counts[0], matching_counts[1]);
+      }
     }
+  } else {
+    score += grand_temple_count >= 3   ? 21
+             : grand_temple_count == 2 ? 12
+             : grand_temple_count == 1 ? 5
+                                       : 0;
   }
-
-  score += grand_temple_count >= 3   ? 21
-           : grand_temple_count == 2 ? 12
-           : grand_temple_count == 1 ? 5
-                                     : 0;
   return score;
 }
 

@@ -48,6 +48,12 @@ class NodeHullQinOracle:
 
 
 def _assert_equal_state(st: dict, cpp_legal: list[int], hq: dict, ctx: str) -> None:
+    assert st["extra_salt"] == hq["extraSalt"], f"{ctx}: extra_salt {st['extra_salt']} vs {hq['extraSalt']}"
+    assert st["extra_pepper"] == hq["extraPepper"], f"{ctx}: extra_pepper {st['extra_pepper']} vs {hq['extraPepper']}"
+    if hq["extraPepper"] == 0:
+        assert hq["tableEvent"] == 0, f"{ctx}: expected tableEvent=0 when extraPepper=0"
+        assert hq["eventDeck"] == [], f"{ctx}: expected eventDeck=[] when extraPepper=0"
+        assert st["player_event"] == [0, 0], f"{ctx}: expected player_event=[0,0] when extraPepper=0"
     assert st["is_terminal"] == hq["isFinish"], f"{ctx}: terminal {st['is_terminal']} vs {hq['isFinish']}"
     assert st["round"] == hq["round"], f"{ctx}: round {st['round']} vs {hq['round']}"
     assert st["scores"] == hq["scores"], f"{ctx}: scores {st['scores']} vs {hq['scores']}"
@@ -92,124 +98,156 @@ def _assert_equal_state(st: dict, cpp_legal: list[int], hq: dict, ctx: str) -> N
 
 @pytest.mark.skipif(not DEP_MODULES.exists(), reason="HullQin reference bundle not mounted in /tmp/ssp_ref")
 def test_differential_1200_games_vs_hullqin_oracle() -> None:
-    """1,200 full multi-round 2-player matches to 40 points (0 discrepancies allowed)."""
+    """1,200 full multi-round 2-player matches (300 per rule in {0,1,2,3}) to 40 points (0 discrepancies allowed)."""
     oracle = NodeHullQinOracle()
     counts = {
         "plies": 0, "rounds": 0, "trio": 0, "shield": 0, "crab": 0,
         "swap": 0, "steal_pair": 0, "angel": 0, "keep_event": 0,
         "mermaids_win": 0, "empty_deck": 0, "stop": 0, "last_chance": 0,
-        "events_seen": set(),
+        "events_seen_ep0": set(),
+        "events_seen_ep1": set(),
+        "rounds_by_rule": {0: 0, 1: 0, 2: 0, 3: 0},
+        "games_by_rule": {0: 0, 1: 0, 2: 0, 3: 0},
     }
+    games_per_rule = 300
     try:
-        for g in range(1200):
-            rng = random.Random(20261213 + g)
-            first_p = g % 2
-            init_res = oracle.rpc({"cmd": "init", "seed": 100000 + g * 7919, "firstPlayer": first_p})
-            hq = init_res["snap"]
+        for rule in (0, 1, 2, 3):
+            es = 1 if (rule & 1) else 0
+            ep = 1 if (rule & 2) else 0
+            for idx in range(games_per_rule):
+                g = rule * games_per_rule + idx
+                rng = random.Random(20261213 + g)
+                first_p = idx % 2
+                init_res = oracle.rpc(
+                    {"cmd": "init", "rule": rule, "seed": 100000 + g * 7919, "firstPlayer": first_p}
+                )
+                hq = init_res["snap"]
+                assert len(init_res["setupDeck"]) == (66 if es else 58)
+                assert len(init_res["setupEvents"]) == (12 if ep else 0)
 
-            sess = eng.GameSession(GAME_ID, seed=g + 1, model_path="", use_filter=False)
-            setup_spec = (
-                f"setup {first_p} "
-                + " ".join(map(str, init_res["setupDeck"]))
-                + " "
-                + " ".join(map(str, init_res["setupEvents"]))
-            )
-            sess.load_external_state(setup_spec)
-
-            prev_round = 1
-            step_idx = 0
-            while not sess.is_terminal:
-                st = sess.get_state_dict()
-                cpp_legal = sess.get_legal_actions()
-                counts["events_seen"].add(st["table_event"])
-                _assert_equal_state(st, cpp_legal, hq, f"game={g} step={step_idx} round={st['round']}")
-
-                # Mix pure random (games 0..599) and smart action bias (games 600..1199).
-                if g >= 600 and 172 in cpp_legal:
-                    act = 172
-                elif g >= 600 and (170 in cpp_legal or 171 in cpp_legal) and rng.random() < 0.65:
-                    act = 170 if (170 in cpp_legal and rng.random() < 0.6) else (171 if 171 in cpp_legal else 170)
-                elif g >= 600 and any(59 <= a < 169 for a in cpp_legal) and rng.random() < 0.75:
-                    play_acts = [a for a in cpp_legal if 59 <= a < 169]
-                    act = rng.choice(play_acts)
+                sess = eng.GameSession(GAME_ID, seed=g + 1, model_path="", use_filter=False)
+                if rule == 3 and idx % 2 == 0:
+                    setup_spec = (
+                        f"setup {first_p} "
+                        + " ".join(map(str, init_res["setupDeck"]))
+                        + " "
+                        + " ".join(map(str, init_res["setupEvents"]))
+                    )
                 else:
-                    act = rng.choice(cpp_legal)
-
-                if 173 <= act < 274:
-                    counts["trio"] += 1
-                elif 163 <= act < 169:
-                    counts["shield"] += 1
-                elif 276 <= act < 330:
-                    counts["crab"] += 1
-                elif 330 <= act < 385:
-                    counts["swap"] += 1
-                elif 439 <= act < 540:
-                    counts["steal_pair"] += 1
-                elif act in (540, 541):
-                    counts["angel"] += 1
-                elif 542 <= act < 554:
-                    counts["keep_event"] += 1
-                elif act == 170:
-                    counts["stop"] += 1
-                elif act == 171:
-                    counts["last_chance"] += 1
-                elif act == 172:
-                    counts["mermaids_win"] += 1
-
-                before_opp_hand = st["players"][1 - st["current_player"]]["hand_counts"][:]
-                actor = st["current_player"]
-                opp = 1 - actor
-
-                sess.apply_action(act)
-                hq = oracle.rpc({"cmd": "step", "action": act})["snap"]
-                meta = hq["meta"]
-
-                if meta.get("stoleArch", -1) >= 0:
-                    st_after = sess.get_state_dict()
-                    after_opp_hand = st_after["players"][opp]["hand_counts"]
-                    actual_arch = next(
-                        a for a in range(54) if before_opp_hand[a] - after_opp_hand[a] == 1
+                    events_part = (" " + " ".join(map(str, init_res["setupEvents"]))) if ep else ""
+                    setup_spec = (
+                        f"setup_v2 {es} {ep} {first_p} "
+                        + " ".join(map(str, init_res["setupDeck"]))
+                        + events_part
                     )
-                    sess.load_external_state(
-                        f"sync_steal {actor} {opp} {actual_arch} {meta['stoleArch']}"
+                sess.load_external_state(setup_spec)
+
+                prev_round = 1
+                step_idx = 0
+                while not sess.is_terminal:
+                    st = sess.get_state_dict()
+                    cpp_legal = sess.get_legal_actions()
+                    if ep:
+                        counts["events_seen_ep1"].add(st["table_event"])
+                    else:
+                        counts["events_seen_ep0"].add(st["table_event"])
+                    _assert_equal_state(
+                        st, cpp_legal, hq, f"rule={rule} game={idx} step={step_idx} round={st['round']}"
                     )
 
-                if not hq["isFinish"] and hq["round"] > prev_round:
-                    counts["rounds"] += 1
-                    prev_round = hq["round"]
-                    d_archs = hq["deckArchs"]
-                    ev_deck = hq["eventDeck"]
-                    sync_cmd = (
-                        f"sync_new_round {hq['discardTops'][0]} {hq['discardTops'][1]} "
-                        f"{hq['tableEvent']} {len(d_archs)} "
-                        + " ".join(map(str, d_archs))
-                        + f" {len(ev_deck)} "
-                        + " ".join(map(str, ev_deck))
-                    )
-                    sess.load_external_state(sync_cmd)
-                elif not hq["isFinish"] and meta.get("deckReshuffled"):
-                    d_archs = hq["deckArchs"]
-                    ev_deck = hq["eventDeck"]
-                    sync_cmd = (
-                        f"sync_decks {len(d_archs)} "
-                        + " ".join(map(str, d_archs))
-                        + f" {len(ev_deck)} "
-                        + " ".join(map(str, ev_deck))
-                    )
-                    sess.load_external_state(sync_cmd)
+                    # Mix pure random (first half) and smart action bias (second half).
+                    smart = idx >= (games_per_rule // 2)
+                    if smart and 172 in cpp_legal:
+                        act = 172
+                    elif smart and (170 in cpp_legal or 171 in cpp_legal) and rng.random() < 0.65:
+                        act = 170 if (170 in cpp_legal and rng.random() < 0.6) else (171 if 171 in cpp_legal else 170)
+                    elif smart and any(59 <= a < 169 for a in cpp_legal) and rng.random() < 0.75:
+                        play_acts = [a for a in cpp_legal if 59 <= a < 169]
+                        act = rng.choice(play_acts)
+                    else:
+                        act = rng.choice(cpp_legal)
 
-                counts["plies"] += 1
-                step_idx += 1
+                    if 173 <= act < 274:
+                        counts["trio"] += 1
+                    elif 163 <= act < 169:
+                        counts["shield"] += 1
+                    elif 276 <= act < 330:
+                        counts["crab"] += 1
+                    elif 330 <= act < 385:
+                        counts["swap"] += 1
+                    elif 439 <= act < 540:
+                        counts["steal_pair"] += 1
+                    elif act in (540, 541):
+                        counts["angel"] += 1
+                    elif 542 <= act < 554:
+                        counts["keep_event"] += 1
+                    elif act == 170:
+                        counts["stop"] += 1
+                    elif act == 171:
+                        counts["last_chance"] += 1
+                    elif act == 172:
+                        counts["mermaids_win"] += 1
 
-            st_end = sess.get_state_dict()
-            if st_end["announcement"] == 3:
-                counts["empty_deck"] += 1
-            _assert_equal_state(st_end, [], hq, f"game={g} terminal")
+                    before_opp_hand = st["players"][1 - st["current_player"]]["hand_counts"][:]
+                    actor = st["current_player"]
+                    opp = 1 - actor
+
+                    sess.apply_action(act)
+                    hq = oracle.rpc({"cmd": "step", "action": act})["snap"]
+                    meta = hq["meta"]
+
+                    if meta.get("stoleArch", -1) >= 0:
+                        st_after = sess.get_state_dict()
+                        after_opp_hand = st_after["players"][opp]["hand_counts"]
+                        actual_arch = next(
+                            a for a in range(54) if before_opp_hand[a] - after_opp_hand[a] == 1
+                        )
+                        sess.load_external_state(
+                            f"sync_steal {actor} {opp} {actual_arch} {meta['stoleArch']}"
+                        )
+
+                    if not hq["isFinish"] and hq["round"] > prev_round:
+                        counts["rounds"] += 1
+                        counts["rounds_by_rule"][rule] += 1
+                        prev_round = hq["round"]
+                        d_archs = hq["deckArchs"]
+                        ev_deck = hq["eventDeck"]
+                        ev_tail = (" " + " ".join(map(str, ev_deck))) if ev_deck else ""
+                        sync_cmd = (
+                            f"sync_new_round {hq['discardTops'][0]} {hq['discardTops'][1]} "
+                            f"{hq['tableEvent']} {len(d_archs)} "
+                            + " ".join(map(str, d_archs))
+                            + f" {len(ev_deck)}{ev_tail}"
+                        )
+                        sess.load_external_state(sync_cmd)
+                    elif not hq["isFinish"] and meta.get("deckReshuffled"):
+                        d_archs = hq["deckArchs"]
+                        ev_deck = hq["eventDeck"]
+                        ev_tail = (" " + " ".join(map(str, ev_deck))) if ev_deck else ""
+                        sync_cmd = (
+                            f"sync_decks {len(d_archs)} "
+                            + " ".join(map(str, d_archs))
+                            + f" {len(ev_deck)}{ev_tail}"
+                        )
+                        sess.load_external_state(sync_cmd)
+
+                    counts["plies"] += 1
+                    step_idx += 1
+
+                st_end = sess.get_state_dict()
+                if st_end["announcement"] == 3:
+                    counts["empty_deck"] += 1
+                _assert_equal_state(st_end, [], hq, f"rule={rule} game={idx} terminal")
+                counts["games_by_rule"][rule] += 1
     finally:
         oracle.close()
 
     assert counts["plies"] > 80000
-    assert counts["events_seen"] == set(range(1, 13))
+    assert counts["events_seen_ep0"] == {0}
+    assert counts["events_seen_ep1"] == set(range(1, 13))
+    for r in (0, 1, 2, 3):
+        assert counts["games_by_rule"][r] == games_per_rule
+        assert counts["rounds_by_rule"][r] > 0
     for k in ("trio", "shield", "crab", "swap", "steal_pair", "angel", "keep_event", "stop", "last_chance"):
         assert counts[k] > 0, f"Expected positive coverage for {k}, got 0"
 

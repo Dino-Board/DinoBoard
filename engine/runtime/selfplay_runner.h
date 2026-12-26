@@ -30,6 +30,10 @@ struct SelfplaySample {
   ActionId action_id = -1;
   std::vector<ActionId> policy_action_ids{};
   std::vector<int> policy_action_visits{};
+  // Per-action Completed-Q values in [-1, 1] aligned 1-to-1 with
+  // `policy_action_ids` on MCTS-searched and MctsPVHeuristic-guided plies
+  // (empty on rule-heuristic and unsearched plies).
+  std::vector<float> policy_action_q_values{};
   std::vector<float> features{};
   std::vector<float> legal_mask{};
   float z = 0.0f;

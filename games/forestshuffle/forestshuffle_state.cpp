@@ -6,6 +6,7 @@
 #include <stdexcept>
 
 #include "../../engine/core/masked_state.h"
+#include "../../engine/core/rng_salt.h"
 #include "../../engine/core/schema_hash.h"
 #include "../../engine/core/viz_runtime.h"
 
@@ -73,12 +74,40 @@ enum : viz::FieldId {
   kVoleAllowed,
   kDeck,
   kInitialRemoved,
+  kHasAlpine,
+  kHasWoodland,
+  kFieldCount,
 };
 
 inline std::size_t at(int i) { return static_cast<std::size_t>(i); }
 
-void init_empty_data(ForestShuffleData& d) {
+constexpr std::uint8_t resolve_fixed_expansion_mask(ForestShuffleMixMode mode) noexcept {
+  switch (mode) {
+    case ForestShuffleMixMode::kFixedBase:
+      return kExpNone;
+    case ForestShuffleMixMode::kFixedAlpine:
+      return kExpAlpine;
+    case ForestShuffleMixMode::kFixedWoodland:
+      return kExpWoodland;
+    case ForestShuffleMixMode::kFixedBoth:
+    case ForestShuffleMixMode::kMixAll:
+      return kExpBoth;
+  }
+  return kExpBoth;
+}
+
+std::uint8_t resolve_expansion_mask_for_seed(ForestShuffleMixMode mode, std::uint64_t seed) noexcept {
+  if (mode == ForestShuffleMixMode::kMixAll) {
+    return static_cast<std::uint8_t>(
+        board_ai::rng::derive_subseed(seed, "forestshuffle.expansion_mask") & 0x3ULL);
+  }
+  return resolve_fixed_expansion_mask(mode);
+}
+
+void init_empty_data(ForestShuffleData& d, bool has_alpine = true, bool has_woodland = true) {
   d = ForestShuffleData{};
+  d.has_alpine = has_alpine ? 1 : 0;
+  d.has_woodland = has_woodland ? 1 : 0;
   d.pending_q_type.fill(kPendNone);
   d.pending_q_arg.fill(-1);
   d.clearing.fill(0);
@@ -174,15 +203,27 @@ const viz::VisibilitySchema& ForestShuffleState::schema() {
     viz::declare_field(sc, "vole_allowed", viz::owner_only_first_axis({kNumPlayers, kNumCards}, kNumPlayers));
     viz::declare_field(sc, "deck", viz::all_hidden({kDeckInitSize}, kNumPlayers));
     viz::declare_field(sc, "initial_removed", viz::all_hidden({kNumCards}, kNumPlayers));
+    viz::declare_field(sc, "has_alpine", viz::all_public({}, kNumPlayers));
+    viz::declare_field(sc, "has_woodland", viz::all_public({}, kNumPlayers));
+    if (sc.fields.size() != static_cast<std::size_t>(kFieldCount)) {
+      throw std::logic_error("ForestShuffleState::schema field count mismatch");
+    }
     return sc;
   }();
   return s;
 }
 
-ForestShuffleState::ForestShuffleState() { reset_with_seed(0xF05E5701ULL); }
+ForestShuffleState::ForestShuffleState(ForestShuffleMixMode mode)
+    : mix_mode_(mode) {
+  reset_with_seed(0xF05E5701ULL);
+}
 
 void ForestShuffleState::reset_with_seed(std::uint64_t seed) {
   IGameState::reset_step_count_base();
+  const std::uint8_t exp_mask = resolve_expansion_mask_for_seed(mix_mode_, seed);
+  const bool has_alpine = (exp_mask & kExpAlpine) != 0;
+  const bool has_woodland = (exp_mask & kExpWoodland) != 0;
+
   std::mt19937_64 rng;
   rng.seed(seed);
   auto fy_shuffle = [&rng](auto& vec) {
@@ -192,62 +233,89 @@ void ForestShuffleState::reset_with_seed(std::uint64_t seed) {
     }
   };
 
-  // Collect all 230 non-winter cards (Base 158 + Alpine 36 + Woodland Edge 36) and shuffle.
+  // Collect active non-winter cards in ascending cid order and shuffle.
+  const int playable_pool = playable_pool_for_mode(has_alpine, has_woodland);
   std::vector<int> playable;
-  playable.reserve(kNumPlayableCards);
+  playable.reserve(at(playable_pool));
   for (int c = 0; c < kNumCards; ++c) {
-    if (!is_winter_card(c)) playable.push_back(c);
+    if (!is_winter_card(c) && is_card_active_in_mode(c, has_alpine, has_woodland)) {
+      playable.push_back(c);
+    }
   }
   fy_shuffle(playable);
 
-  // Remove first 90 face-down (BGA CARD_TO_REMOVE[2 expansions][2p] = 90).
-  std::array<int, kRemovedAtSetup> removed{};
-  for (int i = 0; i < kRemovedAtSetup; ++i) removed[at(i)] = playable[at(i)];
+  // Remove face-down at setup (BGA 2P: 30 / 55 / 55 / 90).
+  const int removed_count = removed_at_setup_for_mode(has_alpine, has_woodland);
+  std::vector<int> removed(at(removed_count));
+  for (int i = 0; i < removed_count; ++i) removed[at(i)] = playable[at(i)];
 
-  // Remaining 140 cards: bottom intdiv(140,3)=46 + 2 winter cards shuffled (=48),
-  // 3rd winter on top (idx 48), top 94 cards stacked above -> 143 total.
-  constexpr int kBottomNonWinter = 46;
+  // Build 3-winter deck: bottom intdiv(remaining, 3) + 2 winter cards shuffled,
+  // 3rd winter card stacked on top at winter1_idx, remaining non-winter cards above.
+  const int bottom_nw = bottom_non_winter_for_mode(has_alpine, has_woodland);
+  const int winter1_idx = winter1_deck_idx_for_mode(has_alpine, has_woodland);
+  const int deck_init = deck_init_size_for_mode(has_alpine, has_woodland);
   std::vector<int> bottom;
-  bottom.reserve(kBottomNonWinter + 2);
-  for (int i = 0; i < kBottomNonWinter; ++i) bottom.push_back(playable[at(kRemovedAtSetup + i)]);
+  bottom.reserve(at(bottom_nw + 2));
+  for (int i = 0; i < bottom_nw; ++i) bottom.push_back(playable[at(removed_count + i)]);
   bottom.push_back(kWinterCardFirst);      // 66
   bottom.push_back(kWinterCardFirst + 1);  // 67
   fy_shuffle(bottom);
 
-  std::array<int, kDeckInitSize> deck_143{};
-  for (int i = 0; i < kBottomNonWinter + 2; ++i) deck_143[at(i)] = bottom[at(i)];
-  deck_143[at(kWinter1DeckIdx)] = kWinterCardLast;  // 68 at idx 48
-  constexpr int kTopNonWinter = (kNumPlayableCards - kRemovedAtSetup) - kBottomNonWinter;  // 94
-  for (int i = 0; i < kTopNonWinter; ++i) {
-    deck_143[at(kWinter1DeckIdx + 1 + i)] = playable[at(kRemovedAtSetup + kBottomNonWinter + i)];
+  std::vector<int> deck_cards(at(deck_init));
+  for (int i = 0; i < bottom_nw + 2; ++i) deck_cards[at(i)] = bottom[at(i)];
+  deck_cards[at(winter1_idx)] = kWinterCardLast;  // 68 at winter1_idx (44 or 48)
+  const int top_nw = (playable_pool - removed_count) - bottom_nw;
+  for (int i = 0; i < top_nw; ++i) {
+    deck_cards[at(winter1_idx + 1 + i)] = playable[at(removed_count + bottom_nw + i)];
   }
 
-  reset_from_setup(removed, deck_143);
+  reset_from_setup(removed, deck_cards, has_alpine, has_woodland);
 }
 
-void ForestShuffleState::reset_from_setup(const std::array<int, kRemovedAtSetup>& removed_90,
-                                          const std::array<int, kDeckInitSize>& deck_143) {
+void ForestShuffleState::reset_from_setup(const std::vector<int>& removed,
+                                          const std::vector<int>& deck_cards,
+                                          bool has_alpine,
+                                          bool has_woodland) {
+  if (static_cast<int>(deck_cards.size()) < kNumPlayers * kStartHandSize ||
+      static_cast<int>(deck_cards.size()) > kDeckInitSize) {
+    throw std::invalid_argument("forestshuffle: invalid deck_cards size in reset_from_setup");
+  }
   IGameState::reset_step_count_base();
-  init_empty_data(data);
+  init_empty_data(data, has_alpine, has_woodland);
   undo_stack_.clear();
 
-  for (int c : removed_90) data.initial_removed[at(c)] = 1;
+  for (int c : removed) {
+    if (c < 0 || c >= kNumCards) {
+      throw std::invalid_argument("forestshuffle: invalid removed card id in reset_from_setup");
+    }
+    data.initial_removed[at(c)] = 1;
+  }
 
-  int top = kDeckInitSize;
+  int top = static_cast<int>(deck_cards.size());
   for (int p = 0; p < kNumPlayers; ++p) {
     for (int k = 0; k < kStartHandSize; ++k) {
-      const int c = deck_143[at(--top)];
+      const int c = deck_cards[at(--top)];
+      if (c < 0 || c >= kNumCards) {
+        throw std::invalid_argument("forestshuffle: invalid hand card id in reset_from_setup");
+      }
       data.hand_cards[at(p)][at(c)] = 1;
     }
     data.hand_count[at(p)] = kStartHandSize;
   }
-  data.deck_size = static_cast<std::int16_t>(top);  // 131
-  for (int i = 0; i < top; ++i) data.deck[at(i)] = static_cast<std::int16_t>(deck_143[at(i)]);
+  data.deck_size = static_cast<std::int16_t>(top);
+  for (int i = 0; i < top; ++i) data.deck[at(i)] = static_cast<std::int16_t>(deck_cards[at(i)]);
   data.current_player = 0;
   data.phase = kPhaseMain;
   data.turn_number = 1;
 
   viz::init_viz(*this, schema());
+}
+
+void ForestShuffleState::reset_from_setup(const std::array<int, kRemovedAtSetup>& removed_90,
+                                          const std::array<int, kDeckInitSize>& deck_143) {
+  const std::vector<int> removed(removed_90.begin(), removed_90.end());
+  const std::vector<int> deck_cards(deck_143.begin(), deck_143.end());
+  reset_from_setup(removed, deck_cards, true, true);
 }
 
 StateHash64 ForestShuffleState::state_hash() const {
@@ -294,6 +362,8 @@ void ForestShuffleState::hash_field_slot(Hasher& h, viz::FieldId fid, const std:
     case kScoreTopBot:          h.add(d.score_top_bot[at(idx[0])] + 149); return;
     case kScoreLeftRight:       h.add(d.score_left_right[at(idx[0])] + 151); return;
     case kScoreCave:            h.add(d.score_cave[at(idx[0])] + 157); return;
+    case kHasAlpine:            h.add(d.has_alpine + 163); return;
+    case kHasWoodland:          h.add(d.has_woodland + 167); return;
     default:                    return;
   }
 }
@@ -488,6 +558,8 @@ std::any ForestShuffleState::read_field_slot(viz::FieldId fid, const std::vector
     case kVoleAllowed:          return std::any(static_cast<int>(d.vole_allowed[at(idx[0])][at(idx[1])]));
     case kDeck:                 return std::any(static_cast<int>(d.deck[at(idx[0])]));
     case kInitialRemoved:       return std::any(static_cast<int>(d.initial_removed[at(idx[0])]));
+    case kHasAlpine:            return std::any(static_cast<int>(d.has_alpine));
+    case kHasWoodland:          return std::any(static_cast<int>(d.has_woodland));
   }
   return {};
 }
@@ -561,6 +633,8 @@ void ForestShuffleState::write_field_slot(viz::FieldId fid, const std::vector<in
     case kVoleAllowed:          d.vole_allowed[at(idx[0])][at(idx[1])] = as_i8(); return;
     case kDeck:                 d.deck[at(idx[0])] = as_i16(); return;
     case kInitialRemoved:       d.initial_removed[at(idx[0])] = as_i8(); return;
+    case kHasAlpine:            d.has_alpine = as_i8(); return;
+    case kHasWoodland:          d.has_woodland = as_i8(); return;
   }
 }
 

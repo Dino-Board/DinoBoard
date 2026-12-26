@@ -54,6 +54,7 @@ from .config import (
     compute_schedule_ratio,
     parse_algorithm,
     parse_compact_replay,
+    parse_klent_q_warmstart,
     parse_midgame_start,
     parse_opening_exploration,
     parse_replay_schedule,
@@ -69,6 +70,7 @@ from .cpo import (
     split_cpo_episodes,
 )
 from .klent import KlentQHead, KlentSelfplayWrapper, KlentTrainer, compute_klent_alpha, parse_klent_config
+from .game_ids import is_team_2v2_game
 from .mcts_profile import MctsProfile, apply_profile_overrides, max_game_plies, profile_as_dict, resolve_profile
 from .model import (
     BELIEF_SEQUENCE_LOSS,
@@ -116,6 +118,7 @@ from .selfplay_eval import (
     executed_simulations,
     format_match_result,
     heuristic_simulations,
+    infer_compatible_encoder_variant,
     outcome_label,
     policy_diversity_stats,
     rotate_z_values,
@@ -187,6 +190,35 @@ def densify_policies(rows: list[tuple[np.ndarray, np.ndarray]], action_space: in
     return out
 
 
+def sparse_completed_q(
+    action_ids: list[int] | np.ndarray,
+    q_values: list[float] | tuple[float, ...] | np.ndarray,
+    action_space: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Completed-Q targets as (action ids, q_values) filtered to [0, action_space)."""
+    if len(q_values) != len(action_ids) or len(action_ids) == 0:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32)
+    keep = [(int(a), float(q)) for a, q in zip(action_ids, q_values) if 0 <= int(a) < action_space]
+    if not keep:
+        return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32)
+    ids = np.fromiter((a for a, _ in keep), dtype=np.int64, count=len(keep))
+    vals = np.fromiter((q for _, q in keep), dtype=np.float32, count=len(keep))
+    return ids, vals
+
+
+def densify_completed_q(
+    rows: list[tuple[np.ndarray, np.ndarray]], action_space: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Turn sparse (ids, q_values) rows into dense (q_vals [B, A], q_mask [B, A])."""
+    q_vals = np.zeros((len(rows), action_space), dtype=np.float32)
+    q_mask = np.zeros((len(rows), action_space), dtype=np.float32)
+    for i, (ids, vals) in enumerate(rows):
+        if len(ids) > 0:
+            q_vals[i, ids] = vals
+            q_mask[i, ids] = 1.0
+    return q_vals, q_mask
+
+
 def rows_to_tensor(rows: np.ndarray, device) -> torch.Tensor:
     return torch.from_numpy(rows).to(device=device, dtype=torch.float32, non_blocking=(torch.device(device).type == "cuda"))
 
@@ -223,18 +255,28 @@ def _forward_az_losses(
     breakdown_targets: torch.Tensor | None,
     breakdown_loss_weight: float,
     use_amp: bool,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    q_head: KlentQHead | None = None,
+    q_targets: torch.Tensor | None = None,
+    q_valid_mask: torch.Tensor | None = None,
+    q_loss_weight: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
     amp_enabled = use_amp and features.is_cuda
     has_aux = score_head is not None or breakdown_head is not None
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
-        if has_aux:
+        if q_head is not None:
+            policy_logits, value_pred, embedding, q_pred = q_head.forward_all(net, features)
+            score_pred = score_head(embedding) if score_head is not None else None
+            breakdown_pred = breakdown_head(embedding) if breakdown_head is not None else None
+        elif has_aux:
             policy_logits, value_pred, embedding = net.forward_with_embedding(features)
             score_pred = score_head(embedding) if score_head is not None else None
             breakdown_pred = breakdown_head(embedding) if breakdown_head is not None else None
+            q_pred = None
         else:
             policy_logits, value_pred = net(features)
             score_pred = None
             breakdown_pred = None
+            q_pred = None
 
     policy_logits = policy_logits.float()
     value_pred = value_pred.float()
@@ -254,7 +296,18 @@ def _forward_az_losses(
         assert breakdown_pred is not None and breakdown_targets is not None
         breakdown_loss = torch.nn.functional.mse_loss(breakdown_pred.float(), breakdown_targets)
         loss = loss + breakdown_loss_weight * breakdown_loss
-    return loss, policy_loss, value_loss, score_loss, breakdown_loss
+    q_loss = None
+    if q_head is not None:
+        assert q_pred is not None and q_targets is not None
+        mask_q = q_valid_mask.float() if q_valid_mask is not None else (
+            legal_mask.float() if legal_mask is not None else torch.ones_like(q_targets)
+        )
+        row_cnt = mask_q.sum(dim=-1)
+        row_mse = (((q_pred.float() - q_targets) ** 2) * mask_q).sum(dim=-1) / row_cnt.clamp_min(1.0)
+        valid_rows = row_cnt > 0
+        q_loss = row_mse[valid_rows].mean() if valid_rows.any() else row_mse.sum() * 0.0
+        loss = loss + q_loss_weight * q_loss
+    return loss, policy_loss, value_loss, score_loss, breakdown_loss, q_loss
 
 
 def train_step(
@@ -283,7 +336,7 @@ def train_step(
     for h in aux_heads:
         h.train()
 
-    loss, policy_loss, value_loss, score_loss, breakdown_loss = _forward_az_losses(
+    loss, policy_loss, value_loss, score_loss, breakdown_loss, _ = _forward_az_losses(
         net, features, policy_targets, value_targets, legal_mask,
         score_head=score_head, score_targets=score_targets, score_loss_weight=score_loss_weight,
         breakdown_head=breakdown_head, breakdown_targets=breakdown_targets, breakdown_loss_weight=breakdown_loss_weight,
@@ -326,15 +379,20 @@ def score_breakdown_targets(breakdown: list[float], player: int, num_players: in
 
 
 def score_margin_targets(final_scores: list[float], player: int, num_players: int,
-                         scale: float) -> list[float]:
+                         scale: float, *, team_2v2: bool = False) -> list[float]:
     """Seat-rotated (like the value target) score margins: each seat's final
-    score minus the best other seat's, divided by `scale`."""
+    score minus the best other seat's, divided by `scale`. For 4p 2v2
+    (seats 0&2 vs 1&3), the teammate `(p + 2) % 4` is excluded."""
     if len(final_scores) != num_players:
         raise ValueError(
             f"final_scores has {len(final_scores)} entries, expected {num_players}")
+    is_2v2 = bool(team_2v2 and num_players == 4)
     margins = []
     for p in range(num_players):
-        best_other = max(final_scores[q] for q in range(num_players) if q != p)
+        if is_2v2:
+            best_other = max(final_scores[(p + 1) % 4], final_scores[(p + 3) % 4])
+        else:
+            best_other = max(final_scores[q] for q in range(num_players) if q != p)
         margins.append((final_scores[p] - best_other) / scale)
     return rotate_z_values(margins, player, num_players)
 
@@ -366,6 +424,7 @@ def run_training_loop(
     train_cfg = train_config["training"]
     action_space = game_config["action_space"]
     feature_dim = game_config["feature_dim"]
+    team_2v2 = is_team_2v2_game(game_id)
     if "num_players" not in game_config:
         raise KeyError(
             "game_config missing 'num_players'. Inject from engine.game_metadata(game_id) "
@@ -652,14 +711,24 @@ def run_training_loop(
             logger.info("score_breakdown_head: freshly initialized")
     ppo_cfg = parse_ppo_config(train_cfg)
     klent_cfg = parse_klent_config(train_cfg)
+    q_warm_cfg = parse_klent_q_warmstart(train_cfg)
+    q_sup_weight = 0.0
     klent_q_head: KlentQHead | None = None
-    if klent_cfg is not None:
-        klent_q_head = KlentQHead(net, action_space, zero_init=klent_cfg.zero_init_q).to(device)
+    if klent_cfg is not None or q_warm_cfg is not None:
+        q_zero_init = klent_cfg.zero_init_q if klent_cfg is not None else q_warm_cfg["zero_init_q"]
+        q_sup_weight = klent_cfg.q_loss_weight if klent_cfg is not None else q_warm_cfg["loss_weight"]
+        klent_q_head = KlentQHead(net, action_space, zero_init=q_zero_init).to(device)
         if resume_ckpt is not None and "klent_q_head_state_dict" in resume_ckpt:
             klent_q_head.load_state_dict(resume_ckpt["klent_q_head_state_dict"])
             logger.info("Resume: KLENT Q-head restored")
+        elif init_ckpt is not None and "klent_q_head_state_dict" in init_ckpt:
+            klent_q_head.load_state_dict(init_ckpt["klent_q_head_state_dict"])
+            logger.info("Initialized klent_q_head weights from --init-from checkpoint")
         else:
-            logger.info(f"klent_q_head: freshly initialized (zero_init={klent_cfg.zero_init_q})")
+            logger.info(
+                f"klent_q_head: freshly initialized (zero_init={q_zero_init}, "
+                f"warmstart={q_warm_cfg is not None})"
+            )
     cpo_cfg = (klent_cfg.cpo if klent_cfg is not None else None) or (
         ppo_cfg.cpo if ppo_cfg is not None else None
     )
@@ -673,6 +742,7 @@ def run_training_loop(
             with_q_heads=(klent_cfg is not None),
             zero_init_q=(klent_cfg.zero_init_q if klent_cfg is not None else True),
             init_noise_std=cpo_cfg.init_noise_std,
+            leader_q_head=klent_q_head,
         ).to(device)
         if resume_ckpt is not None and "cpo_heads_state_dict" in resume_ckpt:
             cpo_heads.load_state_dict(resume_ckpt["cpo_heads_state_dict"])
@@ -710,6 +780,8 @@ def run_training_loop(
         ema_klent_q_head = copy.deepcopy(klent_q_head).requires_grad_(False)
         if resume_ckpt is not None and "ema_klent_q_head_state_dict" in resume_ckpt:
             ema_klent_q_head.load_state_dict(resume_ckpt["ema_klent_q_head_state_dict"])
+        elif init_ckpt is not None and "ema_klent_q_head_state_dict" in init_ckpt:
+            ema_klent_q_head.load_state_dict(init_ckpt["ema_klent_q_head_state_dict"])
     ema_cpo_heads: CpoFollowerHeads | None = None
     if ema_net is not None and cpo_heads is not None:
         ema_cpo_heads = copy.deepcopy(cpo_heads).requires_grad_(False)
@@ -1016,7 +1088,7 @@ def run_training_loop(
             features_to_tensor=_ppo_features,
             score_head=score_head, score_loss_weight=score_loss_weight,
             score_targets=(lambda ep, seat: score_margin_targets(
-                ep["final_scores"], seat, num_players, score_scale)) if score_head is not None else None,
+                ep["final_scores"], seat, num_players, score_scale, team_2v2=team_2v2)) if score_head is not None else None,
             devices=train_devices,
             variable_token_dim=variable_token_dim,
             amp_mode=str(train_cfg.get("on_policy_amp", train_cfg.get("ppo_amp", "auto"))),
@@ -1026,7 +1098,8 @@ def run_training_loop(
                     "ppo_microbatch_size",
                     512 if variable_token_dim > 0 else max(ppo_cfg.minibatch_size, 512),
                 ),
-            )))
+            )),
+            team_2v2=team_2v2)
         if resume_ckpt is not None and "ppo_state" in resume_ckpt:
             ppo_trainer.load_state_dict(resume_ckpt["ppo_state"], net)
             logger.info(f"Resume: PPO state restored (started at step {ppo_trainer.start_step})")
@@ -1065,7 +1138,7 @@ def run_training_loop(
             features_to_tensor=_klent_features,
             score_head=score_head, score_loss_weight=score_loss_weight,
             score_targets=(lambda ep, seat: score_margin_targets(
-                ep["final_scores"], seat, num_players, score_scale)) if score_head is not None else None,
+                ep["final_scores"], seat, num_players, score_scale, team_2v2=team_2v2)) if score_head is not None else None,
             devices=train_devices,
             variable_token_dim=variable_token_dim,
             amp_mode=str(train_cfg.get("on_policy_amp", train_cfg.get("klent_amp", "auto"))),
@@ -1077,7 +1150,8 @@ def run_training_loop(
                 ),
             )),
             augmenter=augmenter,
-            augment_rng=augment_rng)
+            augment_rng=augment_rng,
+            team_2v2=team_2v2)
         if resume_ckpt is not None and "klent_state" in resume_ckpt:
             klent_trainer.load_state_dict(resume_ckpt["klent_state"])
             logger.info(
@@ -1108,6 +1182,7 @@ def run_training_loop(
                     has_score_target=score_head is not None,
                     has_breakdown_target=breakdown_head is not None,
                     breakdown_categories=breakdown_categories,
+                    has_q_target=(klent_q_head is not None),
                 )
             )
         elif buf_path.exists():
@@ -1878,6 +1953,8 @@ def run_training_loop(
                     for bs in ep.get("belief_samples", []):
                         if latest_seat is not None and bs["observer"] != latest_seat:
                             continue
+                        if belief_loss_kind == BELIEF_SEQUENCE_LOSS and not any(bs["alive_per_opp"]):
+                            continue
                         belief_buffer.append((
                             bs["features"],
                             bs["hand_counts"],   # [N-1][K]
@@ -1935,14 +2012,23 @@ def run_training_loop(
                         if not isinstance(mask, np.ndarray):
                             mask = np.asarray(mask, dtype=np.uint8)
                         score_target = (
-                            score_margin_targets(ep["final_scores"], player, num_players, score_scale)
+                            score_margin_targets(ep["final_scores"], player, num_players, score_scale, team_2v2=team_2v2)
                             if score_head is not None else None)
                         breakdown_target = (
                             score_breakdown_targets(ep["final_score_breakdown"], player, num_players,
                                                     breakdown_categories, breakdown_scale)
                             if breakdown_head is not None else None)
-                        replay_buffer.append((feats, policy, z_rotated, mask, score_target,
-                                              breakdown_target))
+                        if klent_q_head is not None:
+                            q_target = sparse_completed_q(
+                                sample["policy_action_ids"],
+                                sample.get("policy_action_q_values", ()),
+                                action_space,
+                            )
+                            replay_buffer.append((feats, policy, z_rotated, mask, score_target,
+                                                  breakdown_target, q_target))
+                        else:
+                            replay_buffer.append((feats, policy, z_rotated, mask, score_target,
+                                                  breakdown_target))
                         step_samples += 1
                         trained_samples.append(sample)
             # Search diversity of the plies that became training samples: is
@@ -2029,12 +2115,16 @@ def run_training_loop(
                     score_head.train()
                 if breakdown_head is not None:
                     breakdown_head.train()
+                if klent_q_head is not None:
+                    klent_q_head.train()
                 az_all_params = list(net.parameters())
                 if score_head is not None:
                     az_all_params.extend(score_head.parameters())
                 if breakdown_head is not None:
                     az_all_params.extend(breakdown_head.parameters())
-                acc_t = torch.zeros(5, device=device, dtype=torch.float64)
+                if klent_q_head is not None:
+                    az_all_params.extend(klent_q_head.parameters())
+                acc_t = torch.zeros(6, device=device, dtype=torch.float64)
                 t_train_start = time.perf_counter()
                 for b in range(train_batches):
                     idx = torch.randint(n, (min(batch_size, n),)).tolist()
@@ -2053,7 +2143,7 @@ def run_training_loop(
                     for sub in sub_batches:
                         # One random board symmetry per example, applied to its
                         # features and to every action-indexed row (policy, legal
-                        # mask); values and scores are invariant.
+                        # mask, completed-Q targets); values and scores are invariant.
                         sym = augmenter.sample(augment_rng, len(sub)) if augmenter is not None else None
                         if variable_token_dim:
                             feats_np = pad_token_rows([s[0] for s in sub], variable_token_dim)
@@ -2071,7 +2161,12 @@ def run_training_loop(
                             mask_np = np.stack([s[3] for s in sub])
                         else:
                             mask_np = np.asarray([s[3] for s in sub], dtype=np.float32)
-                        if sym is not None:
+                        if klent_q_head is not None:
+                            q_vals_np, q_mask_np = densify_completed_q([s[6] for s in sub], action_space)
+                            if sym is not None:
+                                feats_np, (policy_np, mask_np, q_vals_np, q_mask_np) = augmenter.transform(
+                                    feats_np, [policy_np, mask_np, q_vals_np, q_mask_np], sym)
+                        elif sym is not None:
                             feats_np, (policy_np, mask_np) = augmenter.transform(
                                 feats_np, [policy_np, mask_np], sym)
                         feat_tensor = rows_to_tensor(feats_np, device)
@@ -2087,7 +2182,9 @@ def run_training_loop(
                         if breakdown_head is not None:
                             breakdown_tensor = rows_to_tensor(
                                 np.asarray([s[5] for s in sub], dtype=np.float32), device)
-                        loss, p_loss, v_loss, s_loss, bd_loss = _forward_az_losses(
+                        q_targets_tensor = rows_to_tensor(q_vals_np, device) if klent_q_head is not None else None
+                        q_valid_mask_tensor = rows_to_tensor(q_mask_np, device) if klent_q_head is not None else None
+                        loss, p_loss, v_loss, s_loss, bd_loss, q_loss = _forward_az_losses(
                             net,
                             feat_tensor,
                             policy_tensor,
@@ -2100,6 +2197,10 @@ def run_training_loop(
                             breakdown_targets=breakdown_tensor,
                             breakdown_loss_weight=breakdown_loss_weight,
                             use_amp=az_use_amp,
+                            q_head=klent_q_head,
+                            q_targets=q_targets_tensor,
+                            q_valid_mask=q_valid_mask_tensor,
+                            q_loss_weight=q_sup_weight,
                         )
                         if multi_sub:
                             weight = len(sub) / batch_n
@@ -2115,11 +2216,15 @@ def run_training_loop(
                                 acc_t[3] += s_loss.detach() * weight
                             if bd_loss is not None:
                                 acc_t[4] += bd_loss.detach() * weight
+                            if q_loss is not None:
+                                acc_t[5] += q_loss.detach() * weight
                     if grad_clip > 0:
                         torch.nn.utils.clip_grad_norm_(az_all_params, grad_clip)
                     optimizer.step()
                     if ema_net is not None:
                         ema_update(ema_net, net, ema_decay)
+                    if ema_klent_q_head is not None and klent_q_head is not None:
+                        ema_update(ema_klent_q_head, klent_q_head, ema_decay)
                 totals = acc_t.cpu().tolist()
                 denom = max(1, train_batches)
                 avg_loss = totals[0] / denom
@@ -2127,6 +2232,7 @@ def run_training_loop(
                 avg_value_loss = totals[2] / denom
                 avg_score_loss = totals[3] / denom
                 avg_breakdown_loss = totals[4] / denom
+                avg_q_loss = totals[5] / denom
             elif ppo_step:
                 grad_clip = train_cfg.get("grad_clip_norm", 1.0)
                 t_train_start = time.perf_counter()
@@ -2330,7 +2436,8 @@ def run_training_loop(
                 f"Step {step}/{steps}: p_loss={avg_policy_loss:.4f}, "
                 f"v_loss={avg_value_loss:.4f}"
                 + (f", s_loss={avg_score_loss:.4f}" if score_head is not None else "")
-                + (f", sb_loss={avg_breakdown_loss:.4f}" if breakdown_head is not None else ""),
+                + (f", sb_loss={avg_breakdown_loss:.4f}" if breakdown_head is not None else "")
+                + (f", q_loss={avg_q_loss:.4f}" if (not on_policy_step and klent_q_head is not None) else ""),
                 samples_col,
                 # pX = (z+1)/N share accumulated over episodes; total over p
                 # equals len(episodes). One decimal — share is fractional.
@@ -2542,11 +2649,13 @@ def run_training_loop(
                         if isinstance(bench, dict):
                             bench_model = str(bench["model"])
                             bench_belief = str(bench.get("belief", ""))
+                            bench_variant = str(bench.get("encoder_variant") or bench.get("variant") or "")
                             bench_label = str(bench.get("name") or Path(bench_model).stem)
                             bench_key = bench_label
                         else:
                             bench_model = str(bench)
                             bench_belief = ""
+                            bench_variant = ""
                             bench_label = Path(bench_model).stem
                             bench_key = bench_model
                         bench_result = run_eval_batch(
@@ -2565,6 +2674,7 @@ def run_training_loop(
                             tail_solve_auxiliary_weight=eval_profile.tail_solve_auxiliary_weight,
                             belief_model_path=current_belief_model_path,
                             belief_model_path_opponent=bench_belief,
+                            encoder_variant_opponent=bench_variant,
                             pool=worker_pool,
                             concurrent_cfg=concurrent_eval_cfg,
                             safe_mode=safe_mode,
@@ -2654,6 +2764,7 @@ def run_training_loop(
                         has_score_target=score_head is not None,
                         has_breakdown_target=breakdown_head is not None,
                         breakdown_categories=breakdown_categories,
+                        has_q_target=(klent_q_head is not None),
                     )
                 if belief_enabled and belief_buffer:
                     save_belief_buffer(

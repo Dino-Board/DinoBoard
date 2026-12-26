@@ -40,8 +40,13 @@ struct SeaSaltData {
   std::int8_t pending_drawn_count = 0;
 
   // Public match & event fields.
+  static constexpr int kNumScoreCategories = 6;  // 0=pairs,1=collection,2=seahorse,3=multiplier,4=mermaid,5=color_and_bonus
+  std::int8_t extra_salt = 1;
+  std::int8_t extra_pepper = 1;
+  std::int8_t bga_rules = 1;
   std::array<int, kNumPlayers> scores{0, 0};
   std::array<int, kNumPlayers> last_round_scores{0, 0};
+  std::array<std::array<int, kNumScoreCategories>, kNumPlayers> cum_score_breakdown{};
   std::int8_t table_event = 0;
   std::array<std::int8_t, kNumPlayers> player_event{0, 0};
   std::int8_t event_deck_size = 0;
@@ -62,6 +67,7 @@ struct SeaSaltData {
   // Owner-only private fields (masked to placeholder when viz == 0).
   std::array<std::array<std::int8_t, kNumArchetypes>, kNumPlayers> hand_counts{};
   std::array<std::array<std::int8_t, kNumArchetypes>, kNumPlayers> drawn_counts{};
+  std::array<std::array<std::int8_t, kNumArchetypes>, kNumPlayers> peeked_opp_hand{};
   std::array<std::int8_t, kNumPlayers> private_pending_arch{-1, -1};
   std::array<std::int8_t, kNumPlayers> shield_arch{-1, -1};
 
@@ -97,18 +103,24 @@ class SeaSaltState final : public CloneableState<SeaSaltState> {
   };
   std::vector<UndoSnapshot> undo_stack;
 
-  SeaSaltState();
+  SeaSaltState(int default_extra_salt = 1, int default_extra_pepper = 1,
+               bool randomize_on_reset = false, int default_bga_rules = 1);
 
   static const viz::VisibilitySchema& schema();
   const viz::VisibilitySchema& schema_ref() const override { return schema(); }
 
   void reset_with_seed(std::uint64_t seed) override;
+  void reset_with_seed_and_options(std::uint64_t seed, int extra_salt, int extra_pepper,
+                                   int bga_rules = -1);
   void start_new_round(int starting_player, std::mt19937_64& rng);
 
   // Deterministic setup/sync helpers for external differential testing.
   void reset_from_setup(const std::vector<int>& deck_top_first,
                         const std::vector<int>& event_top_first,
-                        int first_player);
+                        int first_player,
+                        int extra_salt = -1,
+                        int extra_pepper = -1,
+                        int bga_rules = 0);
   void sync_hidden_decks(const std::vector<int>& deck_top_first,
                          const std::vector<int>& event_top_first);
 
@@ -123,6 +135,12 @@ class SeaSaltState final : public CloneableState<SeaSaltState> {
   bool is_terminal() const override { return data.terminal != 0; }
   int num_players() const override { return kNumPlayers; }
   int winner() const override { return data.winner; }
+
+ private:
+  std::int8_t default_extra_salt_ = 1;
+  std::int8_t default_extra_pepper_ = 1;
+  std::int8_t default_bga_rules_ = 1;
+  bool randomize_on_reset_ = false;
 };
 
 }  // namespace board_ai::seasalt

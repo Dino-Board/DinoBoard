@@ -32,6 +32,11 @@ struct HeuristicResult {
   // rule-based heuristics, which have no searched policy distribution and
   // supervise a one-hot policy target on the chosen action.
   std::vector<int> action_visits{};
+  // Non-empty when produced by a PV+MCTS heuristic: per-action Completed-Q
+  // values in [-1, 1] from the acting player's perspective, aligned 1-to-1
+  // with `actions` (visited edges use backed-up MCTS Q; unvisited edges use
+  // the pessimistic FPU baseline). Empty for rule-based heuristics.
+  std::vector<float> action_q_values{};
 };
 
 // Heuristic interface.

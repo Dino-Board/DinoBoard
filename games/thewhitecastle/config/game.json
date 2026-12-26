@@ -1,0 +1,47 @@
+{
+  "game_id": "thewhitecastle",
+  "display_name": "姬路城",
+  "display_name_en": "The White Castle",
+  "victory_mode": "winner_takes_all",
+  "players": {
+    "min": 2,
+    "max": 4
+  },
+  "max_game_plies": 200,
+  "rules_baseline": "Base game (no Matcha/Promo expansions), instant scoring disabled, restricted starting resource card #4 removed; 2P removes diamond-marked cards and forbids die stacking; 3-4P allows up to 2 dice per regular space.",
+  "web_variants": {
+    "2": "thewhitecastle_2p",
+    "3": "thewhitecastle_3p",
+    "4": "thewhitecastle_4p"
+  },
+  "variants": {
+    "thewhitecastle": {
+      "feature_dim": 0,
+      "action_space": 256,
+      "num_players": 2,
+      "belief_feature_dim": 2240,
+      "belief_logit_count": 38
+    },
+    "thewhitecastle_2p": {
+      "feature_dim": 0,
+      "action_space": 256,
+      "num_players": 2,
+      "belief_feature_dim": 2240,
+      "belief_logit_count": 38
+    },
+    "thewhitecastle_3p": {
+      "feature_dim": 0,
+      "action_space": 256,
+      "num_players": 3,
+      "belief_feature_dim": 2240,
+      "belief_logit_count": 38
+    },
+    "thewhitecastle_4p": {
+      "feature_dim": 0,
+      "action_space": 256,
+      "num_players": 4,
+      "belief_feature_dim": 2240,
+      "belief_logit_count": 38
+    }
+  }
+}

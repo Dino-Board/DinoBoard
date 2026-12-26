@@ -3,6 +3,59 @@
 namespace dinoboard_py {
 namespace {
 
+inline std::string parse_seat_encoder_variant(
+    const py::dict& d,
+    const std::string& game_id,
+    const std::string& where) {
+  std::string enc_var;
+  if (d.contains("encoder_variant") && !d["encoder_variant"].is_none()) {
+    enc_var = d["encoder_variant"].cast<std::string>();
+  }
+  if (d.contains("variant") && !d["variant"].is_none()) {
+    const std::string v = d["variant"].cast<std::string>();
+    if (!enc_var.empty() && !v.empty() && enc_var != v) {
+      throw std::invalid_argument(
+          where + ": conflicting 'encoder_variant' ('" + enc_var +
+          "') and 'variant' ('" + v + "')");
+    }
+    if (enc_var.empty()) enc_var = v;
+  }
+  if (enc_var == game_id) enc_var.clear();
+  return enc_var;
+}
+
+inline const IFeatureEncoder* resolve_seat_encoder(
+    const std::string& enc_var,
+    const std::string& game_id,
+    std::uint64_t seed,
+    const GameBundle& master,
+    std::unordered_map<std::string, board_ai::GameBundle>& extra_encoder_bundles,
+    const char* fn_name) {
+  if (enc_var.empty() || enc_var == game_id) {
+    return master.encoder.get();
+  }
+  auto it = extra_encoder_bundles.find(enc_var);
+  if (it == extra_encoder_bundles.end()) {
+    auto eb = GameRegistry::instance().create_game(enc_var, seed);
+    if (!eb.encoder) {
+      throw std::invalid_argument(
+          std::string(fn_name) + ": encoder_variant '" + enc_var +
+          "' has no feature encoder");
+    }
+    if (!master.encoder ||
+        eb.encoder->action_space() != master.encoder->action_space()) {
+      const int master_as = master.encoder ? master.encoder->action_space() : -1;
+      throw std::invalid_argument(
+          std::string(fn_name) + ": encoder_variant '" + enc_var +
+          "' action_space (" + std::to_string(eb.encoder->action_space()) +
+          ") != game '" + game_id + "' action_space (" +
+          std::to_string(master_as) + ")");
+    }
+    it = extra_encoder_bundles.emplace(enc_var, std::move(eb)).first;
+  }
+  return it->second.encoder.get();
+}
+
 py::dict run_arena_match_py(
     const std::string& game_id,
     std::uint64_t seed,
@@ -51,6 +104,7 @@ py::dict run_arena_match_py(
   // Per-seat belief model paths: extracted from seat_configs before GIL
   // release. Falls back to the top-level belief_model_path.
   std::vector<std::string> sc_belief_paths(n_seats, belief_model_path);
+  std::vector<std::string> sc_encoder_variants(n_seats);
   std::vector<SearchAlgorithmArgs> sc_search(n_seats);
 
   if (use_seat_configs) {
@@ -76,6 +130,8 @@ py::dict run_arena_match_py(
       if (d.contains("safe_mode")) sc_safe_mode[i] = d["safe_mode"].cast<bool>();
       if (d.contains("top_k")) sc_top_k[i] = d["top_k"].cast<int>();
       if (d.contains("belief_model_path")) sc_belief_paths[i] = d["belief_model_path"].cast<std::string>();
+      sc_encoder_variants[i] = parse_seat_encoder_variant(
+          d, game_id, "run_arena_match: seat_configs[" + std::to_string(i) + "]");
       sc_search[i] = parse_search_algorithm_args(d, arena_seat_reserved_keys());
     }
   } else {
@@ -114,11 +170,21 @@ py::dict run_arena_match_py(
     }
   }
 
+  std::unordered_map<std::string, board_ai::GameBundle> extra_encoder_bundles;
   std::vector<std::unique_ptr<infer::OnnxPolicyValueEvaluator>> evaluators;
   std::vector<const search::IPolicyValueEvaluator*> eval_ptrs;
   for (size_t i = 0; i < n_seats; ++i) {
+    const IFeatureEncoder* enc_ptr = nullptr;
+    try {
+      enc_ptr = resolve_seat_encoder(
+          sc_encoder_variants[i], game_id, seed, bundle,
+          extra_encoder_bundles, "run_arena_match");
+    } catch (...) {
+      py::gil_scoped_acquire acquire;
+      throw;
+    }
     auto ev = std::make_unique<infer::OnnxPolicyValueEvaluator>(
-        sc_model_paths[i], bundle.encoder.get());
+        sc_model_paths[i], enc_ptr);
     if (!ev->is_ready()) {
       py::gil_scoped_acquire acquire;
       throw std::runtime_error(
@@ -302,10 +368,13 @@ py::dict run_concurrent_arena_batch_py(
     std::string belief_model_path;
     // Per-seat belief model paths. Falls back to task-level belief_model_path.
     std::vector<std::string> seat_belief_paths;
+    // Optional per-seat encoder variant ("" -> master.encoder.get()).
+    std::vector<std::string> seat_encoder_variants;
   };
   std::vector<TaskData> task_data;
   task_data.reserve(tasks.size());
-  std::unordered_set<std::string> all_model_paths;
+  std::vector<std::pair<std::string, std::string>> all_model_specs;
+  std::unordered_set<std::string> seen_model_keys;
   std::unordered_set<std::string> all_belief_paths;
   for (size_t ti = 0; ti < tasks.size(); ++ti) {
     const py::dict& t = tasks[ti];
@@ -349,6 +418,7 @@ py::dict run_concurrent_arena_batch_py(
     td.seat_search.resize(n_seats);
     // Default per-seat belief paths to task-level belief_model_path.
     td.seat_belief_paths.resize(n_seats, td.belief_model_path);
+    td.seat_encoder_variants.resize(n_seats);
     for (size_t i = 0; i < n_seats; ++i) {
       const py::dict& d = seats[i];
       if (!d.contains("model_path")) {
@@ -362,7 +432,16 @@ py::dict run_concurrent_arena_batch_py(
             "run_concurrent_arena_batch: empty model_path in task " +
             std::to_string(ti) + " seat " + std::to_string(i));
       }
-      all_model_paths.insert(td.seat_model_paths[i]);
+      td.seat_encoder_variants[i] = parse_seat_encoder_variant(
+          d, game_id,
+          "run_concurrent_arena_batch: tasks[" + std::to_string(ti) +
+              "].seat_configs[" + std::to_string(i) + "]");
+      const std::string& resolved_var =
+          td.seat_encoder_variants[i].empty() ? game_id : td.seat_encoder_variants[i];
+      const std::string eval_key = td.seat_model_paths[i] + '\x1f' + resolved_var;
+      if (seen_model_keys.insert(eval_key).second) {
+        all_model_specs.emplace_back(td.seat_model_paths[i], td.seat_encoder_variants[i]);
+      }
       if (d.contains("simulations")) td.seat_simulations[i] = d["simulations"].cast<int>();
       if (d.contains("world_cap")) td.seat_world_cap[i] = d["world_cap"].cast<int>();
       if (d.contains("c_puct")) td.seat_c_puct[i] = d["c_puct"].cast<float>();
@@ -409,13 +488,22 @@ py::dict run_concurrent_arena_batch_py(
         std::to_string(max_leaf_batch) + "); the evaluator queue would overflow");
   }
 
-  // Master bundle holds the encoder; all evaluators share it (same as
-  // run_concurrent_selfplay_step).
+  // Master bundle holds the primary encoder; any extra per-seat encoder_variant
+  // bundles are kept alongside `master` so all encoders strictly outlive `eval_pool`.
   auto master = GameRegistry::instance().create_game(game_id, task_data[0].seed);
+  std::unordered_map<std::string, board_ai::GameBundle> extra_encoder_bundles;
+  for (const auto& [path, enc_var] : all_model_specs) {
+    (void)path;
+    if (!enc_var.empty()) {
+      resolve_seat_encoder(enc_var, game_id, task_data[0].seed, master,
+                           extra_encoder_bundles, "run_concurrent_arena_batch");
+    }
+  }
 
   py::gil_scoped_release release;
 
-  // EvaluatorPool: one BatchedPolicyValueEvaluator per distinct model_path.
+  // EvaluatorPool: one BatchedPolicyValueEvaluator per distinct
+  // (model_path, resolved_encoder_variant).
   infer::EvaluatorPool eval_pool;
   infer::BatchedEvaluatorConfig batched_cfg{};
   batched_cfg.batch_size = batch_size;
@@ -428,9 +516,13 @@ py::dict run_concurrent_arena_batch_py(
   batched_cfg.devices = devices;
   std::unordered_map<std::string, search::IPolicyValueEvaluator*> eval_by_path;
   try {
-    for (const auto& path : all_model_paths) {
-      eval_by_path[path] = eval_pool.get_or_create(
-          path, master.encoder.get(), batched_cfg);
+    for (const auto& [path, enc_var] : all_model_specs) {
+      const IFeatureEncoder* enc_ptr =
+          enc_var.empty() ? master.encoder.get()
+                          : extra_encoder_bundles.at(enc_var).encoder.get();
+      const std::string& resolved_var = enc_var.empty() ? game_id : enc_var;
+      eval_by_path[path + '\x1f' + resolved_var] = eval_pool.get_or_create(
+          path, enc_ptr, batched_cfg);
     }
   } catch (const std::exception& e) {
     py::gil_scoped_acquire acquire;
@@ -478,7 +570,11 @@ py::dict run_concurrent_arena_batch_py(
         // Per-seat evaluators routed via the shared pool.
         std::vector<const search::IPolicyValueEvaluator*> seat_eval_ptrs(n_seats, nullptr);
         for (size_t i = 0; i < n_seats; ++i) {
-          seat_eval_ptrs[i] = eval_by_path.at(td.seat_model_paths[i]);
+          const std::string& resolved_var =
+              td.seat_encoder_variants[i].empty() ? game_id
+                                                  : td.seat_encoder_variants[i];
+          seat_eval_ptrs[i] =
+              eval_by_path.at(td.seat_model_paths[i] + '\x1f' + resolved_var);
         }
 
         // Per-seat ArenaPlayerConfig.

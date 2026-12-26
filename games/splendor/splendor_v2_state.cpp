@@ -65,7 +65,7 @@ SplendorV2PersistentState<NPlayers>::SplendorV2PersistentState(
 
 template <int NPlayers>
 SplendorV2PersistentState<NPlayers> SplendorV2PersistentState<NPlayers>::root_from_state(
-    std::mt19937_64& rng) {
+    std::mt19937_64& rng, bool team_2v2) {
   using Cfg = SplendorV2Config<NPlayers>;
   auto data = std::make_shared<SplendorV2Data<NPlayers>>();
   data->current_player = 0;
@@ -81,6 +81,7 @@ SplendorV2PersistentState<NPlayers> SplendorV2PersistentState<NPlayers>::root_fr
   data->winner = -1;
   data->terminal = false;
   data->shared_victory = false;
+  data->team_2v2 = (NPlayers == 4) && team_2v2;
   data->scores = {};
   for (int c = 0; c < kColorCount; ++c) {
     data->bank[static_cast<size_t>(c)] = static_cast<std::int8_t>(Cfg::kGemCount);
@@ -173,6 +174,7 @@ StateHash64 SplendorV2PersistentState<NPlayers>::state_hash() const {
   for (auto slot : d.pending_noble_slots) hash_combine(h, static_cast<std::size_t>(slot + 29));
   hash_combine(h, static_cast<std::size_t>(d.winner + 11));
   hash_combine(h, static_cast<std::size_t>(d.terminal ? 1 : 0));
+  hash_combine(h, static_cast<std::size_t>(d.team_2v2 ? 1 : 0));
   for (int v : d.scores) hash_combine(h, static_cast<std::size_t>(v + 101));
   for (auto v : d.bank) hash_combine(h, static_cast<std::size_t>(v + 7));
   const int actor = d.current_player;
@@ -208,7 +210,10 @@ StateHash64 SplendorV2PersistentState<NPlayers>::state_hash() const {
 }
 
 template <int NPlayers>
-SplendorV2State<NPlayers>::SplendorV2State() { reset_with_seed(0xC0FFEEu); }
+SplendorV2State<NPlayers>::SplendorV2State(bool team_2v2_mode)
+    : team_2v2((NPlayers == 4) && team_2v2_mode) {
+  reset_with_seed(0xC0FFEEu);
+}
 
 template <int NPlayers>
 const viz::VisibilitySchema& SplendorV2State<NPlayers>::schema() {
@@ -292,7 +297,7 @@ template <int NPlayers>
 void SplendorV2State<NPlayers>::reset_with_seed(std::uint64_t seed) {
   IGameState::reset_step_count_base();
   std::mt19937_64 init_rng(seed);
-  persistent = SplendorV2PersistentState<NPlayers>::root_from_state(init_rng);
+  persistent = SplendorV2PersistentState<NPlayers>::root_from_state(init_rng, team_2v2);
   undo_stack.clear();
   viz::init_viz(*this, schema());
 }
@@ -752,6 +757,9 @@ bool SplendorV2State<NPlayers>::is_turn_start() const {
 
 template <int NPlayers>
 int SplendorV2State<NPlayers>::winner() const {
+  if constexpr (NPlayers == 4) {
+    if (team_2v2 || persistent.data().team_2v2) return -1;
+  }
   return persistent.data().winner;
 }
 
@@ -759,6 +767,35 @@ template <int NPlayers>
 std::vector<int> SplendorV2State<NPlayers>::winners() const {
   const auto& d = persistent.data();
   if (!d.terminal) return {};
+  if constexpr (NPlayers == 4) {
+    if (team_2v2 || d.team_2v2) {
+      int best_pts = -1;
+      int best_cards = kMaxPlies;
+      for (int p = 0; p < 4; ++p) {
+        const int pts = d.player_points[static_cast<size_t>(p)];
+        const int cards = d.player_cards_count[static_cast<size_t>(p)];
+        if (pts > best_pts || (pts == best_pts && cards < best_cards)) {
+          best_pts = pts;
+          best_cards = cards;
+        }
+      }
+      bool team0_top = false;
+      bool team1_top = false;
+      for (int p = 0; p < 4; ++p) {
+        if (d.player_points[static_cast<size_t>(p)] == best_pts &&
+            d.player_cards_count[static_cast<size_t>(p)] == best_cards) {
+          if ((p & 1) == 0) {
+            team0_top = true;
+          } else {
+            team1_top = true;
+          }
+        }
+      }
+      if (team0_top && !team1_top) return {0, 2};
+      if (team1_top && !team0_top) return {1, 3};
+      return {};
+    }
+  }
   if (d.winner >= 0) return {d.winner};
   if (!d.shared_victory) return {};
   int best_pts = -1;

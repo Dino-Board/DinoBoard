@@ -353,10 +353,31 @@ int card_strength(const State& s, int owner, int action) {
   return s.players[owner].strength(action) - penalty;
 }
 
+constexpr int kTurnEndVenomCleared = 3;
+
+void mark_turn_venom_cleared(State& s, int p) {
+  for (int i = s.stack_n - 1; i >= 0; --i) {
+    if (s.stack[i].kind == FrameKind::turn_end && s.stack[i].player == p) {
+      s.stack[i].d[kTurnEndVenomCleared] = 1;
+      return;
+    }
+  }
+}
+
+bool turn_venom_cleared(const State& s, int p) {
+  for (int i = s.stack_n - 1; i >= 0; --i) {
+    if (s.stack[i].kind == FrameKind::turn_end && s.stack[i].player == p) {
+      return s.stack[i].d[kTurnEndVenomCleared] == 1;
+    }
+  }
+  return false;
+}
+
 void turn_options_impl(State& s, int fi, std::vector<Option>& out, bool charge_venom) {
   int p = frame(s, fi).player;
   Player& pl = s.players[p];
-  bool poisoned = has_venom(s, p);
+  // Official rule / BGA: Venom is paid at turn end and never blocks taking any action or X-token.
+  bool poisoned = g_upstream_rules && has_venom(s, p);
   const Registry& r = registry();
   std::size_t n0 = out.size();
   std::int8_t slots[kNumActions];
@@ -399,7 +420,8 @@ void turn_apply(State& s, int fi, const Option& o, Chance&) {
   int action = o.a[0];
   bool xtoken = o.head == Head::xtoken;
   pl.last_action = xtoken ? kLastActionXtoken : static_cast<std::int8_t>(action);
-  if (has_venom(s, p) && !has_token(s, p, action, TokenKind::kVenom)) pl.money -= std::min<int>(pl.money, kVenomCost);
+  const bool had_venom = has_token(s, p, action, TokenKind::kVenom);
+  if (g_upstream_rules && has_venom(s, p) && !had_venom) pl.money -= std::min<int>(pl.money, kVenomCost);
   const bool had_mult = has_token(s, p, action, TokenKind::kMultiplier);
   int base = use_card(s, p, action);
   int boost = xtoken ? 0 : hand_boost_strength(pl);
@@ -411,6 +433,7 @@ void turn_apply(State& s, int fi, const Option& o, Chance&) {
   int te = push(s, FrameKind::turn_end, p);
   frame(s, te).d[fd::phase] = 0;
   if (!g_upstream_rules && !had_mult) frame(s, te).d[fd::no_multiplier] = 1;
+  if (!g_upstream_rules && had_venom) frame(s, te).d[kTurnEndVenomCleared] = 1;
   if (xtoken) {
     gain(s, p, EffectKind::kEffXtoken, 1);
     return;
@@ -473,6 +496,7 @@ void push_after_frames(State& s) {
     for (int i = t.n_after - 1; i >= 0; --i) push_one(t.after[i]);
     return;
   }
+  s.turn().n_after = 0;
   // Resolve Boost / Clever / animal-bonus before extra_action (LIFO stack: push extra_action first).
   for (int i = t.n_after - 1; i >= 0; --i) {
     if (t.after[i].kind == FrameKind::extra_action) push_one(t.after[i]);
@@ -517,6 +541,13 @@ void turn_end(State& s, int fi, Chance& ch) {
     push_after_frames(s);
     return;
   }
+  if (!g_upstream_rules && s.turn_depth > 0 && s.turns[s.turn_depth - 1].n_after > 0) {
+    push_after_frames(s);
+    return;
+  }
+  if (!g_upstream_rules && frame(s, fi).d[kTurnEndVenomCleared] != 1 && has_venom(s, p)) {
+    pl.money -= std::min<int>(pl.money, kVenomCost);
+  }
   pop(s, fi);
   pl.camouflage_left = 0;
   pl.landscape_xtoken_used = false;
@@ -551,7 +582,7 @@ void extra_options(State& s, int fi, std::vector<Option>& out) {
   const Registry& r = registry();
   std::size_t n0 = out.size();
   const int boost = hand_boost_strength(pl);
-  const bool poisoned = owner == p && has_venom(s, p);
+  const bool poisoned = owner == p && !turn_venom_cleared(s, p) && has_venom(s, p);
   if (xtoken_allowed(s, f) && !boost) {
     for (int action = 0; action < kNumActions; ++action) out.push_back(opt(Head::xtoken, action));
   }
@@ -587,11 +618,13 @@ void extra_apply(State& s, int fi, const Option& o, Chance&) {
   int action = o.a[0], x = xtoken ? 0 : o.a[1];
   Player& pl = s.players[p];
   pl.last_action = xtoken ? kLastActionXtoken : static_cast<std::int8_t>(action);
-  if (owner == p && has_venom(s, p) && !has_token(s, p, action, TokenKind::kVenom)) {
+  const bool had_venom = owner == p && has_token(s, p, action, TokenKind::kVenom);
+  if (g_upstream_rules && owner == p && has_venom(s, p) && !had_venom) {
     pl.money -= std::min<int>(pl.money, kVenomCost);
   }
   const bool had_mult = owner == p && has_token(s, p, action, TokenKind::kMultiplier);
   int base = use_card(s, owner, action);
+  if (!g_upstream_rules && had_venom) mark_turn_venom_cleared(s, p);
   int boost = xtoken ? 0 : hand_boost_strength(pl);
   if (!xtoken) spend_hand_boost(pl);
   int strength = base + boost + x;
@@ -647,6 +680,10 @@ void extra_end(State& s, int fi, Chance&) {
     move_to_slot_one(s.players[owner], action);
     s.borrowed_action = -1;
     s.borrowed_upgraded = false;
+    push_after_frames(s);
+    return;
+  }
+  if (!g_upstream_rules && s.turn_depth > 0 && s.turns[s.turn_depth - 1].n_after > 0) {
     push_after_frames(s);
     return;
   }
@@ -889,7 +926,11 @@ void settle(State& s, Chance& ch) {
       continue;
     }
     if (!g_upstream_rules && should_auto_pop(s, fi)) {
-      pop(s, fi);
+      if (s.stack[fi].kind == FrameKind::act_sponsors) {
+        finish_sponsors_action(s, fi);
+      } else {
+        pop(s, fi);
+      }
       continue;
     }
     if (frame_options(s).empty()) engine_error(std::string("choice frame has no options: ") + frame_kind_name(s.stack[fi].kind));

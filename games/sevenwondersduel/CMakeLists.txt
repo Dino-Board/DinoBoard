@@ -9,6 +9,8 @@ add_library(game_sevenwondersduel STATIC
     swd_rules.cpp
     swd_encoder.cpp
     swd_belief.cpp
+    swd_v2_encoder.cpp
+    swd_v2_belief.cpp
     heuristic/swd_rule_heuristic.cpp
     swd_register.cpp
 )

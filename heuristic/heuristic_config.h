@@ -40,7 +40,8 @@ struct MctsPvHeuristicConfig {
 inline std::string base_game_id(std::string game_id) {
   // `_tok` (`_rtok`, `_vtok`) marks a token-encoder variant sharing the base game's configs; `_bga`
   // (Ark Nova on Board Game Arena's maps only) too.
-  static const std::regex suffix_re(R"((_bga|_mw|_1st|_2019|_mix|_[a-z])?(_[rv]?tok)?(_v\d+)?(_\d+p)?$)");
+  static const std::regex suffix_re(
+      R"((_v\d+)?(_bga|_mw|_1st|_2019|_mix|_base|_pantheon|_agora|_pa|_alpine|_woodland|_both|_[a-z])?(_[rv]?tok)?(_v\d+)?(_\d+p)?$)");
   return std::regex_replace(game_id, suffix_re, "");
 }
 

@@ -64,6 +64,25 @@ struct ForestShuffleData {
   std::int16_t deck_size = 0;
   std::int8_t winter_revealed = 0;
   std::int8_t clearing_count = 0;
+  std::int8_t has_alpine = 1;
+  std::int8_t has_woodland = 1;
+
+  constexpr std::uint8_t expansion_mask() const noexcept {
+    return static_cast<std::uint8_t>((has_alpine != 0 ? kExpAlpine : 0) |
+                                     (has_woodland != 0 ? kExpWoodland : 0));
+  }
+  constexpr int playable_pool_size() const noexcept {
+    return playable_pool_for_mode(has_alpine != 0, has_woodland != 0);
+  }
+  constexpr int removed_at_setup() const noexcept {
+    return removed_at_setup_for_mode(has_alpine != 0, has_woodland != 0);
+  }
+  constexpr int winter1_deck_idx() const noexcept {
+    return winter1_deck_idx_for_mode(has_alpine != 0, has_woodland != 0);
+  }
+  constexpr int deck_init_size() const noexcept {
+    return deck_init_size_for_mode(has_alpine != 0, has_woodland != 0);
+  }
 
   // Public pending play state (only set for face-up plays)
   std::int8_t pending_play_mode = kPlayNormal;
@@ -138,12 +157,22 @@ struct ForestShuffleState final : public CloneableState<ForestShuffleState> {
 
   ForestShuffleData data;
   std::vector<ForestShuffleData> undo_stack_;
+  ForestShuffleMixMode mix_mode_ = ForestShuffleMixMode::kFixedBoth;
 
-  ForestShuffleState();
+  explicit ForestShuffleState(ForestShuffleMixMode mode = ForestShuffleMixMode::kFixedBoth);
+
+  ForestShuffleMixMode mix_mode() const noexcept { return mix_mode_; }
+  void set_mix_mode(ForestShuffleMixMode mode) noexcept { mix_mode_ = mode; }
+  std::uint8_t expansion_mask() const noexcept { return data.expansion_mask(); }
 
   static const viz::VisibilitySchema& schema();
 
   void reset_with_seed(std::uint64_t seed) override;
+
+  void reset_from_setup(const std::vector<int>& removed,
+                        const std::vector<int>& deck_cards,
+                        bool has_alpine,
+                        bool has_woodland);
 
   void reset_from_setup(const std::array<int, kRemovedAtSetup>& removed_90,
                         const std::array<int, kDeckInitSize>& deck_143);

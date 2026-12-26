@@ -54,7 +54,9 @@ from .cpo import (
     compute_discrete_jsd,
     compute_ess_and_is_dev,
     parse_cpo_config,
+    resolve_cpo_sample_behavior_id,
 )
+from .game_ids import is_team_2v2_game
 from .model import padded_token_count
 from .on_policy_runtime import (
     DEFAULT_VAR_TOKEN_MICROBATCH_CAP as _VAR_TOKEN_MICROBATCH_CAP,
@@ -65,6 +67,7 @@ from .on_policy_runtime import (
     resolve_devices,
     stack_bool_masks as _stack_bool_masks,
 )
+from .selfplay_eval import rotate_z_values
 
 _PPO_KEYS = {
     "clip", "epochs", "minibatch_size", "value_loss_weight",
@@ -224,9 +227,12 @@ class PpoTrainer:
                  use_amp: bool | None = None,
                  amp_mode: str = "auto",
                  microbatch_cap: int = _VAR_TOKEN_MICROBATCH_CAP,
-                 use_gpu_store: bool = True):
+                 use_gpu_store: bool = True,
+                 game_id: str = "",
+                 team_2v2: bool = False):
         self.cfg = cfg
         self.num_players = num_players
+        self.team_2v2 = bool(team_2v2 or is_team_2v2_game(game_id)) and self.num_players == 4
         self.action_space = action_space
         self.devices = resolve_devices(device, devices)
         self.device = self.devices[0]
@@ -298,9 +304,8 @@ class PpoTrainer:
                 adv, ret = mc_targets(values, float(z[seat]))
                 if self.score_targets is not None:
                     score = self.score_targets(ep, seat)
+                value_target = rotate_z_values(z, seat, self.num_players)
                 for s, a, g in zip(seq, adv, ret):
-                    other = -g / max(1, self.num_players - 1)
-                    value_target = [g] + [other] * (self.num_players - 1)
                     rows.append((s["features"], s["legal_mask"], int(s["action_id"]),
                                  float(s["behavior_logp"]), a, value_target, score))
         return rows
@@ -1220,10 +1225,15 @@ class PpoTrainer:
             if len(z_all) != self.num_players:
                 raise ValueError(f"episode terminal_z_values has {len(z_all)} entries, expected {self.num_players}")
 
-            if cpo_aid >= 0 and opp_is_leader and latest_seat is not None:
-                z_f = float(z_all[int(latest_seat)])
-                f_vs_l_wins += 0.5 * (z_f + 1.0)
-                f_vs_l_games += 1
+            if cpo_aid >= 0 and opp_is_leader:
+                eval_seat = latest_seat
+                if eval_seat is None and isinstance(ep.get("cpo_seat_policy_ids"), (list, tuple)):
+                    sp_ids = ep["cpo_seat_policy_ids"]
+                    eval_seat = next((i for i, pid in enumerate(sp_ids) if pid == cpo_aid), None)
+                if eval_seat is not None:
+                    z_f = float(z_all[int(eval_seat)])
+                    f_vs_l_wins += 0.5 * (z_f + 1.0)
+                    f_vs_l_games += 1
 
             score_cache: dict[int, list[float]] = {}
             for s in ep["samples"]:
@@ -1235,24 +1245,22 @@ class PpoTrainer:
                         "(heuristic-guided or searched); PPO steps need guidance ratio 0"
                     )
                 p = int(s["player"])
-                if cpo_aid == -1:
-                    if latest_seat is not None and p != latest_seat:
-                        continue
-                    beh_id = -1
-                else:
-                    if latest_seat is None or p == latest_seat:
-                        beh_id = cpo_aid
-                    elif opp_is_leader:
-                        beh_id = -1
-                    else:
-                        continue
+                beh_id = resolve_cpo_sample_behavior_id(ep, p, cpo_aid, opp_is_leader)
+                if beh_id is None:
+                    continue
                 g = float(z_all[p])
-                other = -g / max(1, self.num_players - 1)
+                if self.team_2v2 and self.num_players == 4:
+                    vt = [g, -g, g, -g]
+                elif len(z_all) == self.num_players:
+                    vt = rotate_z_values(z_all, p, self.num_players)
+                else:
+                    other = -g / max(1, self.num_players - 1)
+                    vt = [g] + [other] * (self.num_players - 1)
                 raw_feats_list.append(s["features"])
                 masks_list.append(s["legal_mask"])
                 actions_list.append(int(s["action_id"]))
                 z_list.append(g)
-                vt_list.append([g] + [other] * (self.num_players - 1))
+                vt_list.append(vt)
                 beh_list.append(beh_id)
                 if self.score_head is not None and self.score_targets is not None:
                     if p not in score_cache:

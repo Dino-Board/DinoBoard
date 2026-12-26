@@ -182,6 +182,12 @@ def validate_belief_config(belief_config: dict, *, where: str = "belief.json") -
                 f"{where}: d_model={belief_config['d_model']} must be divisible by "
                 f"num_heads={belief_config['num_heads']}."
             )
+        if "prefix_card_pool" in belief_config:
+            pcp = belief_config["prefix_card_pool"]
+            if not isinstance(pcp, bool):
+                raise ValueError(f"{where}: prefix_card_pool must be a bool, got {pcp!r}.")
+            if pcp and "card_tokens" not in belief_config:
+                raise ValueError(f"{where}: prefix_card_pool=true requires 'card_tokens'.")
     loss = belief_config["training"]["loss"]
     if (belief_type == "autoregressive") != (loss == BELIEF_SEQUENCE_LOSS):
         raise ValueError(f"{where}: type 'autoregressive' and training.loss {BELIEF_SEQUENCE_LOSS!r} go together; "
@@ -1333,7 +1339,8 @@ class TokenTransformerAutoregressiveBeliefNet(nn.Module):
     def __init__(self, feature_dim: int, prefix_dim: int, classes: int, *,
                  num_tokens: int, token_dim: int, d_model: int,
                  num_layers: int, num_heads: int, ffn_dim: int,
-                 card_tokens: int, head_layers: Sequence[int]):
+                 card_tokens: int, head_layers: Sequence[int],
+                 prefix_card_pool: bool = False):
         super().__init__()
         if not head_layers:
             raise ValueError("TokenTransformerAutoregressiveBeliefNet: 'head' needs at least one hidden layer")
@@ -1350,6 +1357,12 @@ class TokenTransformerAutoregressiveBeliefNet(nn.Module):
             raise ValueError(
                 f"TokenTransformerAutoregressiveBeliefNet: num_tokens={num_tokens} must exceed "
                 f"card_tokens={card_tokens} for context tokens"
+            )
+        self.prefix_card_pool = bool(prefix_card_pool)
+        if self.prefix_card_pool and prefix_dim < card_tokens:
+            raise ValueError(
+                f"TokenTransformerAutoregressiveBeliefNet: prefix_card_pool=True requires "
+                f"prefix_dim={prefix_dim} >= card_tokens={card_tokens}"
             )
         self.feature_dim = feature_dim
         self.prefix_dim = prefix_dim
@@ -1378,7 +1391,7 @@ class TokenTransformerAutoregressiveBeliefNet(nn.Module):
         self.final_norm = nn.LayerNorm(d_model)
 
         layers: list[nn.Module] = []
-        width = d_model + prefix_dim
+        width = (2 * d_model if self.prefix_card_pool else d_model) + prefix_dim
         for h in head_layers:
             layers += [nn.Linear(width, int(h)), nn.ReLU()]
             width = int(h)
@@ -1400,16 +1413,33 @@ class TokenTransformerAutoregressiveBeliefNet(nn.Module):
 
     def forward(self, features: torch.Tensor, prefix: torch.Tensor, position: torch.Tensor) -> torch.Tensor:
         card_h, ctx_h = self.encode_position(features)
-        q_vec = self.head(torch.cat([ctx_h[position], prefix], dim=1))
-        dot = torch.bmm(q_vec.unsqueeze(1), card_h[position].transpose(1, 2)).squeeze(1)
+        card_pos = card_h[position]
+        ctx_pos = ctx_h[position]
+        if self.prefix_card_pool:
+            sampled_cards = prefix[:, :self.card_tokens]
+            denom = torch.clamp(sampled_cards.sum(dim=-1, keepdim=True), min=1.0).sqrt()
+            pooled_prefix_h = torch.bmm(sampled_cards.unsqueeze(1), card_pos).squeeze(1) / denom
+            head_in = torch.cat([ctx_pos, pooled_prefix_h, prefix], dim=1)
+        else:
+            head_in = torch.cat([ctx_pos, prefix], dim=1)
+        q_vec = self.head(head_in)
+        dot = torch.bmm(q_vec.unsqueeze(1), card_pos.transpose(1, 2)).squeeze(1)
         bias = self.card_bias(card_h).squeeze(-1)[position]
         return dot + bias
 
     def forward_one_position(self, features: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
         card_h, ctx_h = self.encode_position(features)
         ctx_exp = ctx_h.expand(prefix.shape[0], -1)
-        q_vec = self.head(torch.cat([ctx_exp, prefix], dim=1))
-        dot = torch.matmul(q_vec, card_h.squeeze(0).transpose(0, 1))
+        card_mat = card_h.squeeze(0)
+        if self.prefix_card_pool:
+            sampled_cards = prefix[:, :self.card_tokens]
+            denom = torch.clamp(sampled_cards.sum(dim=-1, keepdim=True), min=1.0).sqrt()
+            pooled_prefix_h = torch.matmul(sampled_cards, card_mat) / denom
+            head_in = torch.cat([ctx_exp, pooled_prefix_h, prefix], dim=1)
+        else:
+            head_in = torch.cat([ctx_exp, prefix], dim=1)
+        q_vec = self.head(head_in)
+        dot = torch.matmul(q_vec, card_mat.transpose(0, 1))
         bias = self.card_bias(card_h).squeeze(-1)
         return dot + bias
 
@@ -1543,6 +1573,11 @@ def create_belief_model_from_config(belief_config: dict, *,
                     ffn_dim=int(belief_config["ffn_dim"]),
                     card_tokens=int(belief_config["card_tokens"]),
                     head_layers=belief_config["head"],
+                    prefix_card_pool=(
+                        bool(belief_config["prefix_card_pool"])
+                        if "prefix_card_pool" in belief_config
+                        else False
+                    ),
                 )
             return AutoregressiveTransformerBeliefNet(
                 input_dim,
@@ -1779,6 +1814,18 @@ def convert_onnx_fp16(src: Path, dst: Path) -> str:
     import onnx
     from onnxconverter_common import float16
     model = float16.convert_float_to_float16(onnx.load(str(src)), keep_io_types=True)
+    # onnxconverter_common converts internal value_info types to FLOAT16 without
+    # updating Cast(to=FLOAT) attributes emitted by nn.TransformerEncoderLayer.
+    vi_types = {
+        vi.name: vi.type.tensor_type.elem_type
+        for vi in list(model.graph.value_info) + list(model.graph.output)
+        if vi.type.HasField('tensor_type')
+    }
+    for node in model.graph.node:
+        if node.op_type == 'Cast' and node.output and vi_types.get(node.output[0]) == onnx.TensorProto.FLOAT16:
+            for attr in node.attribute:
+                if attr.name == 'to' and attr.i == onnx.TensorProto.FLOAT:
+                    attr.i = onnx.TensorProto.FLOAT16
     dst.parent.mkdir(parents=True, exist_ok=True)
     onnx.save(model, str(dst))
     return str(dst)

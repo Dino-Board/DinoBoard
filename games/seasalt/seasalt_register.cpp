@@ -48,6 +48,9 @@ AnyMap serialize_seasalt(const IGameState& state) {
   m["scores"] = std::any(std::vector<int>{d.scores[0], d.scores[1]});
   m["last_round_scores"] =
       std::any(std::vector<int>{d.last_round_scores[0], d.last_round_scores[1]});
+  m["extra_salt"] = std::any(static_cast<int>(d.extra_salt));
+  m["extra_pepper"] = std::any(static_cast<int>(d.extra_pepper));
+  m["bga_rules"] = std::any(static_cast<int>(d.bga_rules));
   m["table_event"] = std::any(static_cast<int>(d.table_event));
   m["player_event"] =
       std::any(std::vector<int>{d.player_event[0], d.player_event[1]});
@@ -67,6 +70,15 @@ AnyMap serialize_seasalt(const IGameState& state) {
   }
   m["discard_buried_counts"] = std::any(std::move(buried));
 
+  std::vector<std::vector<int>> cum_bd(
+      kNumPlayers, std::vector<int>(SeaSaltData::kNumScoreCategories, 0));
+  for (int p = 0; p < kNumPlayers; ++p) {
+    for (int k = 0; k < SeaSaltData::kNumScoreCategories; ++k) {
+      cum_bd[at(p)][at(k)] = d.cum_score_breakdown[at(p)][at(k)];
+    }
+  }
+  m["cum_score_breakdown"] = std::any(std::move(cum_bd));
+
   std::vector<AnyMap> players;
   players.reserve(kNumPlayers);
   for (int p = 0; p < kNumPlayers; ++p) {
@@ -84,14 +96,17 @@ AnyMap serialize_seasalt(const IGameState& state) {
 
     std::vector<int> hc(kNumArchetypes, 0);
     std::vector<int> dc(kNumArchetypes, 0);
+    std::vector<int> poh(kNumArchetypes, 0);
     std::vector<int> tc(kNumArchetypes, 0);
     for (int a = 0; a < kNumArchetypes; ++a) {
       hc[at(a)] = static_cast<int>(d.hand_counts[at(p)][at(a)]);
       dc[at(a)] = static_cast<int>(d.drawn_counts[at(p)][at(a)]);
+      poh[at(a)] = static_cast<int>(d.peeked_opp_hand[at(p)][at(a)]);
       tc[at(a)] = static_cast<int>(d.played_trio_card_counts[at(p)][at(a)]);
     }
     pm["hand_counts"] = std::any(std::move(hc));
     pm["drawn_counts"] = std::any(std::move(dc));
+    pm["peeked_opp_hand"] = std::any(std::move(poh));
     pm["played_trio_card_counts"] = std::any(std::move(tc));
 
     std::vector<int> duoc(kNumDuos, 0);
@@ -204,6 +219,29 @@ void load_seasalt_external(IGameState& state, const std::string& spec) {
     st.reset_from_setup(deck, ev_deck, first_p);
     return;
   }
+  if (cmd == "setup_v2" || cmd == "setup_bga") {
+    int extra_salt = 1;
+    int extra_pepper = 1;
+    int first_p = 0;
+    if (!(iss >> extra_salt >> extra_pepper >> first_p)) {
+      throw std::invalid_argument("seasalt " + cmd + ": missing header");
+    }
+    const int expected_cards = active_num_cards(extra_salt != 0);
+    const int expected_events = (extra_pepper != 0) ? kNumEvents : 0;
+    std::vector<int> deck(at(expected_cards), 0);
+    std::vector<int> ev_deck(at(expected_events), 0);
+    for (int i = 0; i < expected_cards; ++i) {
+      if (!(iss >> deck[at(i)])) throw std::invalid_argument("seasalt " + cmd + ": truncated deck");
+    }
+    for (int i = 0; i < expected_events; ++i) {
+      if (!(iss >> ev_deck[at(i)])) {
+        throw std::invalid_argument("seasalt " + cmd + ": truncated events");
+      }
+    }
+    st.reset_from_setup(deck, ev_deck, first_p, extra_salt, extra_pepper,
+                        cmd == "setup_bga" ? 1 : 0);
+    return;
+  }
   if (cmd == "sync_new_round") {
     int top0 = -1;
     int top1 = -1;
@@ -232,18 +270,24 @@ void load_seasalt_external(IGameState& state, const std::string& spec) {
     for (int i = 0; i < dlen; ++i) {
       d.deck[at(dlen - 1 - i)] = static_cast<std::int8_t>(deck[at(i)]);
     }
-    d.table_event = static_cast<std::int8_t>(table_ev);
-    d.event_deck_size = static_cast<std::int8_t>(elen);
-    for (int i = 0; i < elen; ++i) {
-      d.event_deck[at(elen - 1 - i)] = static_cast<std::int8_t>(ev_deck[at(i)]);
+    if (d.extra_pepper == 0) {
+      d.table_event = 0;
+      d.event_deck_size = 0;
+      d.event_discard_mask = 0;
+    } else {
+      d.table_event = static_cast<std::int8_t>(table_ev);
+      d.event_deck_size = static_cast<std::int8_t>(elen);
+      for (int i = 0; i < elen; ++i) {
+        d.event_deck[at(elen - 1 - i)] = static_cast<std::int8_t>(ev_deck[at(i)]);
+      }
+      int mask = 0;
+      for (int ev = 1; ev <= kNumEvents; ++ev) {
+        if (ev == table_ev || ev == d.player_event[0] || ev == d.player_event[1]) continue;
+        if (std::find(ev_deck.begin(), ev_deck.end(), ev) != ev_deck.end()) continue;
+        mask |= (1 << (ev - 1));
+      }
+      d.event_discard_mask = mask;
     }
-    int mask = 0;
-    for (int ev = 1; ev <= kNumEvents; ++ev) {
-      if (ev == table_ev || ev == d.player_event[0] || ev == d.player_event[1]) continue;
-      if (std::find(ev_deck.begin(), ev_deck.end(), ev) != ev_deck.end()) continue;
-      mask |= (1 << (ev - 1));
-    }
-    d.event_discard_mask = mask;
     return;
   }
   if (cmd == "sync_decks") {
@@ -276,23 +320,36 @@ void load_seasalt_external(IGameState& state, const std::string& spec) {
       ++d.hand_counts[at(opp)][at(actual_arch)];
       --d.hand_counts[at(opp)][at(expected_arch)];
       ++d.hand_counts[at(actor)][at(expected_arch)];
+      d.peeked_opp_hand[at(actor)][at(expected_arch)] = static_cast<std::int8_t>(
+          std::max<int>(0, static_cast<int>(d.peeked_opp_hand[at(actor)][at(expected_arch)]) - 1));
+      d.peeked_opp_hand[at(opp)][at(actual_arch)] = static_cast<std::int8_t>(
+          std::max<int>(0, static_cast<int>(d.peeked_opp_hand[at(opp)][at(actual_arch)]) - 1));
+      ++d.peeked_opp_hand[at(opp)][at(expected_arch)];
     }
     return;
   }
   throw std::invalid_argument("seasalt external_state_loader: unknown command '" + cmd + "'");
 }
 
-board_ai::GameBundle make_seasalt(const std::string& game_id, std::uint64_t seed) {
+board_ai::GameBundle make_seasalt(const std::string& game_id, std::uint64_t seed,
+                                  int extra_salt, int extra_pepper,
+                                  bool randomize_on_reset,
+                                  bool use_v1_models = false) {
   board_ai::GameBundle b;
   b.game_id = game_id;
-  auto s = std::make_unique<SeaSaltState>();
+  auto s = std::make_unique<SeaSaltState>(extra_salt, extra_pepper, randomize_on_reset);
   s->reset_with_seed(seed);
   b.state = std::move(s);
   b.rules = std::make_unique<SeaSaltRules>();
   b.value_model = std::make_unique<board_ai::DefaultStateValueModel>();
-  b.encoder = std::make_unique<SeaSaltFeatureEncoder>();
+  if (use_v1_models) {
+    b.encoder = std::make_unique<SeaSaltV1FeatureEncoder>();
+    b.belief_feature_extractor = std::make_unique<SeaSaltV1BeliefFeatureExtractor>();
+  } else {
+    b.encoder = std::make_unique<SeaSaltFeatureEncoder>();
+    b.belief_feature_extractor = std::make_unique<SeaSaltBeliefFeatureExtractor>();
+  }
   b.belief_tracker = std::make_unique<SeaSaltBeliefTracker>();
-  b.belief_feature_extractor = std::make_unique<SeaSaltBeliefFeatureExtractor>();
   b.belief_label_extractor = std::make_unique<SeaSaltBeliefLabelExtractor>();
   b.state_serializer = serialize_seasalt;
   b.action_descriptor = describe_seasalt;
@@ -317,6 +374,19 @@ board_ai::GameBundle make_seasalt(const std::string& game_id, std::uint64_t seed
     return {static_cast<float>(d.scores[0]), static_cast<float>(d.scores[1])};
   };
 
+  b.score_breakdown_categories = SeaSaltData::kNumScoreCategories;
+  b.final_score_breakdown_extractor = [](const IGameState& state) -> std::vector<float> {
+    const auto& d = board_ai::checked_cast<SeaSaltState>(state).data;
+    std::vector<float> out;
+    out.reserve(kNumPlayers * SeaSaltData::kNumScoreCategories);
+    for (int p = 0; p < kNumPlayers; ++p) {
+      for (int k = 0; k < SeaSaltData::kNumScoreCategories; ++k) {
+        out.push_back(static_cast<float>(d.cum_score_breakdown[at(p)][at(k)]));
+      }
+    }
+    return out;
+  };
+
   b.episode_stats_extractor = [](const IGameState& final_state, const IGameState& /*initial_state*/,
                                  const std::vector<board_ai::SelfplaySampleView>& /*samples*/)
       -> std::map<std::string, double> {
@@ -326,6 +396,9 @@ board_ai::GameBundle make_seasalt(const std::string& game_id, std::uint64_t seed
         {"max_score", static_cast<double>(std::max(d.scores[0], d.scores[1]))},
         {"min_score", static_cast<double>(std::min(d.scores[0], d.scores[1]))},
         {"mermaid_win", d.announcement == kAnnMermaids ? 1.0 : 0.0},
+        {"extra_salt", static_cast<double>(d.extra_salt)},
+        {"extra_pepper", static_cast<double>(d.extra_pepper)},
+        {"bga_rules", static_cast<double>(d.bga_rules)},
     };
   };
 
@@ -334,7 +407,23 @@ board_ai::GameBundle make_seasalt(const std::string& game_id, std::uint64_t seed
 }
 
 board_ai::GameRegistrar reg_seasalt("seasalt", [](std::uint64_t seed) {
-  return make_seasalt("seasalt", seed);
+  return make_seasalt("seasalt", seed, 1, 1, /*randomize_on_reset=*/true,
+                      /*use_v1_models=*/false);
+});
+board_ai::GameRegistrar reg_seasalt_v1("seasalt_v1", [](std::uint64_t seed) {
+  return make_seasalt("seasalt_v1", seed, 1, 1, false, true);
+});
+board_ai::GameRegistrar reg_seasalt_base("seasalt_base", [](std::uint64_t seed) {
+  return make_seasalt("seasalt_base", seed, 0, 0, false, false);
+});
+board_ai::GameRegistrar reg_seasalt_salt("seasalt_salt", [](std::uint64_t seed) {
+  return make_seasalt("seasalt_salt", seed, 1, 0, false, false);
+});
+board_ai::GameRegistrar reg_seasalt_pepper("seasalt_pepper", [](std::uint64_t seed) {
+  return make_seasalt("seasalt_pepper", seed, 0, 1, false, false);
+});
+board_ai::GameRegistrar reg_seasalt_full("seasalt_full", [](std::uint64_t seed) {
+  return make_seasalt("seasalt_full", seed, 1, 1, false, false);
 });
 
 }  // namespace

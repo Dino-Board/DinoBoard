@@ -35,6 +35,7 @@
         "heuristic/splendor_rule_heuristic.cpp",
         "splendor_v2_state.cpp",
         "splendor_v2_rules.cpp",
+        "splendor_v2_belief.cpp",
         "splendor_v2_net_adapter.cpp",
         "splendor_v2_register.cpp",
         "heuristic/splendor_v2_rule_heuristic.cpp"
@@ -135,6 +136,9 @@
         "harmonies_state.cpp",
         "harmonies_rules.cpp",
         "harmonies_net_adapter.cpp",
+        "harmonies_mix_state.cpp",
+        "harmonies_mix_rules.cpp",
+        "harmonies_mix_encoder.cpp",
         "harmonies_register.cpp",
         "heuristic/harmonies_greedy_heuristic.cpp",
         "heuristic/harmonies_greedy_pv_evaluator.cpp"
@@ -316,6 +320,8 @@
         "swd_rules.cpp",
         "swd_encoder.cpp",
         "swd_belief.cpp",
+        "swd_v2_encoder.cpp",
+        "swd_v2_belief.cpp",
         "heuristic/swd_rule_heuristic.cpp",
         "swd_register.cpp"
       ]
@@ -375,6 +381,107 @@
         "wingspan_encoder.cpp",
         "wingspan_register.cpp",
         "heuristic/wingspan_heuristic.cpp"
+      ]
+    },
+    {
+      "id": "brasslancashire",
+      "enabled": true,
+      "framework_whitelist": true,
+      "capabilities": [
+        "hidden_info",
+        "snapshot",
+        "tracker"
+      ],
+      "sources": [
+        "brasslancashire_state.cpp",
+        "brasslancashire_rules.cpp",
+        "brasslancashire_rules_exec.cpp",
+        "brasslancashire_rules_io.cpp",
+        "brasslancashire_encoder.cpp",
+        "brasslancashire_belief.cpp",
+        "heuristic/brasslancashire_rule_heuristic.cpp",
+        "brasslancashire_register.cpp"
+      ]
+    },
+    {
+      "id": "castlecombo",
+      "enabled": true,
+      "framework_whitelist": true,
+      "capabilities": [
+        "hidden_info",
+        "snapshot",
+        "tracker"
+      ],
+      "sources": [
+        "castlecombo_data.cpp",
+        "castlecombo_state.cpp",
+        "castlecombo_rules.cpp",
+        "castlecombo_encoder.cpp",
+        "castlecombo_register.cpp",
+        "../../heuristic/castlecombo_heuristic.cpp"
+      ]
+    },
+    {
+      "id": "terraformingmars",
+      "enabled": true,
+      "framework_whitelist": true,
+      "capabilities": [
+        "hidden_info",
+        "snapshot",
+        "tracker"
+      ],
+      "sources": [
+        "tm_data.cpp",
+        "tm_state.cpp",
+        "tm_rules.cpp",
+        "tm_rules_board.cpp",
+        "tm_rules_flow.cpp",
+        "tm_rules_cards.cpp",
+        "tm_rules_actions.cpp",
+        "tm_belief.cpp",
+        "tm_encoder.cpp",
+        "tm_heuristic.cpp",
+        "tm_register.cpp"
+      ]
+    },
+    {
+      "id": "arnak",
+      "enabled": true,
+      "framework_whitelist": true,
+      "capabilities": [
+        "hidden_info",
+        "snapshot",
+        "tracker"
+      ],
+      "sources": [
+        "arnak_data.cpp",
+        "arnak_state.cpp",
+        "arnak_rules_core.cpp",
+        "arnak_rules.cpp",
+        "arnak_belief.cpp",
+        "arnak_budget.cpp",
+        "arnak_encoder.cpp",
+        "heuristic/arnak_heuristic.cpp",
+        "arnak_register.cpp"
+      ]
+    },
+    {
+      "id": "thewhitecastle",
+      "enabled": true,
+      "framework_whitelist": true,
+      "capabilities": [
+        "hidden_info",
+        "snapshot",
+        "tracker"
+      ],
+      "sources": [
+        "thewhitecastle_data.cpp",
+        "thewhitecastle_state.cpp",
+        "thewhitecastle_rules.cpp",
+        "thewhitecastle_belief.cpp",
+        "thewhitecastle_encoder.cpp",
+        "heuristic/thewhitecastle_rule_heuristic.cpp",
+        "thewhitecastle_register.cpp"
       ]
     }
   ]

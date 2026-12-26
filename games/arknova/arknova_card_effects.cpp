@@ -606,10 +606,9 @@ void immediate_effect(State& s, CardIdx c, int p) {
       return;
     }
     case 275: mw::push_search_pet(s, p); return;
-    case 276: {  // Landscape Gardener: free pavilion + 1 appeal per pavilion (including the free one)
+    case 276: {  // Landscape Gardener: 1 appeal per prior pavilion + free pavilion (+1 appeal from pavilion itself)
       gain(s, p, EffectKind::kEffAppeal, pl.zoo.count(BuildingKind::kPavilion));
       push_free_build(s, p, BuildingKind::kPavilion, 1);
-      frame(s, s.stack_n - 1).d[fd::free_build_extra_appeal] = 1;  // +1 extra appeal if free pavilion is placed
       return;
     }
     case 280:  // Reconstruction: no placement bonuses from now on; rearrange up to 3 buildings + free pav/kiosk
@@ -677,17 +676,29 @@ void income_effect(State& s, CardIdx c, int p) {
 
 // ---- build hooks -------------------------------------------------------------------------------
 
-void after_build_hooks(State& s, int p, int building, Chance& ch) {
+namespace {
+
+void after_build_hooks_impl(State& s, int p, int building, Chance& ch, CellMask added_mask) {
   Player& pl = s.players[p];
-  map_after_build(s, p, building, ch);
+  map_after_build(s, p, building, ch, added_mask);
   const Building& b = pl.zoo.buildings[building];
+  const CellMask newly_covered = b.cells & added_mask;
   for (auto [id, terrain] : {std::pair<int, Terrain>{241, Terrain::kWater}, {242, Terrain::kRock}}) {
     if (!sr::has(pl, id)) continue;
     int n = 0;
     for (int c = 0; c < kMapCells; ++c) {
-      if (!(b.cells >> c & 1)) continue;
+      if (!(newly_covered >> c & 1)) continue;
       bool near = false;
-      for (int nb : map_cell(c).nbr) near |= nb >= 0 && pl.zoo.cell(nb).terrain == terrain;
+      for (int nb : map_cell(c).nbr) {
+        if (nb < 0 || pl.zoo.cell(nb).terrain != terrain) continue;
+        const int owner = pl.zoo.cell_owner[nb];
+        bool ok = owner == kNoBuilding || (owner == building && (added_mask >> nb & 1));
+        if (!ok && terrain == Terrain::kWater && owner != kNoBuilding) {
+          const Building& b_nb = pl.zoo.buildings[owner];
+          ok = b_nb.kind == BuildingKind::kUnique && b_nb.name != kNoCard && card(b_nb.name).id == 279;
+        }
+        near |= ok;
+      }
       n += near;
     }
     gain(s, p, EffectKind::kEffMoney, n);
@@ -695,14 +706,19 @@ void after_build_hooks(State& s, int p, int building, Chance& ch) {
   after_special_built(s, p, building);
   // Archaeologist (glossary 221): each border placement bonus covered brings another free placement
   // bonus of the player's choice, from the bonus spaces of the zoo not yet covered.
-  if (sr::has(pl, 221) && !archaeologist_spaces(pl.zoo).empty()) {
-    CellMask cells = pl.zoo.buildings[building].cells;
+  if (sr::has(pl, 221) && !pl.no_placement_bonuses && !archaeologist_spaces(pl.zoo).empty()) {
     for (int c = 0; c < kMapCells; ++c) {
-      if ((cells >> c & 1) && pl.zoo.cell(c).bonus != kPBNone && map_cell(c).border) {
+      if ((newly_covered >> c & 1) && pl.zoo.cell(c).bonus != kPBNone && map_cell(c).border) {
         push(s, FrameKind::ab_archaeologist, p);
       }
     }
   }
+}
+
+}  // namespace
+
+void after_build_hooks(State& s, int p, int building, Chance& ch, CellMask added_mask) {
+  after_build_hooks_impl(s, p, building, ch, added_mask);
 }
 
 std::vector<int> archaeologist_spaces(const Zoo& zoo) {

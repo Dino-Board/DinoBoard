@@ -193,9 +193,10 @@ def neighbors(cellset) -> set:
     return {n for qr in cellset for n in m[qr]["nbr"]} - set(cellset)
 
 
-def adjacent_terrain(cellset, terrain: str, key: str) -> int:
+def adjacent_terrain(cellset, terrain: str, key: str, covered=()) -> int:
     m = zoo_map(key)["cells"]
-    return sum(m[n]["terrain"] == terrain for n in neighbors(cellset))
+    cov = set(covered)
+    return sum(n not in cov and m[n]["terrain"] == terrain for n in neighbors(cellset))
 
 
 # What a placement bonus gives (the C++ kPlacementBonusNames; rulebook p. 9 and the map sheets).

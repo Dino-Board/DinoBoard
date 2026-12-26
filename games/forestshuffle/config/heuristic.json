@@ -13,6 +13,14 @@
       "c_puct": 1.5,
       "world_cap": 4,
       "leaf_batch_size": 8
+    },
+    "v1_bench": {
+      "type": "mcts_pv",
+      "model_path": "games/forestshuffle/model/forestshuffle_2p.onnx",
+      "simulations": 1000,
+      "c_puct": 1.4,
+      "world_cap": 32,
+      "leaf_batch_size": 16
     }
   },
   "selectors": {

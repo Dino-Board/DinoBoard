@@ -22,15 +22,18 @@ search::IPolicyValueEvaluator* EvaluatorPool::get_or_create(
     throw std::runtime_error(
         "EvaluatorPool::get_or_create: model_path must not be empty");
   }
+  const std::string cache_key =
+      model_path + '\x1f' +
+      std::to_string(reinterpret_cast<std::uintptr_t>(encoder));
   std::lock_guard<std::mutex> lk(mu_);
-  auto it = by_path_.find(model_path);
+  auto it = by_path_.find(cache_key);
   if (it != by_path_.end()) {
     return it->second.get();
   }
   auto ev = std::make_unique<BatchedPolicyValueEvaluator>(
       model_path, encoder, cfg);
   auto* raw = ev.get();
-  by_path_.emplace(model_path, std::move(ev));
+  by_path_.emplace(cache_key, std::move(ev));
   return raw;
 }
 

@@ -91,8 +91,8 @@ constexpr int discard_count = 0, discard_limit = 1;
 constexpr int cards_draw = 0, cards_discard = 1, cards_may_snap = 2, cards_upgraded = 3, cards_drawn = 4,
               cards_snap_left = 5;
 constexpr int build_budget = 0, build_upgraded = 1, build_normal_done = 2, build_engineer_used = 3,
-              build_built_n = 4, build_built = 5, build_extra_used = 26;  // built: pairs (BuildingKind, size)
-constexpr int kMaxBuilt = 10;
+              build_built_n = 4, build_built = 5, build_extra_used = 47;  // built: pairs (BuildingKind, size)
+constexpr int kMaxBuilt = 21;
 // animals_upgraded: the side the action started on (kNull under g_upstream_rules: read live).
 constexpr int animals_remaining = 0, animals_played = 1, animals_phase = 2, animals_all_small = 3, animals_upgraded = 4,
               animals_can_a1 = 5;
@@ -157,7 +157,7 @@ HousingEntry* find_housing(Player& pl, CardIdx c);
 // flipped back to empty is the smallest occupied standard enclosure meeting all of the animal's
 // requirements (else its size requirement); the animals recorded there move to the leaver's home.
 // The caller then removes or re-targets entry `h`.
-void vacate_standard_enclosure(Player& pl, int h);
+void vacate_standard_enclosure(Player& pl, int& h);
 // abilities.resolve: the abilities of an animal that was just played, in printed order.
 void resolve_abilities(State& s, int p, CardIdx c, Chance& ch);
 // Interactive attack abilities (Venom/Constriction/Pilfering/Hypnosis) evaluated before animal appeal/CP.
@@ -204,6 +204,7 @@ void play_sponsor(State& s, int p, CardIdx c, Chance& ch);
 // Liveness checks for choice frames that auto-pop in settle() once nothing remains to choose.
 bool build_action_open(const State& s, int fi);
 bool sponsors_action_open(const State& s, int fi);
+void finish_sponsors_action(State& s, int fi);
 bool association_action_open(const State& s, int fi);
 bool okapi_stable_open(const State& s, int p);
 bool person_sponsor_open(const State& s, int p);
@@ -258,10 +259,10 @@ inline void gain(State& s, int p, const Effect& e) { gain(s, p, e.kind, e.amount
 void push_final_card_discards(State& s);
 void take_map_token(State& s, int p, int index);
 void token_income(State& s, int p);
-bool can_take_partner_zoo(const State& s, int p, int continent);
-void take_partner_zoo(State& s, int p, int continent, Chance& ch);
-bool can_take_university(const State& s, int p, int university);
-void take_university(State& s, int p, int university, Chance& ch);
+bool can_take_partner_zoo(const State& s, int p, int continent, bool from_assoc = false);
+void take_partner_zoo(State& s, int p, int continent, Chance& ch, bool from_assoc = false);
+bool can_take_university(const State& s, int p, int university, bool from_assoc = false);
+void take_university(State& s, int p, int university, Chance& ch, bool from_assoc = false);
 int place_building(State& s, int p, BuildingKind kind, int size, CellMask cells, Chance& ch, CardIdx name = kNoCard);
 
 // ---- map rules (map_rules.py; each one only acts on its own map) --------------------------
@@ -269,7 +270,7 @@ int place_building(State& s, int p, BuildingKind kind, int size, CellMask cells,
 int map_condition_allowance(const Player& pl);  // Map 6: animal conditions that may be ignored
 int map_sponsor_level_delta(const Player& pl);  // Map 8: change to every sponsor's level
 int map_outdoor_extra_size(const Player& pl, BuildingKind kind, CellMask cells);  // Map 2: Outdoor Area +2 size
-void map_after_build(State& s, int p, int building, Chance& ch);  // Maps 8, 2 (AFTER_BUILD_HOOKS)
+void map_after_build(State& s, int p, int building, Chance& ch, CellMask added_mask = ~CellMask{0});  // Maps 8, 2 (AFTER_BUILD_HOOKS)
 void map_enclosure_filled(State& s, int p, int building);  // Map 1: an empty standard enclosure got an animal
 void map_break_income(State& s, int p);  // Maps 5, 7 (BREAK_INCOME_HOOKS)
 int map_break_money(const Player& pl);   // what map_break_income pays now
@@ -277,6 +278,7 @@ int total_map_break_money(const Player& pl);  // includes Caves and Drawing Boar
 // Map 4 harbour: the rule cell is covered; then once per turn, in any decision of the player's own
 // turn outside breaks, setup and final scoring, it may discard a hand card for 3 money.
 bool harbor_active(const Player& pl);
+bool harbor_allowed_frame(FrameKind k);
 void harbor_options(State& s, std::vector<Option>& out);  // added to the pending decision
 void harbor_apply(State& s, const Option& o);  // the decision stays pending
 
@@ -422,7 +424,7 @@ void endgame_effect(State& s, CardIdx c, int p);
 std::pair<int, int> endgame_yield(State& scratch, CardIdx c, int p);
 // The money p's next break would pay now (appeal, kiosks, map tokens, income cards, the map rule).
 int break_income(const State& s, int p);
-void after_build_hooks(State& s, int p, int building, Chance& ch);  // AFTER_BUILD_HOOKS, applied in reverse
+void after_build_hooks(State& s, int p, int building, Chance& ch, CellMask added_mask = ~CellMask{0});  // AFTER_BUILD_HOOKS, applied in reverse
 // Archaeologist's choices: one uncovered space per kind of placement bonus in the zoo.
 std::vector<int> archaeologist_spaces(const Zoo& zoo);
 void after_special_built(State& s, int p, int building);  // relocate.py hook

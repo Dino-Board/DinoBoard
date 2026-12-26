@@ -268,29 +268,57 @@ struct DraftPosition {
   }
 };
 
+inline constexpr std::uint8_t kExpNone = 0x00;
+inline constexpr std::uint8_t kExpPantheon = 0x01;  // bit 0: Pantheon enabled
+inline constexpr std::uint8_t kExpAgora = 0x02;     // bit 1: Agora enabled
+inline constexpr std::uint8_t kExpBoth = 0x03;      // default (legacy Pantheon + Agora)
+
 constexpr std::optional<DraftPosition> DecodeDraftPosition(
-    std::int16_t position) {
+    std::int16_t position, bool has_agora = true) {
   const int age = position / 1000;
   const int row = (position % 1000) / 100;
   const int column = position % 100;
   if (age < 1 || age > 3 || row < 1) return std::nullopt;
   int minimum = 0;
   int maximum = 0;
-  if (age == 1 && row <= 5) {
-    minimum = 6 - row;
-    maximum = 8 + row;
-  } else if (age == 2 && row <= 5) {
-    minimum = row;
-    maximum = 14 - row;
-  } else if (age == 3 && row <= 7) {
-    const int distance = row > 4 ? row - 4 : 4 - row;
-    minimum = distance + 3;
-    maximum = 14 - minimum;
+  int step = 2;
+  if (has_agora) {
+    if (age == 1 && row <= 5) {
+      minimum = 6 - row;
+      maximum = 8 + row;
+    } else if (age == 2 && row <= 5) {
+      minimum = row;
+      maximum = 14 - row;
+    } else if (age == 3 && row <= 7) {
+      const int distance = row > 4 ? row - 4 : 4 - row;
+      minimum = distance + 3;
+      maximum = 14 - minimum;
+    } else {
+      return std::nullopt;
+    }
   } else {
-    return std::nullopt;
+    if (age == 1 && row <= 5) {
+      minimum = 6 - row;
+      maximum = 6 + row;
+    } else if (age == 2 && row <= 5) {
+      minimum = row;
+      maximum = 12 - row;
+    } else if (age == 3 && row <= 7) {
+      if (row == 4) {
+        minimum = 4;
+        maximum = 8;
+        step = 4;
+      } else {
+        const int distance = row > 4 ? row - 4 : 4 - row;
+        minimum = distance + 2;
+        maximum = 12 - minimum;
+      }
+    } else {
+      return std::nullopt;
+    }
   }
   if (column < minimum || column > maximum ||
-      (column - minimum) % 2 != 0) {
+      (column - minimum) % step != 0) {
     return std::nullopt;
   }
   return DraftPosition{static_cast<std::int8_t>(age),
@@ -310,6 +338,7 @@ enum class Zone : std::uint8_t {
   kConspiracyFoundation,
   kPantheon,
   kSenate,
+  kExcluded,
   kCount,
 };
 
@@ -534,8 +563,17 @@ struct DuelStateData {
   bool may_trigger_prepared_conspiracy = false;
   generated::BuildingType pending_opponent_building_type =
       generated::BuildingType::kNone;
+  std::uint8_t expansion_mask = kExpBoth;
+
+  constexpr bool has_pantheon() const {
+    return (expansion_mask & kExpPantheon) != 0;
+  }
+  constexpr bool has_agora() const {
+    return (expansion_mask & kExpAgora) != 0;
+  }
+
   friend bool operator==(const DuelStateData& a, const DuelStateData& b) {
-    return std::tie(a.current, a.pending, a.players, a.materials, a.senate_influence, a.senate_reserve, a.tracks, a.terminal, a.visible_history, a.chance_invocation_counters, a.pending_shuffle, a.pending_turn, a.may_trigger_prepared_conspiracy, a.pending_opponent_building_type) == std::tie(b.current, b.pending, b.players, b.materials, b.senate_influence, b.senate_reserve, b.tracks, b.terminal, b.visible_history, b.chance_invocation_counters, b.pending_shuffle, b.pending_turn, b.may_trigger_prepared_conspiracy, b.pending_opponent_building_type);
+    return std::tie(a.current, a.pending, a.players, a.materials, a.senate_influence, a.senate_reserve, a.tracks, a.terminal, a.visible_history, a.chance_invocation_counters, a.pending_shuffle, a.pending_turn, a.may_trigger_prepared_conspiracy, a.pending_opponent_building_type, a.expansion_mask) == std::tie(b.current, b.pending, b.players, b.materials, b.senate_influence, b.senate_reserve, b.tracks, b.terminal, b.visible_history, b.chance_invocation_counters, b.pending_shuffle, b.pending_turn, b.may_trigger_prepared_conspiracy, b.pending_opponent_building_type, b.expansion_mask);
   }
   friend bool operator!=(const DuelStateData& a, const DuelStateData& b) {
     return !(a == b);
@@ -567,14 +605,19 @@ std::uint64_t KnowledgeHash(const DuelState& state, Player viewer);
 class DuelState final : public State {
  public:
 
-  DuelState();
+  explicit DuelState(std::uint8_t expansion_mask = kExpBoth);
   explicit DuelState(DuelStateData data, bool validate = true);
   const DuelStateData& Data() const { return data_; }
   DuelStateData& MutableData() { InvalidateLegalActions(); return data_; }
   void ResetToInitial();
+  void ResetToInitial(std::uint8_t expansion_mask);
+  bool HasPantheon() const { return data_.has_pantheon(); }
+  bool HasAgora() const { return data_.has_agora(); }
+  std::uint8_t ExpansionMask() const { return data_.expansion_mask; }
   void SetRecordVisibleHistory(bool enable) { record_visible_history_ = enable; }
   bool RecordVisibleHistory() const { return record_visible_history_; }
-  explicit DuelState(std::shared_ptr<const Game> game);
+  explicit DuelState(std::shared_ptr<const Game> game,
+                     std::uint8_t expansion_mask = kExpBoth);
 
   Player CurrentPlayer() const override;
   std::vector<Action> LegalActions() const override;
@@ -596,7 +639,8 @@ class DuelState final : public State {
       const std::vector<ChanceTapeEntry>& tape) const;
 
  private:
-  DuelState(std::shared_ptr<const Game> game, bool enable_chance_ledger);
+  DuelState(std::shared_ptr<const Game> game, bool enable_chance_ledger,
+            std::uint8_t expansion_mask = kExpBoth);
   DuelState(std::shared_ptr<const Game> game, DuelStateData data,
             std::vector<State::PlayerAction> history, int move_number,
             bool enable_chance_ledger = false,

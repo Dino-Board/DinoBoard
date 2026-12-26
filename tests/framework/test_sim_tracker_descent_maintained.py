@@ -38,7 +38,7 @@ from conftest import games_with_capability, get_test_model
 # net_in[]) updated by observe_public_event on every goods-flow event, and
 # serialize() exposes it — so this descent test applies. Ark Nova's tracker derives every unseen
 # pool from public state and the observer's visible slots, so it holds nothing either.
-_STATELESS_TRACKER_GAMES = {"loveletter", "6nimmit", "harmonies", "arknova"}
+_STATELESS_TRACKER_GAMES = {"loveletter", "6nimmit", "harmonies", "arknova", "castlecombo"}
 _STATEFUL_TRACKER_GAMES = [
     g for g in games_with_capability("tracker")
     if g not in _STATELESS_TRACKER_GAMES

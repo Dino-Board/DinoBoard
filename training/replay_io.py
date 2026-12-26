@@ -62,6 +62,7 @@ def save_replay_buffer(
     has_score_target: bool,
     has_breakdown_target: bool,
     breakdown_categories: int,
+    has_q_target: bool = False,
 ) -> int:
     """Persist PV `replay_buffer` to `path` atomically. Returns sample count written."""
     rows = list(replay_buffer)
@@ -83,6 +84,7 @@ def save_replay_buffer(
         "has_score_target": bool(has_score_target),
         "has_breakdown_target": bool(has_breakdown_target),
         "breakdown_categories": int(breakdown_categories if has_breakdown_target else 0),
+        "has_q_target": bool(has_q_target),
         "count": n,
     }
     arrays: dict[str, np.ndarray] = {"meta_json": _encode_meta(meta)}
@@ -125,6 +127,19 @@ def save_replay_buffer(
         arrays["score_targets"] = np.asarray([r[4] for r in rows], dtype=np.float32)
     if has_breakdown_target:
         arrays["breakdown_targets"] = np.asarray([r[5] for r in rows], dtype=np.float32)
+    if has_q_target:
+        q_offsets = np.empty(n + 1, dtype=np.int64)
+        q_offsets[0] = 0
+        np.cumsum([len(r[6][0]) for r in rows], out=q_offsets[1:])
+        total_q_nnz = int(q_offsets[-1])
+        q_id_dtype = np.int32 if action_space < (1 << 31) else np.int64
+        if total_q_nnz > 0:
+            arrays["q_ids"] = np.concatenate([np.asarray(r[6][0], dtype=q_id_dtype) for r in rows])
+            arrays["q_values"] = np.concatenate([np.asarray(r[6][1], dtype=np.float32) for r in rows])
+        else:
+            arrays["q_ids"] = np.empty(0, dtype=q_id_dtype)
+            arrays["q_values"] = np.empty(0, dtype=np.float32)
+        arrays["q_offsets"] = q_offsets
 
     size_bytes = _save_npz_atomic(path, arrays, atomic_write)
     dt = time.perf_counter() - t0
@@ -149,6 +164,7 @@ def load_replay_buffer(
     has_score_target: bool,
     has_breakdown_target: bool,
     breakdown_categories: int,
+    has_q_target: bool = False,
 ) -> list[tuple]:
     """Load saved PV replay buffer if present, fresh, and schema-compatible.
 
@@ -190,11 +206,12 @@ def load_replay_buffer(
                 "has_score_target": bool(has_score_target),
                 "has_breakdown_target": bool(has_breakdown_target),
                 "breakdown_categories": int(breakdown_categories if has_breakdown_target else 0),
+                "has_q_target": bool(has_q_target),
             }
             mismatches = [
                 f"{k}: saved={meta.get(k)!r} != current={v!r}"
                 for k, v in expected_schema.items()
-                if meta.get(k) != v
+                if (bool(meta.get(k, False)) if k == "has_q_target" else meta.get(k)) != v
             ]
             if mismatches:
                 logger.warning(
@@ -254,7 +271,19 @@ def load_replay_buffer(
             else:
                 breakdown_list = [None] * kept
 
-            rows = list(zip(feats_list, policy_list, z_list, mask_list, score_list, breakdown_list))
+            if has_q_target:
+                q_ids = data["q_ids"].astype(np.int64, copy=False)
+                q_vals = data["q_values"].astype(np.float32, copy=False)
+                q_off = data["q_offsets"]
+                q_list = [
+                    (q_ids[int(q_off[i]):int(q_off[i + 1])], q_vals[int(q_off[i]):int(q_off[i + 1])])
+                    for i in range(start, n)
+                ]
+                rows = list(zip(
+                    feats_list, policy_list, z_list, mask_list, score_list, breakdown_list, q_list
+                ))
+            else:
+                rows = list(zip(feats_list, policy_list, z_list, mask_list, score_list, breakdown_list))
     except Exception as exc:
         logger.warning(f"Resume: failed to load replay buffer {path} ({exc}); starting with empty replay buffer")
         return []

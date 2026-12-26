@@ -4,6 +4,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -30,6 +31,23 @@ double log_factorial(int n) {
 double log_choose(int n, int k) {
   if (k < 0 || k > n) return -std::numeric_limits<double>::infinity();
   return log_factorial(n) - log_factorial(k) - log_factorial(n - k);
+}
+
+// Returns the shared group id when all present elements of `hand` belong to
+// a single class group; std::nullopt when `class_groups` is empty, `hand` is
+// empty, or `hand` mixes multiple groups.
+std::optional<int> homogeneous_group(const std::vector<int>& hand, const std::vector<int>& class_groups) {
+  if (class_groups.empty()) return std::nullopt;
+  std::optional<int> group;
+  for (std::size_t c = 0; c < hand.size(); ++c) {
+    if (hand[c] <= 0) continue;
+    if (!group.has_value()) {
+      group = class_groups[c];
+    } else if (class_groups[c] != *group) {
+      return std::nullopt;
+    }
+  }
+  return group;
 }
 
 }  // namespace
@@ -77,18 +95,36 @@ void Cursor::write_prefix(float* out) const {
 }
 
 void Cursor::write_log_prior(float* out) const {
+  write_log_prior_masked(out, nullptr, -1);
+}
+
+void Cursor::write_log_prior(float* out, const std::vector<int>& class_groups, int group) const {
+  write_log_prior_masked(out, &class_groups, group);
+}
+
+void Cursor::write_log_prior_masked(float* out, const std::vector<int>* class_groups, int group) const {
   if (done()) throw std::logic_error("belief_sequence: prior of a finished assignment");
   // Given what is written, the rest of this segment is a uniformly random
   // set of `need` of the pool elements above the previous one. Its smallest
   // is c with probability C(above(c), need - 1) / C(above(last), need),
-  // where above(x) counts the pool elements greater than x.
+  // where above(x) counts the pool elements greater than x (within `group`
+  // when `class_groups` is provided).
   const int need = sizes_[at(segment_)] - static_cast<int>(hands_[at(segment_)].size());
-  int above = 0;  // pool elements greater than c, as c walks down
+  int above = 0;  // eligible pool elements greater than c, as c walks down
   for (int c = layout_.classes - 1; c > last_; --c) {
-    out[c] = left_[at(c)] ? static_cast<float>(log_choose(above, need - 1)) : kImpossible;
-    above += left_[at(c)];
+    const bool in_group = !class_groups || (*class_groups)[at(c)] == group;
+    if (in_group && left_[at(c)]) {
+      out[c] = static_cast<float>(log_choose(above, need - 1));
+      above += left_[at(c)];
+    } else {
+      out[c] = kImpossible;
+    }
   }
   const double total = log_choose(above, need);  // above == above(last) now
+  if (!std::isfinite(total)) {
+    std::fill(out, out + layout_.classes, kImpossible);
+    return;
+  }
   for (int c = layout_.classes - 1; c > last_; --c) {
     if (out[c] != kImpossible) out[c] = static_cast<float>(out[c] - total);
   }
@@ -113,7 +149,12 @@ void Cursor::choose(int cls) {
 }
 
 void append_training_rows(const BeliefSequenceLayout& layout, const std::vector<int>& pool,
-                          const std::vector<std::vector<int>>& hands, TrainingRows* out) {
+                          const std::vector<std::vector<int>>& hands, TrainingRows* out,
+                          const std::vector<int>& class_groups) {
+  const std::vector<int>& effective_groups = class_groups.empty() ? layout.class_groups : class_groups;
+  if (!effective_groups.empty() && static_cast<int>(effective_groups.size()) != layout.classes) {
+    throw std::invalid_argument("belief_sequence: class_groups length does not match the layout's classes");
+  }
   if (static_cast<int>(hands.size()) != layout.segments) {
     throw std::invalid_argument("belief_sequence: hands do not match the layout's segments");
   }
@@ -131,12 +172,18 @@ void append_training_rows(const BeliefSequenceLayout& layout, const std::vector<
   Cursor cur(layout, problem);
   const std::size_t p = at(prefix_dim(layout)), k = at(layout.classes);
   for (int s = 0; s < layout.segments; ++s) {
+    const std::optional<int> seg_group = homogeneous_group(hands[at(s)], effective_groups);
     for (int c = 0; c < layout.classes; ++c) {
       if (!hands[at(s)][at(c)]) continue;
       out->prefix.resize(out->prefix.size() + p);
       cur.write_prefix(out->prefix.data() + out->prefix.size() - p);
       out->log_prior.resize(out->log_prior.size() + k);
-      cur.write_log_prior(out->log_prior.data() + out->log_prior.size() - k);
+      float* prior_out = out->log_prior.data() + out->log_prior.size() - k;
+      if (seg_group.has_value()) {
+        cur.write_log_prior(prior_out, effective_groups, *seg_group);
+      } else {
+        cur.write_log_prior(prior_out);
+      }
       out->target.push_back(c);
       cur.choose(c);
     }
@@ -210,6 +257,23 @@ std::vector<std::vector<std::vector<int>>> sample(const BeliefSequenceLayout& la
   out.reserve(at(n));
   for (const Cursor& c : cursors) out.push_back(c.hands());
   return out;
+}
+
+// Returns the shared group id when all present elements of `hand` belong to
+// a single class group; std::nullopt when `class_groups` is empty, `hand` is
+// empty, or `hand` mixes multiple groups.
+std::optional<int> homogeneous_group(const std::vector<int>& hand, const std::vector<int>& class_groups) {
+  if (class_groups.empty()) return std::nullopt;
+  std::optional<int> group;
+  for (std::size_t c = 0; c < hand.size(); ++c) {
+    if (hand[c] <= 0) continue;
+    if (!group.has_value()) {
+      group = class_groups[c];
+    } else if (class_groups[c] != *group) {
+      return std::nullopt;
+    }
+  }
+  return group;
 }
 
 }  // namespace board_ai::belief_sequence

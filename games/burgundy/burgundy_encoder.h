@@ -87,7 +87,7 @@ class BurgundyTokenEncoderV1 final : public IFeatureEncoder {
 //   5. 2p opponent snatch threat (opp visible dice worker cost & free-take flags, opp K6/black
 //      affordability, region-completion urgency) + full incoming-tile info on kPendDiscardForTile.
 // ============================================================================
-class BurgundyTokenEncoder final : public IFeatureEncoder {
+class BurgundyTokenEncoder : public IFeatureEncoder {
  public:
   static constexpr int kHeader = 7;        // [valid, entity_id, anchor_id(1-based), token_type, grp, q, r]
   static constexpr int kFeatures = 69;     // cols 7..75
@@ -138,8 +138,65 @@ class BurgundyTokenEncoder final : public IFeatureEncoder {
 
   static std::string layout_json();
 
+ protected:
+  enum class EncoderMode { kV2 = 0, kV2Surgical = 1, kV3 = 2 };
+
+  static void encode_features_impl(const IGameState& masked_state, int perspective_player,
+                                   std::vector<float>* out, EncoderMode mode);
+
  private:
   TokenLayout layout_;
+};
+
+// ============================================================================
+// V2 Surgical Frontier-Duplicate & Phase-E Capacity Fix Encoder (80-dim)
+//
+// Preserves the exact 80-dim TokenLayout, columns, and semantics of V2 so
+// existing V2 checkpoints warmstart seamlessly. Suppresses storage slot legal/
+// synergy/preview signals ONLY when:
+//   (1) ps.storage[s] >= 0,
+//   (2) V2 currently lights up legal_hexes > 0 on psum.frontier_mask, and
+//   (3) !compute_v3_storage_plan(d, seat).assigned[s] (duplicate frontier region
+//       already consumed by an earlier/higher-value slot, or Phase E dice ran out).
+// ============================================================================
+class BurgundyTokenEncoderV2Surgical final : public BurgundyTokenEncoder {
+ public:
+  BurgundyTokenEncoderV2Surgical() = default;
+
+  void encode_features(const IGameState& masked_state, int perspective_player,
+                       const IBeliefTracker* tracker,
+                       std::vector<float>* out_features) const override;
+};
+
+// ============================================================================
+// V3 Endgame Tempo, Deduplicated Storage Plan & Realizable VP Encoder (88-dim)
+//
+// Builds on V2 with identical anchors, token types, entity IDs, relation slots,
+// and 12x D6 symmetries, expanding kTokenDim to 88 (8-aligned for FP16) so
+// Player tokens gain f[69..74] (cols 76..81) without colliding with V2's 69
+// already-occupied Player features or relation columns (shifted to 84..87).
+// ============================================================================
+class BurgundyTokenEncoderV3 final : public BurgundyTokenEncoder {
+ public:
+  static constexpr int kHeader = 7;
+  static constexpr int kFeatures = 77;  // cols 7..83
+  static constexpr int kRelKeyCol = 84;
+  static constexpr int kRelLinkCol = 85;
+  static constexpr int kRelLinkCount = 3;  // cols 85..87
+  static constexpr int kRelMaxId = 64;
+  static constexpr int kTokenDim = kHeader + kFeatures + 1 + kRelLinkCount;  // 88 (8-aligned for FP16!)
+
+  BurgundyTokenEncoderV3();
+
+  const TokenLayout* token_layout() const override { return &layout_v3_; }
+  void encode_features(const IGameState& masked_state, int perspective_player,
+                       const IBeliefTracker* tracker,
+                       std::vector<float>* out_features) const override;
+
+  static std::string layout_json();
+
+ private:
+  TokenLayout layout_v3_;
 };
 
 }  // namespace board_ai::burgundy

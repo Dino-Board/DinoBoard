@@ -32,17 +32,17 @@ MEANING = {
     "multiplier_repeat": {"act": PICK, "repeat": PICK, "skip": PICK, "hand_discard": GIVE},  # act: the strength of the repeat
     "ab_archaeologist": {"cell": PICK},  # the uncovered bonus space taken
     "act_cards": {"deck": TAKE, "display": TAKE, "snap": TAKE},
-    "take_card": {"deck": TAKE, "display": TAKE},
+    "take_card": {"deck": TAKE, "display": TAKE, "stored": TAKE},
     "discard_hand": {"hand_discard": GIVE},
-    "act_build": {"build": PICK, "engineer": PICK, "cell": PICK, "done": PICK},
+    "act_build": {"build": PICK, "engineer": PICK, "cell": PICK, "done": PICK, "stored": TAKE},
     "free_build": {"place": PICK, "cell": PICK, "skip": PICK},
     "sponsor_building": {"cell": PICK, "place": PICK},  # place: a choice only next to the harbour
-    "act_animals": {"hand": TAKE, "display": TAKE, "enclosure": PICK, "done": PICK},
-    "act_sponsors": {"hand": TAKE, "display": TAKE, "break": PICK, "done": PICK},
+    "act_animals": {"hand": TAKE, "display": TAKE, "enclosure": PICK, "done": PICK, "stored": TAKE},
+    "act_sponsors": {"hand": TAKE, "display": TAKE, "break": PICK, "done": PICK, "stored": TAKE},
     "paid_sponsor": {"hand": TAKE, "skip": PICK},
     "act_association": {"reputation": PICK, "partner_zoo": TAKE, "university": TAKE, "project": PICK, "hand": TAKE,
                         "display": TAKE, "position": PICK, "map_token": PICK, "zoo_give": GIVE, "donate": PICK,
-                        "done": PICK},
+                        "done": PICK, "stored": TAKE},
     "gain_partner_zoo": {"partner_zoo": TAKE, "skip": PICK},  # skip: none can be taken
     "gain_university": {"university": TAKE, "skip": PICK},
     "upgrade": {"upgrade": PICK},
@@ -52,7 +52,7 @@ MEANING = {
     "place_multiplier": {"multiplier": PICK},
     "discard_final": {"final_discard": GIVE},
     "ab_sun": {"hand_discard": GIVE, "done": PICK},
-    "ab_pouch": {"hand_discard": GIVE, "done": PICK},
+    "ab_pouch": {"hand_discard": GIVE, "done": PICK, "stored": TAKE},
     # hand, display: the Rescue Station's Digging puts the animal under the map (into the zoo)
     "ab_dig": {"hand_discard": GIVE, "display_discard": GIVE, "done": PICK, "hand": TAKE, "display": TAKE},
     "ab_snap": {"display": TAKE, "replenish": PICK, "skip": PICK},

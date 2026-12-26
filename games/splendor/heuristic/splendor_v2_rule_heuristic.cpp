@@ -119,8 +119,156 @@ void project_pending_payment(SplendorV2Data<NPlayers>& d) {
   }
 }
 
-template <int NPlayers>
+template <int NPlayers, bool Team2v2 = false>
 double eval_position_raw(const SplendorV2Data<NPlayers>& d, int player) {
+  if constexpr (NPlayers == 4) {
+    if (Team2v2 || d.team_2v2) {
+      const int ally = (player + 2) % 4;
+      const int opp1 = (player + 1) % 4;
+      const int opp2 = (player + 3) % 4;
+      if (d.terminal) {
+        int best_pts = -1;
+        int best_cards = kMaxPlies;
+        for (int p = 0; p < 4; ++p) {
+          const int pts = d.player_points[p];
+          const int cards = d.player_cards_count[p];
+          if (pts > best_pts || (pts == best_pts && cards < best_cards)) {
+            best_pts = pts;
+            best_cards = cards;
+          }
+        }
+        bool my_team_top = false;
+        bool opp_team_top = false;
+        for (int p = 0; p < 4; ++p) {
+          if (d.player_points[p] == best_pts && d.player_cards_count[p] == best_cards) {
+            if ((p & 1) == (player & 1)) {
+              my_team_top = true;
+            } else {
+              opp_team_top = true;
+            }
+          }
+        }
+        if (my_team_top && !opp_team_top) return 1000.0;
+        if (opp_team_top && !my_team_top) return -1000.0;
+        return 0.0;
+      }
+
+      auto race_pts = [&](int p) -> double {
+        return static_cast<double>(d.player_points[p]) -
+               0.02 * static_cast<double>(d.player_cards_count[p]);
+      };
+      const double my_race = race_pts(player);
+      const double ally_race = race_pts(ally);
+      const double opp1_race = race_pts(opp1);
+      const double opp2_race = race_pts(opp2);
+
+      const double our_lead = std::max(my_race, ally_race);
+      const double our_trail = std::min(my_race, ally_race);
+      const double opp_lead = std::max(opp1_race, opp2_race);
+      const double opp_trail = std::min(opp1_race, opp2_race);
+
+      double score = (our_lead - opp_lead) * 8.0 +
+                     (our_trail - opp_trail) * 2.0 +
+                     static_cast<double>(d.player_points[player]) * 1.5;
+
+      auto bonus_sum = [&](int p) -> int {
+        int total = 0;
+        for (int c = 0; c < kColorCount; ++c) total += d.player_bonuses[p][c];
+        return total;
+      };
+      score += static_cast<double>(bonus_sum(player)) * 0.8 +
+               static_cast<double>(bonus_sum(ally)) * 0.5 -
+               static_cast<double>(bonus_sum(opp1) + bonus_sum(opp2)) * 0.65;
+
+      const int my_missing = nearest_noble_missing(d, player);
+      const int ally_missing = nearest_noble_missing(d, ally);
+      const int opp_missing =
+          std::min(nearest_noble_missing(d, opp1), nearest_noble_missing(d, opp2));
+      score -= static_cast<double>(std::min(my_missing, 5)) * 0.6;
+      score -= static_cast<double>(std::min(ally_missing, 5)) * 0.25;
+      score += static_cast<double>(std::min(opp_missing, 5)) * 0.4;
+
+      const auto& cards = splendor_card_pool();
+      for (int tier = 0; tier < 3; ++tier) {
+        for (int slot = 0; slot < d.tableau_size[tier]; ++slot) {
+          const int cid = d.tableau[tier][slot];
+          if (cid < 0 || cid >= static_cast<int>(cards.size())) continue;
+          const auto& card = cards[static_cast<size_t>(cid)];
+          const int deficit = deficit_for_card(d, player, card);
+          if (deficit == 0) {
+            score += 0.8 + static_cast<double>(card.points) * 0.4;
+          } else if (deficit <= 2) {
+            score += 0.25;
+          }
+          if (card.points >= 2 && deficit_for_card(d, ally, card) == 0) {
+            score += (d.player_points[ally] + card.points >= kTargetPoints) ? 4.0 : 0.35;
+          }
+          for (int opp : {opp1, opp2}) {
+            if (card.points >= 2 && deficit_for_card(d, opp, card) == 0) {
+              if (d.player_points[opp] + card.points >= kTargetPoints) {
+                score -= 6.0;
+              } else if (card.points >= 3) {
+                score -= 0.6;
+              }
+            }
+          }
+        }
+      }
+
+      for (int slot = 0; slot < d.reserved_size[player]; ++slot) {
+        const int cid = d.reserved[player][slot];
+        if (cid < 0 || cid >= static_cast<int>(cards.size())) continue;
+        const int deficit = deficit_for_card(d, player, cards[static_cast<size_t>(cid)]);
+        score += static_cast<double>(cards[static_cast<size_t>(cid)].points) * 0.6;
+        score -= static_cast<double>(deficit) * 0.35;
+      }
+
+      // Teammate's reserved cards are synergistic assets, never penalized (blind slots stay masked).
+      for (int slot = 0; slot < d.reserved_size[ally]; ++slot) {
+        const bool visible = d.reserved_visible[ally][slot] != 0;
+        if (visible) {
+          const int cid = d.reserved[ally][slot];
+          if (cid < 0 || cid >= static_cast<int>(cards.size())) continue;
+          const auto& card = cards[static_cast<size_t>(cid)];
+          score += static_cast<double>(card.points) * 0.35;
+          if (deficit_for_card(d, ally, card) == 0) score += 0.35;
+        } else {
+          score += 0.10;
+        }
+      }
+
+      // Enemy team's reserved cards are threats.
+      for (int opp : {opp1, opp2}) {
+        for (int slot = 0; slot < d.reserved_size[opp]; ++slot) {
+          const bool visible = d.reserved_visible[opp][slot] != 0;
+          if (visible) {
+            const int cid = d.reserved[opp][slot];
+            if (cid < 0 || cid >= static_cast<int>(cards.size())) continue;
+            const auto& card = cards[static_cast<size_t>(cid)];
+            score -= static_cast<double>(card.points) * 0.5;
+            if (deficit_for_card(d, opp, card) == 0) {
+              score -= (d.player_points[opp] + card.points >= kTargetPoints) ? 4.0 : 0.5;
+            }
+          } else {
+            score -= 0.15;
+          }
+        }
+      }
+
+      int my_gems = 0;
+      for (int c = 0; c < kColorCount; ++c) {
+        const int have = d.player_gems[player][c];
+        my_gems += have;
+        const double scarcity_bonus = (d.bank[static_cast<size_t>(c)] == 0) ? 0.03 : 0.0;
+        score += static_cast<double>(have) * (0.08 + scarcity_bonus);
+      }
+      const int my_gold = d.player_gems[player][5];
+      my_gems += my_gold;
+      score += static_cast<double>(my_gold) * 0.16;
+      if (my_gems > 10) score -= static_cast<double>(my_gems - 10) * 0.8;
+      return score;
+    }
+  }
   if (d.terminal) {
     if (d.winner < 0) return 0.0;
     return d.winner == player ? 1000.0 : -1000.0;
@@ -188,22 +336,28 @@ double eval_position_raw(const SplendorV2Data<NPlayers>& d, int player) {
   return score;
 }
 
-template <int NPlayers>
+template <int NPlayers, bool Team2v2 = false>
 double eval_position(const SplendorV2Data<NPlayers>& d, int player) {
   const auto stage = static_cast<SplendorV2TurnStage>(d.stage);
   if (!d.terminal && stage == SplendorV2TurnStage::kChoosePayment) {
     SplendorV2Data<NPlayers> projected = d;
     project_pending_payment<NPlayers>(projected);
-    const double sign = (d.current_player == player) ? 1.0 : -1.0;
-    return eval_position_raw<NPlayers>(projected, player) + 0.05 * sign;
+    bool same_side = (d.current_player == player);
+    if constexpr (NPlayers == 4) {
+      if (Team2v2 || d.team_2v2) {
+        same_side = ((d.current_player & 1) == (player & 1));
+      }
+    }
+    const double sign = same_side ? 1.0 : -1.0;
+    return eval_position_raw<NPlayers, Team2v2>(projected, player) + 0.05 * sign;
   }
-  return eval_position_raw<NPlayers>(d, player);
+  return eval_position_raw<NPlayers, Team2v2>(d, player);
 }
 
 }  // namespace
 
-template <int NPlayers>
-HeuristicResult SplendorV2RuleHeuristic<NPlayers>::pick(
+template <int NPlayers, bool Team2v2>
+HeuristicResult SplendorV2RuleHeuristic<NPlayers, Team2v2>::pick(
     IGameState& masked_state,
     const IBeliefTracker* /*tracker*/,
     const IGameRules& rules,
@@ -218,15 +372,16 @@ HeuristicResult SplendorV2RuleHeuristic<NPlayers>::pick(
 
   for (ActionId a : legal) {
     auto tok = rules.do_action_deterministic(masked_state, a);
-    const double s_val = eval_position<NPlayers>(s.persistent.data(), player);
+    const double s_val = eval_position<NPlayers, Team2v2>(s.persistent.data(), player);
     rules.undo_action(masked_state, tok);
     result.scores.push_back(s_val);
   }
   return result;
 }
 
-template class SplendorV2RuleHeuristic<2>;
-template class SplendorV2RuleHeuristic<3>;
-template class SplendorV2RuleHeuristic<4>;
+template class SplendorV2RuleHeuristic<2, false>;
+template class SplendorV2RuleHeuristic<3, false>;
+template class SplendorV2RuleHeuristic<4, false>;
+template class SplendorV2RuleHeuristic<4, true>;
 
 }  // namespace board_ai::splendor_v2

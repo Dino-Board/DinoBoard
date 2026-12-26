@@ -1,15 +1,16 @@
 {
   "type": "autoregressive",
   "backbone": "token_transformer",
-  "num_tokens": 32,
+  "card_tokens": 206,
+  "num_tokens": 230,
   "token_dim": 64,
-  "d_model": 128,
-  "num_layers": 3,
-  "num_heads": 4,
-  "ffn_dim": 256,
+  "d_model": 192,
+  "num_layers": 4,
+  "num_heads": 6,
+  "ffn_dim": 384,
   "head": [
     192,
-    128
+    192
   ],
   "activation": "relu",
   "training": {

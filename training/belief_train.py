@@ -440,6 +440,7 @@ def _train_belief_step_sequence(
     if not buffer:
         return float("nan"), float("nan")
     classes, segments = layout["classes"], layout["segments"]
+    class_groups = layout.get("class_groups") or []
     device = next(net.parameters()).device
     buf = list(buffer)
     n = len(buf)
@@ -452,7 +453,9 @@ def _train_belief_step_sequence(
         batch = [buf[i] for i in idx]
         pool = np.stack([np.asarray(s[2], dtype=np.int32) for s in batch])
         hands = np.stack([np.asarray(s[1], dtype=np.int32) for s in batch])
-        rows = dinoboard_engine.belief_sequence_training_rows(classes, segments, pool, hands)
+        rows = dinoboard_engine.belief_sequence_training_rows(
+            classes, segments, pool, hands, class_groups=class_groups
+        )
         if rows["target"].shape[0] == 0:
             continue  # nothing hidden in any sampled position
         f = _belief_feature_batch(batch, device)

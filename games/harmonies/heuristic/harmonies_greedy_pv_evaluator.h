@@ -30,4 +30,24 @@ class HarmoniesGreedyPVEvaluator final
 HARMONIES_FOR_EACH_VARIANT(HARMONIES_EXTERN_HarmoniesGreedyPVEvaluator)
 #undef HARMONIES_EXTERN_HarmoniesGreedyPVEvaluator
 
+template <int NPlayers = 2>
+class HarmoniesMixGreedyPVEvaluator final
+    : public board_ai::search::IPolicyValueEvaluator {
+ public:
+  void set_rules(const IGameRules* r) { rules_ = r; }
+
+  bool evaluate(
+      const IGameState& masked_state,
+      int perspective_player,
+      const IBeliefTracker* tracker,
+      const std::vector<ActionId>& legal_actions,
+      std::vector<float>* priors,
+      std::vector<float>* values) const override;
+
+ private:
+  const IGameRules* rules_ = nullptr;
+};
+
+extern template class HarmoniesMixGreedyPVEvaluator<2>;
+
 }  // namespace board_ai::harmonies

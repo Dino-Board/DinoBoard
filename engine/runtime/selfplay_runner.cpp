@@ -808,6 +808,9 @@ SelfplayEpisodeResult run_selfplay_episode(
         encoder->encode(ai_view, player, enc_tracker, full_legal, &sample.features, &sample.legal_mask);
       }
       sample.policy_action_visits = std::move(target_visits);
+      if (hr.action_q_values.size() == sample.policy_action_ids.size()) {
+        sample.policy_action_q_values = std::move(hr.action_q_values);
+      }
       sample.heuristic_simulations = hr.simulations;
       sample.heuristic_guided = true;
       result.samples.push_back(std::move(sample));
@@ -997,6 +1000,9 @@ SelfplayEpisodeResult run_selfplay_episode(
         sample.policy_action_visits[i] = static_cast<int>(
             std::lround(static_cast<double>(stats.root_policy_target[i]) * 1e6));
       }
+    }
+    if (stats.root_completed_q.size() == sample.policy_action_ids.size()) {
+      sample.policy_action_q_values = std::move(stats.root_completed_q);
     }
     sample.tail_solved = stats.tail_solved;
     sample.full_search = full_search;

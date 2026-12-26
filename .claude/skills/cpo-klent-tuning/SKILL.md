@@ -11,13 +11,13 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
 
 1. **Leader 闭式更新与不动点解耦（`alpha` 定上限，`beta` 管步长）**：
    $$\pi'_L(a\mid s) \propto \pi_L(a\mid s)^{\frac{\beta}{\alpha_L+\beta}}\exp\!\left(\frac{Q_L(s,a)}{\alpha_L+\beta}\right) \;\Longrightarrow\; \pi^*_L(a\mid s) \propto \exp\!\left(\frac{Q^*(s,a)}{\alpha_L}\right)$$
-   - 不动点处 $\pi'_L = \pi_L = \pi^*_L$，**信任域系数 $\beta$ 完全抵消**！`beta` 仅控制单步更新阻尼（平滑 MC 价值噪声，将单步 `kl` 压在 `0.001~0.002`），**`alpha` 唯一决定渐近量化响应均衡（QRE）的策略锐度与熵地板**。
+   - 不动点处 $\pi'_L = \pi_L = \pi^*_L$，**信任域系数 $\beta$ 完全抵消**！`beta` 仅控制单步更新阻尼（平滑 MC 价值噪声，将单步 `kl` 压在 `0.001~0.002`），**`alpha` 唯一决定渐近量化响应均衡（QRE）的策略锐度与熵地板**。但在有限步训练期，**`beta` 不可盲目拉高**——过高 `beta`（如 `>=1.5`）会将单步策略目标压至 `TARGET_KL ~ 1e-4`，使共享主干上的 `policy_loss` 梯度（`~0.035`）被高方差 MC `q_loss / value_loss / score_loss` 梯度（`~2.5–3.8`）淹没百倍。
 2. **`alpha` 的物理量纲与跨游戏标度上下界**：
    - `alpha` 与动作价值差 $\Delta Q(s) = Q^*(s,a^*) - Q^*(s,a_2) \in [0, 2]$（**单步次优动作造成的终局胜率折损**，$z\in\{-1,+1\}$ 下 $1\%$ 胜率差对应 $\Delta Q = 0.02$）同量纲。要求最优动作在稳态中占优且早期不过拟合 MC 噪声 $\sigma_Q$，必须满足：
      $$\sigma_Q < \alpha_L \lesssim \frac{\Delta Q}{2 + \ln |\mathcal{A}_{\text{eff}}(s)|}$$
    - **CPO 降熵红利**：多 Follower 承担高温探索并通过 Off-Policy 喂给 Leader，Leader 无需靠自身高熵防锁死，其 `alpha` **可比单策略 KLENT 压低 ~30%**。
    - **Gumbel 内节点（`depth >= 1`）有界 $\sigma(\hat{Q})$ 锁死定理（`engine/search/net_mcts.cpp`: `gumbel_sigma_q`, `gumbel_interior_edge`）**：
-     - **指数锐化与根节点幻觉**：KLENT 不动点 $\pi^*_L \propto \exp(Q^*/\alpha_L)$ 是**指数玻尔兹曼分布**（比蒸馏多项式访问计数 $N \propto P/(1+\Delta Q)$ 的传统 MCTS 网络尖锐得多；且日志 `ent0` 混有探索前缀与残局，标准中盘实际比 `ent0` 再尖 ~30%）。裸 Gumbel 的 `top-m` Sequential Halving **仅在根节点（`depth = 0`）** 绕开了尖锐 softmax 先验！
+     - **指数锐化与根节点幻觉**：KLENT 不动点 $\pi^*_L \propto \exp(Q^*/\alpha_L)$ 是**指数玻尔兹曼分布**（比蒸馏多项式访问计数 $N \propto P/(1+\Delta Q)$ 的传统 MCTS 网络尖锐得多）。需注意日志全局 `ent0` 存在**双向掩蔽**：既可能因混入探索前缀与高熵残局而偏高（标准单步游戏中盘比 `ent0` 更尖 ~30%），**也可能在含大量窄分支辅助子步（如选支付方式、微步确认、弃牌等仅 1–3 个合法动作）的游戏中被子阶段大幅拉低**（例如全局 `ent0 ≈ 1.26` 看似收敛，实则中盘主行动阶段 `H(mid) > 2.0` 仍处高熵未收敛态）。裸 Gumbel 的 `top-m` Sequential Halving **仅在根节点（`depth = 0`）** 绕开了尖锐 softmax 先验！
      - **内节点 $(1+N_1)$ 抵消与有界抬升**：在**所有内节点（`depth >= 1`，含对手反击与第 2 层起后续变化）**，`gumbel_interior_edge` 确定性追踪 $\pi' = \operatorname{softmax}(\log \pi_0 + \sigma(\hat{Q}))$（选 $\arg\max_a [\pi'(a) - N(a)/(1+\sum N)]$）。当仅主分支 $a_1$ 被访问 $N_1$ 次时，未访问分支的混合价值差 $v_{\text{mix}} - q(a_1) = \frac{V_{\text{raw}} - q(a_1)}{1 + N_1}$ 以 $1/(N_1+1)$ 衰减，与 $\sigma(\hat{Q})$ 的 $(c_{\text{visit}} + N_1)$ 放大因子**精确抵消**：
        $$\lim_{N_1 \to \infty} \left[\sigma(\hat{Q}_{\text{unvisited}}) - \sigma(\hat{Q}_{a_1})\right] = \frac{c_{\text{scale}}}{2}\bigl(V_{\text{raw}} - q(a_1)\bigr) \in [-c_{\text{scale}}, +c_{\text{scale}}]$$
        不同于 PUCT 无上界的 $\sqrt{N}$ 奖励，Gumbel 对内节点未访问防守/后续手段的抬升**渐近有界（$c_{\text{scale}}=1.0$ 时至多 `~0.5–1.0` logit）**！同时在自弈训练期，过低 `alpha`（$\le 0.020$）也会饿死 `#2..#5` 候选的在策采样（$\pi(a_{3..5}) < 10^{-3}$），导致次优分支 $Q(s,a)$ 欠校准。
@@ -41,8 +41,8 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
 | 桌游档位与典型代表 | 特征画像（步数 / 分支 / 随机度） | `1-sim` 裸网直出专用 `alpha` | `3.0s` 大预算深搜部署推荐 `alpha`（目标 `Logit(max-med) ∈ [1.8, 4.8]`） | 推荐 `beta` / `epochs` | 推荐 `kl_to_leader` 初值（配 `ess_target`） |
 |---|---|---|---|---|---|
 | **I. 短局强随机小分支**<br>牛头王 `6nimmit` / 海盐折纸 `seasalt` / 政变 `coup` | `10~35` 步，战术暴击 $\Delta Q$ 大，分支 `3~12`，暗牌/盲抽方差高 | `0.025 ~ 0.035` | **`0.045 ~ 0.060`** | `beta: 1.5 ~ 2.5`<br>`epochs: 1` | `0.10`（`~2.0× alpha`，`ess_target: 0.88`） |
-| **II. 中局战术中分支**<br>璀璨宝石 `splendor` / 花砖物语 `azul` / 七大奇迹对决 `sevenwondersduel` | `40~70` 步，中度容错，分支 `15~45`，公开市场微随机 | `0.020 ~ 0.028` | **`0.042 ~ 0.055`**<br>（如璀璨宝石推荐 `0.045 ~ 0.050`，压回 `Logit(max-med) ≈ 5.0`） | `beta: 1.0 ~ 2.0`<br>`epochs: 1 ~ 2` | `0.09`（`ess_target: 0.88`） |
-| **III. 长局重策刷分**<br>勃艮第 `burgundy` / 卡卡颂 `carcassonne` / 自然和弦 `harmonies` / 森林混洗 `forestshuffle` / 工业革命 `brass` / 方舟动物园 `arknova` | `80~200+` 步，单步微利累积 $\Delta Q \sim 0.02\text{--}0.05$，分支 `40~300+` | `0.018 ~ 0.025` | **`0.038 ~ 0.050`**<br>（如勃艮第生产锁定 **`0.045`**，`beta: 2.0`，`kl_to_leader: 0.090`） | `beta: 1.5 ~ 2.5`<br>`epochs: 1 ~ 2` | `0.08 ~ 0.10`（`ess_target: 0.86 ~ 0.88`） |
+| **II. 中局战术中分支**<br>璀璨宝石 `splendor` / 花砖物语 `azul` / 七大奇迹对决 `sevenwondersduel` | `40~70` 步，中度容错，分支 `15~45`，公开市场微随机 | `0.020 ~ 0.028` | **`0.036 ~ 0.050`** | **`beta: 0.6 ~ 0.85`**（`<=4M` 小网可取 `0.8~1.2`，`8M/12M/16M` 无论是否带对称增强一律锁 `0.6~0.85` 防策略梯度被淹没）<br>`epochs: 1` | `0.08 ~ 0.09`（`ess_target: 0.88`） |
+| **III. 长局重策刷分**<br>勃艮第 `burgundy` / 卡卡颂 `carcassonne` / 自然和弦 `harmonies` / 森林混洗 `forestshuffle` / 工业革命 `brass` / 方舟动物园 `arknova` | `80~450+` 步，单步微利累积 $\Delta Q \sim 0.02\text{--}0.05$，分支 `40~300+` | `0.018 ~ 0.025` | **`0.038 ~ 0.045`**（推荐 `0.04→0.02` 余弦退火） | **`beta: 0.6 ~ 0.85`**（`<=4M` 小网可取 `0.8~1.2`，`8M/12M/16M` 无论是否带对称增强一律锁 `0.6~0.85` 防策略梯度被淹没）<br>`epochs: 1` | `0.08 ~ 0.10`（`ess_target: 0.86 ~ 0.88`） |
 
 > **工程注记**：
 > 1. **`alpha_schedule` 原生余弦退火、三段式微调与线上 `PUCT=1.4` 守门铁律（推荐主战路线）**：高 `alpha`（如 `0.040 ~ 0.045`）利于早期防锁死但会把稳态 QRE 上限卡死在噪声平台，因此长训推荐直接开启原生 `alpha_schedule`（例如 `"alpha": 0.040, "alpha_schedule": {"type": "cosine", "alpha_min": 0.015, "hold_steps": 300}`，或中途 `--resume` 用 `"start_step": S0, "end_step": S1` 从当前 `0.030` 余弦退火至底噪 **`alpha_min ≈ 0.015 ~ 0.018`**——**切忌退火到 `0`**，需留非零底噪维持次优动作 $Q$ 校准与 Follower Retrace `ESS`）；退火收官后可直接对原目录原生 `--resume` 切换 `"algorithm": "alphazero"` 接 **~1 天全卡串行 `PUCT-800` 搜索微调**（**严禁在微调或任何 MCTS 训练中设 `selfplay_search: gumbel`，必须固定用带 `root_policy_temperature` + `dirichlet_shaped` 的纯 `PUCT`！** `MuonAdamW` 自动按组名卸载 `klent_q_head` / `cpo_heads` 并完整继承主干动量，配 `"mcts_selfplay_overrides": {"simulations": 800, ...}`、`"target_replay_ratio": 1.2 ~ 1.5` 与 `"lr_schedule": {"type": "cosine", "lr_min": ..., "start_step": S_ft}`），把先验与值头对齐树搜索分布；**最后上线 `3.0s` 搜索调优时，切忌只看 Gumbel 内部扫 `c/m/w` 涨分就直接上线，必须用全新留出种子与等墙钟满配 `PUCT (c_puct=1.4, w_3s*, lb_puct*)` 硬碰硬守门——唯有击败/战平 `PUCT=1.4` 才上 `gumbel`，否则一律由升级了 `w_3s*` / `lb_puct*` 的 `PUCT=1.4` 守门上线！**
@@ -50,12 +50,16 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
 >    - **机理与实证（勃艮第 `Step 14,400 → 19,200` 同种子 200 局配对审计）**：CPO-KLENT 退火中后期的核心增益来自主干表征与长局 Value Head 精细校准；浅搜（`PUCT-64, w=8`）被 1–2 层先验与骰子运气噪声掩盖，在 `16,200 → 17,200 → 18,000` 呈现 **`43.0% → 42.0% → 41.5%` 假横盘/假倒退**（直至 `19,200` 才跳至 `50.0%`），而同一组种子切到 **`PUCT-1000 (w=32)`** 立即展现强劲单调跃升（**`48.0% → 54.5% → 53.0% → 60.5%`**，`+74 Elo`）！加之训练日志周期测评每轮换不同种子（`200` 局 `95% CI ≈ ±7%`），浅搜+换种子极易把真实进步误判为退化。
 >    - **配置准则**：重策/随机桌游周期测评 `mcts_eval_overrides` 必须给足搜索量（推荐 **`simulations: 2000 ~ 4000, world_cap: 64`**），并在 `selfplay_concurrency` 中配 **`"eval_leaf_batch_size": 16`**——框架在 `eval_every` 步会自动暂停异步自博弈、吃满 `evaluator.devices` 配置的**全部 GPU**（不受 `3+1` 分卡限制），且局部栈 `EvaluatorPool` 在测评返回时立即析构释放临时 ORT 显存；凡怀疑退步，必须固定**同一组种子 + 大搜索（`≥ 1000~3000 sims`）**跨里程碑回测。
 > 3. **显存与 ORT 缓存铁律（`DINO_EVAL_CACHE_MAX`）**：启动前设 `export DINO_PREFER_FP16=1`，但**切忌在 $T \ge 100$ tokens、带 2D `RelationBias` 且 `evaluator.batch_size >= 1024` 的重策大模型上盲目设 `DINO_EVAL_CACHE_MAX=128`**——每个缓存的 ORT Session 会独占 `~1.5–2.0 GiB` 的 `BFCArena` 显存池导致 OOM！应严格按 **`DINO_EVAL_CACHE_MAX = opponent_pool_max_distinct + 2`** 设置（例如 `6` 或保持默认 `8`）。
-> 4. **Muon `minibatch_size` 双边甜点与 `lr` 比例缩放铁律（SNR 相变律）**：Muon 通过 Newton-Schulz 正交归一化将每步更新固定为 $\Delta W \propto \text{lr}$（噪声 $\sim 1/\sqrt{0.36 M}$ 同样被归一化到单位谱范数）：
->    - **不可过大**：切忌为刷假 `wall_smp/s` 把 `minibatch_size` 拉大到 `8192/16384`（`~86k` 样本/步下仅 `mb=6`，更新严重饥饿）；
->    - **不可在未控 SNR/LR 下过小**：中后期大模型严禁盲目缩到 `minibatch_size=1024`（`mb~85`）而不缩 `lr`——小批采样噪声被 NS 放大后会引发 `ACT_KL` 超调与正熵漂移（`d_ent_ema > 0`）导致策略崩塌；
->    - **黄金配置**：保持 **`epochs: 1`**（保留 `single_epoch_sharded` 零 NCCL 快路径）+ **`minibatch_size: 4096`**（`mb ~ 20–30`，实测单步最速且 `d_ent_ema < 0` 稳定跟踪目标）；若中途 `--resume` 将 `minibatch_size` 缩小 $k\times$，**`lr` 必须按 `~1/sqrt(k)` 至 `1/k` 等比下调**，将单步 `ACTUAL_KL` 锁在 `~1e-3..2e-3`；吞吐调优仅限动数学等价工程旋钮（`3+1` 拓扑、`async_selfplay`、`on_policy_amp="bf16"`、`on_policy_microbatch_size=2048`、`DINO_PREFER_FP16=1`、`OMP_NUM_THREADS=16`、`DINO_EVAL_CACHE_MAX`）。
+> 4. **Muon 四档经验基线、EMA 单位与调参诊断顺序**：网络四档默认参数统一以 `dinoboard-new-game-playbook/SKILL.md` 为唯一真源（`epochs: 1` + `minibatch_size: 4096`，`mb ~ 20–30`）。
+>    - **EMA 半衰期单位是 `optimizer.step()`（每个 minibatch 更新一次）**：`decay = 0.99 / 0.995 / 0.997` 分别对应 `69 / 138 / 231` 次梯度更新（每轮 21 个 minibatch 时约 `3.3 / 6.6 / 11.0` 轮自弈；因 `ema_net` 直接导出用于下一轮 On-Policy 自弈采样，严禁配 `0.9995+` 导致采样策略严重滞后离线）。
+>    - **日志 `ent0 / ent1 / kl` 真实语义与排障顺序**：原生日志 `ent0 = H(pi_old)`、`ent1 = H(pi_imp)`、`kl = KL(pi_imp || pi_old)` **均在当轮拟合前计算**（日志不含拟合后的 `ACTUAL_KL` 或 `POST_KL`，故 `ent1 < ent0` 仅说明解析目标更尖，不代表网络实际已学到）：
+>      1. 日志 `kl` 极小（如 `< 2e-4`）且 Q 选招明显强于 Policy 头 → **优先降低 `beta`**（`8M/12M/16M` 取 `0.6~0.85`）拉开解析目标与旧策略距离；
+>      2. 日志 `kl` 合理但策略长期学不到 → 抽固定局面做专项诊断重算拟合后 `POST_KL = KL(pi_imp || pi_new)`，若更新后残余距离反而持续变大则**降低 `lr`**，并检查 `score_head.scale` 是否偏小放大了 `s_loss` 主干梯度；
+>      3. 多子步游戏全局 `ent0` 看似正常但棋力停滞 → 按动作数分桶单查中盘高分支主行动阶段 `H(mid)` 与 `Top-1`。
 
 ## 3. 标准 CPO-KLENT 生产配置模板（`train_klent.json`）
+
+> **注意**：下表参数对应 **S 档（`<=4M`）小网**；8M / 12M / 16M 大网络务必按 §2 注记 4 同步压低 `learning_rate`、提高 `ema.decay` 并匹配游戏真实 `score_head.scale`。
 
 ```json
 {
@@ -105,8 +109,8 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
     "steps": 5000,
     "episodes_per_step": 1024,
     "batch_size": 4096,
-    "learning_rate": 0.0003,
-    "lr_schedule": { "type": "cosine", "lr_min": 1e-05, "warmup_steps": 30 },
+    "learning_rate": 0.00025,
+    "lr_schedule": { "type": "cosine", "lr_min": 1e-05 },
     "grad_clip_norm": 1.0,
     "weight_decay": 0.0001,
     "compact_replay": { "features_dtype": "float16" },
@@ -145,6 +149,7 @@ CPO-KLENT 将 **KLENT 解析逆向 KL/熵正则** 与 **CPO Leader-Follower 耦�
 | `ent0/ent1` 持续虚高（`>2.2`）且真实局面 `Logit(max-med) < 1.5`、`Top-1 < 40%`，棋风软弱不封口 | **撞 QRE 熵地板**：$\alpha_L$ 偏大（如 `>0.07`），次优分支在 $\exp(Q/\alpha_L)$ 下过度分流概率 | 按第 2 节档位将 `alpha` 适度下调 `20%~35%` 至目标区间（锁定 `Logit(max-med) ∈ [1.8, 4.8]`），若仅需 `1-sim` 裸网部署可压至 `0.020~0.030` |
 | 前 200 步 `ent` 断崖跌破 `0.4`、开局套路锁死，`kl > 0.01` | **早熟坍缩**：热启动不足或 `alpha < \sigma_Q` 过拟合早期噪声，且 `beta` 过小导致单步策略剧变 | 提高 `alpha` 至第 2 节深搜档位（`0.04~0.05`）、`beta` 提至 `1.0~2.5`（配 `epochs: 1`），确认开启 `zero_init_q: true`、`opening_exploration` 与 `midgame_start` |
 | 中后期 `d_ent_ema > 0` 正熵漂移、对池胜率骤跌（即使 `ent0` 未跌） | **Muon 小批低 SNR 噪声放大**：`minibatch_size <= 2048` 时梯度噪声被 NS 正交化放大到单位谱范数，`ACT_KL` 飙升（如 `>5e-3`） | 保持 `epochs: 1`，将 `minibatch_size` 调至黄金甜点 **`4096`**（`mb ~ 20–30`），且若缩批 $k\times$ 务必按 `~1/sqrt(k)`–`1/k` 同步下调 `lr` 控 `ACTUAL_KL ~ 1e-3..2e-3` |
+| 每步 `ent1 < ent0` 但全局 `ent0` 长期横盘/缓升（如 `~1.25`）、对手池 Elo 死锁、纯 Q 头胜率显著高于 Policy 头 | **主干 Policy 梯度被淹没 + 辅助子步掩蔽**：大网络高 `lr` + 高 `beta`（`>=1.5`）+ 小 `score_scale` 致 Policy 梯度被 Value/Q 淹没，`POST_KL >> TARGET_KL` 反向过冲；且低分支辅助子步拉低全局 `ent0` 掩盖中盘 `H(mid) > 2.0` | 按 $1/\sqrt{N}$ 压低 `lr` 至 `1.0e-4~1.2e-4`、`ema.decay` 提至 `0.995~0.997`、`beta` 降至 `0.6~1.0`、`score_head.scale` 对齐真实分差，盯中盘 `H(mid)` 确保 `POST_KL < TARGET_KL` |
 | `cpo: ess > 0.99`、`jsd < 0.002`、`is_dev < 0.03`，多 Follower 胜率几乎全等 | **Follower 克隆坍缩**：`kl_to_leader` ($\gamma$) 比 $\alpha_L$ 高一个数量级（如 `0.5 vs 0.03`），将 $\alpha_{i,\text{eff}}$ 全部压扁至 $\alpha_L$ | 将 `kl_to_leader` 降至 `1.5×~2.5× alpha`（如 `0.08~0.10`），开 `ess_target: 0.88` + 非对称 `follower_alpha_scales: [0.5, 1.35, 2.2]` + `diversity_coef: 0.02` |
 | `cpo: ess < 0.55`、`f_wr < 0.35`、`is_dev > 0.6`，Leader `q_ev` 下滑 | **Follower 过度漂移**：高温倍率过大或 $\gamma$ 过小，Follower 沦为乱走喂招机器，污染 Off-Policy 分布 | 收紧 `ess_target` 至 `0.88~0.90`（或上调 `kl_to_leader_min`），将最高 `follower_alpha_scales` 从 `>2.5` 压回 `2.0~2.2`，`off_policy_weight` 降至 `0.5` |
 | `v_loss` / `q_loss` 突发 `> 2.0` 巨型尖峰，甚至梯度 NaN | **反向递推指数爆炸**：Off-Policy 回传误用了 `min(is_clip=2.0, rho_k)`（$\rho_k \in (1,2]$ 时 $(1-c_k)<0$ 导致 $2^m$ 震荡出界）或 `behavior_logp` 不一致 | 核查回传算子必须严格截断为 **Retrace $c_k = \min(1.0, \rho_k)$** 并对 $v_k \in [-1,1]$ 做凸组合裁剪；确保采样导出与训练使用同一 `behavior_logp` |

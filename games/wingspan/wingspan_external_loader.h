@@ -233,6 +233,8 @@ inline void load_wingspan_external(IGameState& state, const std::string& json_st
   d.tray_birds.fill(-1);
   d.display_birds.fill(-1);
   d.bird_known_discarded.fill(0);
+  d.bird_known_tucked.fill(0);
+  d.bonus_known_discarded.fill(0);
   d.pink_q_player.fill(-1);
   d.pink_q_slot.fill(-1);
   d.pink_q_kind.fill(0);
@@ -241,6 +243,8 @@ inline void load_wingspan_external(IGameState& state, const std::string& json_st
   d.bonus_deck.fill(-1);
   d.bonus_discard.fill(-1);
   for (int p = 0; p < kNumPlayers; ++p) {
+    d.hand_known_public[static_cast<std::size_t>(p)].fill(0);
+    d.hand_maybe_public[static_cast<std::size_t>(p)].fill(0);
     d.setup_dealt_birds[static_cast<std::size_t>(p)].fill(-1);
     d.setup_dealt_bonuses[static_cast<std::size_t>(p)].fill(-1);
     d.pending_commits[static_cast<std::size_t>(p)].fill(0);
@@ -332,32 +336,48 @@ inline void load_wingspan_external(IGameState& state, const std::string& json_st
   d.display_picks_left = static_cast<std::int8_t>(
       std::clamp(root.get_int("display_picks_left", d.phase == kPhaseDraftDisplay ? disp_valid : 0), 0, 3));
 
-  if (const JVal* kd = root.get("bird_known_discarded"); kd && kd->is_arr()) {
-    if (static_cast<int>(kd->arr.size()) == kNumBirds) {
+  auto parse_card_flag_array = [](const JVal* arr_v, auto& dst, int n_cards) {
+    if (!arr_v || !arr_v->is_arr()) return;
+    if (static_cast<int>(arr_v->arr.size()) == n_cards) {
       bool looks_mask = true;
-      for (const auto& x : kd->arr) {
+      for (const auto& x : arr_v->arr) {
         const int v = x.as_int(0);
         if (v != 0 && v != 1) { looks_mask = false; break; }
       }
       if (looks_mask) {
-        for (int b = 0; b < kNumBirds; ++b) {
-          d.bird_known_discarded[static_cast<std::size_t>(b)] =
-              static_cast<std::int8_t>(kd->arr[static_cast<std::size_t>(b)].as_int(0));
+        for (int i = 0; i < n_cards; ++i) {
+          dst[static_cast<std::size_t>(i)] =
+              static_cast<std::int8_t>(arr_v->arr[static_cast<std::size_t>(i)].as_int(0));
         }
-      } else {
-        for (const auto& x : kd->arr) {
-          const int b = x.as_int(-1);
-          if (b >= 0 && b < kNumBirds) d.bird_known_discarded[static_cast<std::size_t>(b)] = 1;
-        }
-      }
-    } else {
-      for (const auto& x : kd->arr) {
-        const int b = x.as_int(-1);
-        if (b >= 0 && b < kNumBirds) d.bird_known_discarded[static_cast<std::size_t>(b)] = 1;
+        return;
       }
     }
+    for (const auto& x : arr_v->arr) {
+      const int id = x.as_int(-1);
+      if (id >= 0 && id < n_cards) dst[static_cast<std::size_t>(id)] = 1;
+    }
+  };
+  parse_card_flag_array(root.get("bird_known_discarded"), d.bird_known_discarded, kNumBirds);
+  std::array<std::int8_t, kNumBirds> req_bird_tucked{};
+  parse_card_flag_array(root.get("bird_known_tucked"), req_bird_tucked, kNumBirds);
+  std::array<std::int8_t, kNumBonuses> req_bonus_disc{};
+  parse_card_flag_array(root.get("bonus_known_discarded"), req_bonus_disc, kNumBonuses);
+  std::array<std::vector<int>, kNumPlayers> req_known_hand{};
+  std::array<std::vector<int>, kNumPlayers> req_maybe_hand{};
+  if (const JVal* hkp = root.get("hand_known_public"); hkp && hkp->is_arr() && hkp->arr.size() >= 2) {
+    for (int p = 0; p < kNumPlayers; ++p) {
+      std::array<std::int8_t, kNumBirds> tmp{};
+      parse_card_flag_array(&hkp->arr[static_cast<std::size_t>(p)], tmp, kNumBirds);
+      for (int b = 0; b < kNumBirds; ++b) if (tmp[static_cast<std::size_t>(b)]) req_known_hand[static_cast<std::size_t>(p)].push_back(b);
+    }
   }
-  std::vector<int> known_opp_hand;
+  if (const JVal* hmp = root.get("hand_maybe_public"); hmp && hmp->is_arr() && hmp->arr.size() >= 2) {
+    for (int p = 0; p < kNumPlayers; ++p) {
+      std::array<std::int8_t, kNumBirds> tmp{};
+      parse_card_flag_array(&hmp->arr[static_cast<std::size_t>(p)], tmp, kNumBirds);
+      for (int b = 0; b < kNumBirds; ++b) if (tmp[static_cast<std::size_t>(b)]) req_maybe_hand[static_cast<std::size_t>(p)].push_back(b);
+    }
+  }
   auto load_2d_3x5 = [&](const JVal* arr_v, auto& dst, int def_val) {
     if (!arr_v || !arr_v->is_arr()) return;
     if (arr_v->arr.size() == 15 && !arr_v->arr[0].is_arr()) {
@@ -461,10 +481,17 @@ inline void load_wingspan_external(IGameState& state, const std::string& json_st
     for (int bn : int_vec(pj.get("seen_discarded_bonuses"))) {
       if (bn >= 0 && bn < kNumBonuses) d.seen_discarded_bonuses[sp][static_cast<std::size_t>(bn)] = 1;
     }
-    if (p == opp) {
-      for (int b : int_vec(pj.get("known_hand"))) {
-        if (b >= 0 && b < kNumBirds) known_opp_hand.push_back(b);
-      }
+    for (int b : int_vec(pj.get("known_hand"))) {
+      if (b >= 0 && b < kNumBirds) req_known_hand[sp].push_back(b);
+    }
+    for (int b : int_vec(pj.get("hand_known_public"))) {
+      if (b >= 0 && b < kNumBirds) req_known_hand[sp].push_back(b);
+    }
+    for (int b : int_vec(pj.get("maybe_hand"))) {
+      if (b >= 0 && b < kNumBirds) req_maybe_hand[sp].push_back(b);
+    }
+    for (int b : int_vec(pj.get("hand_maybe_public"))) {
+      if (b >= 0 && b < kNumBirds) req_maybe_hand[sp].push_back(b);
     }
   };
   if (const JVal* pl = root.get("players"); pl && pl->is_arr()) {
@@ -475,7 +502,10 @@ inline void load_wingspan_external(IGameState& state, const std::string& json_st
     }
   }
   for (int b : int_vec(root.get("known_opp_hand"))) {
-    if (b >= 0 && b < kNumBirds) known_opp_hand.push_back(b);
+    if (b >= 0 && b < kNumBirds) req_known_hand[static_cast<std::size_t>(opp)].push_back(b);
+  }
+  for (int b : int_vec(root.get("maybe_opp_hand"))) {
+    if (b >= 0 && b < kNumBirds) req_maybe_hand[static_cast<std::size_t>(opp)].push_back(b);
   }
 
   if (d.phase == kPhaseSetup) {
@@ -638,43 +668,121 @@ inline void load_wingspan_external(IGameState& state, const std::string& json_st
   }
 
   // Exact card-pool conservation for randomize_unseen across all 24 option combinations.
-  int enabled_birds = 0, known_disc_cnt = 0, visible_birds = 0, tucked_total = 0;
+  int enabled_birds = 0, known_disc_cnt = 0, known_tucked_cnt = 0, visible_birds = 0, tucked_total = 0;
   std::array<std::uint8_t, kNumBirds> acc_b{};
   for (int b = 0; b < kNumBirds; ++b) {
-    if (!d.is_bird_enabled(b)) { acc_b[static_cast<std::size_t>(b)] = 1; continue; }
+    if (!d.is_bird_enabled(b)) {
+      acc_b[static_cast<std::size_t>(b)] = 1;
+      d.bird_known_discarded[static_cast<std::size_t>(b)] = 0;
+      continue;
+    }
     ++enabled_birds;
-    if (d.bird_known_discarded[static_cast<std::size_t>(b)]) { acc_b[static_cast<std::size_t>(b)] = 1; ++known_disc_cnt; }
-    if (d.hand_has_bird[static_cast<std::size_t>(observer)][static_cast<std::size_t>(b)]) acc_b[static_cast<std::size_t>(b)] = 1;
+    if (d.hand_has_bird[static_cast<std::size_t>(observer)][static_cast<std::size_t>(b)]) {
+      acc_b[static_cast<std::size_t>(b)] = 1;
+      d.bird_known_discarded[static_cast<std::size_t>(b)] = 0;
+    }
   }
   for (int i = 0; i < kStartDealBirds; ++i) {
     int sb = d.setup_dealt_birds[static_cast<std::size_t>(observer)][static_cast<std::size_t>(i)];
-    if (sb >= 0 && sb < kNumBirds) acc_b[static_cast<std::size_t>(sb)] = 1;
+    if (sb >= 0 && sb < kNumBirds) {
+      acc_b[static_cast<std::size_t>(sb)] = 1;
+      d.bird_known_discarded[static_cast<std::size_t>(sb)] = 0;
+    }
   }
-  for (int tb_id : d.tray_birds) if (tb_id >= 0 && tb_id < kNumBirds) acc_b[static_cast<std::size_t>(tb_id)] = 1;
-  for (int db_id : d.display_birds) if (db_id >= 0 && db_id < kNumBirds) acc_b[static_cast<std::size_t>(db_id)] = 1;
-  if (d.pending_bird >= 0 && d.pending_bird < kNumBirds) acc_b[static_cast<std::size_t>(d.pending_bird)] = 1;
+  for (int tb_id : d.tray_birds) {
+    if (tb_id >= 0 && tb_id < kNumBirds) {
+      acc_b[static_cast<std::size_t>(tb_id)] = 1;
+      d.bird_known_discarded[static_cast<std::size_t>(tb_id)] = 0;
+    }
+  }
+  for (int db_id : d.display_birds) {
+    if (db_id >= 0 && db_id < kNumBirds) {
+      acc_b[static_cast<std::size_t>(db_id)] = 1;
+      d.bird_known_discarded[static_cast<std::size_t>(db_id)] = 0;
+    }
+  }
+  if (d.pending_bird >= 0 && d.pending_bird < kNumBirds) {
+    acc_b[static_cast<std::size_t>(d.pending_bird)] = 1;
+    d.bird_known_discarded[static_cast<std::size_t>(d.pending_bird)] = 0;
+  }
   for (int p = 0; p < kNumPlayers; ++p) {
     for (int h = 0; h < kNumHabitats; ++h) {
       for (int c = 0; c < d.hab_count[static_cast<std::size_t>(p)][static_cast<std::size_t>(h)]; ++c) {
         int sb = d.slot_bird[static_cast<std::size_t>(p)][static_cast<std::size_t>(h)][static_cast<std::size_t>(c)];
-        if (sb >= 0 && sb < kNumBirds) acc_b[static_cast<std::size_t>(sb)] = 1;
+        if (sb >= 0 && sb < kNumBirds) {
+          acc_b[static_cast<std::size_t>(sb)] = 1;
+          d.bird_known_discarded[static_cast<std::size_t>(sb)] = 0;
+        }
         tucked_total += d.slot_tucked[static_cast<std::size_t>(p)][static_cast<std::size_t>(h)][static_cast<std::size_t>(c)];
+      }
+    }
+  }
+  for (int b = 0; b < kNumBirds; ++b) {
+    if (d.bird_known_discarded[static_cast<std::size_t>(b)]) {
+      acc_b[static_cast<std::size_t>(b)] = 1;
+      ++known_disc_cnt;
+    }
+  }
+  if (d.phase != kPhaseSetup) {
+    for (int b : req_known_hand[static_cast<std::size_t>(observer)]) {
+      if (b >= 0 && b < kNumBirds &&
+          d.hand_has_bird[static_cast<std::size_t>(observer)][static_cast<std::size_t>(b)] == 1) {
+        d.hand_known_public[static_cast<std::size_t>(observer)][static_cast<std::size_t>(b)] = 1;
       }
     }
   }
   int valid_known_opp = 0;
   std::vector<int> clean_known_opp;
-  for (int b : known_opp_hand) {
+  for (int b : req_known_hand[static_cast<std::size_t>(opp)]) {
     if (d.phase != kPhaseSetup && b >= 0 && b < kNumBirds && !acc_b[static_cast<std::size_t>(b)] &&
+        d.hand_known_public[static_cast<std::size_t>(opp)][static_cast<std::size_t>(b)] == 0 &&
         valid_known_opp < d.hand_count[static_cast<std::size_t>(opp)]) {
       acc_b[static_cast<std::size_t>(b)] = 1;
+      d.hand_known_public[static_cast<std::size_t>(opp)][static_cast<std::size_t>(b)] = 1;
       clean_known_opp.push_back(b);
       ++valid_known_opp;
     }
   }
-  for (int b = 0; b < kNumBirds; ++b) if (!acc_b[static_cast<std::size_t>(b)]) ++visible_birds;  // unseen_birds count
+  int free_before_tuck = 0;
+  for (int b = 0; b < kNumBirds; ++b) {
+    if (!acc_b[static_cast<std::size_t>(b)]) ++free_before_tuck;
+  }
   const int opp_need_b = (d.phase == kPhaseSetup ? kStartDealBirds : std::max(0, static_cast<int>(d.hand_count[static_cast<std::size_t>(opp)]) - valid_known_opp));
-  const int avail_b = std::max(0, visible_birds - tucked_total - opp_need_b);
+  const int max_known_tucked = std::max(0, free_before_tuck - opp_need_b);
+  for (int b = 0; b < kNumBirds; ++b) {
+    if (req_bird_tucked[static_cast<std::size_t>(b)] != 0 && !acc_b[static_cast<std::size_t>(b)] &&
+        known_tucked_cnt < max_known_tucked) {
+      d.bird_known_tucked[static_cast<std::size_t>(b)] = 1;
+      acc_b[static_cast<std::size_t>(b)] = 1;
+      ++known_tucked_cnt;
+    }
+  }
+  if (d.phase != kPhaseSetup) {
+    int obs_known_cnt = 0;
+    for (int b = 0; b < kNumBirds; ++b) {
+      if (d.hand_known_public[static_cast<std::size_t>(observer)][static_cast<std::size_t>(b)] == 1) ++obs_known_cnt;
+    }
+    if (d.hand_count[static_cast<std::size_t>(observer)] > obs_known_cnt) {
+      for (int b : req_maybe_hand[static_cast<std::size_t>(observer)]) {
+        if (b >= 0 && b < kNumBirds &&
+            d.hand_known_public[static_cast<std::size_t>(observer)][static_cast<std::size_t>(b)] == 0 &&
+            (d.hand_has_bird[static_cast<std::size_t>(observer)][static_cast<std::size_t>(b)] == 1 ||
+             !acc_b[static_cast<std::size_t>(b)])) {
+          d.hand_maybe_public[static_cast<std::size_t>(observer)][static_cast<std::size_t>(b)] = 1;
+        }
+      }
+    }
+    if (d.hand_count[static_cast<std::size_t>(opp)] > valid_known_opp) {
+      for (int b : req_maybe_hand[static_cast<std::size_t>(opp)]) {
+        if (b >= 0 && b < kNumBirds && !acc_b[static_cast<std::size_t>(b)]) {
+          d.hand_maybe_public[static_cast<std::size_t>(opp)][static_cast<std::size_t>(b)] = 1;
+        }
+      }
+    }
+  }
+  for (int b = 0; b < kNumBirds; ++b) if (!acc_b[static_cast<std::size_t>(b)]) ++visible_birds;  // unseen_birds count
+  const int unrev_tucked = std::max(0, tucked_total - known_tucked_cnt);
+  const int avail_b = std::max(0, visible_birds - unrev_tucked - opp_need_b);
   int req_bdeck = root.get_int("bird_deck_size", -1);
   if (req_bdeck < 0) {
     int req_bdisc = std::max(known_disc_cnt, root.get_int("bird_discard_size", known_disc_cnt));
@@ -686,19 +794,69 @@ inline void load_wingspan_external(IGameState& state, const std::string& json_st
     d.bird_discard_size = static_cast<std::int16_t>(known_disc_cnt + (avail_b - d.bird_deck_size));
   }
 
-  std::array<std::uint8_t, kNumBonuses> acc_bn{};
-  int seen_bdisc = 0, unseen_bn = 0;
-  for (int bn = 0; bn < kNumBonuses; ++bn) {
-    if (!d.is_bonus_enabled(bn)) { acc_bn[static_cast<std::size_t>(bn)] = 1; continue; }
-    if (d.bonus_has_card[static_cast<std::size_t>(observer)][static_cast<std::size_t>(bn)]) acc_bn[static_cast<std::size_t>(bn)] = 1;
-    if (d.seen_discarded_bonuses[static_cast<std::size_t>(observer)][static_cast<std::size_t>(bn)]) { acc_bn[static_cast<std::size_t>(bn)] = 1; ++seen_bdisc; }
+  for (int p = 0; p < kNumPlayers; ++p) {
+    for (int bn = 0; bn < kNumBonuses; ++bn) {
+      if (d.seen_discarded_bonuses[static_cast<std::size_t>(p)][static_cast<std::size_t>(bn)] != 0) {
+        req_bonus_disc[static_cast<std::size_t>(bn)] = 1;
+      }
+    }
   }
-  for (int bn : d.setup_dealt_bonuses[static_cast<std::size_t>(observer)]) if (bn >= 0 && bn < kNumBonuses) acc_bn[static_cast<std::size_t>(bn)] = 1;
-  for (int bn : d.pending_bonus_choices[static_cast<std::size_t>(observer)]) if (bn >= 0 && bn < kNumBonuses) acc_bn[static_cast<std::size_t>(bn)] = 1;
-  for (int bn = 0; bn < kNumBonuses; ++bn) if (!acc_bn[static_cast<std::size_t>(bn)]) ++unseen_bn;
+  std::array<std::uint8_t, kNumBonuses> acc_bn{};
+  std::array<std::uint8_t, kNumBonuses> conflict_bn{};
+  for (int bn = 0; bn < kNumBonuses; ++bn) {
+    if (!d.is_bonus_enabled(bn)) {
+      acc_bn[static_cast<std::size_t>(bn)] = 1;
+      conflict_bn[static_cast<std::size_t>(bn)] = 1;
+      continue;
+    }
+    if (d.bonus_has_card[static_cast<std::size_t>(observer)][static_cast<std::size_t>(bn)]) {
+      acc_bn[static_cast<std::size_t>(bn)] = 1;
+      conflict_bn[static_cast<std::size_t>(bn)] = 1;
+    }
+    if (d.bonus_has_card[static_cast<std::size_t>(opp)][static_cast<std::size_t>(bn)]) {
+      conflict_bn[static_cast<std::size_t>(bn)] = 1;
+    }
+  }
+  for (int bn : d.setup_dealt_bonuses[static_cast<std::size_t>(observer)]) {
+    if (bn >= 0 && bn < kNumBonuses) {
+      acc_bn[static_cast<std::size_t>(bn)] = 1;
+      conflict_bn[static_cast<std::size_t>(bn)] = 1;
+    }
+  }
+  for (int bn : d.setup_dealt_bonuses[static_cast<std::size_t>(opp)]) {
+    if (bn >= 0 && bn < kNumBonuses) conflict_bn[static_cast<std::size_t>(bn)] = 1;
+  }
+  for (int bn : d.pending_bonus_choices[static_cast<std::size_t>(observer)]) {
+    if (bn >= 0 && bn < kNumBonuses) {
+      acc_bn[static_cast<std::size_t>(bn)] = 1;
+      conflict_bn[static_cast<std::size_t>(bn)] = 1;
+    }
+  }
+  for (int bn : d.pending_bonus_choices[static_cast<std::size_t>(opp)]) {
+    if (bn >= 0 && bn < kNumBonuses) conflict_bn[static_cast<std::size_t>(bn)] = 1;
+  }
   const int opp_need_bn = static_cast<int>(d.bonus_count[static_cast<std::size_t>(opp)]) +
       (d.phase == kPhaseSetup ? kStartDealBonuses : 0) +
       ((d.phase == kPhasePowerChooseBonus && d.current_player == opp) ? kMaxBonusDrawChoices : 0);
+  int free_bn_before_disc = 0;
+  for (int bn = 0; bn < kNumBonuses; ++bn) {
+    if (!acc_bn[static_cast<std::size_t>(bn)]) ++free_bn_before_disc;
+  }
+  const int max_known_bdisc = std::max(0, free_bn_before_disc - opp_need_bn);
+  int seen_bdisc = 0, unseen_bn = 0;
+  for (int p = 0; p < kNumPlayers; ++p) d.seen_discarded_bonuses[static_cast<std::size_t>(p)].fill(0);
+  for (int bn = 0; bn < kNumBonuses; ++bn) {
+    if (req_bonus_disc[static_cast<std::size_t>(bn)] != 0 &&
+        !conflict_bn[static_cast<std::size_t>(bn)] && !acc_bn[static_cast<std::size_t>(bn)] &&
+        seen_bdisc < max_known_bdisc) {
+      d.bonus_known_discarded[static_cast<std::size_t>(bn)] = 1;
+      d.seen_discarded_bonuses[0][static_cast<std::size_t>(bn)] = 1;
+      d.seen_discarded_bonuses[1][static_cast<std::size_t>(bn)] = 1;
+      acc_bn[static_cast<std::size_t>(bn)] = 1;
+      ++seen_bdisc;
+    }
+  }
+  for (int bn = 0; bn < kNumBonuses; ++bn) if (!acc_bn[static_cast<std::size_t>(bn)]) ++unseen_bn;
   const int avail_bn = std::max(0, unseen_bn - opp_need_bn);
   int req_bndeck = root.get_int("bonus_deck_size", -1);
   if (req_bndeck < 0) {

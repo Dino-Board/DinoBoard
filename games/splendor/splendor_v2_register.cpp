@@ -8,7 +8,10 @@
 #include "../../engine/core/game_registry.h"
 #include "../../engine/core/snapshot_io.h"
 #include "../../engine/search/tail_solver.h"
+#include "../../heuristic/heuristic_config.h"
+#include "../../heuristic/mcts_pv_heuristic.h"
 #include "heuristic/splendor_v2_rule_heuristic.h"
+#include "splendor_v2_belief.h"
 #include "splendor_v2_net_adapter.h"
 #include "splendor_v2_rules.h"
 #include "splendor_v2_state.h"
@@ -349,22 +352,116 @@ std::vector<PublicEvent> extract_events_only(
     }
   }
 
+  // Perspective-invariant public action summary for tracker memory.
+  if (actor >= 0 && actor < NPlayers) {
+    const auto au = static_cast<size_t>(actor);
+    std::vector<int> gems_gained(board_ai::splendor_v2::kTokenTypes, 0);
+    std::vector<int> gems_lost(board_ai::splendor_v2::kTokenTypes, 0);
+    std::vector<int> bank_before(board_ai::splendor_v2::kTokenTypes, 0);
+    for (int t = 0; t < board_ai::splendor_v2::kTokenTypes; ++t) {
+      const auto tu = static_cast<size_t>(t);
+      const int diff = static_cast<int>(da.player_gems[au][tu]) -
+                       static_cast<int>(db.player_gems[au][tu]);
+      if (diff > 0) gems_gained[tu] = diff;
+      if (diff < 0) gems_lost[tu] = -diff;
+      bank_before[tu] = static_cast<int>(db.bank[tu]);
+    }
+
+    int bought_cid = -1;
+    int bought_from_reserve_slot = -1;
+    int voluntary_gold_saved_color = -1;
+    const bool is_choose_payment =
+        (db.stage == static_cast<std::int8_t>(SplendorV2TurnStage::kChoosePayment));
+    if (is_choose_payment && da.player_cards_count[au] > db.player_cards_count[au]) {
+      bought_cid = static_cast<int>(db.pending_buy_cid);
+      if (db.pending_buy_source >= 12 && db.pending_buy_source < 15) {
+        bought_from_reserve_slot = static_cast<int>(db.pending_buy_source) - 12;
+      }
+      if (action >= Cfg::kPayOffset && action < Cfg::kPayOffset + Cfg::kPayCount) {
+        const int pay_mode = action - Cfg::kPayOffset;
+        voluntary_gold_saved_color =
+            board_ai::splendor_v2::compute_voluntary_gold_saved_color<NPlayers>(
+                db, actor, bought_cid, pay_mode);
+      }
+    }
+
+    int reserve_faceup_cid = -1;
+    int reserve_deck_tier = -1;
+    int new_reserve_slot = -1;
+    if (is_normal && da.reserved_size[au] > db.reserved_size[au]) {
+      new_reserve_slot = static_cast<int>(da.reserved_size[au]) - 1;
+      if (action >= Cfg::kReserveFaceupOffset &&
+          action < Cfg::kReserveFaceupOffset + Cfg::kReserveFaceupCount) {
+        const int local = action - Cfg::kReserveFaceupOffset;
+        const int tier = local / 4;
+        const int slot = local % 4;
+        if (tier >= 0 && tier < 3 && slot >= 0 &&
+            slot < db.tableau_size[static_cast<size_t>(tier)]) {
+          reserve_faceup_cid =
+              static_cast<int>(db.tableau[static_cast<size_t>(tier)][static_cast<size_t>(slot)]);
+        }
+      } else if (action >= Cfg::kReserveDeckOffset &&
+                 action < Cfg::kReserveDeckOffset + Cfg::kReserveDeckCount) {
+        reserve_deck_tier = action - Cfg::kReserveDeckOffset;
+      }
+    }
+
+    AnyMap pub;
+    pub["actor"] = std::any(actor);
+    pub["stage_before"] = std::any(static_cast<int>(db.stage));
+    pub["stage_after"] = std::any(static_cast<int>(da.stage));
+    pub["action"] = std::any(static_cast<int>(action));
+    pub["plies"] = std::any(db.plies);
+    pub["gems_gained"] = std::any(std::move(gems_gained));
+    pub["gems_lost"] = std::any(std::move(gems_lost));
+    pub["bank_before"] = std::any(std::move(bank_before));
+    pub["bought_cid"] = std::any(bought_cid);
+    pub["bought_from_reserve_slot"] = std::any(bought_from_reserve_slot);
+    pub["voluntary_gold_saved_color"] = std::any(voluntary_gold_saved_color);
+    pub["reserve_faceup_cid"] = std::any(reserve_faceup_cid);
+    pub["reserve_deck_tier"] = std::any(reserve_deck_tier);
+    pub["new_reserve_slot"] = std::any(new_reserve_slot);
+    events.emplace_back("public_action", std::move(pub));
+  }
+
   return events;
 }
 
 }  // namespace splendor_v2_events
 
-template <int NPlayers>
+class SplendorV2Team2v2ValueModel final : public board_ai::IStateValueModel {
+ public:
+  float terminal_value_for_player(const IGameState& state, int player) const override {
+    if (!state.is_terminal()) return 0.0f;
+    const auto w = state.winners();
+    if (w.empty()) return 0.0f;
+    for (int x : w) {
+      if (x == player) return 1.0f;
+    }
+    const auto l = state.losers();
+    for (int x : l) {
+      if (x == player) return -1.0f;
+    }
+    return 0.0f;
+  }
+};
+
+template <int NPlayers, bool Team2v2 = false>
 board_ai::GameBundle make_splendor_v2(const std::string& game_id, std::uint64_t seed,
                                       bool token_encoder = false) {
+  static_assert(!Team2v2 || NPlayers == 4);
   using Cfg = board_ai::splendor_v2::SplendorV2Config<NPlayers>;
   board_ai::GameBundle b;
   b.game_id = game_id;
-  auto s = std::make_unique<board_ai::splendor_v2::SplendorV2State<NPlayers>>();
+  auto s = std::make_unique<board_ai::splendor_v2::SplendorV2State<NPlayers>>(Team2v2);
   s->reset_with_seed(seed);
   b.state = std::move(s);
-  b.rules = std::make_unique<board_ai::splendor_v2::SplendorV2Rules<NPlayers>>();
-  b.value_model = std::make_unique<board_ai::DefaultStateValueModel>();
+  b.rules = std::make_unique<board_ai::splendor_v2::SplendorV2Rules<NPlayers, Team2v2>>();
+  if constexpr (Team2v2) {
+    b.value_model = std::make_unique<SplendorV2Team2v2ValueModel>();
+  } else {
+    b.value_model = std::make_unique<board_ai::DefaultStateValueModel>();
+  }
   if (token_encoder) {
     b.encoder = std::make_unique<board_ai::splendor_v2::SplendorV2TokenEncoder<NPlayers>>();
     b.heuristic_encoders.push_back(
@@ -378,7 +475,32 @@ board_ai::GameBundle make_splendor_v2(const std::string& game_id, std::uint64_t 
   b.action_descriptor = describe_splendor_v2<NPlayers>;
   b.heuristics.register_named(
       "rule_v1",
-      std::make_unique<board_ai::splendor_v2::SplendorV2RuleHeuristic<NPlayers>>("rule_v1"));
+      std::make_unique<board_ai::splendor_v2::SplendorV2RuleHeuristic<NPlayers, Team2v2>>(
+          "rule_v1"));
+
+  if (token_encoder) {
+    b.belief_feature_extractor =
+        std::make_unique<board_ai::splendor_v2::SplendorV2BeliefFeatureExtractor<NPlayers>>();
+    b.belief_label_extractor =
+        std::make_unique<board_ai::splendor_v2::SplendorV2BeliefLabelExtractor<NPlayers>>();
+    if constexpr (NPlayers == 2) {
+      for (const char* hname : {"tok_v1_teacher", "tok_v1_bench"}) {
+        try {
+          const auto hc = board_ai::heuristic::load_mcts_pv_heuristic_config(
+              game_id, hname, /*require_model_path=*/true);
+          if (board_ai::heuristic::detail::file_exists(hc.model_path)) {
+            b.heuristics.register_named(
+                hname,
+                board_ai::heuristic::MctsPVHeuristic::make_from_onnx(
+                    hname, hc.model_path, b.encoder.get(), b.value_model.get(),
+                    hc.simulations, hc.c_puct, hc.world_cap, hc.leaf_batch_size));
+          }
+        } catch (const std::exception&) {
+          // Optional if not yet configured in heuristic.json during isolated tests.
+        }
+      }
+    }
+  }
 
   b.install_event_protocol(
       splendor_v2_events::extract_events_only<NPlayers>,
@@ -404,6 +526,17 @@ board_ai::GameBundle make_splendor_v2(const std::string& game_id, std::uint64_t 
     const auto& st =
         board_ai::checked_cast<board_ai::splendor_v2::SplendorV2State<NPlayers>>(state);
     const auto& d = st.persistent.data();
+    if constexpr (Team2v2) {
+      const int my_team_max = std::max(
+          static_cast<int>(d.player_points[static_cast<size_t>(player & 1)]),
+          static_cast<int>(d.player_points[static_cast<size_t>((player & 1) + 2)]));
+      const int opp_parity = 1 - (player & 1);
+      const int opp_team_max = std::max(
+          static_cast<int>(d.player_points[static_cast<size_t>(opp_parity)]),
+          static_cast<int>(d.player_points[static_cast<size_t>(opp_parity + 2)]));
+      const float margin = static_cast<float>(my_team_max - opp_team_max) / 15.0f;
+      return static_cast<float>(depth_remaining) + 0.1f * margin;
+    }
     const int my = static_cast<int>(d.player_points[static_cast<size_t>(player)]);
     int max_opp = 0;
     for (int p = 0; p < NPlayers; ++p) {
@@ -434,6 +567,13 @@ board_ai::GameBundle make_splendor_v2(const std::string& game_id, std::uint64_t 
     const auto& d =
         board_ai::checked_cast<board_ai::splendor_v2::SplendorV2State<NPlayers>>(state)
             .persistent.data();
+    if constexpr (Team2v2) {
+      const float team0_max = static_cast<float>(
+          std::max(d.player_points[0], d.player_points[2]));
+      const float team1_max = static_cast<float>(
+          std::max(d.player_points[1], d.player_points[3]));
+      return {team0_max, team1_max, team0_max, team1_max};
+    }
     std::vector<float> points(NPlayers);
     for (int p = 0; p < NPlayers; ++p) {
       points[static_cast<size_t>(p)] =
@@ -457,6 +597,9 @@ board_ai::GameRegistrar reg_splendor_v2_3p("splendor_v2_3p", [](std::uint64_t se
 board_ai::GameRegistrar reg_splendor_v2_4p("splendor_v2_4p", [](std::uint64_t seed) {
   return make_splendor_v2<4>("splendor_v2_4p", seed);
 });
+board_ai::GameRegistrar reg_splendor_v2_4p_2v2("splendor_v2_4p_2v2", [](std::uint64_t seed) {
+  return make_splendor_v2<4, true>("splendor_v2_4p_2v2", seed);
+});
 board_ai::GameRegistrar reg_splendor_tok_v2("splendor_tok_v2", [](std::uint64_t seed) {
   return make_splendor_v2<2>("splendor_tok_v2", seed, /*token_encoder=*/true);
 });
@@ -465,6 +608,9 @@ board_ai::GameRegistrar reg_splendor_tok_v2_3p("splendor_tok_v2_3p", [](std::uin
 });
 board_ai::GameRegistrar reg_splendor_tok_v2_4p("splendor_tok_v2_4p", [](std::uint64_t seed) {
   return make_splendor_v2<4>("splendor_tok_v2_4p", seed, /*token_encoder=*/true);
+});
+board_ai::GameRegistrar reg_splendor_tok_v2_4p_2v2("splendor_tok_v2_4p_2v2", [](std::uint64_t seed) {
+  return make_splendor_v2<4, true>("splendor_tok_v2_4p_2v2", seed, /*token_encoder=*/true);
 });
 
 }  // namespace

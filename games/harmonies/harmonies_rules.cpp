@@ -99,7 +99,8 @@ bool HarmoniesRules<NPlayers, Side>::card_matches_at(
   const int ax_q = Geo::kAxialQ[anchor_hex];
   const int ax_r = Geo::kAxialR[anchor_hex];
   const auto& anchor_piece = card.pieces[card.anchor_index];
-  for (int t = 0; t < 6; ++t) {
+  const int n_tf = card.is_chiral ? kNumTransforms : 6;
+  for (int t = 0; t < n_tf; ++t) {
     const auto anchor_rot = apply_transform(t, anchor_piece.dq, anchor_piece.dr);
     bool ok = true;
     for (int i = 0; i < card.pattern_size; ++i) {

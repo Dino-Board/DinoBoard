@@ -1,0 +1,37 @@
+{
+  "game_id": "arnak",
+  "display_name": "阿纳克遗迹",
+  "display_name_en": "Lost Ruins of Arnak",
+  "victory_mode": "winner_takes_all",
+  "players": {
+    "min": 2,
+    "max": 2
+  },
+  "max_game_plies": 360,
+  "web_variants": {
+    "2": "arnak"
+  },
+  "variants": {
+    "arnak": {
+      "num_players": 2,
+      "feature_dim": 0,
+      "action_space": 348,
+      "belief_feature_dim": 8192,
+      "belief_logit_count": 102
+    },
+    "arnak_bird": {
+      "num_players": 2,
+      "feature_dim": 0,
+      "action_space": 348,
+      "belief_feature_dim": 8192,
+      "belief_logit_count": 102
+    },
+    "arnak_snake": {
+      "num_players": 2,
+      "feature_dim": 0,
+      "action_space": 348,
+      "belief_feature_dim": 8192,
+      "belief_logit_count": 102
+    }
+  }
+}

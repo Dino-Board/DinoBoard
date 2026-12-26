@@ -260,12 +260,56 @@ void add_bird_to_hand(WingspanData& d, int p, int bird_id) noexcept {
   }
 }
 
+void add_public_bird_to_hand(WingspanData& d, int p, int bird_id) noexcept {
+  if (bird_id >= 0 && bird_id < kNumBirds) {
+    add_bird_to_hand(d, p, bird_id);
+    if (d.hand_has_bird[at(p)][at(bird_id)] == 1) {
+      d.hand_known_public[at(p)][at(bird_id)] = 1;
+      d.hand_maybe_public[at(p)][at(bird_id)] = 0;
+    }
+  }
+}
+
 void remove_bird_from_hand(WingspanData& d, int p, int bird_id) {
   if (bird_id < 0 || bird_id >= kNumBirds || d.hand_has_bird[at(p)][at(bird_id)] != 1) {
     throw std::invalid_argument("wingspan: bird not in hand");
   }
   d.hand_has_bird[at(p)][at(bird_id)] = 0;
   d.hand_count[at(p)]--;
+}
+
+void remove_public_bird_from_hand(WingspanData& d, int p, int bird_id) {
+  remove_bird_from_hand(d, p, bird_id);
+  d.hand_known_public[at(p)][at(bird_id)] = 0;
+  d.hand_maybe_public[at(p)][at(bird_id)] = 0;
+  int known_cnt = 0;
+  for (int b = 0; b < kNumBirds; ++b) {
+    if (d.hand_known_public[at(p)][at(b)] == 1) ++known_cnt;
+  }
+  if (d.hand_count[at(p)] <= 0 || known_cnt >= d.hand_count[at(p)]) {
+    if (d.hand_count[at(p)] <= 0) d.hand_known_public[at(p)].fill(0);
+    d.hand_maybe_public[at(p)].fill(0);
+  }
+}
+
+void remove_hidden_tucked_bird_from_hand(WingspanData& d, int p, int bird_id) {
+  remove_bird_from_hand(d, p, bird_id);
+  if (d.hand_count[at(p)] == 0) {
+    for (int b = 0; b < kNumBirds; ++b) {
+      if (d.hand_known_public[at(p)][at(b)] == 1) {
+        d.bird_known_tucked[at(b)] = 1;
+        d.hand_known_public[at(p)][at(b)] = 0;
+      }
+    }
+    d.hand_maybe_public[at(p)].fill(0);
+  } else {
+    for (int b = 0; b < kNumBirds; ++b) {
+      if (d.hand_known_public[at(p)][at(b)] == 1) {
+        d.hand_maybe_public[at(p)][at(b)] = 1;
+        d.hand_known_public[at(p)][at(b)] = 0;
+      }
+    }
+  }
 }
 
 FoodType take_feeder_action_die(WingspanState& st, ActionId action, std::mt19937_64& rng) {
@@ -553,7 +597,7 @@ void begin_play_bird_pick(WingspanState& st, int bird_id, Habitat forced_hab,
                           bool is_additional, std::mt19937_64& rng) {
   auto& d = st.data;
   const int p = d.turn_owner;
-  remove_bird_from_hand(d, p, bird_id);
+  remove_public_bird_from_hand(d, p, bird_id);
   d.pending_bird = static_cast<std::int16_t>(bird_id);
   d.pending_forced_hab = forced_hab;
   d.pending_is_additional = is_additional ? 1 : 0;
@@ -1415,8 +1459,7 @@ ActionId WingspanRules::public_action(const IGameState& state_before, ActionId a
   if (ph == kPhaseSetup) {
     return kPublicHiddenSetupCommit;
   }
-  if ((ph == kPhaseTradeDiscardCard || ph == kPhasePowerTuckFromHand ||
-       ph == kPhaseDiscardHand || ph == kPhasePinkResolve) &&
+  if ((ph == kPhasePowerTuckFromHand || ph == kPhasePinkResolve) &&
       action >= kActBirdBase && action < kActBirdBase + kNumBirds) {
     return kPublicHiddenHandCard;
   }
@@ -1592,8 +1635,8 @@ void WingspanRules::do_action_fast_impl(IGameState& state, ActionId action,
 
     case kPhaseTradeDiscardCard: {
       const int b = action - kActBirdBase;
-      remove_bird_from_hand(d, p, b);
-      st.discard_bird_card(b, /*publicly_seen=*/false);
+      remove_public_bird_from_hand(d, p, b);
+      st.discard_bird_card(b, /*publicly_seen=*/true);
       if (d.feeder_count <= 0) st.roll_all_feeder_dice(rng);
       d.pending_can_reroll = kMaxVoluntaryRerolls;
       d.phase = kPhaseGainFeederDie;
@@ -1660,15 +1703,18 @@ void WingspanRules::do_action_fast_impl(IGameState& state, ActionId action,
         return;
       }
       int cb = -1;
+      bool from_tray = false;
       if (action == kActDrawDeck) {
         cb = st.draw_bird_card(rng);
       } else {
         const int ti = action - kActTrayBase;
         cb = d.tray_birds[at(ti)];
         d.tray_birds[at(ti)] = -1;
+        from_tray = true;
       }
       if (cb >= 0) {
-        add_bird_to_hand(d, p, cb);
+        if (from_tray) add_public_bird_to_hand(d, p, cb);
+        else add_bird_to_hand(d, p, cb);
         if (d.pending_sub_half != 0) {
           d.pending_eot_discards++;
           d.pending_sub_half = 0;
@@ -1741,6 +1787,7 @@ void WingspanRules::do_action_fast_impl(IGameState& state, ActionId action,
             if (kBirdSpecs[at(prey)].wingspan_cm > 0 &&
                 kBirdSpecs[at(prey)].wingspan_cm < sp.power_wingspan_cm) {
               d.slot_tucked[at(p)][at(h)][at(c)]++;
+              d.bird_known_tucked[at(prey)] = 1;
               enqueue_pink_reactors(st, 1 - p, kPowerPinkPredatorFeeder, kHabNone, 0);
             } else {
               st.discard_bird_card(prey, /*publicly_seen=*/true);
@@ -1880,7 +1927,7 @@ void WingspanRules::do_action_fast_impl(IGameState& state, ActionId action,
         case kPowerDrawFromTrayAll:
           for (int i = 0; i < kTraySize; ++i) {
             if (d.tray_birds[at(i)] >= 0) {
-              add_bird_to_hand(d, p, d.tray_birds[at(i)]);
+              add_public_bird_to_hand(d, p, d.tray_birds[at(i)]);
               d.tray_birds[at(i)] = -1;
             }
           }
@@ -2130,7 +2177,7 @@ void WingspanRules::do_action_fast_impl(IGameState& state, ActionId action,
         resume_after_active_power(st, rng);
         return;
       }
-      remove_bird_from_hand(d, p, action - kActBirdBase);
+      remove_hidden_tucked_bird_from_hand(d, p, action - kActBirdBase);
       const int h = d.active_slot / kMaxHabitatSlots;
       const int c = d.active_slot % kMaxHabitatSlots;
       d.slot_tucked[at(p)][at(h)][at(c)]++;
@@ -2246,7 +2293,7 @@ void WingspanRules::do_action_fast_impl(IGameState& state, ActionId action,
           break;
         }
       }
-      add_bird_to_hand(d, p, chosen_b);
+      add_public_bird_to_hand(d, p, chosen_b);
       d.display_picks_left--;
       if (d.display_picks_left == 2) {
         const int opp = 1 - d.turn_owner;
@@ -2259,7 +2306,7 @@ void WingspanRules::do_action_fast_impl(IGameState& state, ActionId action,
       if (d.display_picks_left == 1) {
         for (int i = 0; i < kMaxDisplayBirds; ++i) {
           if (d.display_birds[at(i)] >= 0) {
-            add_bird_to_hand(d, 1 - p, d.display_birds[at(i)]);
+            add_public_bird_to_hand(d, 1 - p, d.display_birds[at(i)]);
             d.display_birds[at(i)] = -1;
             break;
           }
@@ -2307,7 +2354,7 @@ void WingspanRules::do_action_fast_impl(IGameState& state, ActionId action,
         const FoodType gf = take_feeder_action_die(st, action, rng);
         d.food[at(rp)][at(gf)]++;
       } else if (rkind == kPowerPinkPlayBirdTuck) {
-        remove_bird_from_hand(d, rp, action - kActBirdBase);
+        remove_hidden_tucked_bird_from_hand(d, rp, action - kActBirdBase);
         d.slot_tucked[at(rp)][at(rh)][at(rc)]++;
       } else if (rkind == kPowerPinkPlayBirdGainFood) {
         const auto& sp = kBirdSpecs[at(d.active_spec_bird)];
@@ -2324,8 +2371,8 @@ void WingspanRules::do_action_fast_impl(IGameState& state, ActionId action,
 
     case kPhaseDiscardHand: {
       const int b = action - kActBirdBase;
-      remove_bird_from_hand(d, p, b);
-      st.discard_bird_card(b, /*publicly_seen=*/false);
+      remove_public_bird_from_hand(d, p, b);
+      st.discard_bird_card(b, /*publicly_seen=*/true);
       if (d.pending_eot_discards > 0) d.pending_eot_discards--;
       begin_end_of_turn(st, rng);
       return;
@@ -2373,11 +2420,33 @@ std::vector<PublicEvent> extract_events_wingspan(const IGameState& before, Actio
           }
         }
       }
+      int fmask_p0 = 0, fmask_p1 = 0;
+      for (int f = 0; f < kNumFoods; ++f) {
+        if (da.food[0][at(f)] > 0) fmask_p0 |= (1 << f);
+        if (da.food[1][at(f)] > 0) fmask_p1 |= (1 << f);
+      }
+      int disc_bn_p0 = -1, disc_bn_p1 = -1;
+      for (int i = 0; i < kStartDealBonuses; ++i) {
+        const int b0 = db.setup_dealt_bonuses[0][at(i)];
+        if (b0 >= 0 && b0 < kNumBonuses && da.bonus_has_card[0][at(b0)] != 1 &&
+            da.bonus_known_discarded[at(b0)] == 1) {
+          disc_bn_p0 = b0;
+        }
+        const int b1 = db.setup_dealt_bonuses[1][at(i)];
+        if (b1 >= 0 && b1 < kNumBonuses && da.bonus_has_card[1][at(b1)] != 1 &&
+            da.bonus_known_discarded[at(b1)] == 1) {
+          disc_bn_p1 = b1;
+        }
+      }
       AnyMap m;
       m["kept_birds"] = std::any(std::vector<int>{da.hand_count[0], da.hand_count[1]});
       m["discarded_birds"] = std::any(std::move(disc));
       m["discarded_birds_p0"] = std::any(std::move(disc_p0));
       m["discarded_birds_p1"] = std::any(std::move(disc_p1));
+      m["kept_food_mask_p0"] = std::any(fmask_p0);
+      m["kept_food_mask_p1"] = std::any(fmask_p1);
+      m["discarded_bonus_p0"] = std::any(disc_bn_p0);
+      m["discarded_bonus_p1"] = std::any(disc_bn_p1);
       out.emplace_back("setup_sealed", std::move(m));
     }
     return out;
@@ -2424,6 +2493,60 @@ std::vector<PublicEvent> extract_events_wingspan(const IGameState& before, Actio
   } else if (ph == kPhasePowerConfirm && action == kActConfirm && db.active_spec_bird >= 0 &&
              kBirdSpecs[at(db.active_spec_bird)].power_kind == kPowerDrawFromTrayAll) {
     for (int i = 0; i < kTraySize; ++i) push_public_bird_gain(actor, db.tray_birds[at(i)], 0);
+  } else if (ph == kPhasePowerConfirm && action == kActConfirm && db.active_spec_bird >= 0 &&
+             kBirdSpecs[at(db.active_spec_bird)].power_kind == kPowerAllPlayersDraw) {
+    for (int k = 0; k < kNumPlayers; ++k) {
+      const int tp = (actor + k) % kNumPlayers;
+      const int drawn = static_cast<int>(da.hand_count[at(tp)]) - static_cast<int>(db.hand_count[at(tp)]);
+      for (int i = 0; i < drawn; ++i) {
+        AnyMap dm;
+        dm["actor"] = std::any(tp);
+        out.emplace_back("deck_draw", std::move(dm));
+      }
+    }
+  } else if (ph == kPhasePowerConfirm && action == kActConfirm && db.active_spec_bird >= 0 &&
+             kBirdSpecs[at(db.active_spec_bird)].power_kind == kPowerPredatorHunt) {
+    const int h = db.active_slot / kMaxHabitatSlots;
+    const int c = db.active_slot % kMaxHabitatSlots;
+    int hit = 0;
+    int prey = -1;
+    for (int b = 0; b < kNumBirds; ++b) {
+      if (db.bird_known_tucked[at(b)] == 0 && da.bird_known_tucked[at(b)] == 1) {
+        prey = b;
+        hit = 1;
+        break;
+      }
+    }
+    if (prey < 0) {
+      if (db.bird_deck_size > 0) {
+        prey = db.bird_deck[at(db.bird_deck_size - 1)];
+      } else if (da.bird_discard_size > 0) {
+        prey = da.bird_discard[0];
+      }
+      if (prey >= 0 && h >= 0 && h < kNumHabitats && c >= 0 && c < kMaxHabitatSlots &&
+          da.slot_tucked[at(actor)][at(h)][at(c)] > db.slot_tucked[at(actor)][at(h)][at(c)]) {
+        hit = 1;
+      }
+    }
+    if (prey >= 0) {
+      AnyMap m;
+      m["actor"] = std::any(actor);
+      m["prey_id"] = std::any(prey);
+      m["hit"] = std::any(hit);
+      out.emplace_back("predator_hunt", std::move(m));
+    }
+  } else if (ph == kPhasePowerChooseBonus &&
+             action >= kActBonusBase && action < kActBonusBase + kNumBonuses) {
+    const int chosen_bn = action - kActBonusBase;
+    for (int i = 0; i < kMaxBonusDrawChoices; ++i) {
+      const int bn = db.pending_bonus_choices[at(actor)][at(i)];
+      if (bn >= 0 && bn < kNumBonuses && bn != chosen_bn) {
+        AnyMap m;
+        m["actor"] = std::any(actor);
+        m["bonus_id"] = std::any(bn);
+        out.emplace_back("bonus_discarded", std::move(m));
+      }
+    }
   } else if (ph == kPhaseDraftDisplay && action >= kActBirdBase && action < kActBirdBase + kNumBirds) {
     const int chosen_b = action - kActBirdBase;
     push_public_bird_gain(actor, chosen_b, 1);
@@ -2442,15 +2565,21 @@ std::vector<PublicEvent> extract_events_wingspan(const IGameState& before, Actio
     m["actor"] = std::any(actor);
     m["bird_id"] = std::any(static_cast<int>(action - kActBirdBase));
     out.emplace_back("start_play_bird", std::move(m));
-  } else if (ph == kPhaseTradeDiscardCard || ph == kPhaseDiscardHand ||
-             (ph == kPhasePowerTuckFromHand && action != kActSkipOptional) ||
+  } else if ((ph == kPhaseTradeDiscardCard || ph == kPhaseDiscardHand) &&
+             action >= kActBirdBase && action < kActBirdBase + kNumBirds) {
+    AnyMap m;
+    m["actor"] = std::any(actor);
+    m["bird_id"] = std::any(static_cast<int>(action - kActBirdBase));
+    m["source"] = std::any(ph == kPhaseTradeDiscardCard ? 0 : 1);
+    out.emplace_back("public_hand_discard", std::move(m));
+  } else if ((ph == kPhasePowerTuckFromHand && action != kActSkipOptional) ||
              (ph == kPhasePinkResolve && db.pink_q_len > 0 &&
               static_cast<PowerKind>(db.pink_q_kind[0]) == kPowerPinkPlayBirdTuck &&
               action != kActSkipOptional)) {
-    const bool is_tuck = (ph == kPhasePowerTuckFromHand || ph == kPhasePinkResolve);
     AnyMap m;
     m["actor"] = std::any(actor);
-    m["is_tuck"] = std::any(is_tuck ? 1 : 0);
+    m["is_tuck"] = std::any(1);
+    m["hand_before"] = std::any(static_cast<int>(db.hand_count[at(actor)]));
     out.emplace_back("hidden_hand_remove", std::move(m));
   }
 

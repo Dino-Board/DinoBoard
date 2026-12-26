@@ -23,6 +23,21 @@
       "feature_dim": 0,
       "action_space": 135,
       "num_players": 2
+    },
+    "burgundy_v2_fix": {
+      "feature_dim": 0,
+      "action_space": 135,
+      "num_players": 2
+    },
+    "burgundy_1st_v2_fix": {
+      "feature_dim": 0,
+      "action_space": 135,
+      "num_players": 2
+    },
+    "burgundy_mix_v2_fix": {
+      "feature_dim": 0,
+      "action_space": 135,
+      "num_players": 2
     }
   }
 }

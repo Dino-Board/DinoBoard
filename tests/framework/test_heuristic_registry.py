@@ -60,7 +60,7 @@ def test_default_selector_returns_legal_action(game_id):
     # `engine.available_games()`; manifest ids are the base name.
     variants = [v for v in engine.available_games() if v == game_id or v.startswith(f"{game_id}_")]
     assert variants, f"no engine variant for game {game_id!r}"
-    variant = variants[0]
+    variant = game_id if game_id in variants else sorted(variants)[0]
     selector_name = cfg["selectors"]["eval_vs_heuristic"]["name"]
     named = cfg["named"][selector_name]
     if named.get("type") == "mcts_pv" and named.get("model_path"):

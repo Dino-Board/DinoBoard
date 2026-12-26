@@ -1,4 +1,4 @@
-"""Stage 4B V2 anti-regression unit tests for Forest Shuffle 64-dim encoder & belief."""
+"""Stage 4B V2 anti-regression unit tests for Forest Shuffle 72-dim encoder & belief."""
 import json
 from pathlib import Path
 import numpy as np
@@ -72,9 +72,18 @@ def put_hand(s, p: int, cid: int):
 
 
 def hand_side_feats(s, p: int, kind: int, side: int):
-    toks = np.asarray(s._encode(p)["features"], dtype=np.float32).reshape(-1, 64)
+    toks = np.asarray(s._encode(p)["features"], dtype=np.float32).reshape(-1, 72)
     row = toks[(toks[:, 3] == 3) & (toks[:, 1] == 1 + kind)][0, 4:58]
     return row[6:28] if side == 0 else row[28:50], row
+
+
+def _pick_kind_cid(sp_name: str, k_want: int, used: set):
+    sp_id = SP[sp_name]
+    for cid, (k, is_w) in enumerate(PHYS):
+        if not is_w and k == k_want and cid not in used:
+            used.add(cid)
+            return cid, k, (0 if KINDS[k][1][0] == sp_id else 1)
+    raise AssertionError(f"Missing kind {k_want} for {sp_name}")
 
 
 def test_v2_species_valuation_and_tag_alignment():
@@ -83,17 +92,19 @@ def test_v2_species_valuation_and_tag_alignment():
     t0 = add_tree(s, 0, "Tree Sapling", used)
     t1 = add_tree(s, 0, "Tree Sapling", used)
     t2 = add_tree(s, 0, "Tree Sapling", used)
+    add_tree(s, 0, "Tree Sapling", used)
     add_tree(s, 1, "Tree Sapling", used)
-    wolf_cid, wolf_k, wolf_sd = find_cids("Wolf", None, 1, used)[0]; used.add(wolf_cid)
-    deer_cid, deer_k, deer_sd = find_cids("Roe Deer", None, 1, used)[0]; used.add(deer_cid)
-    fern_cid, fern_k, fern_sd = find_cids("Tree Ferns", None, 1, used)[0]; used.add(fern_cid)
-    fd_cid, fd_k, fd_sd = find_cids("Fallow Deer", None, 1, used)[0]; used.add(fd_cid)
-    for cid in (wolf_cid, deer_cid, fern_cid, fd_cid):
-        put_hand(s, 0, cid)
-    # 1) Non-deer cloven (Squeaker + Bison) -> Wolf VP stays 0; adding Roe Deer -> Wolf > 0
+    wolf_cid, wolf_k, wolf_sd = _pick_kind_cid("Wolf", 34, used)
+    fd_cid, fd_k, fd_sd = _pick_kind_cid("Fallow Deer", 53, used)
+    put_hand(s, 0, wolf_cid)
+    for c, _, _ in find_cids("Birch", 0, 4, used):
+        used.add(c)
+        put_hand(s, 0, c)
+    # 1) Non-deer cloven (Squeaker + Bison) -> Wolf VP stays 0; adding Red Deer -> Wolf > 0
     add_dweller(s, 0, t0, "left", "Squeaker", used)
     add_dweller(s, 0, t0, "right", "European Bison", used)
     assert np.isclose(hand_side_feats(s, 0, wolf_k, wolf_sd)[0][19], 0.0, atol=1e-6)
+    put_hand(s, 0, fd_cid)
     fd_with_cloven = hand_side_feats(s, 0, fd_k, fd_sd)[0][19]
     assert fd_with_cloven >= 9.0 / 20.0 - 1e-5  # 3 * (2+1) = 9 VP from Cloven!
     add_dweller(s, 0, t1, "left", "Common Pipistrelle", used)  # Bat does NOT change Fallow Deer
@@ -101,11 +112,20 @@ def test_v2_species_valuation_and_tag_alignment():
     add_dweller(s, 0, t1, "right", "Red Deer", used)
     assert hand_side_feats(s, 0, wolf_k, wolf_sd)[0][19] >= 5.0 / 20.0 - 1e-5
     # Reverse synergy: 2 Wolves on board -> Roe Deer marginal VP increases by +10 (+0.50 norm)
+    s._force_write_field("hand_cards", [0, wolf_cid], 0)
+    s._force_write_field("hand_cards", [0, fd_cid], 0)
+    s._force_write_field("hand_count", [0], 4)
+    deer_cid, deer_k, deer_sd = _pick_kind_cid("Roe Deer", 39, used)
+    put_hand(s, 0, deer_cid)
     deer_before_wolves = hand_side_feats(s, 0, deer_k, deer_sd)[0][19]
     add_dweller(s, 0, t2, "left", "Wolf", used)
     add_dweller(s, 0, t2, "right", "Wolf", used)
     assert np.isclose(hand_side_feats(s, 0, deer_k, deer_sd)[0][19] - deer_before_wolves, 10.0 / 20.0, atol=1e-5)
     # 2) Tree Ferns counts Amphibians (Mushroom adds 0 to Tree Ferns, Amphibian adds +6 = +0.30 norm)
+    s._force_write_field("hand_cards", [0, deer_cid], 0)
+    s._force_write_field("hand_count", [0], 4)
+    fern_cid, fern_k, fern_sd = _pick_kind_cid("Tree Ferns", 94, used)
+    put_hand(s, 0, fern_cid)
     fern_before_mush = hand_side_feats(s, 0, fern_k, fern_sd)[0][19]
     assert np.isclose(fern_before_mush, 1.0 / 20.0, atol=1e-6)  # +1 reverse synergy from Red Deer (Plant)!
     add_dweller(s, 0, t0, "bot", "Chanterelle", used)
@@ -124,20 +144,23 @@ def test_v2_species_valuation_and_tag_alignment():
     add_dweller(s2, 1, 0, "top", "Purple Emperor", u2)
     add_dweller(s2, 0, 7, "left", "Barbastelle Bat", u2); add_dweller(s2, 0, 7, "right", "Bechstein", u2)
     dup_bf, dup_bf_k, dup_bf_sd = find_cids("Peacock Butterfly", 0, 1, u2)[0]; u2.add(dup_bf); put_hand(s2, 0, dup_bf)
-    new_bf, new_bf_k, new_bf_sd = find_cids("Purple Emperor", 0, 1, u2)[0]; u2.add(new_bf); put_hand(s2, 0, new_bf)
+    new_bf, new_bf_k, new_bf_sd = _pick_kind_cid("Purple Emperor", 87, u2); put_hand(s2, 0, new_bf)
     dup_bt, dup_bt_k, dup_bt_sd = find_cids("Barbastelle Bat", None, 1, u2)[0]; u2.add(dup_bt); put_hand(s2, 0, dup_bt)
-    new_bt, new_bt_k, new_bt_sd = find_cids("Common Pipistrelle", None, 1, u2)[0]; u2.add(new_bt); put_hand(s2, 0, new_bt)
     dbf, nbf = hand_side_feats(s2, 0, dup_bf_k, dup_bf_sd)[0], hand_side_feats(s2, 0, new_bf_k, new_bf_sd)[0]
-    dbt, nbt = hand_side_feats(s2, 0, dup_bt_k, dup_bt_sd)[0], hand_side_feats(s2, 0, new_bt_k, new_bt_sd)[0]
+    dbt = hand_side_feats(s2, 0, dup_bt_k, dup_bt_sd)[0]
+    new_bt, new_bt_k, new_bt_sd = find_cids("Common Pipistrelle", None, 1, u2)[0]; u2.add(new_bt); put_hand(s2, 0, new_bt)
+    nbt = hand_side_feats(s2, 0, new_bt_k, new_bt_sd)[0]
     assert (dbf[17], dbf[18], nbf[17], nbf[18]) == (0.0, 1.0, 1.0, 0.0) and nbf[19] > dbf[19] == 0.0
     assert (dbt[17], dbt[18], nbt[17], nbt[18]) == (0.0, 1.0, 1.0, 1.0) and nbt[19] > dbt[19] == 0.0
+    s2._force_write_field("phase", [], 3)  # kPhasePay
+    assert hand_side_feats(s2, 0, dup_bf_k, dup_bf_sd)[0][18] == 1.0
 
 
 def _rel_count_matrix(toks: np.ndarray) -> np.ndarray:
     onehot = np.eye(129, dtype=np.float32); onehot[0, 0] = 0.0
-    key = onehot[toks[:, 58].astype(np.int64)]
+    key = onehot[toks[:, 66].astype(np.int64)]
     links = np.zeros((toks.shape[0], 129), dtype=np.float32)
-    for col in range(59, 64):
+    for col in range(67, 72):
         np.add.at(links, (np.arange(toks.shape[0]), toks[:, col].astype(np.int64)), 1.0)
     links[:, 0] = 0.0
     c = links @ key.T
@@ -152,7 +175,7 @@ def test_v2_relation_bias_128_invariants():
             if s.is_terminal:
                 break
             cp = s.current_player
-            toks = np.asarray(s._encode(cp)["features"], dtype=np.float32).reshape(-1, 64)
+            toks = np.asarray(s._encode(cp)["features"], dtype=np.float32).reshape(-1, 72)
             cnt = _rel_count_matrix(toks)
             tt = toks[:, 3].astype(int)
             my_mask = (tt == 3) | ((tt == 5) & (toks[:, 40] > 0)) | ((tt == 6) & (toks[:, 50] > 0))
@@ -182,7 +205,7 @@ def test_v2_relation_bias_128_invariants():
     for c in (oak_c, tr_m, s0_m, s1_m):
         put_hand(sp_pay, 0, c)
     sp_pay.apply_action(2 + 160 + oak_k)  # kActHandSide0Base + oak_k -> enters kPhasePay (3 cards left > cost 2)
-    toks = np.asarray(sp_pay._encode(0)["features"], dtype=np.float32).reshape(-1, 64)
+    toks = np.asarray(sp_pay._encode(0)["features"], dtype=np.float32).reshape(-1, 72)
     cnt = _rel_count_matrix(toks)
     for c in (tr_m, s0_m, s1_m):
         hi = np.where((toks[:, 3] == 3) & (toks[:, 1] == 1 + PHYS[c][0]))[0][0]
@@ -199,21 +222,21 @@ def test_v2_pending_card_clearing_wipe_and_playability():
     fillers = [c for c, (k, w) in enumerate(PHYS) if not w and c not in u][:4]; u.update(fillers)
     for c in [ibex_c, wolf_c, *fillers]:
         put_hand(s, 0, c)
-    g_main = np.asarray(s._encode(0)["features"], dtype=np.float32).reshape(-1, 64)[0, 4:58]
+    g_main = np.asarray(s._encode(0)["features"], dtype=np.float32).reshape(-1, 72)[0, 4:58]
     act_base = (2 + 160) if ibex_sd == 0 else (2 + 320)
     s.apply_action(act_base + ibex_k)  # enters kPhasePickTree (Capra Ibex has NO tree bonus -> f[36]==0)
-    g_pick = np.asarray(s._encode(0)["features"], dtype=np.float32).reshape(-1, 64)[0, 4:58]
+    g_pick = np.asarray(s._encode(0)["features"], dtype=np.float32).reshape(-1, 72)[0, 4:58]
     assert g_pick[8 + 2] == 1.0 and g_pick[35] == 1.0 and g_pick[36] == 0.0 and g_pick[40] >= 10.0 / 20.0 - 1e-5
     assert g_pick[52] >= g_main[52] - 0.03
     s.apply_action(2 + 640 + 0)  # kActPickTreeBase + 0 -> enters kPhasePay
-    g_pay = np.asarray(s._encode(0)["features"], dtype=np.float32).reshape(-1, 64)[0, 4:58]
+    g_pay = np.asarray(s._encode(0)["features"], dtype=np.float32).reshape(-1, 72)[0, 4:58]
     assert g_pay[8 + 3] == 1.0 and g_pay[35] == 1.0 and g_pay[36] == 0.0 and g_pay[52] >= g_main[52] - 0.03
     # Also verify true-bonus species sets f[36] == 1.0 in kPhasePickTree
     s_b = blank_session(402); ub = set(); add_tree(s_b, 0, "Tree Sapling", ub); add_tree(s_b, 0, "Tree Sapling", ub)
     for c in [wolf_c, *fillers]:
         put_hand(s_b, 0, c)
     s_b.apply_action(((2 + 160) if wolf_sd == 0 else (2 + 320)) + wolf_k)
-    assert np.asarray(s_b._encode(0)["features"], dtype=np.float32).reshape(-1, 64)[0, 4 + 36] == 1.0
+    assert np.asarray(s_b._encode(0)["features"], dtype=np.float32).reshape(-1, 72)[0, 4 + 36] == 1.0
     # 2) clearing_count == 8, pending_pay_left == 1: Real Tree (8+1+1=10 wipes -> feed=0) vs Shrub (8+1+0=9 survives -> feed>0)
     for is_real, sp_nm in ((True, "Beech"), (False, "Common Hazel")):
         sw, uw = blank_session(403), set(); add_tree(sw, 1, "Tree Sapling", uw)
@@ -254,7 +277,7 @@ def test_v2_belief_posterior_events_and_onnx_roundtrip(tmp_path: Path):
     put_hand(s, 0, next(c for c, (k, w) in enumerate(PHYS) if not w and c not in u))
     s.apply_action(1)         # P0 kActDone -> back to P1
     s.apply_action(2 + 480 + PHYS[unk[0]][0])  # P1 plays sapling -> moves known_public into hand_maybe_facedown!
-    btok = np.asarray(s._encode(0)["features"], dtype=np.float32).reshape(-1, 64)
+    btok = np.asarray(s._encode(0)["features"], dtype=np.float32).reshape(-1, 72)
     bf = btok[btok[:, 3] == 2][0, 4:58]
     assert bf[0] == 0.0 and bf[1] >= 0.1 - 1e-6 and bf[4] >= (10.0 * 0.25) / 50.0 - 1e-5
     # 2) Auto-pay all cards (hand_count - 1 == cost) increments paid_cards by cost; Gypaetus dest==1 cave take doesn't pollute clearing_takes
@@ -270,7 +293,7 @@ def test_v2_belief_posterior_events_and_onnx_roundtrip(tmp_path: Path):
     sa.apply_action(2 + PHYS[cl_c][0])  # take clearing card into cave (dest==1)
     bs = sa.get_belief_snapshot()
     assert bs["clearing_takes"][0] == 0 and sum(bs["taken_tags"][:14]) == 0
-    # 3) V2 64-dim TokenTransformerPVNet ONNX export & onnxruntime parity (< 1e-4)
+    # 3) V2 72-dim TokenTransformerPVNet ONNX export & onnxruntime parity (< 1e-4)
     root = Path(__file__).resolve().parents[2]
     meta = eng.game_metadata("forestshuffle")
     cfg = json.loads((root / "games/forestshuffle/config/train.json").read_text())

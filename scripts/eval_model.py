@@ -60,6 +60,7 @@ from game_service.replay import build_replay_dict
 from training.cli import find_heuristic_config, find_train_config
 from training.mcts_profile import max_game_plies, resolve_profile
 from training.pipeline import outcome_label
+from training.selfplay_eval import infer_compatible_encoder_variant
 
 _HEURISTIC = "heuristic"
 _HEURISTIC_PREFIX = "heuristic:"
@@ -248,8 +249,8 @@ def _run_one_game(task: dict) -> dict:
             uct2_arrival_visits=task["uct2_arrival_visits"])
     else:  # m_vs_m
         n = task["num_players"]
-        def _seat(model_path: str, ts_enabled: bool) -> dict:
-            return {
+        def _seat(model_path: str, ts_enabled: bool, enc_var: str = "", belief_p: str = "") -> dict:
+            sc = {
                 "model_path": model_path,
                 "simulations": task["sims"],
                 "world_cap": task["world_cap"],
@@ -264,8 +265,27 @@ def _run_one_game(task: dict) -> dict:
                 "tail_solve_auxiliary_weight": task["tail_solve_auxiliary_weight"],
                 "top_k": task["top_k"],
             }
-        seat_configs = [_seat(task["opponent_path"], task["opponent_tail_solve_enabled"]) for _ in range(n)]
-        seat_configs[task["model_seat"]] = _seat(task["model_path"], task["model_tail_solve_enabled"])
+            eff_var = enc_var or infer_compatible_encoder_variant(task["game"], model_path)
+            if eff_var:
+                sc["encoder_variant"] = eff_var
+            if belief_p:
+                sc["belief_model_path"] = belief_p
+            return sc
+        seat_configs = [
+            _seat(
+                task["opponent_path"],
+                task["opponent_tail_solve_enabled"],
+                task.get("opponent_variant", ""),
+                task.get("opponent_belief_path", ""),
+            )
+            for _ in range(n)
+        ]
+        seat_configs[task["model_seat"]] = _seat(
+            task["model_path"],
+            task["model_tail_solve_enabled"],
+            task.get("model_variant", ""),
+            task.get("belief_path", ""),
+        )
         result = dinoboard_engine.run_arena_match(
             game_id=task["game"], seed=task["seed"],
             max_game_plies=task["max_plies"],
@@ -663,8 +683,8 @@ def main():
             batched_tasks = []
             for t in tasks:
                 n = t["num_players"]
-                def _seat(model_path: str, ts_enabled: bool) -> dict:
-                    return {
+                def _seat(model_path: str, ts_enabled: bool, enc_var: str = "", belief_p: str = "") -> dict:
+                    sc = {
                         "model_path": model_path,
                         "simulations": t["sims"],
                         "world_cap": t["world_cap"],
@@ -679,8 +699,27 @@ def main():
                         "tail_solve_auxiliary_weight": t["tail_solve_auxiliary_weight"],
                         "top_k": t["top_k"],
                     }
-                seat_configs = [_seat(t["opponent_path"], t["opponent_tail_solve_enabled"]) for _ in range(n)]
-                seat_configs[t["model_seat"]] = _seat(t["model_path"], t["model_tail_solve_enabled"])
+                    eff_var = enc_var or infer_compatible_encoder_variant(t["game"], model_path)
+                    if eff_var:
+                        sc["encoder_variant"] = eff_var
+                    if belief_p:
+                        sc["belief_model_path"] = belief_p
+                    return sc
+                seat_configs = [
+                    _seat(
+                        t["opponent_path"],
+                        t["opponent_tail_solve_enabled"],
+                        t.get("opponent_variant", ""),
+                        t.get("opponent_belief_path", ""),
+                    )
+                    for _ in range(n)
+                ]
+                seat_configs[t["model_seat"]] = _seat(
+                    t["model_path"],
+                    t["model_tail_solve_enabled"],
+                    t.get("model_variant", ""),
+                    t.get("belief_path", ""),
+                )
                 batched_tasks.append({
                     "seed": t["seed"],
                     "seat_configs": seat_configs,

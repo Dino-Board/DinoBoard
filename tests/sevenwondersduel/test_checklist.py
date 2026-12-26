@@ -17,6 +17,8 @@ from training.model import (
     export_belief_onnx,
     export_onnx,
 )
+from collections import deque
+from training.belief_train import _train_belief_step_sequence
 from training.optimizer import build_optimizer, parse_optimizer_config
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -28,23 +30,31 @@ def test_01_metadata_and_configs() -> None:
     assert meta["num_players"] == 2
     assert meta["action_space"] == 542
     assert meta["feature_dim"] == 0
-    assert meta["belief_feature_dim"] == 192
-    assert meta["belief_logit_count"] == 16
+    assert meta["belief_feature_dim"] == 2240
+    assert meta["belief_logit_count"] == 31
     assert meta["score_breakdown_categories"] == 10
 
     tl = meta["token_layout"]
     assert tl["variable_tokens"] is True
     assert tl["token_positions"] is True
     assert tl["graph_sparse_mask"] is False
-    assert tl["token_dim"] == 80
+    assert tl["token_dim"] == 104
     assert tl["token_dim"] % 8 == 0
     assert tl["num_token_types"] == 11
     assert tl["num_entity_ids"] == 184
     assert tl["num_pointer_heads"] == 4
     assert tl["num_anchor_ids"] == 198
-    assert tl["relation_key_column"] == 76
-    assert tl["relation_link_column"] == 77
-    assert tl["relation_max_id"] == 107
+    assert tl["relation_key_column"] == 99
+    assert tl["relation_link_column"] == 100
+    assert tl["relation_link_count"] == 4
+    assert tl["relation_max_id"] == 140
+
+    for v in ("sevenwondersduel_mix", "sevenwondersduel_pantheon", "sevenwondersduel_agora", "sevenwondersduel_pa"):
+        vm = eng.game_metadata(v)
+        assert vm["token_layout"]["token_dim"] == 104
+        assert vm["belief_feature_dim"] == 2240 and vm["belief_logit_count"] == 31
+    bm = eng.game_metadata("sevenwondersduel_base")
+    assert bm["token_layout"]["token_dim"] == 104 and bm["has_belief_extractor"] is False
 
     for name in ("train.json", "train_klent.json"):
         cfg = json.loads((ROOT / f"games/{GAME_ID}/config/{name}").read_text())
@@ -137,7 +147,7 @@ def test_02_token_encoder_p0_fixes_and_relation_bias() -> None:
 
             # Count RelationBias edges
             rel_keys = np.round(toks[:, rel_key_col]).astype(np.int32)
-            rel_links = np.round(toks[:, rel_link_col : rel_link_col + 3]).astype(np.int32)
+            rel_links = np.round(toks[:, rel_link_col : rel_link_col + 4]).astype(np.int32)
             for i in range(n_tok):
                 for l in rel_links[i]:
                     if l <= 0:
@@ -232,33 +242,40 @@ def test_04_model_muon_onnx_and_selfplay_smoke(tmp_path: Path) -> None:
     assert "score_breakdown" in ep or "final_scores" in ep
 
 
-def test_05_belief_tracker_and_192d_features() -> None:
-    """Verify belief tracker C++ self-test and 192-dim BGA-guided belief features (no dead tail)."""
+def test_05_belief_tracker_and_2240d_v2_features() -> None:
+    """Verify V2 belief tracker C++ self-test and 56x40=2240 Token-Transformer belief features."""
     res = eng.test_belief_tracker(GAME_ID, 42, 80)
     assert res["plies"] == 80
     assert all(h == res["original_hash"] for h in res["trial_hashes"])
     assert res["belief_snapshot"]["public_event_count"] == 80
 
-    max_abs = np.zeros(192, dtype=np.float32)
-    for seed in range(1, 90):
-        sess = eng.GameSession(GAME_ID, seed=seed, model_path="", use_filter=False)
+    meta = eng.game_metadata(GAME_ID)
+    assert meta["belief_sequence_layout"] == {
+        "classes": 31,
+        "segments": 7,
+        "prefix_dim": 255,
+        "class_groups": [i // 3 for i in range(15)] + [5] * 16,
+    }
+
+    max_tok_abs = np.zeros((56, 40), dtype=np.float32)
+    for seed in range(1, 35):
+        sess = eng.GameSession("sevenwondersduel_mix", seed=seed, model_path="", use_filter=False)
         rng = np.random.default_rng(seed + 1000)
         for _ in range(180):
             if sess.is_terminal:
                 break
             bf = np.asarray(sess.belief_features(sess.current_player), dtype=np.float32)
-            assert bf.shape == (192,)
+            assert bf.shape == (2240,)
             assert np.all(np.isfinite(bf))
-            max_abs = np.maximum(max_abs, np.abs(bf))
+            max_tok_abs = np.maximum(max_tok_abs, np.abs(bf.reshape(56, 40)))
             legal = sess.get_legal_actions()
             sess.apply_action(int(legal[int(rng.integers(0, len(legal)))]))
 
-    active_dims = int(np.sum(max_abs > 0.0))
-    print(f"\n[Belief 192d audit] active dims across 89 random games: {active_dims}/192, max={float(np.max(max_abs)):.4f}")
-    assert np.any(max_abs[124:144] > 0.0), "Expected live score breakdown channels to be active"
-    assert np.any(max_abs[168:192] > 0.0), "Expected tracker behavioral tell channels to be active"
-    assert int(np.sum(max_abs > 0)) == 192
-    assert float(np.max(max_abs)) <= 1.6
+    tok_active = np.any(max_tok_abs > 0.0, axis=1)
+    print(f"\n[Belief 56x40 audit] active token slots: {int(np.sum(tok_active))}/56, max={float(np.max(max_tok_abs)):.4f}")
+    assert np.all(tok_active[:41]), f"Expected all 41 static/card/slot/tell tokens active: {np.where(~tok_active[:41])[0]}"
+    assert np.any(tok_active[41:52]), "Expected opponent tactical event history tokens active"
+    assert np.any(tok_active[52:56]), "Expected observer tactical event history tokens active"
 
 
 def test_06_p0_regressions_and_strategy_features(tmp_path: Path) -> None:
@@ -330,3 +347,215 @@ def test_06_p0_regressions_and_strategy_features(tmp_path: Path) -> None:
     bconsp = btoks[np.round(btoks[:, 3]).astype(np.int32) == 9]
     if len(bconsp) > 0:
         assert np.all(bconsp[:, 7 + 22] == 0.0)
+def _count_relation_bias_edges(toks: np.ndarray, rel_key_col: int, rel_link_col: int) -> dict[str, int]:
+    rel_keys = np.round(toks[:, rel_key_col]).astype(np.int32)
+    rel_links = np.round(toks[:, rel_link_col : rel_link_col + 4]).astype(np.int32)
+    counts = {"total": 0, "chain": 0, "senate": 0, "pantheon": 0, "resource": 0, "guild": 0, "grand_temple": 0}
+    for row in rel_links:
+        for l in row:
+            if l <= 0:
+                continue
+            m = int(np.sum(rel_keys == l))
+            if m <= 0:
+                continue
+            counts["total"] += m
+            if 1 <= l <= 91:
+                counts["chain"] += m
+            elif 92 <= l <= 97:
+                counts["senate"] += m
+            elif 98 <= l <= 102:
+                counts["pantheon"] += m
+            elif 103 <= l <= 107:
+                counts["resource"] += m
+            elif 108 <= l <= 114:
+                counts["guild"] += m
+            elif l == 115:
+                counts["grand_temple"] += m
+    return counts
+
+
+def test_07_four_mode_relation_bias_and_belief_pipeline(tmp_path: Path) -> None:
+    """Verify 4-mode RelationBias + hygiene across Base/Pantheon/Agora/PA/Mix,
+    Base 0-query fast-path, Pantheon Age I / Agora / PA prepare_for_root sampling,
+    and finite-loss sequence_nll belief training."""
+    meta = eng.game_metadata(GAME_ID)
+    tl = meta["token_layout"]
+    d_tok = tl["token_dim"]
+    rel_key_col, rel_link_col = tl["relation_key_column"], tl["relation_link_column"]
+
+    mode_specs = [
+        ("sevenwondersduel_base", 0, False, False),
+        ("sevenwondersduel_pantheon", 1, True, False),
+        ("sevenwondersduel_agora", 2, False, True),
+        ("sevenwondersduel_pa", 3, True, True),
+    ]
+    for variant, exp_mask, has_p, has_a in mode_specs:
+        agg = {"total": 0, "chain": 0, "senate": 0, "pantheon": 0, "resource": 0, "guild": 0, "grand_temple": 0}
+        for seed in (11, 23, 37):
+            sess = eng.GameSession(variant, seed=seed, model_path="", use_filter=False)
+            assert sess.get_state_dict()["expansion_mask"] == exp_mask
+            rng = np.random.default_rng(seed + 500)
+            for _ in range(190):
+                if sess.is_terminal:
+                    break
+                toks = np.asarray(sess._encode(sess.current_player)["features"], dtype=np.float32).reshape(-1, d_tok)
+                tt = np.round(toks[:, 3]).astype(np.int32)
+                if not has_p:
+                    assert not np.any(np.isin(tt, [4, 8])), f"{variant} leaked Pantheon tokens"
+                if not has_a:
+                    assert not np.any(np.isin(tt, [3, 9])), f"{variant} leaked Agora tokens"
+                c = _count_relation_bias_edges(toks, rel_key_col, rel_link_col)
+                for k, v in c.items():
+                    agg[k] += v
+                legal = sess.get_legal_actions()
+                sess.apply_action(int(legal[int(rng.integers(0, len(legal)))]))
+        assert agg["total"] > 200 and agg["chain"] > 0 and agg["resource"] > 0, f"{variant} missing core edges: {agg}"
+        if has_p:
+            assert agg["pantheon"] > 0, f"{variant} expected Pantheon RelationBias edges"
+        else:
+            assert agg["pantheon"] == 0 and agg["guild"] > 0, f"{variant} expected Base Guild RelationBias edges: {agg}"
+        if has_a:
+            assert agg["senate"] > 0, f"{variant} expected Senate RelationBias edges"
+        else:
+            assert agg["senate"] == 0
+
+    # Verify sevenwondersduel_mix visits all 4 expansion masks with non-zero RelationBias in each
+    mix_masks_edges: dict[int, int] = {}
+    mix_seed_by_mask: dict[int, int] = {}
+    for seed in range(1, 64):
+        sess = eng.GameSession("sevenwondersduel_mix", seed=seed, model_path="", use_filter=False)
+        em = int(sess.get_state_dict()["expansion_mask"])
+        mix_seed_by_mask.setdefault(em, seed)
+        if em not in mix_masks_edges:
+            rng = np.random.default_rng(seed + 900)
+            edges = 0
+            for _ in range(40):
+                if sess.is_terminal:
+                    break
+                toks = np.asarray(sess._encode(sess.current_player)["features"], dtype=np.float32).reshape(-1, d_tok)
+                edges += _count_relation_bias_edges(toks, rel_key_col, rel_link_col)["total"]
+                legal = sess.get_legal_actions()
+                sess.apply_action(int(legal[int(rng.integers(0, len(legal)))]))
+            mix_masks_edges[em] = edges
+        if len(mix_masks_edges) == 4:
+            break
+    assert set(mix_masks_edges.keys()) == {0, 1, 2, 3}
+    assert all(v > 0 for v in mix_masks_edges.values()), f"Expected RelationBias > 0 across all 4 mix modes: {mix_masks_edges}"
+
+    # Export main policy/value ONNX, tilted V2 2240d belief ONNX, and a 32d trap belief ONNX (throws if queried!)
+    cfg = json.loads((ROOT / f"games/{GAME_ID}/config/train.json").read_text())
+    b_cfg = json.loads((ROOT / f"games/{GAME_ID}/config/belief.json").read_text())
+    assert b_cfg["training"]["loss"] == "sequence_nll"
+    seq_layout = meta["belief_sequence_layout"]
+
+    torch.manual_seed(17)
+    model = create_model_from_config(
+        cfg["network"], input_dim=0, policy_dim=meta["action_space"],
+        num_players=meta["num_players"], token_layout=tl,
+    ).eval()
+    b_net = create_belief_model_from_config(
+        b_cfg, input_dim=meta["belief_feature_dim"], output_dim=meta["belief_logit_count"], sequence_layout=seq_layout,
+    ).eval()
+    torch.nn.init.normal_(b_net.head[-1].weight, std=0.4)
+    torch.nn.init.normal_(b_net.card_bias.weight, std=0.4)
+    trap_cfg = {**b_cfg, "num_tokens": 32, "token_dim": 8}
+    trap_net = create_belief_model_from_config(
+        trap_cfg, input_dim=256, output_dim=meta["belief_logit_count"], sequence_layout=seq_layout,
+    ).eval()
+
+    main_onnx = tmp_path / "main_4m.onnx"
+    belief_onnx = tmp_path / "belief_4m.onnx"
+    trap_onnx = tmp_path / "trap_256d_belief.onnx"
+    export_onnx(model, main_onnx, 0)
+    export_belief_onnx(b_net, belief_onnx, meta["belief_feature_dim"])
+    export_belief_onnx(trap_net, trap_onnx, 256)
+
+    # Base 0-query fast-path: passing 32d trap_onnx must NEVER trigger an ONNX query in pure Base or Mix(mask=0)!
+    ep_base = eng.run_selfplay_episode(
+        "sevenwondersduel_base", seed=101, model_path=str(main_onnx), belief_model_path=str(trap_onnx),
+        simulations=6, world_cap=3, temperature=1.0, max_game_plies=200,
+    )
+    assert ep_base["custom_stats"]["expansion_mask"] == 0.0
+    assert len(ep_base["belief_samples"]) == 0
+
+    ep_mix_base = eng.run_selfplay_episode(
+        "sevenwondersduel_mix", seed=mix_seed_by_mask[0], model_path=str(main_onnx), belief_model_path=str(trap_onnx),
+        simulations=6, world_cap=3, temperature=1.0, max_game_plies=200,
+    )
+    assert ep_mix_base["custom_stats"]["expansion_mask"] == 0.0
+    assert len(ep_mix_base["belief_samples"]) > 0
+    for bs in ep_mix_base["belief_samples"]:
+        assert int(np.asarray(bs["hand_counts"], dtype=np.int32).sum()) == 0
+        assert bs["alive_per_opp"] == [0]
+
+    # Prove Pantheon-only Age I and Agora both actively invoke ONNX evaluation inside prepare_for_root (trap_onnx fails!)
+    for active_var, active_seed, active_plies in (
+        ("sevenwondersduel_pantheon", 303, 45),
+        ("sevenwondersduel_agora", 400, 115),
+    ):
+        with pytest.raises(Exception):
+            eng.run_selfplay_episode(
+                active_var, seed=active_seed, model_path=str(main_onnx), belief_model_path=str(trap_onnx),
+                simulations=6, world_cap=3, temperature=1.0, max_game_plies=active_plies,
+            )
+
+    active_buf = deque()
+    saw_pantheon_age1_hidden = False
+    saw_agora_consp_hidden = False
+    saw_pa_hidden = False
+
+    for variant, exp_m, seeds, max_plies in (
+        ("sevenwondersduel_pantheon", 1.0, (303, 304), 55),
+        ("sevenwondersduel_agora", 2.0, (400, 408), 160),
+        ("sevenwondersduel_pa", 3.0, (505, 506), 160),
+    ):
+        for s in seeds:
+            ep = eng.run_selfplay_episode(
+                variant, seed=s, model_path=str(main_onnx), belief_model_path=str(belief_onnx),
+                simulations=6, world_cap=3, temperature=1.0, max_game_plies=max_plies,
+            )
+            assert ep["custom_stats"]["expansion_mask"] == exp_m
+            assert len(ep["samples"]) >= 25 and len(ep["belief_samples"]) > 0
+            for bs in ep["belief_samples"]:
+                feats = np.asarray(bs["features"], dtype=np.float32)
+                rem = np.asarray(bs["remaining"], dtype=np.int32)
+                hands = np.asarray(bs["hand_counts"], dtype=np.int32)
+                assert feats.shape == (2240,) and rem.shape == (31,) and hands.shape == (7, 31)
+                assert not hands[:6, 15:].any() and not hands[6, :15].any()
+                p_hid = int(hands[:6].sum())
+                c_hid = int(hands[6].sum())
+                if variant == "sevenwondersduel_pantheon" and p_hid > 0:
+                    assert c_hid == 0
+                    saw_pantheon_age1_hidden = True
+                elif variant == "sevenwondersduel_agora" and c_hid > 0:
+                    assert p_hid == 0
+                    saw_agora_consp_hidden = True
+                elif variant == "sevenwondersduel_pa" and (p_hid + c_hid) > 0:
+                    saw_pa_hidden = True
+                if (p_hid + c_hid) > 0:
+                    rows = eng.belief_sequence_training_rows(31, 7, rem[None, :], hands[None, :, :])
+                    assert rows["target"].shape[0] == p_hid + c_hid
+                    active_buf.append((feats, bs["hand_counts"], bs["remaining"], bs["alive_per_opp"]))
+
+    assert saw_pantheon_age1_hidden, "Expected hidden Pantheon slot belief samples in Pantheon-only Age I"
+    assert saw_agora_consp_hidden, "Expected hidden Conspiracy belief samples in Agora mode"
+    assert saw_pa_hidden, "Expected hidden belief samples in PA mode"
+    assert len(active_buf) >= 12
+
+    # Verify sequence_nll belief training step produces finite loss and learns below uniform prior
+    torch.manual_seed(29)
+    train_net = create_belief_model_from_config(
+        b_cfg, input_dim=meta["belief_feature_dim"], output_dim=meta["belief_logit_count"], sequence_layout=seq_layout,
+    )
+    opt = torch.optim.AdamW(train_net.parameters(), lr=2e-3)
+    fit_buf = deque(list(active_buf)[:16])
+    l0, u0 = _train_belief_step_sequence(
+        train_net, opt, fit_buf, layout=seq_layout, batch_size=8, batches_per_step=1, grad_clip=1.0,
+    )
+    assert np.isfinite(l0) and np.isfinite(u0)
+    assert l0 == pytest.approx(u0, abs=1e-4)
+    l1, u1 = _train_belief_step_sequence(
+        train_net, opt, fit_buf, layout=seq_layout, batch_size=8, batches_per_step=12, grad_clip=1.0,
+    )
+    assert np.isfinite(l1) and np.isfinite(u1)
+    assert l1 < u1 - 0.05, f"Expected sequence_nll loss {l1:.4f} < uniform {u1:.4f} - 0.05"

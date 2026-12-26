@@ -41,6 +41,8 @@ enum : viz::FieldId {
   kBonusDeckSize,
   kBonusDiscardSize,
   kBirdKnownDiscarded,
+  kBirdKnownTucked,
+  kBonusKnownDiscarded,
   kFood,
   kHabCount,
   kSlotBird,
@@ -50,6 +52,8 @@ enum : viz::FieldId {
   kPinkUsed,
   kHandCount,
   kBonusCount,
+  kHandKnownPublic,
+  kHandMaybePublic,
   kPublicVp,
   kFinalVp,
   kResumePoint,
@@ -118,6 +122,8 @@ void init_empty_data(WingspanData& d, int goal_board, int lang_bonus, int powerf
   d.tray_birds.fill(-1);
   d.display_birds.fill(-1);
   d.bird_known_discarded.fill(0);
+  d.bird_known_tucked.fill(0);
+  d.bonus_known_discarded.fill(0);
   d.pink_q_player.fill(-1);
   d.pink_q_slot.fill(-1);
   d.pink_q_kind.fill(0);
@@ -126,6 +132,8 @@ void init_empty_data(WingspanData& d, int goal_board, int lang_bonus, int powerf
   d.bonus_deck.fill(-1);
   d.bonus_discard.fill(-1);
   for (int p = 0; p < kNumPlayers; ++p) {
+    d.hand_known_public[at(p)].fill(0);
+    d.hand_maybe_public[at(p)].fill(0);
     d.setup_dealt_birds[at(p)].fill(-1);
     d.setup_dealt_bonuses[at(p)].fill(-1);
     d.pending_commits[at(p)].fill(0);
@@ -172,6 +180,8 @@ const viz::VisibilitySchema& WingspanState::schema() {
     viz::declare_field(sc, "bonus_deck_size", viz::all_public({}, kNumPlayers));
     viz::declare_field(sc, "bonus_discard_size", viz::all_public({}, kNumPlayers));
     viz::declare_field(sc, "bird_known_discarded", viz::all_public({kNumBirds}, kNumPlayers));
+    viz::declare_field(sc, "bird_known_tucked", viz::all_public({kNumBirds}, kNumPlayers));
+    viz::declare_field(sc, "bonus_known_discarded", viz::all_public({kNumBonuses}, kNumPlayers));
     viz::declare_field(sc, "food", viz::all_public({kNumPlayers, kNumFoods}, kNumPlayers));
     viz::declare_field(sc, "hab_count", viz::all_public({kNumPlayers, kNumHabitats}, kNumPlayers));
     viz::declare_field(sc, "slot_bird", viz::all_public({kNumPlayers, kNumHabitats, kMaxHabitatSlots}, kNumPlayers));
@@ -181,6 +191,8 @@ const viz::VisibilitySchema& WingspanState::schema() {
     viz::declare_field(sc, "pink_used", viz::all_public({kNumPlayers, kNumHabitats, kMaxHabitatSlots}, kNumPlayers));
     viz::declare_field(sc, "hand_count", viz::all_public({kNumPlayers}, kNumPlayers));
     viz::declare_field(sc, "bonus_count", viz::all_public({kNumPlayers}, kNumPlayers));
+    viz::declare_field(sc, "hand_known_public", viz::all_public({kNumPlayers, kNumBirds}, kNumPlayers));
+    viz::declare_field(sc, "hand_maybe_public", viz::all_public({kNumPlayers, kNumBirds}, kNumPlayers));
     viz::declare_field(sc, "public_vp", viz::all_public({kNumPlayers}, kNumPlayers));
     viz::declare_field(sc, "final_vp", viz::all_public({kNumPlayers}, kNumPlayers));
     viz::declare_field(sc, "resume_point", viz::all_public({}, kNumPlayers));
@@ -402,6 +414,8 @@ void WingspanState::hash_field_slot(Hasher& h, viz::FieldId fid, const std::vect
     case kBonusDeckSize:         h.add(d.bonus_deck_size + 73); return;
     case kBonusDiscardSize:      h.add(d.bonus_discard_size + 79); return;
     case kBirdKnownDiscarded:    h.add(d.bird_known_discarded[at(idx[0])] + 83); return;
+    case kBirdKnownTucked:       h.add(d.bird_known_tucked[at(idx[0])] + 389); return;
+    case kBonusKnownDiscarded:   h.add(d.bonus_known_discarded[at(idx[0])] + 397); return;
     case kFood:                  h.add(d.food[at(idx[0])][at(idx[1])] + 89); return;
     case kHabCount:              h.add(d.hab_count[at(idx[0])][at(idx[1])] + 97); return;
     case kSlotBird:              h.add(d.slot_bird[at(idx[0])][at(idx[1])][at(idx[2])] + 101); return;
@@ -411,6 +425,8 @@ void WingspanState::hash_field_slot(Hasher& h, viz::FieldId fid, const std::vect
     case kPinkUsed:              h.add(d.pink_used[at(idx[0])][at(idx[1])][at(idx[2])] + 113); return;
     case kHandCount:             h.add(d.hand_count[at(idx[0])] + 127); return;
     case kBonusCount:            h.add(d.bonus_count[at(idx[0])] + 131); return;
+    case kHandKnownPublic:       h.add(d.hand_known_public[at(idx[0])][at(idx[1])] + 401); return;
+    case kHandMaybePublic:       h.add(d.hand_maybe_public[at(idx[0])][at(idx[1])] + 409); return;
     case kPublicVp:              h.add(d.public_vp[at(idx[0])] + 137); return;
     case kFinalVp:               h.add(d.final_vp[at(idx[0])] + 139); return;
     case kResumePoint:           h.add(d.resume_point + 149); return;
@@ -464,6 +480,24 @@ void WingspanState::hash_field_bulk(Hasher& h, viz::FieldId fid, const viz::VizT
     case kBirdKnownDiscarded:
       h.add(fid);
       h.add_pod_array(d.bird_known_discarded.data(), d.bird_known_discarded.size());
+      return;
+    case kBirdKnownTucked:
+      h.add(fid);
+      h.add_pod_array(d.bird_known_tucked.data(), d.bird_known_tucked.size());
+      return;
+    case kBonusKnownDiscarded:
+      h.add(fid);
+      h.add_pod_array(d.bonus_known_discarded.data(), d.bonus_known_discarded.size());
+      return;
+    case kHandKnownPublic:
+      static_assert(sizeof(d.hand_known_public) == kNumPlayers * kNumBirds * sizeof(std::int8_t));
+      h.add(fid);
+      h.add_pod_array(&d.hand_known_public[0][0], kNumPlayers * kNumBirds);
+      return;
+    case kHandMaybePublic:
+      static_assert(sizeof(d.hand_maybe_public) == kNumPlayers * kNumBirds * sizeof(std::int8_t));
+      h.add(fid);
+      h.add_pod_array(&d.hand_maybe_public[0][0], kNumPlayers * kNumBirds);
       return;
     case kSlotBird:
       static_assert(sizeof(d.slot_bird) == kNumPlayers * kNumBoardSlots * sizeof(std::int16_t));
@@ -557,6 +591,8 @@ std::any WingspanState::read_field_slot(viz::FieldId fid, const std::vector<int>
     case kBonusDeckSize:         return std::any(static_cast<int>(d.bonus_deck_size));
     case kBonusDiscardSize:      return std::any(static_cast<int>(d.bonus_discard_size));
     case kBirdKnownDiscarded:    return std::any(static_cast<int>(d.bird_known_discarded[at(idx[0])]));
+    case kBirdKnownTucked:       return std::any(static_cast<int>(d.bird_known_tucked[at(idx[0])]));
+    case kBonusKnownDiscarded:   return std::any(static_cast<int>(d.bonus_known_discarded[at(idx[0])]));
     case kFood:                  return std::any(static_cast<int>(d.food[at(idx[0])][at(idx[1])]));
     case kHabCount:              return std::any(static_cast<int>(d.hab_count[at(idx[0])][at(idx[1])]));
     case kSlotBird:              return std::any(static_cast<int>(d.slot_bird[at(idx[0])][at(idx[1])][at(idx[2])]));
@@ -566,6 +602,8 @@ std::any WingspanState::read_field_slot(viz::FieldId fid, const std::vector<int>
     case kPinkUsed:              return std::any(static_cast<int>(d.pink_used[at(idx[0])][at(idx[1])][at(idx[2])]));
     case kHandCount:             return std::any(static_cast<int>(d.hand_count[at(idx[0])]));
     case kBonusCount:            return std::any(static_cast<int>(d.bonus_count[at(idx[0])]));
+    case kHandKnownPublic:       return std::any(static_cast<int>(d.hand_known_public[at(idx[0])][at(idx[1])]));
+    case kHandMaybePublic:       return std::any(static_cast<int>(d.hand_maybe_public[at(idx[0])][at(idx[1])]));
     case kPublicVp:              return std::any(d.public_vp[at(idx[0])]);
     case kFinalVp:               return std::any(d.final_vp[at(idx[0])]);
     case kResumePoint:           return std::any(static_cast<int>(d.resume_point));
@@ -677,6 +715,8 @@ void WingspanState::write_field_slot(viz::FieldId fid, const std::vector<int>& i
     case kBonusDeckSize:         d.bonus_deck_size = as_i8(); return;
     case kBonusDiscardSize:      d.bonus_discard_size = as_i8(); return;
     case kBirdKnownDiscarded:    d.bird_known_discarded[at(idx[0])] = as_i8(); return;
+    case kBirdKnownTucked:       d.bird_known_tucked[at(idx[0])] = as_i8(); return;
+    case kBonusKnownDiscarded:   d.bonus_known_discarded[at(idx[0])] = as_i8(); return;
     case kFood:                  d.food[at(idx[0])][at(idx[1])] = as_i8(); return;
     case kHabCount:              d.hab_count[at(idx[0])][at(idx[1])] = as_i8(); return;
     case kSlotBird:              d.slot_bird[at(idx[0])][at(idx[1])][at(idx[2])] = as_i16(); return;
@@ -686,6 +726,8 @@ void WingspanState::write_field_slot(viz::FieldId fid, const std::vector<int>& i
     case kPinkUsed:              d.pink_used[at(idx[0])][at(idx[1])][at(idx[2])] = as_i8(); return;
     case kHandCount:             d.hand_count[at(idx[0])] = as_i8(); return;
     case kBonusCount:            d.bonus_count[at(idx[0])] = as_i8(); return;
+    case kHandKnownPublic:       d.hand_known_public[at(idx[0])][at(idx[1])] = as_i8(); return;
+    case kHandMaybePublic:       d.hand_maybe_public[at(idx[0])][at(idx[1])] = as_i8(); return;
     case kPublicVp:              d.public_vp[at(idx[0])] = as_int(); return;
     case kFinalVp:               d.final_vp[at(idx[0])] = as_int(); return;
     case kResumePoint:           d.resume_point = as_i8(); return;
@@ -815,6 +857,7 @@ int WingspanState::draw_bonus_card(std::mt19937_64& rng) {
       data.bonus_discard[at(i)] = -1;
     }
     data.bonus_discard_size = 0;
+    data.bonus_known_discarded.fill(0);
     for (int p = 0; p < kNumPlayers; ++p) data.seen_discarded_bonuses[at(p)].fill(0);
   }
   const int card = data.bonus_deck[at(--data.bonus_deck_size)];
@@ -822,13 +865,14 @@ int WingspanState::draw_bonus_card(std::mt19937_64& rng) {
   return card;
 }
 
-void WingspanState::discard_bonus_card(int bonus_id, int seen_by_player) {
+void WingspanState::discard_bonus_card(int bonus_id, int /*seen_by_player*/) {
   if (bonus_id < 0 || bonus_id >= kNumBonuses) return;
   if (data.bonus_discard_size < kNumBonuses) {
     data.bonus_discard[at(data.bonus_discard_size++)] = static_cast<std::int8_t>(bonus_id);
   }
-  if (seen_by_player >= 0 && seen_by_player < kNumPlayers) {
-    data.seen_discarded_bonuses[at(seen_by_player)][at(bonus_id)] = 1;
+  data.bonus_known_discarded[at(bonus_id)] = 1;
+  for (int p = 0; p < kNumPlayers; ++p) {
+    data.seen_discarded_bonuses[at(p)][at(bonus_id)] = 1;
   }
 }
 

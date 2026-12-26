@@ -373,13 +373,26 @@ void gain_reputation(State& s, int p, int amount) {
   for (int i = 0; i < amount; ++i) {
     if (pl.reputation >= kReputationMax) {
       if (s.marine_worlds && s.rep_bonus_tile >= 0) {
-        push(s, FrameKind::rep_bonus_tile, p);
+        int existing = -1;
+        for (int k = s.stack_n - 1; k >= 0; --k) {
+          if (s.stack[k].kind == FrameKind::rep_bonus_tile && s.stack[k].player == p) {
+            existing = k;
+            break;
+          }
+        }
+        if (existing >= 0) {
+          Frame& ef = s.stack[existing];
+          int cur = (ef.d[0] != kNull && ef.d[0] > 1) ? ef.d[0] : 1;
+          ef.d[0] = static_cast<std::int16_t>(cur + 1);
+        } else {
+          push(s, FrameKind::rep_bonus_tile, p);
+        }
       } else {
         pl.appeal = on_track(pl.appeal + 1, kAppealMax);
       }
       continue;
     }
-    if (pl.reputation >= kReputationCapWithoutCardsII && !is_upgraded(s, p, kCards)) break;
+    if (pl.reputation >= kReputationCapWithoutCardsII && !pl.is_upgraded(kCards)) break;
     ++pl.reputation;
     bool present = false;
     Effect bonus = reputation_bonus(pl.reputation, &present);
@@ -505,12 +518,12 @@ void token_income(State& s, int p) {
   }
 }
 
-bool can_take_partner_zoo(const State& s, int p, int continent) {
+bool can_take_partner_zoo(const State& s, int p, int continent, bool from_assoc) {
   const Player& pl = s.players[p];
   int slot = pl.n_partner_zoos;
   if (slot >= kMaxPartnerZoos || (slot >= 2 && !is_upgraded(s, p, kAssociation))) return false;
-  // MW Association 1 (Side I & II): must take from general supply (not board); duplicates allowed!
-  if (s.marine_worlds && action_variant(s, p, kAssociation) == 1) {
+  // MW Association 1 (Side I & II): during Association action only, must take from general supply (not board); duplicates allowed!
+  if (from_assoc && s.marine_worlds && action_variant(s, p, kAssociation) == 1) {
     return s.partner_zoo_supply[continent] > 0;
   }
   return ((s.partner_zoos_available >> continent) & 1) && !pl.has_partner_zoo(continent);
@@ -527,13 +540,13 @@ void linked_reward(State& s, int p, int pairs_before) {
 
 }  // namespace
 
-void take_partner_zoo(State& s, int p, int continent, Chance& ch) {
+void take_partner_zoo(State& s, int p, int continent, Chance& ch, bool from_assoc) {
   Player& pl = s.players[p];
   int slot = pl.n_partner_zoos;
   const int pairs = std::min<int>(pl.n_partner_zoos, pl.n_universities);
   IconCounts before = icons(pl);
   pl.partner_zoos[pl.n_partner_zoos++] = static_cast<std::int8_t>(continent);
-  if (s.marine_worlds && action_variant(s, p, kAssociation) == 1) {
+  if (from_assoc && s.marine_worlds && action_variant(s, p, kAssociation) == 1) {
     if (s.partner_zoo_supply[continent] > 0) --s.partner_zoo_supply[continent];
   } else {
     s.partner_zoos_available &= static_cast<std::uint8_t>(~(1u << continent));
@@ -551,10 +564,10 @@ void take_partner_zoo(State& s, int p, int continent, Chance& ch) {
   }
 }
 
-bool can_take_university(const State& s, int p, int university) {
+bool can_take_university(const State& s, int p, int university, bool from_assoc) {
   const Player& pl = s.players[p];
   if (pl.n_universities >= kMaxPlayerUniversities) return false;
-  const bool a1_ii = s.marine_worlds && action_variant(s, p, kAssociation) == 1 && is_upgraded(s, p, kAssociation);
+  const bool a1_ii = from_assoc && s.marine_worlds && action_variant(s, p, kAssociation) == 1 && is_upgraded(s, p, kAssociation);
   if (is_new_university(university)) {
     if (!s.marine_worlds) return false;
     int idx = university - kBaseUniversities;
@@ -566,12 +579,12 @@ bool can_take_university(const State& s, int p, int university) {
   return ((s.universities_available >> university) & 1) && !pl.has_university(static_cast<University>(university));
 }
 
-void take_university(State& s, int p, int university, Chance& ch) {
+void take_university(State& s, int p, int university, Chance& ch, bool from_assoc) {
   Player& pl = s.players[p];
   int slot = pl.n_universities;
   const int pairs = std::min<int>(pl.n_partner_zoos, pl.n_universities);
   IconCounts before = icons(pl);
-  const bool a1_ii = s.marine_worlds && action_variant(s, p, kAssociation) == 1 && is_upgraded(s, p, kAssociation);
+  const bool a1_ii = from_assoc && s.marine_worlds && action_variant(s, p, kAssociation) == 1 && is_upgraded(s, p, kAssociation);
   pl.universities[pl.n_universities++] = static_cast<std::int8_t>(university);
   IconCounts added{};
   if (is_new_university(university)) {
@@ -786,7 +799,7 @@ void free_build_apply(State& s, int fi, const Option& o, Chance& ch) {
   pop(s, fi);
   if (o.head == Head::place) {
     place_building(s, p, static_cast<BuildingKind>(o.a[0]), o.a[1], o.cells, ch);
-    if (extra_appeal) gain(s, p, EffectKind::kEffAppeal, extra_appeal);
+    if (extra_appeal > 0) gain(s, p, EffectKind::kEffAppeal, extra_appeal);
   }
 }
 

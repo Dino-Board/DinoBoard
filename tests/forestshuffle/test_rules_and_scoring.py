@@ -453,7 +453,10 @@ def test_encoder_unrealized_vp_and_belief_928_features(tmp_path):
 
     root = Path(__file__).resolve().parents[2]
     meta = eng.game_metadata("forestshuffle")
-    assert meta["token_layout"]["token_dim"] == 64
+    assert meta["token_layout"]["token_dim"] == 72
+    assert meta["token_layout"]["relation_key_column"] == 66
+    assert meta["token_layout"]["relation_link_column"] == 67
+    assert meta["token_layout"]["relation_link_count"] == 5
     assert meta["token_layout"]["relation_max_id"] == 128
     meta_v1 = eng.game_metadata("forestshuffle_v1")
     assert meta_v1["token_layout"]["token_dim"] == 56
@@ -472,7 +475,7 @@ def test_encoder_unrealized_vp_and_belief_928_features(tmp_path):
         ply = 0
         while not sess.is_terminal and ply < 400:
             cur = sess.current_player
-            toks = np.asarray(sess._encode(cur)["features"], dtype=np.float32).reshape(-1, 64)
+            toks = np.asarray(sess._encode(cur)["features"], dtype=np.float32).reshape(-1, 72)
             assert np.all(np.isfinite(toks))
             g = toks[toks[:, 3] == 0][0, 4:58]
             if g[53] > 0.0:

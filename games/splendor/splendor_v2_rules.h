@@ -7,7 +7,7 @@
 
 namespace board_ai::splendor_v2 {
 
-template <int NPlayers>
+template <int NPlayers, bool Team2v2 = false>
 class SplendorV2Rules final : public IGameRules {
  public:
   using Cfg = SplendorV2Config<NPlayers>;
@@ -30,8 +30,9 @@ class SplendorV2Rules final : public IGameRules {
   void undo_action_impl(IGameState& state, const UndoToken& token) const override;
 };
 
-extern template class SplendorV2Rules<2>;
-extern template class SplendorV2Rules<3>;
-extern template class SplendorV2Rules<4>;
+extern template class SplendorV2Rules<2, false>;
+extern template class SplendorV2Rules<3, false>;
+extern template class SplendorV2Rules<4, false>;
+extern template class SplendorV2Rules<4, true>;
 
 }  // namespace board_ai::splendor_v2

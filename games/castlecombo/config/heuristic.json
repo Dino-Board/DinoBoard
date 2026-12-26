@@ -1,0 +1,21 @@
+{
+  "_doc": "rule_v1 evaluates 1-step tableau placement VP delta + unrealized synergy/purse/shield-set headroom + messenger/key economy + Out of the Oubliette padlock timing over the perspective-masked public state.",
+  "named": {
+    "rule_v1": {
+      "type": "rule"
+    },
+    "random": {
+      "type": "rule"
+    }
+  },
+  "selectors": {
+    "eval_vs_heuristic": {
+      "name": "rule_v1",
+      "temperature": 0.0
+    },
+    "web": {
+      "name": "rule_v1",
+      "temperature": 0.0
+    }
+  }
+}

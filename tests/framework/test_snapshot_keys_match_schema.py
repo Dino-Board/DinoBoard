@@ -98,6 +98,12 @@ SNAPSHOT_ONLY_KEYS: dict[str, set[str]] = {
     "wingspan": {
         "__viz__",  # framework: per-field viz slice for perspective
     },
+    "castlecombo": {
+        "__viz__",  # framework: per-field viz slice for perspective
+    },
+    "brasslancashire": {
+        "__viz__",  # framework: per-field viz slice for perspective
+    },
 }
 
 GAME_FILE_PREFIX: dict[str, str] = {

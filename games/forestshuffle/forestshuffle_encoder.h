@@ -71,7 +71,7 @@ class ForestShuffleEncoderV1 final : public IFeatureEncoder {
   TokenLayout layout_;
 };
 
-// V2 64-dim FP16-aligned Token Transformer + Dual RelationBias encoder (kRelMaxId = 128).
+// V2 72-dim FP16-aligned Token Transformer + Dual RelationBias encoder (kRelMaxId = 128).
 class ForestShuffleEncoder final : public IFeatureEncoder {
  public:
   enum TokenType {
@@ -86,12 +86,12 @@ class ForestShuffleEncoder final : public IFeatureEncoder {
   };
 
   static constexpr int kHeaderDim = 4;
-  static constexpr int kFeatureDim = 54;
-  static constexpr int kRelKeyCol = kHeaderDim + kFeatureDim;    // 58
-  static constexpr int kRelLinkCol = kRelKeyCol + 1;             // 59
-  static constexpr int kRelLinkCount = 5;                        // [59..63]
+  static constexpr int kFeatureDim = 62;
+  static constexpr int kRelKeyCol = kHeaderDim + kFeatureDim;    // 66
+  static constexpr int kRelLinkCol = kRelKeyCol + 1;             // 67
+  static constexpr int kRelLinkCount = 5;                        // [67..71]
   static constexpr int kRelMaxId = 128;                          // Me/Opp Sym, Tag, TreeSlot
-  static constexpr int kTokenDim = kRelLinkCol + kRelLinkCount;  // 64
+  static constexpr int kTokenDim = kRelLinkCol + kRelLinkCount;  // 72
 
   static constexpr int kNumEntityIds = 1 + kNumCardKinds + kNumSpecies;  // 255
   static constexpr int kNumPointerHeads = 3;

@@ -116,6 +116,43 @@ def _check_wingspan(state: dict, snap: dict, perspective: int) -> None:
         assert sum(snap["setup_kept_birds"]) + len(snap["setup_discarded_birds"]) <= 10
 
 
+def _check_terraformingmars(state: dict, snap: dict, perspective: int) -> None:
+    """Tracker maintains `known_hand` as encoded ints `p * 208 + card_id`.
+    Every claimed card MUST currently reside in that player's ground-truth hand."""
+    if not snap:
+        return
+    players = state["players"]
+    for code in snap.get("known_hand", []):
+        p, cid = divmod(code, 208)
+        assert 0 <= p < len(players)
+        assert cid in players[p]["hand"], (
+            f"terraformingmars: tracker claims player {p} holds card {cid} "
+            f"but ground-truth hand is {players[p]['hand']} (perspective={perspective})"
+        )
+
+
+def _check_arnak(state: dict, snap: dict, perspective: int) -> None:
+    """Tracker maintains `hand_known_flat` (2 * 102 ints) and `owned_known_flat` (2 * 102 ints).
+    Every card instance claimed in `hand_known_flat` for player p MUST currently reside in
+    that player's ground-truth hand, and hand_count must match len(hand)."""
+    players = state["players"]
+    for p in range(2):
+        assert len(players[p]["hand"]) == players[p]["hand_count"]
+    if not snap:
+        return
+    hand_known = snap.get("hand_known_flat")
+    if hand_known is None:
+        return
+    assert len(hand_known) == 204
+    for p in range(2):
+        truth_hand = set(players[p]["hand"])
+        claimed = {c for c in range(102) if hand_known[p * 102 + c] != 0}
+        assert claimed <= truth_hand, (
+            f"arnak: tracker hand_known[{p}]={sorted(claimed)} is not a subset of "
+            f"truth hand={sorted(truth_hand)} (perspective={perspective})"
+        )
+
+
 # Per-game checker. Each takes (gt_state_dict, tracker_snapshot_dict, perspective).
 # Add a new entry per hidden-info game.
 _CHECKERS = {
@@ -123,6 +160,10 @@ _CHECKERS = {
     "tickettoride": _check_tickettoride,
     "seasalt": _check_seasalt,
     "wingspan": _check_wingspan,
+    "terraformingmars": _check_terraformingmars,
+    "arnak": _check_arnak,
+    "arnak_bird": _check_arnak,
+    "arnak_snake": _check_arnak,
 }
 
 TRACKER_TRUTH_GAMES = list(_CHECKERS.keys())

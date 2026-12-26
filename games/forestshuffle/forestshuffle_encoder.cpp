@@ -6,6 +6,7 @@
 #include <cstring>
 
 #include "forestshuffle_belief.h"
+#include "forestshuffle_realizability.h"
 #include "forestshuffle_rules.h"
 
 namespace board_ai::forestshuffle {
@@ -150,6 +151,8 @@ inline bool is_play_again_species(int sp) {
 
 void write_card_features(float* f, const ForestShuffleData& d, int persp,
                          const PlayerSummary& me, const PlayerSummary& opp,
+                         const HandRealizabilityPlan& me_plan,
+                         const ClearingRealizabilityPlan& clr_plan,
                          int cid, bool in_hand, bool pending_clearing_wipe) {
   const int k = kPhysicalCards[at(cid)].kind;
   if (k < 0) return;
@@ -168,20 +171,25 @@ void write_card_features(float* f, const ForestShuffleData& d, int persp,
 
   const int sp0 = ks.species[0];
   f[27] = static_cast<float>(kSpeciesSpecs[at(sp0)].cost) / 3.0f;
-  f[28] = std::clamp(fast_species_value(me, opp, d, persp, sp0, ks.tree_sym[0]) / 20.0f, -1.0f, 2.0f);
-  if (ks.type == kCardTree) {
-    f[29] = (d.tree_count[at(persp)] < kMaxTreesPerPlayer &&
-             (!in_hand || d.hand_count[at(persp)] - 1 >= kSpeciesSpecs[at(sp0)].cost)) ? 1.0f : 0.0f;
+  const bool s0_ok = in_hand ? me_plan.allocated[at(k)][0] : clr_plan.me_allowed[at(k)];
+  f[28] = s0_ok ? std::clamp(fast_species_value(me, opp, d, persp, sp0, ks.tree_sym[0]) / 20.0f, -1.0f, 2.0f) : 0.0f;
+  if (in_hand) {
+    f[29] = me_plan.allocated[at(k)][0] ? 1.0f : 0.0f;
   } else {
-    f[29] = has_eligible_tree(d, persp, sp0, card_side_slot(ks.type, 0)) ? 1.0f : 0.0f;
+    f[29] = (clr_plan.me_allowed[at(k)] && clr_plan.me_side_playable[at(k)][0]) ? 1.0f : 0.0f;
   }
   f[30] = is_shrub_species(sp0) ? 1.0f : 0.0f;
 
   if (ks.type != kCardTree) {
     const int sp1 = ks.species[1];
     f[31] = static_cast<float>(kSpeciesSpecs[at(sp1)].cost) / 3.0f;
-    f[32] = std::clamp(fast_species_value(me, opp, d, persp, sp1, ks.tree_sym[1]) / 20.0f, -1.0f, 2.0f);
-    f[33] = has_eligible_tree(d, persp, sp1, card_side_slot(ks.type, 1)) ? 1.0f : 0.0f;
+    const bool s1_ok = in_hand ? me_plan.allocated[at(k)][1] : clr_plan.me_allowed[at(k)];
+    f[32] = s1_ok ? std::clamp(fast_species_value(me, opp, d, persp, sp1, ks.tree_sym[1]) / 20.0f, -1.0f, 2.0f) : 0.0f;
+    if (in_hand) {
+      f[33] = me_plan.allocated[at(k)][1] ? 1.0f : 0.0f;
+    } else {
+      f[33] = (clr_plan.me_allowed[at(k)] && clr_plan.me_side_playable[at(k)][1]) ? 1.0f : 0.0f;
+    }
     f[34] = (sp1 == kSpUrtica) ? 1.0f : 0.0f;
   }
 
@@ -209,19 +217,10 @@ void write_card_features(float* f, const ForestShuffleData& d, int persp,
   if (in_hand) {
     f[40] = (d.hand_known_public[at(persp)][at(cid)] == 1) ? 1.0f : 0.0f;
   }
-  if (in_hand && d.hand_count[at(persp)] > 1) {
-    auto count_sym_other = [&](int sym) {
-      int cnt = 0;
-      for (int c = 0; c < kNumCards; ++c) {
-        if (c != cid && d.hand_cards[at(persp)][at(c)] == 1 && card_has_tree_sym(c, sym)) cnt++;
-      }
-      return cnt;
-    };
-    const int c0 = kSpeciesSpecs[at(sp0)].cost;
-    f[41] = (c0 > 0 && count_sym_other(ks.tree_sym[0]) >= c0) ? 1.0f : 0.0f;
+  if (in_hand) {
+    f[41] = (me_plan.allocated[at(k)][0] && me_plan.bonus_reach[at(k)][0]) ? 1.0f : 0.0f;
     if (ks.type != kCardTree) {
-      const int c1 = kSpeciesSpecs[at(ks.species[1])].cost;
-      f[42] = (c1 > 0 && count_sym_other(ks.tree_sym[1]) >= c1) ? 1.0f : 0.0f;
+      f[42] = (me_plan.allocated[at(k)][1] && me_plan.bonus_reach[at(k)][1]) ? 1.0f : 0.0f;
     }
   }
   int copies = 0;
@@ -238,22 +237,35 @@ void write_card_features(float* f, const ForestShuffleData& d, int persp,
   const int opp_p = 1 - persp;
   const float ov0 = std::clamp(
       fast_species_value(opp, me, d, opp_p, sp0, ks.tree_sym[0]) / 20.0f, -1.0f, 2.0f);
-  f[45] = ov0;
   float ov1 = 0.0f;
   if (ks.type != kCardTree) {
     const int sp1 = ks.species[1];
     ov1 = std::clamp(
         fast_species_value(opp, me, d, opp_p, sp1, ks.tree_sym[1]) / 20.0f, -1.0f, 2.0f);
   }
-  f[46] = ov1;
   const float opp_max = std::max(ov0, ov1);
   if (in_hand) {
     const bool clearing_will_survive =
         !pending_clearing_wipe && (d.clearing_count + d.pending_pay_left < kClearingLimit);
-    const float hand_cap_discount = (d.hand_count[at(opp_p)] >= 9) ? 0.35f : 1.0f;
-    f[47] = (d.phase == kPhasePay && clearing_will_survive) ? (opp_max * hand_cap_discount) : 0.0f;
-  } else {
+    if (d.current_player == persp && d.phase == kPhasePay && k >= d.pending_pay_min_kind &&
+        clearing_will_survive && clr_plan.opp_can_draft_and_play) {
+      const float hand_cap_discount = (d.hand_count[at(opp_p)] >= 9) ? 0.35f : 1.0f;
+      f[45] = ov0;
+      f[46] = ov1;
+      f[47] = opp_max * hand_cap_discount;
+    } else {
+      f[45] = 0.0f;
+      f[46] = 0.0f;
+      f[47] = 0.0f;
+    }
+  } else if (clr_plan.opp_allowed[at(k)]) {
+    f[45] = ov0;
+    f[46] = ov1;
     f[47] = opp_max;
+  } else {
+    f[45] = 0.0f;
+    f[46] = 0.0f;
+    f[47] = 0.0f;
   }
 }
 
@@ -316,14 +328,31 @@ void ForestShuffleEncoderV1::encode_features(const IGameState& masked_state, int
   const auto* tr = dynamic_cast<const ForestShuffleBeliefTracker*>(tracker);
   const auto belief = (tr ? tr : &tmp_tr)->summarize(d, me_p);
 
-  // Precompute pending queue flags & leak-free unrealized hand VP for BOTH self and opponent.
+  // Precompute pending queue flags & realizability-capped unrealized hand VP for BOTH self and opponent.
   bool has_pending_play_again = false;
-  bool has_pending_clearing_wipe = false;
+  bool queue_clearing_wipe = false;
   for (int i = 0; i < d.pending_q_len; ++i) {
     if (d.pending_q_type[at(i)] == kPendPlayAgain) has_pending_play_again = true;
     if (d.pending_q_type[at(i)] == kPendBear || d.pending_q_type[at(i)] == kPendDiscardClearing) {
-      has_pending_clearing_wipe = true;
+      queue_clearing_wipe = true;
     }
+  }
+  const bool has_pending_clearing_wipe = is_clearing_wiped(d, queue_clearing_wipe);
+  const auto me_plan = HandRealizabilityPlan::build(d, me_p, me, op);
+  const auto opp_tb = compute_turn_budget(d, opp);
+  const auto clr_plan = ClearingRealizabilityPlan::build(d, me_p, me, op, me_plan, opp_tb, has_pending_clearing_wipe);
+
+  const bool has_pending_card = (d.pending_card_id >= 0 && d.pending_card_kind >= 0 && d.pending_side >= 0);
+  float pending_card_vp = 0.0f;
+  if (has_pending_card) {
+    const auto& pks = kCardKindSpecs[at(d.pending_card_kind)];
+    const int psp = pks.species[d.pending_side];
+    const int psym = pks.tree_sym[d.pending_side];
+    const SlotPos pslot = card_side_slot(pks.type, d.pending_side);
+    const int act_p = d.current_player;
+    const auto& act_s = (act_p == me_p) ? me : op;
+    const auto& oth_s = (act_p == me_p) ? op : me;
+    pending_card_vp = std::max(0.0f, bidirectional_marginal_vp(d, act_p, act_s, oth_s, psp, psym, d.pending_tree_idx, pslot));
   }
 
   auto best_kind_val = [&](const PlayerSummary& self_s, const PlayerSummary& other_s, int p, int k) {
@@ -335,7 +364,7 @@ void ForestShuffleEncoderV1::encode_features(const IGameState& masked_state, int
     return std::max(0.0f, v);
   };
 
-  float my_hand_unrealized_vp = 0.0f;
+  const float my_hand_unrealized_vp = me_plan.total_allocated_vp;
   float opp_known_unrealized_vp = 0.0f;
   float opp_known_extra_turn_threat = 0.0f;
   float opp_known_bear_threat = 0.0f;
@@ -343,9 +372,6 @@ void ForestShuffleEncoderV1::encode_features(const IGameState& masked_state, int
   for (int c = 0; c < kNumCards; ++c) {
     const int k = kPhysicalCards[at(c)].kind;
     if (k < 0) continue;
-    if (d.hand_cards[at(me_p)][at(c)] == 1) {
-      my_hand_unrealized_vp += best_kind_val(me, op, me_p, k);
-    }
     if (d.hand_known_public[at(opp)][at(c)] == 1) {
       opp_known_kind_cnt[at(k)]++;
       opp_known_unrealized_vp += best_kind_val(op, me, opp, k);
@@ -365,10 +391,22 @@ void ForestShuffleEncoderV1::encode_features(const IGameState& masked_state, int
       opp_unknown_expected_vp += unk_exp * best_kind_val(op, me, opp, k);
     }
   }
+  if (opp_tb.rem_turns <= 0) {
+    opp_known_unrealized_vp = 0.0f;
+    opp_unknown_expected_vp = 0.0f;
+    opp_known_extra_turn_threat = 0.0f;
+    opp_known_bear_threat = 0.0f;
+  } else if (d.hand_count[at(opp)] > opp_tb.rem_turns) {
+    const float opp_turn_scale = static_cast<float>(opp_tb.rem_turns) / static_cast<float>(d.hand_count[at(opp)]);
+    opp_known_unrealized_vp *= opp_turn_scale;
+    opp_unknown_expected_vp *= opp_turn_scale;
+  }
   const float my_total_projected_vp =
-      static_cast<float>(d.scores[at(me_p)]) + 0.5f * my_hand_unrealized_vp;
-  const float opp_total_projected_vp = static_cast<float>(d.scores[at(opp)]) +
-                                       opp_known_unrealized_vp + 0.5f * opp_unknown_expected_vp;
+      static_cast<float>(d.scores[at(me_p)]) +
+      0.5f * (my_hand_unrealized_vp + ((d.current_player == me_p && has_pending_card) ? pending_card_vp : 0.0f));
+  const float opp_total_projected_vp =
+      static_cast<float>(d.scores[at(opp)]) + opp_known_unrealized_vp + 0.5f * opp_unknown_expected_vp +
+      ((d.current_player == opp && has_pending_card) ? 0.5f * pending_card_vp : 0.0f);
 
   out->reserve(96 * static_cast<std::size_t>(kTokenDim));
 
@@ -391,10 +429,11 @@ void ForestShuffleEncoderV1::encode_features(const IGameState& masked_state, int
     f[1] = static_cast<float>(d.deck_size) / 143.0f;
     f[2] = static_cast<float>(d.winter_revealed) / 3.0f;
     f[3] = belief.prob_next_winter;
+    const int w1_idx = d.winter1_deck_idx();
     f[4] = static_cast<float>(d.clearing_count) / 10.0f;
     f[5] = (d.clearing_count >= 8) ? 1.0f : 0.0f;
-    f[6] = (d.deck_size <= kWinter1DeckIdx + 1) ? 1.0f : 0.0f;
-    f[7] = static_cast<float>(std::max(0, d.deck_size - kWinter1DeckIdx - 1)) / 95.0f;
+    f[6] = (d.deck_size <= w1_idx + 1) ? 1.0f : 0.0f;
+    f[7] = static_cast<float>(std::max(0, d.deck_size - w1_idx - 1)) / 95.0f;
     if (d.phase >= 0 && d.phase < 9) f[8 + d.phase] = 1.0f;
     f[17] = static_cast<float>(d.pending_pay_left) / 3.0f;
     f[18] = static_cast<float>(d.pending_bonus_ok);
@@ -515,7 +554,7 @@ void ForestShuffleEncoderV1::encode_features(const IGameState& masked_state, int
       const int cid = first_cid[at(k)];
       if (cid < 0) continue;
       float* t = push_tok(kTokHandCard, 1 + k, 1 + kAnchorHandBase + k);
-      write_card_features(t + kHeaderDim, d, me_p, me, op, cid, true, has_pending_clearing_wipe);
+      write_card_features(t + kHeaderDim, d, me_p, me, op, me_plan, clr_plan, cid, true, has_pending_clearing_wipe);
       const auto& ks = kCardKindSpecs[at(k)];
       const int tg0 = primary_tag_index(kSpeciesSpecs[at(ks.species[0])].tags);
       const int tg1 = (ks.type != kCardTree) ? primary_tag_index(kSpeciesSpecs[at(ks.species[1])].tags)
@@ -541,7 +580,7 @@ void ForestShuffleEncoderV1::encode_features(const IGameState& masked_state, int
       const int cid = first_cid[at(k)];
       if (cid < 0) continue;
       float* t = push_tok(kTokClearingCard, 1 + k, 1 + kAnchorClearingBase + k);
-      write_card_features(t + kHeaderDim, d, me_p, me, op, cid, false, has_pending_clearing_wipe);
+      write_card_features(t + kHeaderDim, d, me_p, me, op, me_plan, clr_plan, cid, false, has_pending_clearing_wipe);
       const auto& ks = kCardKindSpecs[at(k)];
       const int tg0 = primary_tag_index(kSpeciesSpecs[at(ks.species[0])].tags);
       const int tg1 = (ks.type != kCardTree) ? primary_tag_index(kSpeciesSpecs[at(ks.species[1])].tags)
@@ -554,6 +593,16 @@ void ForestShuffleEncoderV1::encode_features(const IGameState& masked_state, int
   }
 
   // --- Played Forest Tree / Shrub tokens ---
+  int v1_pick_eligible = 0;
+  if (d.current_player == me_p && d.phase == kPhasePickTree &&
+      d.pending_card_kind >= 0 && d.pending_side >= 0) {
+    const auto& pks = kCardKindSpecs[at(d.pending_card_kind)];
+    const int psp = pks.species[d.pending_side];
+    const SlotPos pslot = card_side_slot(pks.type, d.pending_side);
+    for (int tr_i = 0; tr_i < d.tree_count[at(me_p)]; ++tr_i) {
+      if (can_place_on_tree(d, me_p, tr_i, psp, pslot)) v1_pick_eligible++;
+    }
+  }
   for (int idx = 0; idx < 2; ++idx) {
     const int p = (idx == 0) ? me_p : opp;
     for (int tr_i = 0; tr_i < d.tree_count[at(p)]; ++tr_i) {
@@ -614,7 +663,8 @@ void ForestShuffleEncoderV1::encode_features(const IGameState& masked_state, int
       f[39] = (tsp == kSpTreeSapling) ? 1.0f : 0.0f;
       f[41] = static_cast<float>((tc == 0) + (bc == 0) + (lc == 0) + (rc == 0)) / 4.0f;
 
-      if (idx == 0 && d.phase == kPhasePickTree && d.pending_card_kind >= 0 && d.pending_side >= 0) {
+      if (idx == 0 && d.current_player == me_p && d.phase == kPhasePickTree &&
+          d.pending_card_kind >= 0 && d.pending_side >= 0) {
         const auto& ks = kCardKindSpecs[at(d.pending_card_kind)];
         const int psp = ks.species[d.pending_side];
         const int psym = ks.tree_sym[d.pending_side];
@@ -628,7 +678,8 @@ void ForestShuffleEncoderV1::encode_features(const IGameState& masked_state, int
         f[35] = (psp == kSpEuropeanPolecat && tc + bc + lc + rc == 0) ? 1.0f : 0.0f;
         f[36] = (tsp == kSpSilverFir) ? 1.0f : 0.0f;
         if (can_place) {
-          f[40] = std::clamp(
+          const float inv_m = 1.0f / static_cast<float>(std::max(1, v1_pick_eligible));
+          f[40] = inv_m * std::clamp(
               static_cast<float>(estimate_marginal_vp(d, p, psp, psym, pslot, tr_i)) / 20.0f,
               -1.0f, 2.0f);
         }
@@ -719,17 +770,15 @@ ForestShuffleEncoder::ForestShuffleEncoder() {
 }
 
 std::string ForestShuffleEncoder::layout_json() {
-  return "{\"token_dim\":64,\"header\":4,"
+  return "{\"token_dim\":72,\"header\":4,"
          "\"header_fields\":[\"valid\",\"entity\",\"anchor\",\"type\"],"
-         "\"num_heads\":3,\"relation_key_column\":58,\"relation_link_column\":59,"
+         "\"num_heads\":3,\"relation_key_column\":66,\"relation_link_column\":67,"
          "\"relation_link_count\":5,\"relation_max_id\":128,"
          "\"token_positions\":false,\"graph_sparse_mask\":false,"
          "\"types\":[\"global\",\"player\",\"belief\",\"hand_card\",\"clearing_card\",\"forest_tree\",\"forest_dweller\"]}";
 }
 
 namespace {
-
-constexpr int kV2WinterZoneSize = 48;
 
 inline float v2_rel_sym(bool is_me, int sym) noexcept {
   return (sym >= 0 && sym < kNumTreeSyms) ? static_cast<float>((is_me ? 1 : 25) + sym) : 0.0f;
@@ -739,74 +788,6 @@ inline float v2_rel_tag(bool is_me, int tg) noexcept {
 }
 inline float v2_rel_slot(bool is_me, int tr_i) noexcept {
   return (tr_i >= 0 && tr_i < kMaxTreesPerPlayer) ? static_cast<float>((is_me ? 49 : 89) + tr_i) : 0.0f;
-}
-
-inline int v2_effect_draws(int sp, const PlayerSummary& me) noexcept {
-  switch (sp) {
-    case kSpBeech: case kSpBirch: case kSpPinusCembra: case kSpBeechMarten:
-    case kSpCorvusCorax: case kSpGreatSpottedWoodpecker: case kSpLeontopodiumNivale:
-    case kSpPondTurtle: case kSpTawnyOwl: case kSpTreeFerns:
-      return 1;
-    case kSpRedFox: return me.hares_total;
-    case kSpWolf: return me.tag_counts[at(kTagIdxDeer)];
-    default: return 0;
-  }
-}
-
-inline int v2_bonus_draws(int sp) noexcept {
-  switch (sp) {
-    case kSpFallowDeer: case kSpTawnyOwl: return 2;
-    case kSpBrownBear: case kSpHedgehog: case kSpRoeDeer:
-    case kSpPinusCembra: case kSpLeontopodiumNivale: return 1;
-    default: return 0;
-  }
-}
-
-inline bool v2_effect_extra_turn(int sp, const PlayerSummary& me) noexcept {
-  if (sp == kSpEurasianJay || sp == kSpCapraIbex || sp == kSpEuropeanBison) return true;
-  if (sp == kSpBarnOwl) return me.tag_counts[at(kTagIdxBat)] > 0;
-  return false;
-}
-
-inline bool v2_bonus_extra_turn(int sp) noexcept {
-  return sp == kSpDouglasFir || sp == kSpOak || sp == kSpWolf || sp == kSpCommonNightingale ||
-         sp == kSpEuropeanPolecat || sp == kSpEuropeanWaterVole || sp == kSpBrownBear;
-}
-
-inline int v2_species_free_args(int sp, bool bonus_ok, std::array<int, 2>* args) noexcept {
-  int n = 0;
-  auto add = [&](int a) { if (n < 2) (*args)[at(n++)] = a; };
-  switch (sp) {
-    case kSpGnat: case kSpMosquito: add(kTagIdxBat); break;
-    case kSpEuropeanWaterVole: add(kFreeArgSapling); break;
-    case kSpGentiana: add(kTagIdxButterfly); break;
-    case kSpGreatGreenBushCricket: add(kTagIdxBird); break;
-    case kSpTetraoUrogallus: add(kTagIdxPlant); break;
-    case kSpVacciniummyrtillus: add(kTagIdxAmphibian); break;
-    default: break;
-  }
-  if (bonus_ok && species_has_tree_bonus(sp)) {
-    switch (sp) {
-      case kSpSilverFir: case kSpEuropeanBadger: case kSpFireSalamander: add(kTagIdxPaw); break;
-      case kSpLarixDecidua: add(kTagIdxMountain); break;
-      case kSpBlackthorn: add(kTagIdxButterfly); break;
-      case kSpCommonHazel: add(kTagIdxBat); break;
-      case kSpSambucus: add(kTagIdxPlant); break;
-      case kSpRedDeer: add(kTagIdxDeer); break;
-      case kSpStagBeetle: add(kTagIdxBird); break;
-      case kSpWildBoarFemale: add(kFreeArgSqueaker); break;
-      case kSpIchthyosauraAlpestris: add(kTagIdxMountain); add(kTagIdxInsect); break;
-      default: break;
-    }
-  }
-  return n;
-}
-
-inline bool v2_matches_free_arg(int sp, int free_arg) noexcept {
-  if (free_arg < 0) return false;
-  if (free_arg == kFreeArgSqueaker) return is_squeaker_species(sp);
-  if (free_arg < kNumTags) return species_has_tag(sp, static_cast<std::uint16_t>(1u << free_arg));
-  return false;
 }
 
 inline float v2_future_synergy_upside(int sp, const PlayerSummary& self_s) noexcept {
@@ -827,6 +808,75 @@ inline float v2_future_synergy_upside(int sp, const PlayerSummary& self_s) noexc
     case kSpLynx: return (self_s.species_counts[at(kSpRoeDeer)] == 0) ? 10.0f : 0.0f;
     default: return 0.0f;
   }
+}
+
+inline int v2_count_live_partners(int sp, int sym, const PlayerSummary& self_s,
+                                  const std::array<int, kNumCardKinds>& live_counts,
+                                  const std::array<int, kNumCardKinds>& hc_counts,
+                                  int* out_hc) noexcept {
+  if (sp == kSpBeechMarten && self_s.tree_total <= 0) {
+    if (out_hc) *out_hc = 0;
+    return 0;
+  }
+  int total = 0, hc = 0;
+  auto kind_matches = [&](int k) noexcept -> bool {
+    const auto& ks = kCardKindSpecs[at(k)];
+    const int ns = (ks.type == kCardTree) ? 1 : 2;
+    auto any_tag = [&](std::uint16_t mask) noexcept {
+      for (int s = 0; s < ns; ++s) {
+        if (ks.species[s] >= 0 && (kSpeciesSpecs[at(ks.species[s])].tags & mask)) return true;
+      }
+      return false;
+    };
+    switch (sp) {
+      case kSpWildBoarFemale: case kSpWildBoar:
+        for (int s = 0; s < ns; ++s) if (is_squeaker_species(ks.species[s])) return true;
+        return false;
+      case kSpLynx:
+        for (int s = 0; s < ns; ++s) if (ks.species[s] == kSpRoeDeer) return true;
+        return false;
+      case kSpTreeFrog:
+        for (int s = 0; s < ns; ++s) if (ks.species[s] == kSpGnat) return true;
+        return false;
+      case kSpTreeFerns: return any_tag(kTagAmphibian);
+      case kSpWolf: return any_tag(kTagDeer);
+      case kSpBarnOwl: case kSpGnat: case kSpMosquito: return any_tag(kTagBat);
+      case kSpGoshawk: case kSpVacciniummyrtillus: return any_tag(kTagBird);
+      case kSpGentiana: case kSpHedgehog: case kSpUrtica: return any_tag(kTagButterfly);
+      case kSpFallowDeer: return any_tag(kTagCloven);
+      case kSpMarmotaMarmota: case kSpBlackberries: case kSpBeehive: case kSpTetraoUrogallus:
+        return any_tag(kTagPlant);
+      case kSpBullfinch: case kSpIchthyosauraAlpestris: case kSpGreatGreenBushCricket:
+        return any_tag(kTagInsect);
+      case kSpStagBeetle: return any_tag(kTagPaw);
+      case kSpAquilaChrysaetos: return any_tag(kTagPaw | kTagAmphibian);
+      case kSpRedDeer: return any_tag(kTagTree | kTagPlant);
+      case kSpEuropeanWildcat: return any_tag(kTagWoodland);
+      case kSpRedFox: case kSpEuropeanHare: case kSpLepusTimidus:
+        for (int s = 0; s < ns; ++s) if (is_hare_species(ks.species[s])) return true;
+        return false;
+      case kSpRoeDeer: case kSpRupicapraRupicapra:
+        return (sym >= 0 && sym < kNumTreeSyms) &&
+               (ks.tree_sym[0] == sym || (ns > 1 && ks.tree_sym[1] == sym));
+      case kSpEuropeanBison:
+        return ks.tree_sym[0] == kSymOak || ks.tree_sym[0] == kSymBeech ||
+               (ns > 1 && (ks.tree_sym[1] == kSymOak || ks.tree_sym[1] == kSymBeech));
+      case kSpWoodAnt: return ks.type == kCardVertical;
+      case kSpBeechMarten: return ks.type == kCardHorizontal || ks.type == kCardVertical;
+      case kSpGypaetusBarbatus: return true;
+      default: return false;
+    }
+  };
+  for (int k = 0; k < kNumCardKinds; ++k) {
+    const int lc = live_counts[at(k)];
+    if (lc <= 0 && hc_counts[at(k)] <= 0) continue;
+    if (kind_matches(k)) {
+      total += lc;
+      hc += hc_counts[at(k)];
+    }
+  }
+  if (out_hc) *out_hc = hc;
+  return total;
 }
 
 inline bool v2_has_other_free_target(const ForestShuffleData& d, int p, int exclude_cid,
@@ -855,7 +905,10 @@ inline bool v2_has_other_free_target(const ForestShuffleData& d, int p, int excl
 
 void v2_write_card_side(float* sb, const ForestShuffleData& d, int me_p,
                         const PlayerSummary& me, const PlayerSummary& op,
-                        int cid, CardType ctype, int side, bool in_hand) noexcept {
+                        const HandRealizabilityPlan& me_plan,
+                        const ClearingRealizabilityPlan& clr_plan,
+                        int cid, CardType ctype, int side, bool in_hand,
+                        bool clearing_will_survive) noexcept {
   const int opp_p = 1 - me_p;
   const int k = kPhysicalCards[at(cid)].kind;
   const auto& ks = kCardKindSpecs[at(k)];
@@ -866,39 +919,115 @@ void v2_write_card_side(float* sb, const ForestShuffleData& d, int me_p,
   const int cost = kSpeciesSpecs[at(sp)].cost;
   if (sym >= 0 && sym < kNumTreeSyms) sb[sym] = 1.0f;
   sb[10] = static_cast<float>(cost) / 3.0f;
-  const bool has_slot = (ctype == kCardTree) ? (d.tree_count[at(me_p)] < kMaxTreesPerPlayer)
-                                             : has_eligible_tree(d, me_p, sp, slot);
   const bool free_phase = (d.phase == kPhaseFreePlay || d.phase == kPhaseFreePlayAll);
-  const bool affordable = !in_hand || free_phase || (d.hand_count[at(me_p)] - 1 >= cost);
-  sb[11] = (has_slot && affordable) ? 1.0f : 0.0f;
-
-  int other_sym_cnt = 0;
-  for (int c = 0; c < kNumCards; ++c) {
-    if (c != cid && d.hand_cards[at(me_p)][at(c)] == 1 && card_has_tree_sym(c, sym)) other_sym_cnt++;
-  }
-  const bool has_bonus = species_has_tree_bonus(sp);
-  const bool bonus_reach = has_bonus && cost > 0 && other_sym_cnt >= cost && (!free_phase || !in_hand);
-  sb[12] = bonus_reach ? 1.0f : 0.0f;
   const int real_tree_flip = (sp >= 0 && sp < kNumRealTrees) ? 1 : 0;
-  sb[13] = (sp == kSpBrownBear || sp == kSpWildBoarFemale ||
-            (d.clearing_count + cost + real_tree_flip >= kClearingLimit)) ? 1.0f : 0.0f;
-  const int total_draws = count_passive_engine_draws(me, sp, slot, sym) +
-                          v2_effect_draws(sp, me) + (bonus_reach ? v2_bonus_draws(sp) : 0);
-  sb[14] = static_cast<float>(total_draws) / 5.0f;
-  sb[15] = v2_effect_extra_turn(sp, me) ? 1.0f
-           : (has_bonus && v2_bonus_extra_turn(sp) ? (bonus_reach ? 1.0f : 0.3f) : 0.0f);
-  std::array<int, 2> fargs{};
-  const int nf = v2_species_free_args(sp, bonus_reach, &fargs);
-  bool fp_target = false;
-  for (int i = 0; i < nf; ++i) {
-    if (v2_has_other_free_target(d, me_p, in_hand ? cid : -1, fargs[at(i)])) fp_target = true;
+
+  if (in_hand) {
+    const bool has_slot = (ctype == kCardTree)
+                              ? (d.tree_count[at(me_p)] < kMaxTreesPerPlayer)
+                              : has_eligible_tree(d, me_p, sp, slot);
+    const bool free_match =
+        free_phase && (d.current_player == me_p) && v2_matches_free_arg(sp, d.pending_free_arg);
+    const bool affordable = free_match || (static_cast<int>(d.hand_count[at(me_p)]) - 1 >= cost);
+    const bool ind_playable = has_slot && affordable;
+    int other_sym_cnt = 0;
+    for (int c = 0; c < kNumCards; ++c) {
+      if (c != cid && d.hand_cards[at(me_p)][at(c)] == 1 && card_has_tree_sym(c, sym)) other_sym_cnt++;
+    }
+    const bool has_bonus = species_has_tree_bonus(sp);
+    const bool bonus_reach = (!free_match) && has_bonus && cost > 0 && other_sym_cnt >= cost;
+    const int eff_cost = free_match ? 0 : cost;
+    const bool on_real = (slot == kSlotTree) ? is_real_tree_species(sp) : true;
+    const int total_draws = count_passive_engine_draws(me, sp, slot, sym, on_real) +
+                            v2_effect_draws(sp, me) + (bonus_reach ? v2_bonus_draws(sp) : 0);
+    std::array<int, 2> fargs{};
+    const int nf = v2_species_free_args(sp, bonus_reach, &fargs);
+    bool fp_target = false;
+    for (int i = 0; i < nf; ++i) {
+      if (v2_has_other_free_target(d, me_p, cid, fargs[at(i)])) {
+        fp_target = true;
+        break;
+      }
+    }
+    const bool side_in_plan = me_plan.allocated[at(k)][at(side)];
+    const bool pay_legal = (d.current_player == me_p && d.phase == kPhasePay && k >= d.pending_pay_min_kind);
+
+    sb[11] = ind_playable ? 1.0f : 0.0f;
+    sb[12] = bonus_reach ? 1.0f : 0.0f;
+    sb[13] = (sp == kSpBrownBear || sp == kSpWildBoarFemale ||
+              (d.clearing_count + eff_cost + real_tree_flip >= kClearingLimit))
+                 ? 1.0f
+                 : 0.0f;
+    sb[14] = static_cast<float>(total_draws) / 5.0f;
+    sb[15] = v2_effect_extra_turn(sp, me)
+                 ? 1.0f
+                 : ((has_bonus && v2_bonus_extra_turn(sp) && !free_match) ? (bonus_reach ? 1.0f : 0.3f) : 0.0f);
+    sb[16] = fp_target ? 1.0f : 0.0f;
+    sb[17] = (me.species_counts[at(sp)] == 0) ? 1.0f : 0.0f;
+    sb[18] = (op.species_counts[at(sp)] == 0) ? 1.0f : 0.0f;
+    sb[19] = side_in_plan ? std::clamp(me_plan.side_vp[at(k)][at(side)] / 20.0f, -1.0f, 2.0f) : 0.0f;
+    sb[20] = (pay_legal && clearing_will_survive && clr_plan.opp_can_draft_and_play)
+                 ? std::clamp(std::max(0.0f, bidirectional_marginal_vp(d, opp_p, op, me, sp, sym, -1, slot)) / 20.0f,
+                              0.0f, 2.0f)
+                 : 0.0f;
+    sb[21] = (has_slot && free_match) ? 1.0f : 0.0f;
+    return;
   }
-  sb[16] = fp_target ? 1.0f : 0.0f;
+
+  const bool in_take_clr = (d.current_player == me_p && d.phase == kPhaseTakeClearing);
+  const bool cave_sweep = in_take_clr && (d.pending_take_dest == 1);
+  const bool filt_ok = !in_take_clr || card_matches_take_filter(cid, d.pending_take_filter);
+  const bool has_slot = (ctype == kCardTree)
+                            ? (d.tree_count[at(me_p)] < kMaxTreesPerPlayer)
+                            : has_eligible_tree(d, me_p, sp, slot);
+  const bool ind_playable = cave_sweep ? (side == 0 && filt_ok)
+                                       : (has_slot && filt_ok && d.hand_count[at(me_p)] < kHandLimit);
+  const int clr_after_take = std::max(0, static_cast<int>(d.clearing_count) - 1);
+  const bool side_in_plan = clr_plan.me_side_ok[at(k)][at(side)];
+  const bool opp_ok = clr_plan.opp_allowed[at(k)];
+
+  sb[11] = ind_playable ? 1.0f : 0.0f;
   sb[17] = (me.species_counts[at(sp)] == 0) ? 1.0f : 0.0f;
   sb[18] = (op.species_counts[at(sp)] == 0) ? 1.0f : 0.0f;
-  sb[19] = std::clamp(bidirectional_marginal_vp(d, me_p, me, op, sp, sym, -1, slot) / 20.0f, -1.0f, 2.0f);
-  sb[20] = std::clamp(bidirectional_marginal_vp(d, opp_p, op, me, sp, sym, -1, slot) / 20.0f, -1.0f, 2.0f);
-  sb[21] = (free_phase && has_slot && v2_matches_free_arg(sp, d.pending_free_arg)) ? 1.0f : 0.0f;
+  if (cave_sweep) {
+    sb[12] = 0.0f;
+    sb[13] = 0.0f;
+    sb[14] = 0.0f;
+    sb[15] = 0.0f;
+    sb[16] = 0.0f;
+  } else {
+    int other_sym_cnt = 0;
+    for (int c = 0; c < kNumCards; ++c) {
+      if (c != cid && d.hand_cards[at(me_p)][at(c)] == 1 && card_has_tree_sym(c, sym)) other_sym_cnt++;
+    }
+    const bool has_bonus = species_has_tree_bonus(sp);
+    const bool bonus_reach = has_bonus && cost > 0 && other_sym_cnt >= cost;
+    const bool on_real = (slot == kSlotTree) ? is_real_tree_species(sp) : true;
+    const int total_draws = count_passive_engine_draws(me, sp, slot, sym, on_real) +
+                            v2_effect_draws(sp, me) + (bonus_reach ? v2_bonus_draws(sp) : 0);
+    std::array<int, 2> fargs{};
+    const int nf = v2_species_free_args(sp, bonus_reach, &fargs);
+    bool fp_target = false;
+    for (int i = 0; i < nf; ++i) {
+      if (v2_has_other_free_target(d, me_p, -1, fargs[at(i)])) {
+        fp_target = true;
+        break;
+      }
+    }
+    sb[12] = bonus_reach ? 1.0f : 0.0f;
+    sb[13] = (sp == kSpBrownBear || sp == kSpWildBoarFemale ||
+              (clr_after_take + cost + real_tree_flip >= kClearingLimit))
+                 ? 1.0f
+                 : 0.0f;
+    sb[14] = static_cast<float>(total_draws) / 5.0f;
+    sb[15] = v2_effect_extra_turn(sp, me) ? 1.0f
+             : (has_bonus && v2_bonus_extra_turn(sp) ? (bonus_reach ? 1.0f : 0.3f) : 0.0f);
+    sb[16] = fp_target ? 1.0f : 0.0f;
+  }
+  sb[19] = side_in_plan ? std::clamp(clr_plan.me_side_vp[at(k)][at(side)] / 20.0f, -1.0f, 2.0f) : 0.0f;
+  sb[20] = opp_ok ? std::clamp(bidirectional_marginal_vp(d, opp_p, op, me, sp, sym, -1, slot) / 20.0f, -1.0f, 2.0f)
+                  : 0.0f;
+  sb[21] = 0.0f;
 }
 
 }  // namespace
@@ -935,20 +1064,35 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
     psym = pks.tree_sym[d.pending_side];
     pslot = card_side_slot(pks.type, d.pending_side);
   }
-  const bool pend_is_real_tree = (psp >= 0 && psp < kNumRealTrees);
   const bool pend_has_bonus = (psp >= 0 && species_has_tree_bonus(psp));
-  const bool effective_pending_clearing_wipe =
-      queue_clearing_wipe || psp == kSpBrownBear || psp == kSpWildBoarFemale ||
-      (has_pending_card && (d.clearing_count + d.pending_pay_left + (pend_is_real_tree ? 1 : 0) >= kClearingLimit));
+  const bool effective_pending_clearing_wipe = is_clearing_wiped(d, queue_clearing_wipe);
   const bool clearing_will_survive = !effective_pending_clearing_wipe;
+  const auto me_plan = HandRealizabilityPlan::build(d, me_p, me, op);
+  const auto opp_tb = compute_turn_budget(d, opp);
+  const auto clr_plan = ClearingRealizabilityPlan::build(d, me_p, me, op, me_plan, opp_tb, effective_pending_clearing_wipe);
 
   float pending_card_marginal_vp = 0.0f;
+  int pick_eligible_trees = 0;
   if (has_pending_card && psp >= 0) {
     const int act_p = d.current_player;
     const auto& act_s = (act_p == me_p) ? me : op;
     const auto& oth_s = (act_p == me_p) ? op : me;
-    pending_card_marginal_vp =
-        bidirectional_marginal_vp(d, act_p, act_s, oth_s, psp, psym, d.pending_tree_idx, pslot);
+    if (d.phase == kPhasePickTree && d.pending_tree_idx < 0) {
+      float best_pick_vp = -1e9f;
+      for (int tr_i = 0; tr_i < d.tree_count[at(act_p)]; ++tr_i) {
+        if (!can_place_on_tree(d, act_p, tr_i, psp, pslot)) continue;
+        if (act_p == me_p) pick_eligible_trees++;
+        const float vp = bidirectional_marginal_vp(d, act_p, act_s, oth_s, psp, psym, tr_i, pslot);
+        if (vp > best_pick_vp) best_pick_vp = vp;
+      }
+      pending_card_marginal_vp =
+          (best_pick_vp > -1e8f)
+              ? best_pick_vp
+              : bidirectional_marginal_vp(d, act_p, act_s, oth_s, psp, psym, -1, pslot);
+    } else {
+      pending_card_marginal_vp =
+          bidirectional_marginal_vp(d, act_p, act_s, oth_s, psp, psym, d.pending_tree_idx, pslot);
+    }
   }
 
   auto best_kind_bidir_vp = [&](int p, const PlayerSummary& self_s, const PlayerSummary& other_s, int k) {
@@ -962,11 +1106,13 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
     return std::max(0.0f, v);
   };
 
+  std::array<int, kNumCardKinds> opp_known_cnt{};
   float opp_known_plus_maybe_vp = 0.0f, opp_unknown_belief_vp = 0.0f;
   float opp_extra_turn_prob = 0.0f, opp_wipe_prob = 0.0f;
   for (int c = 0; c < kNumCards; ++c) {
     const int k = kPhysicalCards[at(c)].kind;
     if (k < 0) continue;
+    if (d.hand_known_public[at(opp)][at(c)] == 1) opp_known_cnt[at(k)]++;
     const float w = (d.hand_known_public[at(opp)][at(c)] == 1)
                         ? 1.0f
                         : ((d.hand_maybe_facedown[at(opp)][at(c)] == 1) ? belief.maybe_alive_prob : 0.0f);
@@ -988,25 +1134,35 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
     const float unk_e = belief.pure_unknown_opp_kind_expected[at(k)];
     if (unk_e > 1e-6f) opp_unknown_belief_vp += unk_e * best_kind_bidir_vp(opp, op, me, k);
   }
-  const float my_budget_hand_vp = compute_budget_feasible_hand_vp(d, me_p, me, op);
+  const int opp_pay_reserve =
+      (d.current_player == opp && (d.phase == kPhasePay || d.phase == kPhasePickTree))
+          ? std::max<int>(0, d.pending_pay_left)
+          : 0;
+  const int opp_avail_hand = std::max(0, static_cast<int>(d.hand_count[at(opp)]) - opp_pay_reserve);
+  const int opp_playable_cards = std::min<int>(opp_avail_hand, opp_tb.rem_turns);
+  if (opp_tb.rem_turns <= 0 || opp_avail_hand <= 0) {
+    opp_known_plus_maybe_vp = 0.0f;
+    opp_unknown_belief_vp = 0.0f;
+    if (opp_tb.rem_turns <= 0) {
+      opp_extra_turn_prob = 0.0f;
+      opp_wipe_prob = 0.0f;
+    }
+  } else if (d.hand_count[at(opp)] > opp_playable_cards) {
+    const float opp_turn_scale = static_cast<float>(opp_playable_cards) / static_cast<float>(d.hand_count[at(opp)]);
+    opp_known_plus_maybe_vp *= opp_turn_scale;
+    opp_unknown_belief_vp *= opp_turn_scale;
+  }
+  const float my_budget_hand_vp = me_plan.total_allocated_vp;
   const float opp_raw_hand_vp = opp_known_plus_maybe_vp + opp_unknown_belief_vp;
-  const float opp_budget_cap = static_cast<float>(d.hand_count[at(opp)]) * 6.0f;
+  const float opp_budget_cap = static_cast<float>(opp_playable_cards) * 6.0f;
   const float opp_budget_hand_vp = std::min(opp_raw_hand_vp * 0.65f, opp_budget_cap);
   const float my_projected_vp = static_cast<float>(d.scores[at(me_p)]) + my_budget_hand_vp +
                                 ((d.current_player == me_p) ? pending_card_marginal_vp : 0.0f);
   const float opp_projected_vp = static_cast<float>(d.scores[at(opp)]) + opp_budget_hand_vp +
                                  ((d.current_player == opp) ? pending_card_marginal_vp : 0.0f);
 
-  float clr_opp1 = 0.0f, clr_opp2 = 0.0f, clr_my1 = 0.0f, clr_my2 = 0.0f;
-  for (int c = 0; c < kNumCards; ++c) {
-    if (d.clearing[at(c)] != 1) continue;
-    const int k = kPhysicalCards[at(c)].kind;
-    if (k < 0) continue;
-    const float ov = best_kind_bidir_vp(opp, op, me, k);
-    const float mv = best_kind_bidir_vp(me_p, me, op, k);
-    if (ov > clr_opp1) { clr_opp2 = clr_opp1; clr_opp1 = ov; } else if (ov > clr_opp2) clr_opp2 = ov;
-    if (mv > clr_my1) { clr_my2 = clr_my1; clr_my1 = mv; } else if (mv > clr_my2) clr_my2 = mv;
-  }
+  const float clr_opp1 = clr_plan.opp_top1_vp, clr_opp2 = clr_plan.opp_top2_vp;
+  const float clr_my1 = clr_plan.my_top1_vp, clr_my2 = clr_plan.my_top2_vp;
 
   int eligible_pay_ge_min = 0;
   for (int c = 0; c < kNumCards; ++c) {
@@ -1014,6 +1170,14 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
       eligible_pay_ge_min++;
     }
   }
+
+  const float a_flag = (d.has_alpine != 0) ? 1.0f : 0.0f;
+  const float w_flag = (d.has_woodland != 0) ? 1.0f : 0.0f;
+  const int playable_pool = d.playable_pool_size();
+  const int rem_at_setup = d.removed_at_setup();
+  const float in_game_prob =
+      static_cast<float>(playable_pool - rem_at_setup) / static_cast<float>(playable_pool);
+  const int w1_idx = d.winter1_deck_idx();
 
   out->reserve(96 * static_cast<std::size_t>(kTokenDim));
   auto push_tok = [&](int tok_type, int entity_id, int anchor_id_1based) -> float* {
@@ -1036,10 +1200,10 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
     f[1] = static_cast<float>(d.deck_size) / 143.0f;
     f[2] = static_cast<float>(d.winter_revealed) / 3.0f;
     f[3] = (d.winter_revealed == 2) ? 1.0f : 0.0f;
-    f[4] = static_cast<float>(std::min<int>(d.deck_size, kV2WinterZoneSize)) / 48.0f;
-    f[5] = hypergeom_winter_end_prob(d.deck_size, d.winter_revealed, 1);
-    f[6] = hypergeom_winter_end_prob(d.deck_size, d.winter_revealed, 2);
-    f[7] = hypergeom_winter_end_prob(d.deck_size, d.winter_revealed, 4);
+    f[4] = static_cast<float>(std::min<int>(d.deck_size, w1_idx)) / static_cast<float>(w1_idx);
+    f[5] = hypergeom_winter_end_prob(d.deck_size, d.winter_revealed, 1, w1_idx);
+    f[6] = hypergeom_winter_end_prob(d.deck_size, d.winter_revealed, 2, w1_idx);
+    f[7] = hypergeom_winter_end_prob(d.deck_size, d.winter_revealed, 4, w1_idx);
     if (d.phase >= 0 && d.phase < 9) f[8 + d.phase] = 1.0f;
     f[17] = static_cast<float>(d.pending_pay_left) / 3.0f;
     f[18] = static_cast<float>(d.pending_bonus_ok);
@@ -1075,6 +1239,14 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
     f[51] = static_cast<float>(d.score_cave[at(me_p)] - d.score_cave[at(opp)]) / 20.0f;
     f[52] = std::clamp((my_projected_vp - opp_projected_vp) / 100.0f, -2.0f, 2.0f);
     f[53] = std::clamp(opp_raw_hand_vp / 60.0f, 0.0f, 2.0f);
+    f[54] = a_flag;
+    f[55] = w_flag;
+    f[56] = (!d.has_alpine && !d.has_woodland) ? 1.0f : 0.0f;
+    f[57] = (d.has_alpine && !d.has_woodland) ? 1.0f : 0.0f;
+    f[58] = (!d.has_alpine && d.has_woodland) ? 1.0f : 0.0f;
+    f[59] = (d.has_alpine && d.has_woodland) ? 1.0f : 0.0f;
+    f[60] = static_cast<float>(rem_at_setup) / 90.0f;
+    f[61] = in_game_prob;
 
     const int ptg0 = (psp >= 0) ? primary_tag_index(kSpeciesSpecs[at(psp)].tags) : -1;
     if (d.phase == kPhasePay || d.phase == kPhasePickTree) {
@@ -1121,6 +1293,9 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
     for (int tg = kTagIdxTree; tg <= kTagIdxShrub; ++tg) {
       f[40 + tg] = static_cast<float>(s.tag_counts[at(tg)]) / 10.0f;
     }
+    f[54] = a_flag;
+    f[55] = w_flag;
+    f[56] = in_game_prob;
   }
 
   // --- 3. Belief Token ---
@@ -1138,6 +1313,7 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
     std::array<float, kNumTags> exp_opp_tag{};
     std::array<float, kNumTags> exp_deck_tag{};
     int unseen_squeakers = 0, unseen_wolves = 0, unseen_deer = 0;
+    int unseen_alpine = 0, unseen_woodland = 0;
     for (int k = 0; k < kNumCardKinds; ++k) {
       const auto& ks = kCardKindSpecs[at(k)];
       const float ok_e = belief.used_neural_posterior
@@ -1147,6 +1323,8 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
                                                    belief.pure_unknown_opp_kind_expected[at(k)]));
       const float dk_e = belief.deck_kind_expected[at(k)];
       const int uk_c = belief.unseen_kind_count[at(k)];
+      if (is_alpine_kind(k)) unseen_alpine += uk_c;
+      if (is_woodland_kind(k)) unseen_woodland += uk_c;
       const int ns = (ks.type == kCardTree) ? 1 : 2;
       const float w = (ns == 1) ? 1.0f : 0.5f;
       bool has_sq = false, has_wf = false, has_dr = false;
@@ -1199,6 +1377,12 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
     f[51] = static_cast<float>(unseen_squeakers) / 4.0f;
     f[52] = static_cast<float>(unseen_wolves) / 4.0f;
     f[53] = static_cast<float>(unseen_deer) / 12.0f;
+    f[54] = a_flag;
+    f[55] = w_flag;
+    f[56] = in_game_prob;
+    f[57] = static_cast<float>(unseen_alpine) / 36.0f;
+    f[58] = static_cast<float>(unseen_woodland) / 36.0f;
+    f[59] = static_cast<float>(belief.unseen_non_winter) / static_cast<float>(playable_pool);
 
     int top_tg0 = -1, top_tg1 = -1, top_sym = -1;
     float best_t0 = 0.05f, best_t1 = 0.05f, best_s0 = 0.05f;
@@ -1244,25 +1428,46 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
     f[4] = pub_or_filter_flag;
     f[5] = (d.clearing_count + 1 >= kClearingLimit) ? 1.0f : 0.0f;
 
-    v2_write_card_side(f + 6, d, me_p, me, op, cid, ks.type, 0, in_hand);
+    v2_write_card_side(f + 6, d, me_p, me, op, me_plan, clr_plan, cid, ks.type, 0, in_hand,
+                       clearing_will_survive);
     if (ks.type != kCardTree) {
-      v2_write_card_side(f + 28, d, me_p, me, op, cid, ks.type, 1, in_hand);
+      v2_write_card_side(f + 28, d, me_p, me, op, me_plan, clr_plan, cid, ks.type, 1, in_hand,
+                         clearing_will_survive);
     }
 
     const SlotPos sl0 = card_side_slot(ks.type, 0);
-    float my_vp = bidirectional_marginal_vp(d, me_p, me, op, ks.species[0], ks.tree_sym[0], -1, sl0);
     float op_vp = bidirectional_marginal_vp(d, opp, op, me, ks.species[0], ks.tree_sym[0], -1, sl0);
     if (ks.type != kCardTree) {
       const SlotPos sl1 = card_side_slot(ks.type, 1);
-      my_vp = std::max(my_vp, bidirectional_marginal_vp(d, me_p, me, op, ks.species[1], ks.tree_sym[1], -1, sl1));
       op_vp = std::max(op_vp, bidirectional_marginal_vp(d, opp, op, me, ks.species[1], ks.tree_sym[1], -1, sl1));
     }
-    const bool pay_phase = (in_hand && d.phase == kPhasePay);
+    const bool pay_phase = (in_hand && d.current_player == me_p && d.phase == kPhasePay);
     const bool pay_legal = pay_phase && (k >= d.pending_pay_min_kind);
+    const bool side0_plan = in_hand ? me_plan.allocated[at(k)][0] : clr_plan.me_side_ok[at(k)][0];
+    const bool side1_plan = (ks.type != kCardTree) &&
+                            (in_hand ? me_plan.allocated[at(k)][1] : clr_plan.me_side_ok[at(k)][1]);
+    const bool in_budget_plan = side0_plan || side1_plan;
+
     f[50] = (pay_legal && pend_has_bonus && d.pending_bonus_ok == 1 && card_has_tree_sym(cid, psym)) ? 1.0f : 0.0f;
     f[51] = pay_legal ? 1.0f : 0.0f;
-    f[52] = std::clamp((std::max(0.0f, my_vp) + std::max(0.0f, op_vp)) / 25.0f, -1.0f, 2.5f);
-    f[53] = (pay_phase && !clearing_will_survive) ? 0.0f : std::clamp(std::max(0.0f, op_vp) / 20.0f, 0.0f, 2.0f);
+    if (in_hand) {
+      f[52] = in_budget_plan ? std::clamp(std::max(0.0f, me_plan.kind_best_vp[at(k)]) / 25.0f, 0.0f, 2.5f) : 0.0f;
+      f[53] = (pay_legal && clearing_will_survive && clr_plan.opp_can_draft_and_play)
+                  ? std::clamp(std::max(0.0f, op_vp) / 20.0f, 0.0f, 2.0f)
+                  : 0.0f;
+    } else {
+      const float real_clr_my_vp = in_budget_plan ? std::max(0.0f, clr_plan.me_kind_vp[at(k)]) : 0.0f;
+      const float real_clr_op_vp = clr_plan.opp_allowed[at(k)] ? std::max(0.0f, clr_plan.opp_kind_vp[at(k)]) : 0.0f;
+      f[52] = std::clamp((real_clr_my_vp + real_clr_op_vp) / 25.0f, 0.0f, 2.5f);
+      f[53] = clr_plan.opp_allowed[at(k)] ? std::clamp(real_clr_op_vp / 20.0f, 0.0f, 2.0f) : 0.0f;
+    }
+    f[54] = (!is_alpine_kind(k) && !is_woodland_kind(k)) ? 1.0f : 0.0f;
+    f[55] = is_alpine_kind(k) ? 1.0f : 0.0f;
+    f[56] = is_woodland_kind(k) ? 1.0f : 0.0f;
+    f[57] = side0_plan ? 1.0f : 0.0f;
+    f[58] = side1_plan ? 1.0f : 0.0f;
+    f[59] = in_budget_plan ? 1.0f : 0.0f;
+    f[60] = (!in_hand && clr_plan.opp_allowed[at(k)]) ? 1.0f : 0.0f;
 
     const int sp0 = ks.species[0];
     const int sp1 = (ks.type != kCardTree) ? ks.species[1] : -1;
@@ -1291,18 +1496,18 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
   // --- 4. HandCard & 5. ClearingCard Tokens ---
   std::array<int, kNumTreeSyms> side1_partner_sym0;
   side1_partner_sym0.fill(-1);
+  std::array<int, kNumCardKinds> hand_copies{}, clr_copies{};
   {
-    std::array<int, kNumCardKinds> first_cid, copies;
+    std::array<int, kNumCardKinds> first_cid;
     std::array<float, kNumCardKinds> pub_flag;
     first_cid.fill(-1);
-    copies.fill(0);
     pub_flag.fill(0.0f);
     for (int c = 0; c < kNumCards; ++c) {
       if (d.hand_cards[at(me_p)][at(c)] != 1) continue;
       const int k = kPhysicalCards[at(c)].kind;
       if (k < 0) continue;
       if (first_cid[at(k)] < 0) first_cid[at(k)] = c;
-      copies[at(k)]++;
+      hand_copies[at(k)]++;
       if (d.hand_known_public[at(me_p)][at(c)] == 1) pub_flag[at(k)] = 1.0f;
       else if (d.hand_maybe_facedown[at(me_p)][at(c)] == 1 && pub_flag[at(k)] < 0.5f) pub_flag[at(k)] = 0.5f;
       const auto& ks = kCardKindSpecs[at(k)];
@@ -1312,24 +1517,23 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
       }
     }
     for (int k = 0; k < kNumCardKinds; ++k) {
-      if (first_cid[at(k)] >= 0) emit_card_tok(true, k, first_cid[at(k)], copies[at(k)], pub_flag[at(k)]);
+      if (first_cid[at(k)] >= 0) emit_card_tok(true, k, first_cid[at(k)], hand_copies[at(k)], pub_flag[at(k)]);
     }
   }
   {
-    std::array<int, kNumCardKinds> first_cid, copies;
+    std::array<int, kNumCardKinds> first_cid;
     first_cid.fill(-1);
-    copies.fill(0);
     for (int c = 0; c < kNumCards; ++c) {
       if (d.clearing[at(c)] != 1) continue;
       const int k = kPhysicalCards[at(c)].kind;
       if (k < 0) continue;
       if (first_cid[at(k)] < 0) first_cid[at(k)] = c;
-      copies[at(k)]++;
+      clr_copies[at(k)]++;
     }
     for (int k = 0; k < kNumCardKinds; ++k) {
       if (first_cid[at(k)] < 0) continue;
       const float filt = card_matches_take_filter(first_cid[at(k)], d.pending_take_filter) ? 1.0f : 0.0f;
-      emit_card_tok(false, k, first_cid[at(k)], copies[at(k)], filt);
+      emit_card_tok(false, k, first_cid[at(k)], clr_copies[at(k)], filt);
     }
   }
 
@@ -1415,11 +1619,12 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
       f[36] = is_me ? 1.0f : -1.0f;
 
       bool pick_can_place = false;
-      if (is_me && d.phase == kPhasePickTree && has_pending_card) {
+      if (is_me && d.current_player == me_p && d.phase == kPhasePickTree && has_pending_card) {
         pick_can_place = can_place_on_tree(d, p, tr_i, psp, pslot);
         f[37] = pick_can_place ? 1.0f : 0.0f;
         if (pick_can_place) {
-          f[38] = std::clamp(bidirectional_marginal_vp(d, p, me, op, psp, psym, tr_i, pslot) / 20.0f, -1.0f, 2.0f);
+          const float inv_m = 1.0f / static_cast<float>(std::max(1, pick_eligible_trees));
+          f[38] = inv_m * std::clamp(bidirectional_marginal_vp(d, p, me, op, psp, psym, tr_i, pslot) / 20.0f, -1.0f, 2.0f);
           f[39] = (has_polecat && attached == 1) ? 1.0f : 0.0f;
           const int ntc = tc + (pslot == kSlotTop ? 1 : 0);
           const int nbc = bc + (pslot == kSlotBottom ? 1 : 0);
@@ -1447,6 +1652,14 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
   }
 
   // --- 7. ForestDweller Tokens ---
+  std::array<int, kNumCardKinds> hand_clr_me_counts{}, live_me_counts{};
+  std::array<int, kNumCardKinds> clr_opp_known_counts{}, live_opp_counts{};
+  for (int k = 0; k < kNumCardKinds; ++k) {
+    hand_clr_me_counts[at(k)] = hand_copies[at(k)] + clr_copies[at(k)];
+    live_me_counts[at(k)] = hand_clr_me_counts[at(k)] + belief.unseen_kind_count[at(k)];
+    clr_opp_known_counts[at(k)] = clr_copies[at(k)] + opp_known_cnt[at(k)];
+    live_opp_counts[at(k)] = clr_opp_known_counts[at(k)] + belief.unseen_kind_count[at(k)];
+  }
   for (int idx = 0; idx < 2; ++idx) {
     const bool is_me = (idx == 0);
     const int p = is_me ? me_p : opp;
@@ -1496,14 +1709,32 @@ void ForestShuffleEncoder::encode_features(const IGameState& masked_state, int p
         else if (sp == kSpBlackthorn) f[38] = 1.0f;
 
         f[39] = std::clamp(actual_dweller_on_board_vp(d, p, s_self, s_other, tr_i, sp, sym) / 20.0f, 0.0f, 2.0f);
-        f[40] = v2_future_synergy_upside(sp, s_self) / 15.0f;
+        const float syn_decay = std::clamp(static_cast<float>(is_me ? me_plan.tb.rem_turns : opp_tb.rem_turns) / 4.0f,
+                                           0.0f, 1.0f);
+        const float base_up = v2_future_synergy_upside(sp, s_self);
+        float eff_up = 0.0f;
+        if (base_up > 0.0f) {
+          int hc_partners = 0;
+          const int total_partners = v2_count_live_partners(
+              sp, sym, s_self, is_me ? live_me_counts : live_opp_counts,
+              is_me ? hand_clr_me_counts : clr_opp_known_counts, &hc_partners);
+          if (total_partners > 0) {
+            const int unseen_partners = std::max(0, total_partners - hc_partners);
+            const float avail_factor =
+                std::min(1.0f, static_cast<float>(hc_partners) + 0.5f * static_cast<float>(unseen_partners));
+            const int dup_copies = std::max(1, s_self.species_counts[at(sp)]);
+            eff_up = (base_up * avail_factor) / static_cast<float>(dup_copies);
+          }
+        }
+        f[40] = syn_decay * (eff_up / 15.0f);
         f[41] = (sp == kSpUrtica) ? 1.0f : 0.0f;
         f[42] = (sp == kSpVioletCarpenterBee) ? 1.0f : 0.0f;
         f[43] = p_full4 ? 1.0f : 0.0f;
         f[44] = p_bat ? 1.0f : 0.0f;
         f[45] = p_polecat ? 1.0f : 0.0f;
         f[46] = is_me ? 1.0f : -1.0f;
-        if (tsp >= 0 && tsp < 7) f[47 + tsp] = 1.0f;
+        if (tsp >= 0 && tsp < kNumRealTrees) f[47 + tsp] = 1.0f;
+        f[57] = is_shrub_species(tsp) ? 1.0f : 0.0f;
 
         const int tg0 = primary_tag_index(tm);
         const int tg1 = secondary_tag_index(tm, tg0);

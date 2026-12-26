@@ -1,7 +1,7 @@
 {
   "game_id": "seasalt",
-  "display_name": "海盐折纸（加盐+特辣）",
-  "display_name_en": "Sea Salt & Paper (Extra Salt + Extra Pepper)",
+  "display_name": "海盐折纸",
+  "display_name_en": "Sea Salt & Paper",
   "victory_mode": "winner_takes_all",
   "players": {
     "min": 2,
@@ -13,7 +13,42 @@
       "feature_dim": 0,
       "action_space": 554,
       "num_players": 2,
+      "belief_feature_dim": 6144,
+      "belief_logit_count": 66
+    },
+    "seasalt_v1": {
+      "feature_dim": 0,
+      "action_space": 554,
+      "num_players": 2,
       "belief_feature_dim": 512,
+      "belief_logit_count": 66
+    },
+    "seasalt_base": {
+      "feature_dim": 0,
+      "action_space": 554,
+      "num_players": 2,
+      "belief_feature_dim": 6144,
+      "belief_logit_count": 66
+    },
+    "seasalt_salt": {
+      "feature_dim": 0,
+      "action_space": 554,
+      "num_players": 2,
+      "belief_feature_dim": 6144,
+      "belief_logit_count": 66
+    },
+    "seasalt_pepper": {
+      "feature_dim": 0,
+      "action_space": 554,
+      "num_players": 2,
+      "belief_feature_dim": 6144,
+      "belief_logit_count": 66
+    },
+    "seasalt_full": {
+      "feature_dim": 0,
+      "action_space": 554,
+      "num_players": 2,
+      "belief_feature_dim": 6144,
       "belief_logit_count": 66
     }
   }

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <fstream>
+#include <regex>
 
 #include "../../engine/core/game_registry.h"
 #include "../../heuristic/heuristic_config.h"
@@ -334,10 +335,35 @@ void load_burgundy_external(IGameState& state, const std::string& spec) {
   throw std::invalid_argument("burgundy external_state_loader: unknown command '" + cmd + "'");
 }
 
+enum class EncoderChoice { kDefault = 0, kV2Surgical = 1, kV3 = 2 };
+
+EncoderChoice game_config_encoder_choice() {
+  static const EncoderChoice kChoice = []() {
+    for (const char* p : {"games/burgundy/config/game.json", "../games/burgundy/config/game.json"}) {
+      std::ifstream ifs(p);
+      if (!ifs.good()) continue;
+      std::ostringstream oss;
+      oss << ifs.rdbuf();
+      const std::string text = oss.str();
+      static const std::regex re_v3(R"re("encoder_version"\s*:\s*3(?![0-9]))re");
+      static const std::regex re_v2_fix_num(R"re("encoder_version"\s*:\s*21(?![0-9]))re");
+      static const std::regex re_v2_fix_str(R"re("encoder_version"\s*:\s*"(?:2_fix|v2_fix)")re");
+      if (std::regex_search(text, re_v3)) return EncoderChoice::kV3;
+      if (std::regex_search(text, re_v2_fix_num) || std::regex_search(text, re_v2_fix_str)) {
+        return EncoderChoice::kV2Surgical;
+      }
+      return EncoderChoice::kDefault;
+    }
+    return EncoderChoice::kDefault;
+  }();
+  return kChoice;
+}
+
 board_ai::GameBundle make_burgundy(
     const std::string& game_id,
     std::uint64_t seed,
-    BurgundyState::EditionMode mode = BurgundyState::EditionMode::k2019) {
+    BurgundyState::EditionMode mode = BurgundyState::EditionMode::k2019,
+    EncoderChoice forced_encoder = EncoderChoice::kDefault) {
   board_ai::GameBundle b;
   b.game_id = game_id;
   auto s = std::make_unique<BurgundyState>(mode);
@@ -345,7 +371,15 @@ board_ai::GameBundle make_burgundy(
   b.state = std::move(s);
   b.rules = std::make_unique<BurgundyRules>();
   b.value_model = std::make_unique<board_ai::DefaultStateValueModel>();
-  b.encoder = std::make_unique<BurgundyTokenEncoder>();
+  const EncoderChoice enc_choice =
+      (forced_encoder != EncoderChoice::kDefault) ? forced_encoder : game_config_encoder_choice();
+  if (enc_choice == EncoderChoice::kV3) {
+    b.encoder = std::make_unique<BurgundyTokenEncoderV3>();
+  } else if (enc_choice == EncoderChoice::kV2Surgical) {
+    b.encoder = std::make_unique<BurgundyTokenEncoderV2Surgical>();
+  } else {
+    b.encoder = std::make_unique<BurgundyTokenEncoder>();
+  }
   b.state_serializer = serialize_burgundy;
   b.action_descriptor = describe_burgundy;
   b.heuristics.register_named("rule_v1", std::make_unique<BurgundyRuleHeuristic>("rule_v1"));
@@ -450,6 +484,24 @@ board_ai::GameRegistrar reg_burgundy_1st("burgundy_1st", [](std::uint64_t seed) 
 });
 board_ai::GameRegistrar reg_burgundy_mix("burgundy_mix", [](std::uint64_t seed) {
   return make_burgundy("burgundy_mix", seed, BurgundyState::EditionMode::kMixed50);
+});
+board_ai::GameRegistrar reg_burgundy_v3("burgundy_v3", [](std::uint64_t seed) {
+  return make_burgundy("burgundy_v3", seed, BurgundyState::EditionMode::k2019, EncoderChoice::kV3);
+});
+board_ai::GameRegistrar reg_burgundy_1st_v3("burgundy_1st_v3", [](std::uint64_t seed) {
+  return make_burgundy("burgundy_1st_v3", seed, BurgundyState::EditionMode::kFirst, EncoderChoice::kV3);
+});
+board_ai::GameRegistrar reg_burgundy_mix_v3("burgundy_mix_v3", [](std::uint64_t seed) {
+  return make_burgundy("burgundy_mix_v3", seed, BurgundyState::EditionMode::kMixed50, EncoderChoice::kV3);
+});
+board_ai::GameRegistrar reg_burgundy_v2_fix("burgundy_v2_fix", [](std::uint64_t seed) {
+  return make_burgundy("burgundy_v2_fix", seed, BurgundyState::EditionMode::k2019, EncoderChoice::kV2Surgical);
+});
+board_ai::GameRegistrar reg_burgundy_1st_v2_fix("burgundy_1st_v2_fix", [](std::uint64_t seed) {
+  return make_burgundy("burgundy_1st_v2_fix", seed, BurgundyState::EditionMode::kFirst, EncoderChoice::kV2Surgical);
+});
+board_ai::GameRegistrar reg_burgundy_mix_v2_fix("burgundy_mix_v2_fix", [](std::uint64_t seed) {
+  return make_burgundy("burgundy_mix_v2_fix", seed, BurgundyState::EditionMode::kMixed50, EncoderChoice::kV2Surgical);
 });
 
 }  // namespace

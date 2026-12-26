@@ -21,10 +21,115 @@ from typing import Any
 import numpy as np
 
 from .config import selfplay_exploration_args
+from .game_ids import is_team_2v2_game
 from .mcts_profile import MctsProfile, apply_profile_overrides, profile_as_dict
 from .opponent_pool import OpponentPool
 
 logger = logging.getLogger("training.pipeline.selfplay_eval")
+
+_COMPAT_ONNX_TOKEN_DIM_CACHE: dict[tuple[str, int], int | None] = {}
+_COMPAT_ONNX_LOCK = threading.Lock()
+
+
+def _detect_onnx_token_dim(model_path: str) -> int | None:
+    """Inspect a TokenTransformer ONNX file once (cached by `(resolved_path, mtime_ns)`)
+    and return its per-token input dimension (e.g. `56` for V1 vs `72` for V2), or None."""
+    if not model_path:
+        return None
+    p = Path(model_path)
+    if not p.is_file():
+        alt = Path(__file__).resolve().parents[1] / model_path
+        if alt.is_file():
+            p = alt
+        else:
+            return None
+    try:
+        resolved = str(p.resolve())
+        mtime_ns = p.stat().st_mtime_ns
+    except OSError:
+        return None
+
+    cache_key = (resolved, mtime_ns)
+    with _COMPAT_ONNX_LOCK:
+        if cache_key in _COMPAT_ONNX_TOKEN_DIM_CACHE:
+            return _COMPAT_ONNX_TOKEN_DIM_CACHE[cache_key]
+
+    tok_dim: int | None = None
+    try:
+        import onnx
+        from onnx import numpy_helper
+
+        m = onnx.load(resolved, load_external_data=False)
+        for init in m.graph.initializer:
+            if (
+                init.name == "type_weight"
+                or init.name.endswith(".type_weight")
+                or init.name.endswith("/type_weight")
+            ):
+                dims = list(init.dims)
+                if len(dims) == 3 and dims[1] > 0:
+                    tok_dim = int(dims[1]) + 4
+                    break
+                if len(dims) == 2 and dims[0] in (7 * 52, 7 * 68):
+                    tok_dim = (int(dims[0]) // 7) + 4
+                    break
+
+        if tok_dim is None:
+            const_ints: dict[str, list[int]] = {}
+            for init in m.graph.initializer:
+                if int(np.prod(init.dims or [1])) <= 4:
+                    arr = numpy_helper.to_array(init)
+                    if np.issubdtype(arr.dtype, np.integer):
+                        const_ints[init.name] = [int(x) for x in arr.reshape(-1)]
+            for node in m.graph.node:
+                if node.op_type == "Constant" and node.output:
+                    for attr in node.attribute:
+                        if attr.type == onnx.AttributeProto.TENSOR:
+                            if int(np.prod(attr.t.dims or [1])) <= 4:
+                                arr = numpy_helper.to_array(attr.t)
+                                if np.issubdtype(arr.dtype, np.integer):
+                                    const_ints[node.output[0]] = [int(x) for x in arr.reshape(-1)]
+            if const_ints.get("/Constant_3_output_0") in ([56], [72]):
+                tok_dim = const_ints["/Constant_3_output_0"][0]
+            elif m.graph.input:
+                in0 = m.graph.input[0].name
+                concat_by_out = {
+                    node.output[0]: node
+                    for node in m.graph.node
+                    if node.op_type == "Concat" and node.output
+                }
+                for node in m.graph.node:
+                    if node.op_type == "Reshape" and len(node.input) >= 2 and node.input[0] == in0:
+                        shape_in = node.input[1]
+                        if shape_in in const_ints and const_ints[shape_in] and const_ints[shape_in][-1] > 0:
+                            tok_dim = const_ints[shape_in][-1]
+                            break
+                        cnode = concat_by_out.get(shape_in)
+                        if cnode is not None and cnode.input:
+                            last_in = cnode.input[-1]
+                            if last_in in const_ints and const_ints[last_in] and const_ints[last_in][-1] > 0:
+                                tok_dim = const_ints[last_in][-1]
+                                break
+    except Exception:
+        tok_dim = None
+
+    with _COMPAT_ONNX_LOCK:
+        _COMPAT_ONNX_TOKEN_DIM_CACHE[cache_key] = tok_dim
+    return tok_dim
+
+
+def infer_compatible_encoder_variant(game_id: str, model_path: str) -> str:
+    """Return a compatible legacy encoder variant (e.g. `'forestshuffle_v1'`) when
+    `model_path` is a 56-dim V1 Forest Shuffle ONNX evaluated on a V2 `forestshuffle*` game."""
+    if (
+        not model_path
+        or not game_id.startswith("forestshuffle")
+        or game_id.startswith("forestshuffle_v1")
+    ):
+        return ""
+    if _detect_onnx_token_dim(model_path) == 56:
+        return "forestshuffle_v1"
+    return ""
 
 
 def policy_diversity_stats(samples: list[dict[str, Any]]) -> dict[str, float] | None:
@@ -534,10 +639,15 @@ def run_selfplay_batch(
     def make_pool_task() -> tuple:
         s = base_seed + seed_counter[0]
         seed_counter[0] += 1
-        latest_seat = rng.randrange(num_players)
+        team_2v2 = is_team_2v2_game(game_id) and num_players == 4
+        latest_seat = rng.randrange(2) if team_2v2 else rng.randrange(num_players)
         pool_pv, pool_belief = rng.choice(pool_paths)
+        is_latest_seat = (
+            (lambda seat: (seat % 2) == latest_seat) if team_2v2
+            else (lambda seat: seat == latest_seat)
+        )
         paths_per_seat = [
-            model_path if seat == latest_seat else pool_pv
+            model_path if is_latest_seat(seat) else pool_pv
             for seat in range(num_players)
         ]
         # Per-seat belief routing. When the latest belief is empty (belief
@@ -545,7 +655,7 @@ def run_selfplay_batch(
         # per-seat path entirely.
         if latest_belief_path:
             belief_paths_per_seat = [
-                latest_belief_path if seat == latest_seat else pool_belief
+                latest_belief_path if is_latest_seat(seat) else pool_belief
                 for seat in range(num_players)
             ]
         else:
@@ -703,6 +813,8 @@ def run_eval_vs_heuristic(
 ) -> dict[str, Any]:
     import dinoboard_engine
     num_players = dinoboard_engine.game_metadata(game_id)["num_players"]
+    team_2v2 = is_team_2v2_game(game_id) and num_players == 4
+    num_sides = 2 if team_2v2 else num_players
 
     # Single-process batched path: run all games on `num_threads` OS threads
     # sharing ONE BatchedPolicyValueEvaluator (one ONNX session, batched leaf
@@ -760,7 +872,7 @@ def run_eval_vs_heuristic(
         # is exactly = 1/N (true terminal draws + winner-takes-all draws).
         share_sum = 0.0
         wins = losses = draws = 0
-        baseline = 1.0 / num_players
+        baseline = 1.0 / num_sides
         for idx, r in enumerate(out["results"]):
             cand_seat = idx % num_players
             z = r["terminal_z_values"]
@@ -771,11 +883,12 @@ def run_eval_vs_heuristic(
                 continue
             # share = (z+1)/N per the per-seat candidate share formula.
             # For 2p winner_takes z∈{-1,0,+1} → share∈{0,0.5,1}; baseline=0.5.
+            # For 4p 2v2 zero-sum teams z∈{-1,0,+1} → num_sides=2, share∈{0,0.5,1}.
             # For Np loser_pays a winner gets z=+1/(N-1) → share>baseline → W;
             # the loser gets z=-1 → share=0 < baseline → L. The earlier
             # `max(0.0, z)` clamp silently mapped every loss (z=-1) to
             # share=0 → counted as a draw, hiding all real losses.
-            share = (float(z[cand_seat]) + 1.0) / num_players
+            share = (float(z[cand_seat]) + 1.0) / num_sides
             share_sum += share
             if share > baseline + 1e-6:
                 wins += 1
@@ -806,7 +919,7 @@ def run_eval_vs_heuristic(
 
     wins = losses = draws = 0
     share_sum = 0.0
-    baseline = 1.0 / num_players
+    baseline = 1.0 / num_sides
     owned_pool = pool is None
     if owned_pool:
         pool = PersistentPool(max_workers)
@@ -846,7 +959,7 @@ def run_eval_vs_heuristic(
                 continue
             # share = (z+1)/N — see the matching block above (~L1237) for
             # why the earlier `max(0.0, z)` form hid every loss as a draw.
-            share = (float(z[model_side]) + 1.0) / num_players
+            share = (float(z[model_side]) + 1.0) / num_sides
             share_sum += share
             if share > baseline + 1e-6:
                 wins += 1
@@ -886,6 +999,9 @@ def run_eval_batch(
     pool: PersistentPool | None = None,
     belief_model_path: str = "",
     belief_model_path_opponent: str = "",
+    encoder_variant: str = "",
+    encoder_variant_opponent: str = "",
+    encoder_variant_candidate: str = "",
     concurrent_cfg: dict | None = None,
     safe_mode: bool = False,
     top_k: int = 0,
@@ -896,11 +1012,22 @@ def run_eval_batch(
     import dinoboard_engine
     meta = dinoboard_engine.game_metadata(game_id)
     num_players = meta["num_players"]
+    team_2v2 = is_team_2v2_game(game_id) and num_players == 4
+    num_sides = 2 if team_2v2 else num_players
 
     # Effective opponent belief: fall back to candidate's belief when not
     # specified, so callers that don't care about per-seat belief just pass
     # one path (the old behavior).
     eff_belief_opponent = belief_model_path_opponent or belief_model_path
+    eff_variant_candidate = (
+        encoder_variant_candidate
+        or infer_compatible_encoder_variant(game_id, candidate_path)
+    )
+    eff_variant_opponent = (
+        encoder_variant_opponent
+        or encoder_variant
+        or infer_compatible_encoder_variant(game_id, opponent_path)
+    )
 
     # Per-seat AI config: candidate vs opponent share every MCTS knob except
     # model_path / simulations / world_cap. tail_solve_enabled is identical
@@ -909,6 +1036,7 @@ def run_eval_batch(
     def _make_seat_config(
         model_path: str, sims: int, wcap: int,
         belief_model_path: str = "",
+        seat_encoder_variant: str = "",
     ) -> dict[str, Any]:
         cfg: dict[str, Any] = {
             "model_path": model_path,
@@ -928,9 +1056,34 @@ def run_eval_batch(
         }
         if belief_model_path:
             cfg["belief_model_path"] = belief_model_path
+        if seat_encoder_variant:
+            cfg["encoder_variant"] = seat_encoder_variant
         if search:
             cfg.update(search)
         return cfg
+
+    def _build_match_seat_configs(game_idx: int) -> tuple[list[dict[str, Any]], int]:
+        cand_cfg = _make_seat_config(
+            candidate_path, sims_candidate, world_cap_candidate,
+            belief_model_path=belief_model_path,
+            seat_encoder_variant=eff_variant_candidate,
+        )
+        opp_cfg = _make_seat_config(
+            opponent_path, sims_opponent, world_cap_opponent,
+            belief_model_path=eff_belief_opponent,
+            seat_encoder_variant=eff_variant_opponent,
+        )
+        if team_2v2:
+            team = game_idx % 2
+            seat_configs = [
+                dict(cand_cfg if (s % 2 == team) else opp_cfg)
+                for s in range(num_players)
+            ]
+            return seat_configs, team
+        seat = game_idx % num_players
+        seat_configs = [dict(opp_cfg) for _ in range(num_players)]
+        seat_configs[seat] = cand_cfg
+        return seat_configs, seat
 
     # Single-process batched path (see run_eval_vs_heuristic for rationale):
     # all matches share one BatchedPolicyValueEvaluator pool across num_threads
@@ -942,15 +1095,7 @@ def run_eval_batch(
         batched_tasks = []
         candidate_seats = []
         for i in range(num_games):
-            seat = i % num_players
-            seat_configs = [
-                _make_seat_config(opponent_path, sims_opponent, world_cap_opponent,
-                                  belief_model_path=eff_belief_opponent)
-                for _ in range(num_players)
-            ]
-            seat_configs[seat] = _make_seat_config(
-                candidate_path, sims_candidate, world_cap_candidate,
-                belief_model_path=belief_model_path)
+            seat_configs, seat = _build_match_seat_configs(i)
             for sc in seat_configs:
                 sc["leaf_batch_size"] = int(concurrent_cfg["leaf_batch_size"])
             # Per-task belief_model_path: use the candidate's belief for the
@@ -978,7 +1123,7 @@ def run_eval_batch(
         )
         share_sum = 0.0
         wins = losses = draws = 0
-        baseline = 1.0 / num_players
+        baseline = 1.0 / num_sides
         for idx, r in enumerate(out["results"]):
             z = r["terminal_z_values"]
             if not z:
@@ -987,7 +1132,7 @@ def run_eval_batch(
                 continue
             # share = (z+1)/N — see L1237 block for why the prior
             # `max(0.0, z)` clamp counted every loss as a draw.
-            share = (float(z[candidate_seats[idx]]) + 1.0) / num_players
+            share = (float(z[candidate_seats[idx]]) + 1.0) / num_sides
             share_sum += share
             if share > baseline + 1e-6:
                 wins += 1
@@ -1002,21 +1147,13 @@ def run_eval_batch(
     tasks = []
     candidate_seats = []
     for i in range(num_games):
-        seat = i % num_players
-        seat_configs = [
-            _make_seat_config(opponent_path, sims_opponent, world_cap_opponent,
-                              belief_model_path=eff_belief_opponent)
-            for _ in range(num_players)
-        ]
-        seat_configs[seat] = _make_seat_config(
-            candidate_path, sims_candidate, world_cap_candidate,
-            belief_model_path=belief_model_path)
+        seat_configs, seat = _build_match_seat_configs(i)
         tasks.append((game_id, base_seed + i, max_plies, seat_configs, belief_model_path, safe_mode))
         candidate_seats.append(seat)
 
     wins = losses = draws = 0
     share_sum = 0.0
-    baseline = 1.0 / num_players
+    baseline = 1.0 / num_sides
     owned_pool = pool is None
     if owned_pool:
         pool = PersistentPool(max_workers)
@@ -1051,7 +1188,7 @@ def run_eval_batch(
                 continue
             # share = (z+1)/N — see L1237 block for why the prior
             # `max(0.0, z)` clamp counted every loss as a draw.
-            share = (float(z[candidate_seats[idx]]) + 1.0) / num_players
+            share = (float(z[candidate_seats[idx]]) + 1.0) / num_sides
             share_sum += share
             if share > baseline + 1e-6:
                 wins += 1

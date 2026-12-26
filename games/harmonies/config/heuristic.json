@@ -44,6 +44,14 @@
       "c_puct": 1.4,
       "world_cap": 32,
       "leaf_batch_size": 32
+    },
+    "tok_b_v1_bench": {
+      "type": "mcts_pv",
+      "model_path": "games/harmonies/model/harmonies_tok_2p.onnx",
+      "simulations": 3000,
+      "c_puct": 1.4,
+      "world_cap": 64,
+      "leaf_batch_size": 16
     }
   },
   "selectors": {

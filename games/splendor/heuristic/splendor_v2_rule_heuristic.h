@@ -9,7 +9,7 @@ namespace board_ai::splendor_v2 {
 // Hand-scored A-flavor rule heuristic for Splendor V2. Compatible with 2-step
 // card purchases (kChoosePayment) and single-step combination token returns
 // (kReturnTokens). Reads only public + own-private state.
-template <int NPlayers>
+template <int NPlayers, bool Team2v2 = false>
 class SplendorV2RuleHeuristic final : public IHeuristic {
  public:
   explicit SplendorV2RuleHeuristic(std::string instance_name = "rule_v1")

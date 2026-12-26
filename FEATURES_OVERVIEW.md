@@ -38,7 +38,7 @@
 
 | 机制 | 解决什么 | 哪些游戏用 |
 |------|---------|-----------|
-| 信念网络 | uniform 采样退化（隐藏手牌/诈唬信号被一抹平） | Coup, Liar's Dice, 6 nimmt!, Maskmen, Ark Nova, Brass, Forest Shuffle, 7 Wonders Duel |
+| 信念网络 | uniform 采样退化（隐藏手牌/诈唬信号被一抹平） | Coup, Liar's Dice, 6 nimmt!, Maskmen, Splendor (V2), Ark Nova, Brass: Birmingham / Lancashire, Forest Shuffle, 7 Wonders Duel, Ticket to Ride, Sea Salt & Paper, Wingspan, Terraforming Mars, Lost Ruins of Arnak, The White Castle |
 | 冻结对手 | 对手全知化（sim 内 opp 太强） | Coup, 6 nimmt!, Liar's Dice |
 | 对手池 | mirror selfplay 策略坍缩 | Coup |
 | 世界容量 | 隐藏空间大导致 bandit 深度=0 | 6 nimmt!, Liar's Dice |
@@ -47,27 +47,35 @@
 
 ---
 
-## 现有游戏
+## 现有游戏（25 款）
 
 | 游戏 | 类型 | 特点 |
 |------|------|------|
 | TicTacToe | 完全信息 | 最小闭环参考 |
 | Quoridor | 完全信息 | tail solver + 启发式全配齐 |
 | Azul | 对称随机 | 无 tracker，物理随机由 sim_rng 在 do_action_fast 里即时处理 |
-| Splendor | 对称随机 + 轻量隐藏 | 最简 randomize_unseen（均匀采样暗压牌） |
+| Splendor | 对称随机 + 轻量隐藏 | 2–4 人全人数模型 + 4p 2v2 组队变体（`splendor_tok_v2_4p_2v2`）+ Token Transformer 与暗压牌信念网络 |
 | Love Letter | 非对称隐藏 | viz reveal 范例——规则多写 reveal_slot_to 可显著提升 AI 强度 |
-| Coup | bluff | 四板斧范例（信念网络 + 冻结对手 + 对手池） |
+| Coup | bluff | 2–4 人四板斧范例（信念网络 + 冻结对手 + 对手池） |
 | 6 nimmt! | 同时行动 | 同时行动范式 + 世界容量 |
 | Liar's Dice | bluff | 四板斧范例（信念网络 + 世界容量） |
-| Harmonies | 对称随机 | 六角地形/动物板拼放 + 全连接 Token Transformer（`harmonies_tok` / `harmonies_tok_v2`） |
+| Harmonies | 对称随机 | A/B 双面混合与脉动变体（`harmonies_mix` / `harmonies_pulse`）+ 六角轴坐标与 RelationBias Token Transformer |
 | Jaipur | 随机 + 隐藏手牌 | 集市交易与奖励代币随机堆 + 手牌追踪 tracker |
-| Carcassonne | 对称随机 | 拼图旋转/米宝部署 + 2D 相对位置偏置 Token Transformer（`carcassonne_rtok_v2`） |
+| Carcassonne | 随机 + 隐藏信息 | 拼图旋转/米宝部署 + 2D 相对位置偏置 Token Transformer（`carcassonne_rtok_v2`）+ 终局精确求解器（exact endgame solver） |
 | Maskmen | 隐藏信息 | 3–4 人强弱关系推导 + 信念网络 |
-| Ark Nova | 随机 + 隐藏手牌 | 分解式动作 + 变长 token 编码 + 公开动作投影（给 belief 用） |
+| Ark Nova | 随机 + 隐藏手牌 | 基础 + 海洋世界（`arknova_mw`）与 BGA 地图包 + 三层 `type_pool` 变长 Token 编码器 + 自回归 Transformer 信念网络 |
 | Brass: Birmingham | 随机 + 隐藏手牌 | 17 阶段分解式动作机 + 图稀疏关系 Token Transformer + 自回归信念网络（530→40）+ 5 项分项得分头 |
-| The Castles of Burgundy | 随机（骰子 + 摸袋） | 10 张公国版图通用六角图编码（V2 80 维全连接 + RelationBias）+ 6 项分项得分头 + 袋摸随机不存牌序 |
-| Forest Shuffle | 随机 + 隐藏手牌 | 双扩 233 张牌 + 9 阶段分解式动作机（682 动作）+ 56 维 Token Transformer + 自回归信念网络（840→233） |
-| 7 Wonders Duel | 随机 + 隐藏信息 | 万神殿+议会双扩 183 素材 + 542 原子分解式动作 + 64 维 2D 金字塔 Token Transformer/RelationBias + 自回归阴谋信念网络（128→16）+ 10 项分项得分头 |
+| The Castles of Burgundy | 随机（骰子 + 摸袋） | 2019 版与 2011 初版双版本通用六角图编码（`burgundy_v2_fix`，80 维全连接 + RelationBias）+ 6 项分项得分头 |
+| Forest Shuffle | 随机 + 隐藏手牌 | 基础/高山/林缘双扩自由开关与混合（`forestshuffle_mix`，233 张牌 / 682 动作）+ Token Transformer + 自回归信念网络 |
+| 7 Wonders Duel | 随机 + 隐藏信息 | 基础/万神殿/议会多扩混合（`sevenwondersduel_mix`，542 原子动作）+ 2D 金字塔 Token Transformer/RelationBias + 自回归信念网络 + 内置 Web 前端 |
+| Ticket to Ride | 随机 + 隐藏信息 | 美国基础版 36 城/90 路线 + 64 维全连接 Token Transformer/RelationBias（158 指针动作）+ 车票自回归信念网络 + 内置 Web 前端 |
+| Sea Salt & Paper | 随机 + 隐藏信息 | 基础/海盐/胡椒双扩自由组合（`base`/`salt`/`pepper`/`full`，554 动作）+ 64 维 Token Transformer/RelationBias + 手牌信念网络 |
+| Wingspan | 随机 + 隐藏手牌 | BGA 竞技版与全 180 鸟卡（`wingspan_full180`，283 动作）+ 112 维栖息地隔离 Token Transformer/RelationBias + 自回归信念网络 |
+| Brass: Lancashire | 随机 + 隐藏手牌 | 2–4 人全人数模型 + 三层 `type_pool` 80 维全连接 Token Transformer/RelationBias（128 动作）+ 自回归手牌信念网络 |
+| Castle Combo | 随机 + 隐藏信息 | 基础 + 走出密林扩展（Out of the Woods，118 动作）+ 3×3 九宫格 88 维变长 Token Transformer/RelationBias |
+| Terraforming Mars | 随机 + 隐藏手牌 | 基础 + 公司时代 + 前序（215 项目卡 / 4 张 64 格地图 / 1360 动作）+ 变长 Token Transformer 与信念网络就绪（待训模型） |
+| Lost Ruins of Arnak | 随机 + 隐藏手牌 | 鸟神庙 / 蛇神庙双版图（348 动作）+ 96 维变长 Token Transformer/RelationBias + 自回归手牌信念网络 |
+| The White Castle | 随机 + 隐藏信息 | 2–4 人骰子工放与连携动作机（256 动作）+ 96 维主客隔离 `type_pool` Token Transformer/RelationBias 与信念网络就绪（待训模型） |
 
 ---
 
@@ -95,7 +103,7 @@ Value head N 维 perspective-relative（`values[0]`=当前玩家）。网络可�
 
 ## 外部接入
 
-外部平台直接用引擎的 `GameSession`：`apply_initial_observation` 从公开快照（加 tracker 初始化）建起 AI 视角的局面，`apply_observation` 逐步喂动作，`get_ai_action` 决策。AI 只见公开信息，隐藏部分由 belief tracker 采样。每游戏的动作编码和快照字段见 `docs/games/<game>_api.md`。
+外部平台直接用引擎的 `GameSession`：`apply_initial_observation` 从公开快照（加 tracker 初始化）建起 AI 视角的局面，`apply_observation` 逐步喂动作，`get_ai_action` 决策。AI 只见公开信息，隐藏部分由 belief tracker 采样。每款游戏的动作编码、快照字段与可见性规范见 `docs/games/*.md`（含 `arknova_api.md`、`brass_api.md`、`burgundy_api.md`、`forestshuffle_api.md`、`sevenwondersduel_api.md`、`tickettoride_api.md`、`thewhitecastle_api.md` 等）。
 
 ---
 

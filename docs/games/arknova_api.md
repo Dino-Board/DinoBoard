@@ -225,7 +225,7 @@ The belief net is of the autoregressive type (`belief.json` `"type": "autoregres
 
 `ArknovaTokenEncoder` is variable-length (`TokenLayout.variable_tokens`, `feature_dim` 0) with positions (`TokenLayout.token_positions`) and `RelationBias`: `token_dim = 256` floats per token, `num_entity_ids = 310` (`card` `1..304`, `action_card` `305..309`; `cell` tokens use `entity = 0`).
 
-Token layout (248 floats): header `0..6` (7 floats: `valid`, `entity`, `anchor`, `type` 0–8, `has_position`, `q`, `r`), per-type features `7..241` (up to 235 floats on `card`; narrower types leave unused feature columns 0), and `RelationBias` columns `242..246` (`key = 242`, `link = 243..246` up to 4 links, `max_id = 120`; enclosure relation IDs partition my zoo/candidates `board_group = 1` from opponent enclosures `board_group = 2` so cross-player IDs never collide; col `247` reserved 0).
+Token layout (256 floats): header `0..6` (7 floats: `valid`, `entity`, `anchor`, `type` 0–8, `has_position`, `q`, `r`), per-type features `7..250` (up to 244 floats on `card`; narrower types leave unused feature columns 0), and `RelationBias` columns `251..255` (`key = 251`, `link = 252..255` up to 4 links, `max_id = 160`; enclosure relation IDs partition my zoo/candidates `board_group = 1` from opponent enclosures `board_group = 2` so cross-player IDs never collide, `Project` uses `121..132`, and my `FinalScoringCard` uses `140..145`).
 
 Token order: `global`, `decision`, `player` (me, opponent), 5 `action_card`
 tokens of mine and 5 of the opponent, then `card` / `project` tokens (a
@@ -557,6 +557,20 @@ in the pools (only their composition).
 | 225 | 1 | `hand_boost_used` | Tournament 1: 1 if `hand_boost` state is `used` this turn |
 | 226 | 1 | `snapping_available` | 1 if a map token with Snapping 1 is still unclaimed |
 | 227 | 1 | `snapping_active` | 1 if a map token with Snapping 1 has been taken |
+| 228 | 1 | `plain_cells_left` | remaining uncovered buildable map cells / 40 |
+| 229 | 1 | `conservation_region_3x` | 1 if conservation >= 2 (3x scoring region) |
+| 230 | 1 | `next_cons_bonus_dist` | steps to next Conservation track bonus (2, 5, 8, 10) / 5 (0 if >= 10) |
+| 231 | 1 | `projected_gap_to_cross` | projected appeal gap to crossover including known final-card CP / 100 |
+| 232 | 1 | `multipliers_on_cards` | total Multiplier tokens across action cards / 5 |
+| 233 | 1 | `poison_on_cards` | total Venom and Constriction tokens across action cards / 5 |
+| 234 | 1 | `hand_over_limit` | max(0, hand_size - hand_limit) / 10 |
+| 235 | 1 | `reef_dwellers_count` | reef-dweller animals in zoo / 6 |
+| 236 | 1 | `reef_cascade_value` | weighted sum of reef-dweller triggers in zoo / 10 |
+| 237 | 1 | `mem_dark_discards` | PublicMemory: dark discards min(n, 20) / 20 |
+| 238 | 1 | `mem_active_discards` | PublicMemory: active discards min(n, 20) / 20 |
+| 239 | 1 | `mem_public_takes` | PublicMemory: display takes min(n, 16) / 16 |
+| 240 | 1 | `mem_discard_animals_ratio` | PublicMemory: share of active discards that are animals |
+| 241 | 1 | `mem_discard_avg_cost` | PublicMemory: average cost of active discards / 30 |
 ### `action_card` token
 
 | offset | width | feature | meaning |
@@ -575,6 +589,10 @@ in the pools (only their composition).
 | 19 | 1 | `in_use` | it is the card of the action in progress |
 | 20-24 | 5 | `variant` | MW: asymmetric action card variant one-hot (`0`=standard, `1..4`=MW variant) |
 | 25 | 1 | `triggers_break` | 1 if using this action card now (Cards or Sponsors break) can trigger the break |
+| 26 | 1 | `max_strength_with_x` | min(10, effective_strength + xtokens) / 10 |
+| 27 | 1 | `is_constricted_or_venomed` | 1 if this card carries a Venom or Constriction token |
+| 28 | 1 | `shift_cards_ahead` | slot / 4 (cards in slots ahead of this card) |
+| 29 | 1 | `break_money_if_sponsors` | effective_strength / 10 if Sponsors card, else 0 |
 ### `card` token
 
 | offset | width | feature | meaning |
@@ -652,6 +670,12 @@ in the pools (only their composition).
 | 235 | 1 | `opp_build_and_play_cost` | (display animal) opponent's combined cost to build smallest missing enclosure and play / 40 |
 | 236 | 1 | `opp_can_build_and_play` | (display animal) 1 if opponent meets requirements and has money to build and play |
 | 237 | 1 | `human` | 1 if the card carries the person/human tag (Lagoon map search) |
+| 238 | 1 | `can_build_place` | 1 if animal has room now or a legal enclosure spot can be built |
+| 239 | 1 | `needs_build2_for_place` | 1 if animal has no spot now and placing an enclosure requires Build II / special |
+| 240 | 1 | `wave_flush_risk` | (display) risk that upcoming Wave refills or break discard flush this card |
+| 241 | 1 | `project_synergy` | min(1, matching_open_projects / 3) for candidate animals and sponsors |
+| 242 | 1 | `final_card_synergy` | 1 if animal or sponsor improves or scores on one of my Final Scoring cards |
+| 243 | 1 | `in_budget_plan` | 1 if this hand or stored card is selected in my shared-budget greedy plan |
 ### `project` token
 
 | offset | width | feature | meaning |
@@ -697,6 +721,13 @@ in the pools (only their composition).
 | 99 | 1 | `opp_assoc_strength` | opponent Association card effective strength / 5 |
 | 100 | 1 | `opp_active_workers` | opponent active association workers / 4 |
 | 101 | 1 | `opp_project_ready` | 1 if opponent has worker, Association strength + X-tokens, display money, and a supportable level |
+| 102 | 1 | `worker_cost_two` | 1 if I already have a worker on the project task (next project costs 2 workers) |
+| 103 | 1 | `opp_can_snipe_top` | 1 if opponent can currently support the highest open level |
+| 104 | 1 | `is_release_project` | 1 if category is release |
+| 105 | 1 | `has_releasable_animal` | 1 if release project and I can release an animal on an open level |
+| 106 | 1 | `release_min_appeal_loss` | minimum appeal lost to release an eligible animal / 15 |
+| 107 | 1 | `release_flips_enclosure` | 1 if that minimum-appeal release vacates a standard enclosure |
+| 108 | 1 | `in_budget_plan` | 1 if this conservation project is selected in my shared-budget greedy plan |
 ### `cell` token
 
 | offset | width | feature | meaning |
@@ -732,6 +763,12 @@ in the pools (only their composition).
 | 79 | 1 | `marker_left` | Geographical Zoo: that area's marker is still on my map |
 | 80-83 | 4 | `quarter` | Drawing Board: the area the space belongs to |
 | 84 | 1 | `quarter_covered` | Drawing Board: that area is completely covered in my zoo |
+| 85 | 1 | `kiosk_legal` | 1 if cell is buildable, adjacent/border-legal, and distance >= 3 from all kiosks |
+| 86 | 1 | `potential_kiosk_income` | count of eligible neighbor buildings for a kiosk / 6 |
+| 87 | 1 | `occupied_neighbors` | count of occupied neighbor cells / 6 |
+| 88 | 1 | `uncovered_rock_adj` | 1 if adjacent to an uncovered rock cell |
+| 89 | 1 | `uncovered_water_adj` | 1 if adjacent to an uncovered (or S279) water cell |
+| 90 | 1 | `engineer_cash_bonus` | Engineer sponsor (241/242) water/rock bonus if cell is uncovered / 6 |
 ### `enclosure` token
 
 | offset | width | feature | meaning |

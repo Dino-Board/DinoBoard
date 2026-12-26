@@ -155,7 +155,8 @@ void push_sponsors_bonus(State& s, int p, int var, bool side2, int stage) {
 }
 
 void sponsors_start(State& s, int p, int strength) {
-  s.sponsors2_money_gained = false;
+  // Note: sponsors2_money_gained is cleared on bonus trigger and at turn_end/extra_end; do not
+  // wipe it here so Multiplier repeats preserve money gained during the first execution.
   s.sponsors3_discount = 0;
   int fi = push(s, FrameKind::act_sponsors, p);
   Frame& f = frame(s, fi);
@@ -264,6 +265,7 @@ void paid_apply(State& s, int fi, const Option& o, Chance& ch) {
   if (o.head != Head::play) return;
   if (f.d[0] == 1) s.players[p].gray_tiles &= static_cast<std::uint8_t>(~(1u << kGraySponsor));
   s.players[p].money -= sr::sponsor_level(s, p, o.a[0]);
+  if (s.sponsors3_discount > 0) s.sponsors3_discount = 0;  // applies to 1 sponsor card
   remove_from_hand(s, p, o.a[0]);
   play_sponsor(s, p, o.a[0], ch);
 }
@@ -286,18 +288,30 @@ std::vector<Movable> movable(const State& s, int p, int building) {
   std::vector<Movable> found;
   for (int h = 0; h < pl.n_housing; ++h) {
     const HousingEntry& e = pl.housing[h];
-    if (e.building == building) continue;
+    if (e.building < 0 || e.building >= pl.zoo.n_buildings || e.building == building) continue;
+    if (std::any_of(found.begin(), found.end(), [&](const Movable& m) { return m.card == e.card; })) continue;
     const Building& src = pl.zoo.buildings[e.building];
     // Base game: standard enclosure -> Reptile House / Aviary.
-    // Marine Worlds: also standard -> Aquarium, Reptile House <-> Aquarium (single-housing animals).
+    // Marine Worlds: also standard -> Aquarium, Reptile House <-> Aquarium (including split-aquarium sea reptiles).
     bool src_ok = (src.kind == BuildingKind::kEnclosure);
     if (s.marine_worlds && !src_ok) {
-      if ((dest_aq && src.kind == BuildingKind::kReptileHouse) ||
-          (b.kind == BuildingKind::kReptileHouse && is_aquarium_reloc(src))) {
-        // Only relocate single-building entries (not multi-aquarium split animals).
+      if (dest_aq && src.kind == BuildingKind::kReptileHouse) {
         int count = 0;
         for (int j = 0; j < pl.n_housing; ++j) count += (pl.housing[j].card == e.card);
         src_ok = (count == 1);
+      } else if (b.kind == BuildingKind::kReptileHouse && is_aquarium_reloc(src)) {
+        int total_aq_cubes = 0;
+        bool all_aq = true;
+        for (int j = 0; j < pl.n_housing; ++j) {
+          if (pl.housing[j].card != e.card) continue;
+          const int jb = pl.housing[j].building;
+          if (jb < 0 || jb >= pl.zoo.n_buildings || !is_aquarium_reloc(pl.zoo.buildings[jb])) {
+            all_aq = false;
+            break;
+          }
+          total_aq_cubes += pl.housing[j].used;
+        }
+        src_ok = all_aq && total_aq_cubes > 0;
       }
     }
     if (!src_ok) continue;
@@ -334,20 +348,33 @@ void move_apply(State& s, int fi, const Option& o, Chance&) {
     if (m.card == o.a[0]) spaces = m.spaces;
   }
   if (spaces < 0) engine_error("move_animals: animal cannot move");
-  HousingEntry* h = find_housing(pl, o.a[0]);
-  Building& old_b = pl.zoo.buildings[h->building];
-  if (old_b.kind == BuildingKind::kEnclosure) {
-    if (g_upstream_rules) {
-      old_b.occupied = false;
+  int kept = -1;
+  for (int idx = pl.n_housing - 1; idx >= 0; --idx) {
+    if (pl.housing[idx].card != o.a[0]) continue;
+    const int bi = pl.housing[idx].building;
+    if (bi < 0 || bi >= pl.zoo.n_buildings) engine_error("move_animals: invalid source building");
+    Building& old_b = pl.zoo.buildings[bi];
+    if (old_b.kind == BuildingKind::kEnclosure) {
+      if (g_upstream_rules) {
+        old_b.occupied = false;
+      } else {
+        vacate_standard_enclosure(pl, idx);
+      }
     } else {
-      vacate_standard_enclosure(pl, static_cast<int>(h - pl.housing));
+      old_b.used -= pl.housing[idx].used;
     }
-  } else {
-    old_b.used -= h->used;
+    if (kept < 0) {
+      kept = idx;
+    } else {
+      for (int i = idx + 1; i < pl.n_housing; ++i) pl.housing[i - 1] = pl.housing[i];
+      --pl.n_housing;
+      --kept;
+    }
   }
+  if (kept < 0) engine_error("move_animals: invalid source building");
   pl.zoo.buildings[building].used += spaces;
-  h->building = static_cast<std::int8_t>(building);
-  h->used = static_cast<std::int8_t>(spaces);
+  pl.housing[kept].building = static_cast<std::int8_t>(building);
+  pl.housing[kept].used = static_cast<std::int8_t>(spaces);
   if (movable(s, p, building).empty()) pop(s, fi);
   map_animal_housed(s, p, o.a[0], building);
 }
@@ -375,12 +402,19 @@ bool paid_sponsor_open(const State& s, int p) {
 
 bool sponsors_action_open(const State& s, int fi) {
   const Frame& f = frame(s, fi);
-  const int var = s.marine_worlds ? action_variant(s, f.player, kSponsors) : 0;
-  if (!playable(s, f.player, f.d[sponsors_budget], sponsors_side2(s, f)).empty()) return true;
-  if (s.marine_worlds && !f.d[sponsors_bonus_used] && (var == 1 || var == 3)) {
-    return sponsors_bonus_open(s, f.player, var, sponsors_side2(s, f), 1);
+  return !playable(s, f.player, f.d[sponsors_budget], sponsors_side2(s, f)).empty();
+}
+
+void finish_sponsors_action(State& s, int fi) {
+  const Frame f = frame(s, fi);
+  const int p = f.player;
+  const bool side2 = sponsors_side2(s, f);
+  const bool bonus_used = f.d[sponsors_bonus_used] != 0;
+  const int var = s.marine_worlds ? action_variant(s, p, kSponsors) : 0;
+  pop(s, fi);
+  if (s.marine_worlds && !bonus_used && (var == 1 || var == 3 || (var == 4 && !side2))) {
+    push_sponsors_bonus(s, p, var, side2, 1);
   }
-  return false;
 }
 
 void register_sponsors_action() {

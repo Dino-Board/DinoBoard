@@ -45,4 +45,23 @@ class HarmoniesGreedyHeuristic final : public IHeuristic {
 HARMONIES_FOR_EACH_VARIANT(HARMONIES_EXTERN_HarmoniesGreedyHeuristic)
 #undef HARMONIES_EXTERN_HarmoniesGreedyHeuristic
 
+template <int NPlayers = 2>
+class HarmoniesMixGreedyHeuristic final : public IHeuristic {
+ public:
+  explicit HarmoniesMixGreedyHeuristic(std::string instance_name = "greedy")
+      : name_(std::move(instance_name)) {}
+
+  std::string name() const override { return name_; }
+
+  HeuristicResult pick(IGameState& masked_state,
+                       const IBeliefTracker* tracker,
+                       const IGameRules& rules,
+                       std::uint64_t rng_seed) const override;
+
+ private:
+  std::string name_;
+};
+
+extern template class HarmoniesMixGreedyHeuristic<2>;
+
 }  // namespace board_ai::harmonies

@@ -12,7 +12,7 @@ namespace board_ai::arknova {
 
 int workers_needed(const Player& pl, int task) {
   int out = pl.workers_out[task];
-  int need = out == 0 ? 1 : out < 3 ? 2 : -1;
+  int need = out == 0 ? 1 : out == 1 ? 2 : -1;
   if (need < 0) return -1;
   return pl.active_workers() >= need ? need : -1;
 }
@@ -185,11 +185,11 @@ void task_options(const State& s, int p, int remaining, int used, bool side2, st
       out.push_back(opt(Head::reputation));
     } else if (task == kTaskPartnerZoo) {
       for (int c = 0; c < kNumContinents; ++c) {
-        if (can_take_partner_zoo(s, p, c)) out.push_back(opt(Head::partner_zoo, c));
+        if (can_take_partner_zoo(s, p, c, true)) out.push_back(opt(Head::partner_zoo, c));
       }
     } else if (task == kTaskUniversity) {
       for (int u = 0; u < kNumUniversities; ++u) {
-        if (can_take_university(s, p, u)) out.push_back(opt(Head::university, u));
+        if (can_take_university(s, p, u, true)) out.push_back(opt(Head::university, u));
       }
     } else {
       project_options(s, p, side2, out);
@@ -366,11 +366,11 @@ void run_task_effects(State& s, int p, const TaskEffects& e, Chance& ch) {
     return;
   }
   if (e.head == Head::partner_zoo) {
-    take_partner_zoo(s, p, e.arg, ch);
+    take_partner_zoo(s, p, e.arg, ch, true);
     return;
   }
   if (e.head == Head::university) {
-    take_university(s, p, e.arg, ch);
+    take_university(s, p, e.arg, ch, true);
     return;
   }
   const CardDef& pj = card(e.project);

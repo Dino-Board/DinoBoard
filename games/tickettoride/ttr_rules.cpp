@@ -36,18 +36,27 @@ void push_ticket_to_bottom(TicketToRideData& d, int tid, int rejecting_player = 
   }
 }
 
-int pop_ticket_from_top(TicketToRideData& d) {
+int pop_ticket_from_top(TicketToRideData& d, int actor) {
   if (d.ticket_deck_size <= 0) {
     throw std::logic_error("tickettoride: pop from empty ticket_deck");
   }
   const int idx = --d.ticket_deck_size;
   const int tid = d.ticket_deck[at(idx)];
   d.ticket_deck[at(idx)] = -1;
+  const int obs = 1 - actor;
+  const bool obs_saw_top =
+      (tid >= 0 && tid < kNumTickets && d.buried_above[at(obs)][at(tid)] == 0);
   for (int q = 0; q < kNumPlayers; ++q) {
     for (int t = 0; t < kNumTickets; ++t) {
       if (d.buried_above[at(q)][at(t)] >= 0) {
         d.buried_above[at(q)][at(t)] -= 1;
       }
+    }
+  }
+  if (tid >= 0 && tid < kNumTickets) {
+    d.buried_above[at(actor)][at(tid)] = -1;
+    if (obs_saw_top) {
+      d.buried_above[at(obs)][at(tid)] = -2;
     }
   }
   return tid;
@@ -764,6 +773,13 @@ void TicketToRideRules::do_action_fast_impl(IGameState& state, ActionId action,
       d.offered_tickets[at(actor)][at(i)] = -1;
     }
     d.ticket_count[at(actor)] += static_cast<std::int8_t>(kept);
+    const int obs = 1 - actor;
+    const std::int8_t new_status = (kept == k) ? -3 : -4;
+    for (int t = 0; t < kNumTickets; ++t) {
+      if (d.buried_above[at(obs)][at(t)] == -2) {
+        d.buried_above[at(obs)][at(t)] = new_status;
+      }
+    }
     finish_turn(st, actor, false);
     return;
   }
@@ -833,7 +849,7 @@ void TicketToRideRules::do_action_fast_impl(IGameState& state, ActionId action,
     if (k <= 0) throw std::invalid_argument("tickettoride: ticket deck empty");
     d.offered_tickets[at(actor)].fill(-1);
     for (int i = 0; i < k; ++i) {
-      const int tid = pop_ticket_from_top(d);
+      const int tid = pop_ticket_from_top(d, actor);
       d.offered_tickets[at(actor)][at(i)] = static_cast<std::int8_t>(tid);
     }
     // Sort offered tickets ascending so mask bits match canonical card order.

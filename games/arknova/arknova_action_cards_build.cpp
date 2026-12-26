@@ -64,11 +64,21 @@ void cards_options(State& s, int fi, std::vector<Option>& out) {
   if (mid_multi_snap || out.size() == n0) out.push_back(opt_skip());
 }
 
+void finish_cards(State& s, int fi, int p, int discard) {
+  pop(s, fi);
+  if (discard > 0 && s.players[p].hand_size > 0) {
+    int d = push(s, FrameKind::discard_hand, p);
+    frame(s, d).d[fd::discard_count] =
+        static_cast<std::int16_t>(std::min<int>(discard, s.players[p].hand_size));
+  }
+}
+
 void cards_apply(State& s, int fi, const Option& o, Chance& ch) {
   Frame& f = frame(s, fi);
   int p = f.player;
   if (o.head == Head::skip) {
-    pop(s, fi);
+    int discard = f.d[fd::cards_drawn] > 0 ? f.d[fd::cards_discard] : 0;
+    finish_cards(s, fi, p, discard);
     return;
   }
   if (o.head == Head::snap) {
@@ -99,12 +109,7 @@ void cards_apply(State& s, int fi, const Option& o, Chance& ch) {
     ++f.d[fd::cards_drawn];
   }
   if (f.d[fd::cards_drawn] >= f.d[fd::cards_draw]) {
-    int discard = f.d[fd::cards_discard];
-    pop(s, fi);
-    if (discard && s.players[p].hand_size) {
-      int d = push(s, FrameKind::discard_hand, p);
-      frame(s, d).d[fd::discard_count] = static_cast<std::int16_t>(discard);
-    }
+    finish_cards(s, fi, p, f.d[fd::cards_discard]);
   }
 }
 
@@ -247,7 +252,15 @@ void engineer_candidates(const State& s, int p, const Frame& f, Fn&& fn) {
   for (int i = 0; i < f.d[fd::build_built_n]; ++i) {
     auto kind = static_cast<BuildingKind>(f.d[fd::build_built + 2 * i]);
     int size = f.d[fd::build_built + 2 * i + 1];
-    if (!sr::engineer_kind(kind) || kBuildCostPerSpace * size > pl.money) continue;
+    bool seen = false;
+    for (int j = 0; j < i; ++j) {
+      if (f.d[fd::build_built + 2 * j] == static_cast<int>(kind) &&
+          f.d[fd::build_built + 2 * j + 1] == size) {
+        seen = true;
+        break;
+      }
+    }
+    if (seen || !sr::engineer_kind(kind) || kBuildCostPerSpace * size > pl.money) continue;
     PlacementQuery q;
     q.kind = kind;
     q.size = size;

@@ -4,13 +4,14 @@
   "num_tokens": 308,
   "token_dim": 64,
   "card_tokens": 304,
-  "d_model": 128,
-  "num_layers": 3,
-  "num_heads": 4,
-  "ffn_dim": 256,
+  "prefix_card_pool": true,
+  "d_model": 256,
+  "num_layers": 4,
+  "num_heads": 8,
+  "ffn_dim": 512,
   "head": [
-    128,
-    128
+    256,
+    256
   ],
   "activation": "relu",
   "training": {

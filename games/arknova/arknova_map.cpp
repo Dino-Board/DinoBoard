@@ -350,6 +350,7 @@ std::vector<CellMask> Zoo::legal_placements(const PlacementQuery& q) const {
   if (is_special(q.kind) && !q.ignore_unique_limit && count(q.kind)) return {};
   const Shape& base = q.shape ? *q.shape : standard_shape(q.kind, q.size);
   CellMask owned = covered();
+  CellMask covered_terrain = owned & ~def().buildable;
   CellMask occupied_adj = neighbor_mask(owned);
   CellMask kiosks = 0;
   if (q.kind == BuildingKind::kKiosk) {
@@ -368,6 +369,10 @@ std::vector<CellMask> Zoo::legal_placements(const PlacementQuery& q) const {
     if ((p.has_build2 && !q.build2) || p.on_border < q.min_border) continue;
     if (need_rock > p.rock || need_water > p.water) continue;
     if (p.cells & owned) continue;
+    if (covered_terrain) {
+      if (need_rock > 0 && adjacent_terrain(p.cells, Terrain::kRock) < need_rock) continue;
+      if (need_water > 0 && adjacent_terrain(p.cells, Terrain::kWater) < need_water) continue;
+    }
     if (first) {
       if (!p.on_border) continue;
     } else if (q.adjacent && !(p.cells & occupied_adj)) {
@@ -428,7 +433,17 @@ int Zoo::adjacent_terrain(CellMask cells, Terrain t) const {
   CellMask near = neighbor_mask(cells);
   const MapDef& md = def();
   int n = 0;
-  for (int c = 0; c < kMapCells; ++c) n += (near >> c & 1) && md.cells[c].terrain == t;
+  for (int c = 0; c < kMapCells; ++c) {
+    if (!(near >> c & 1) || md.cells[c].terrain != t) continue;
+    int owner = cell_owner[c];
+    bool uncovered = owner == kNoBuilding;
+    // Marine Worlds glossary: spaces covered by S279 Underwater Tunnel still count as water spaces.
+    if (!uncovered && t == Terrain::kWater) {
+      const Building& b = buildings[owner];
+      uncovered = b.kind == BuildingKind::kUnique && b.name != kNoCard && card(b.name).id == 279;
+    }
+    n += uncovered;
+  }
   return n;
 }
 

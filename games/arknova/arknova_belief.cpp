@@ -71,7 +71,7 @@ std::vector<std::uint8_t> known_cards(const ArknovaState& st, int observer, bool
   }
   for (int i = 0; i < s.stack_n; ++i) {
     const Frame& f = s.stack[i];
-    if (f.kind != FrameKind::ab_hunter && f.kind != FrameKind::ab_scuba) continue;
+    if (f.kind != FrameKind::ab_hunter) continue;
     for (int j = 0; j < f.d[fd::cards_n]; ++j) mark(f.d[fd::cards_list + j]);
   }
   for (int p = 0; p < kPlayers; ++p) {
@@ -107,9 +107,12 @@ HiddenHand hidden_hand(const ArknovaState& st, int observer) {
   // Hand cards the mover already named in the (public) prefix are in its hand.
   std::vector<std::uint8_t> named(static_cast<std::size_t>(num_cards()), 0);
   if (st.current_player() == q) {
+    const bool top_glide = s.stack_n > 0 && s.top().kind == FrameKind::ab_glide;
     for (ActionId a : st.prefix) {
-      for (int base : {atom::kHand, atom::kHandDiscard}) {
-        if (a >= base && a < base + num_cards()) named[static_cast<std::size_t>(a - base)] = 1;
+      if (a >= atom::kHand && a < atom::kHand + num_cards()) {
+        named[static_cast<std::size_t>(a - atom::kHand)] = 1;
+      } else if (top_glide && a >= atom::kHandDiscard && a < atom::kHandDiscard + num_cards()) {
+        named[static_cast<std::size_t>(a - atom::kHandDiscard)] = 1;
       }
     }
   }
@@ -401,6 +404,9 @@ AnyMap ArknovaBeliefTracker::pack_init_payload(const IGameState& gt_state, int p
     }
   }
   out["own_discard"] = std::any(std::move(own_discard));
+  if (perspective == st.current_player() && !st.prefix.empty()) {
+    out["own_prefix"] = std::any(std::vector<int>(st.prefix.begin(), st.prefix.end()));
+  }
   if (st.external_tracker_memory) {
     save_public_memory_payload(out, *st.external_tracker_memory);
   } else {
@@ -438,6 +444,14 @@ void ArknovaBeliefTracker::init(IGameState& state, int perspective, const AnyMap
   if (p == st.current_player() && !st.prefix.empty() && st.prefix[0] == atom::kHiddenHandCard &&
       valid_draft_card(st.draft_seen[p][4])) {
     st.prefix[0] = atom::kDraftCard + st.draft_seen[p][4];
+  }
+  if (p == st.current_player()) {
+    if (auto pit = payload.find("own_prefix"); pit != payload.end()) {
+      const std::vector<int> pv = viz::detail::any_to_int_vec(pit->second, "arknova own_prefix");
+      if (pv.size() == st.prefix.size()) {
+        for (std::size_t i = 0; i < pv.size(); ++i) st.prefix[i] = pv[i];
+      }
+    }
   }
   st.mark_core_stale();
 }
@@ -487,6 +501,28 @@ void ArknovaBeliefTracker::observe_public_event(int actor, ActionId action, cons
         mem_.active_discards[p] += cnt;
         mem_.last_dark_hand_before[p] = hb;
       }
+    } else if (ev.first == "public_discard") {
+      auto ait = ev.second.find("actor");
+      auto cit = ev.second.find("card");
+      if (ait == ev.second.end() || cit == ev.second.end()) continue;
+      const int p = any_to_int(ait->second, "arknova public_discard actor");
+      const int c = any_to_int(cit->second, "arknova public_discard card");
+      if (p >= 0 && p < kPlayers && valid_card(c)) {
+        const CardIdx ci = static_cast<CardIdx>(c);
+        const CardDef& cd = card(ci);
+        ++mem_.active_discards[p];
+        if (cd.type == CardType::kAnimal) {
+          ++mem_.discard_type[p][0];
+          if (cd.size >= 1 && cd.size <= 5) ++mem_.discard_animal_size[p][cd.size - 1];
+        } else if (cd.type == CardType::kSponsor) {
+          ++mem_.discard_type[p][1];
+        } else if (cd.type == CardType::kProject) {
+          ++mem_.discard_type[p][2];
+        }
+        const auto& ic = card_icons(ci);
+        for (int k = 0; k < kNumIcons; ++k) mem_.discard_icons[p][k] += ic[k];
+        mem_.discard_cost_sum[p] += std::max<int>(0, cd.cost);
+      }
     }
   }
 }
@@ -504,11 +540,20 @@ void ArknovaBeliefTracker::randomize_unseen(IGameState& state, int observer, std
   // heuristic decision of the same seat, for which the cached hands are stale.
   const bool learned = samples_observer_ == observer && samples_ && !samples_->empty() &&
                        st.state_hash_for_perspective(observer) == samples_state_;
+  const std::vector<ActionId> orig_prefix = st.prefix;
   constexpr int kMaxTries = 1000;
+  if (learned) {
+    for (int t = 0; t < kMaxTries; ++t) {
+      st.prefix = orig_prefix;
+      const HandSample* sample =
+          &(*samples_)[std::uniform_int_distribution<std::size_t>(0, samples_->size() - 1)(rng)];
+      sample_world(st, observer, sample, rng);
+      if (st.current_player() == observer || prefix_consistent(st)) return;
+    }
+  }
   for (int t = 0; t < kMaxTries; ++t) {
-    const HandSample* sample = nullptr;
-    if (learned) sample = &(*samples_)[std::uniform_int_distribution<std::size_t>(0, samples_->size() - 1)(rng)];
-    sample_world(st, observer, sample, rng);
+    st.prefix = orig_prefix;
+    sample_world(st, observer, nullptr, rng);
     if (st.current_player() == observer || prefix_consistent(st)) return;
   }
   throw std::runtime_error("arknova tracker: no sampled world fits the mover's chosen atoms");
@@ -568,6 +613,34 @@ void ArknovaBeliefTracker::sample_world(ArknovaState& st, int observer, const Ha
   } else {
     for (int i = 0; i < hidden_in_hand; ++i) st.hand[q][regular.draw(rng)] = 1;
   }
+  if (st.current_player() == q && !st.prefix.empty() &&
+      !(s.stack_n > 0 && s.top().kind == FrameKind::setup_draft)) {
+    bool has_hidden_disc = false;
+    std::vector<std::uint8_t> already_in_prefix(static_cast<std::size_t>(num_cards()), 0);
+    for (ActionId a : st.prefix) {
+      if (a == atom::kHiddenHandCard) {
+        has_hidden_disc = true;
+      } else if (a >= atom::kHand && a < atom::kHand + num_cards()) {
+        already_in_prefix[static_cast<std::size_t>(a - atom::kHand)] = 1;
+      } else if (a >= atom::kHandDiscard && a < atom::kHandDiscard + num_cards()) {
+        already_in_prefix[static_cast<std::size_t>(a - atom::kHandDiscard)] = 1;
+      }
+    }
+    if (has_hidden_disc) {
+      std::vector<int> cand;
+      for (int c = 0; c < num_cards(); ++c) {
+        if (st.hand[q][c] == 1 && !already_in_prefix[static_cast<std::size_t>(c)]) cand.push_back(c);
+      }
+      std::shuffle(cand.begin(), cand.end(), rng);
+      std::size_t idx = 0;
+      for (ActionId& a : st.prefix) {
+        if (a == atom::kHiddenHandCard && idx < cand.size()) {
+          a = atom::kHandDiscard + cand[idx++];
+        }
+      }
+      canonicalize_prefix(st);
+    }
+  }
   std::vector<int> tucked_cards = std::move(known_tucked_cards);
   tucked_cards.insert(tucked_cards.end(), split.tucked.begin(), split.tucked.end());
   for (int i = 0; i < tucked_left; ++i) tucked_cards.push_back(regular.draw(rng));
@@ -617,12 +690,20 @@ void ArknovaBeliefTracker::sample_world(ArknovaState& st, int observer, const Ha
   }
   std::fill(&st.private_cards[q][0][0], &st.private_cards[q][0][0] + kPrivateFrames * kPrivateCards, kEmptySlot);
   std::vector<int> frames = private_frames_of(s, q);
+  std::size_t overflow_at = frames.size() * static_cast<std::size_t>(kPrivateCards);
   for (std::size_t k = 0; k < frames.size(); ++k) {
     const Frame& f = s.stack[frames[k]];
     int n_off, list_off;
     private_list_offsets(f.kind, &n_off, &list_off);
     Pool& pool = f.kind == FrameKind::ab_resist ? endgame : regular;
-    for (int j = 0; j < f.d[n_off]; ++j) st.private_cards[q][k][j] = static_cast<std::int16_t>(pool.draw(rng));
+    for (int j = 0; j < f.d[n_off]; ++j) {
+      const auto drawn_c = static_cast<std::int16_t>(pool.draw(rng));
+      if (j < kPrivateCards) {
+        st.private_cards[q][k][j] = drawn_c;
+      } else if (overflow_at < static_cast<std::size_t>(kPrivateFrames * kPrivateCards)) {
+        (&st.private_cards[q][0][0])[overflow_at++] = drawn_c;
+      }
+    }
   }
   std::fill(st.final_known[q], st.final_known[q] + kFinalKnown, kEmptySlot);
   std::fill(st.draft_pool[q], st.draft_pool[q] + kDraftSlots, kEmptySlot);
@@ -884,11 +965,12 @@ void ArknovaBeliefFeatureExtractor::extract(const IGameState& masked_state, int 
   const std::vector<std::uint8_t> known = known_cards(st, me, false);
   std::array<std::uint8_t, kCardSlots> named_by_opp{};
   if (st.current_player() == q) {
+    const bool top_glide = s.stack_n > 0 && s.top().kind == FrameKind::ab_glide;
     for (ActionId a : st.prefix) {
-      for (int base : {atom::kHand, atom::kHandDiscard}) {
-        if (a >= base && a < base + num_cards()) {
-          named_by_opp[static_cast<std::size_t>(a - base)] = 1;
-        }
+      if (a >= atom::kHand && a < atom::kHand + num_cards()) {
+        named_by_opp[static_cast<std::size_t>(a - atom::kHand)] = 1;
+      } else if (top_glide && a >= atom::kHandDiscard && a < atom::kHandDiscard + num_cards()) {
+        named_by_opp[static_cast<std::size_t>(a - atom::kHandDiscard)] = 1;
       }
     }
   }
@@ -1135,8 +1217,8 @@ void ArknovaBeliefFeatureExtractor::extract(const IGameState& masked_state, int 
     tok[58] = static_cast<float>(cd.req[kReqPartnerZoo]) / 3.0f;
     tok[59] = cd.req[kReqAnimalsII] ? 1.0f : 0.0f;
     tok[60] = cd.req[kReqSponsorsII] ? 1.0f : 0.0f;
-    tok[61] = static_cast<float>(cd.req[kReqAppeal]) / 30.0f;
-    tok[62] = static_cast<float>(cd.req[kReqReputation]) / 15.0f;
+    tok[61] = cd.req[kReqAppeal] ? static_cast<float>(cd.max_appeal) / 50.0f : 0.0f;
+    tok[62] = cd.req[kReqReputation] ? static_cast<float>(cd.min_reputation) / static_cast<float>(kReputationMax) : 0.0f;
     tok[63] = static_cast<float>(cd.req[kReqUniversity]) / 3.0f;
   }
 

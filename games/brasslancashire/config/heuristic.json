@@ -1,0 +1,21 @@
+{
+  "_doc": "rule_v1 implements complete macro-action rollout evaluation for Brass: Lancashire across all 16 atomic sub-phases (retained hand quality, canal/rail network links, industry flips & coal/iron/cotton market tempo, era retention, DCM crash expectation, and loan discipline).",
+  "named": {
+    "rule_v1": {
+      "type": "rule"
+    },
+    "random": {
+      "type": "rule"
+    }
+  },
+  "selectors": {
+    "eval_vs_heuristic": {
+      "name": "rule_v1",
+      "temperature": 0.0
+    },
+    "web": {
+      "name": "rule_v1",
+      "temperature": 0.0
+    }
+  }
+}

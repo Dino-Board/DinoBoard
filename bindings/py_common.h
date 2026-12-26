@@ -306,10 +306,12 @@ inline py::dict sample_to_py(const runtime::SelfplaySample& s, bool compact = fa
       d["z_values"] = to_ndarray(s.z_values);
       d["policy_action_ids"] = to_ndarray(s.policy_action_ids);
       d["policy_action_visits"] = to_ndarray(s.policy_action_visits);
+      d["policy_action_q_values"] = to_ndarray(s.policy_action_q_values);
     } else {
       d["z_values"] = s.z_values;
       d["policy_action_ids"] = s.policy_action_ids;
       d["policy_action_visits"] = s.policy_action_visits;
+      d["policy_action_q_values"] = to_ndarray(s.policy_action_q_values);
     }
     if (s.full_search) {
       if (compact_fp16) {
@@ -326,6 +328,7 @@ inline py::dict sample_to_py(const runtime::SelfplaySample& s, bool compact = fa
     d["z_values"] = s.z_values;
     d["policy_action_ids"] = s.policy_action_ids;
     d["policy_action_visits"] = s.policy_action_visits;
+    d["policy_action_q_values"] = s.policy_action_q_values;
     d["features"] = s.features;
     d["legal_mask"] = s.legal_mask;
   }
@@ -729,7 +732,7 @@ inline const std::unordered_set<std::string>& arena_seat_reserved_keys() {
       "uct2_arrival_visits", "temperature", "opponent_selection",
       "tail_solve_enabled", "tail_solve_depth_limit", "tail_solve_node_budget",
       "tail_solve_auxiliary_weight", "safe_mode", "top_k", "leaf_batch_size",
-      "belief_model_path",
+      "belief_model_path", "encoder_variant", "variant",
   };
   return k;
 }

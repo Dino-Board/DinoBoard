@@ -74,6 +74,69 @@
         "tail_solve_enabled": false
       },
       "notes": "Dedicated 3.0s Gumbel optimum for 4M CPO-KLENT checkpoint (jx5_klent): sharper KLENT prior pairs with c_scale=1.0."
+    },
+    "tok_v2_4p_2v2_puct": {
+      "status": "timed_puct_baseline",
+      "variant": "splendor_tok_v2_4p_2v2",
+      "model": "games/splendor/model/splendor_tok_v2_4p_2v2.onnx",
+      "belief_model": "games/splendor/model/splendor_belief_tok_v2_4p_2v2.onnx",
+      "budget_mode": "wall_clock_ms",
+      "time_limit_ms": 3000,
+      "simulation_ceiling": 1000000,
+      "world_cap": 64,
+      "c_puct": 1.4,
+      "fpu_reduction": 0.2,
+      "opponent_selection": "puct",
+      "temperature": 0.0,
+      "gpu": {
+        "leaf_batch_size": 64,
+        "prefer_fp16": true
+      },
+      "cpu": {
+        "leaf_batch_size": 32,
+        "intra_op_num_threads": 8
+      },
+      "search": {},
+      "endgame_solver": {
+        "tail_solve_enabled": false,
+        "note": "Must keep tail_solve disabled in imperfect-information online play (hidden deck reserves can trigger false 1-world ProvenWin)."
+      },
+      "notes": "4p 2v2 3.0s PUCT gatekeeper baseline (c_puct=1.4, world_cap=64) with 9x90 autoregressive Token-Transformer belief network."
+    },
+    "tok_v2_4p_2v2_gumbel": {
+      "status": "calibrated_3s_gumbel",
+      "variant": "splendor_tok_v2_4p_2v2",
+      "model": "games/splendor/model/splendor_tok_v2_4p_2v2.onnx",
+      "belief_model": "games/splendor/model/splendor_belief_tok_v2_4p_2v2.onnx",
+      "budget_mode": "wall_clock_ms",
+      "time_limit_ms": 3000,
+      "simulation_ceiling": 1000000,
+      "world_cap": 64,
+      "c_puct": 1.4,
+      "fpu_reduction": 0.2,
+      "opponent_selection": "puct",
+      "temperature": 0.0,
+      "gpu": {
+        "leaf_batch_size": 256,
+        "prefer_fp16": true
+      },
+      "cpu": {
+        "leaf_batch_size": 32,
+        "intra_op_num_threads": 8
+      },
+      "search": {
+        "algorithm": "gumbel",
+        "gumbel_num_considered": 16,
+        "gumbel_c_visit": 50.0,
+        "gumbel_c_scale": 0.5,
+        "gumbel_batch_slices": true,
+        "gumbel_noise": false
+      },
+      "endgame_solver": {
+        "tail_solve_enabled": false,
+        "note": "Must keep tail_solve disabled in imperfect-information online play (hidden deck reserves can trigger false 1-world ProvenWin)."
+      },
+      "notes": "Candidate 4p 2v2 3.0s bare-Gumbel profile (c_scale=0.5, m=16, w=64, batch_slices=true); gatekeep against tok_v2_4p_2v2_puct after training."
     }
   }
 }

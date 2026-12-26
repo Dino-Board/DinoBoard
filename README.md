@@ -44,29 +44,39 @@ algorithm walkthrough.
 
 ---
 
-## Games
+## Games (25)
 
 | Game | Type | 2p | 3p | 4p | Web UI |
 |------|------|----|----|----|--------|
 | TicTacToe | perfect info | ✓ | — | — | ✓ |
 | Quoridor | perfect info | ✓ | — | — | ✓ |
 | Azul | random | ✓ | ✗ | ✗ | ✓ |
-| Splendor | random + light hidden info | ✓ | ✗ | ✗ | ✓ |
+| Splendor (incl. 4p 2v2) | random + light hidden info | ✓ | ✓ | ✓ | ✓ |
 | Love Letter | random + hidden info | ✓ | ✓ | ✓ | ✓ |
-| Coup | bluff | ✓ | ✗ | ✓ | ✓ |
+| Coup | bluff | ✓ | ✓ | ✓ | ✓ |
 | 6 nimmt! | simultaneous + hidden info | ✓ | ✗ | ✗ | ✓ |
 | Liar's Dice | bluff | ✓ | ✓ | ✓ | ✓ |
-| Harmonies | random | ✓ | ✗ | ✗ | ✓ |
+| Harmonies (Side A/B & Pulse) | random | ✓ | ✗ | ✗ | ✓ |
 | Jaipur | random + hidden info | ✓ | — | — | ✓ |
 | Carcassonne | random + hidden info | ✓ | — | — | ✓ |
 | Maskmen | hidden info | — | ✓ | ✗ | ✓ |
-| Ark Nova | random + hidden info | ✓ | — | — | — |
-| Brass: Birmingham | random + hidden info | ✗ | — | — | — |
-| The Castles of Burgundy | random (dice + bag draw) | ✓ | — | — | ✓ |
-| Forest Shuffle | random + hidden info | ✓ | — | — | — |
-| 7 Wonders Duel (Pantheon + Agora) | random + hidden info | ✗ | — | — | — |
+| Ark Nova (Base + Marine Worlds) | random + hidden info | ✓ | — | — | — |
+| Brass: Birmingham | random + hidden info | ✓ | — | — | — |
+| The Castles of Burgundy (2019 & 1st Ed.) | random (dice + bag draw) | ✓ | — | — | ✓ |
+| Forest Shuffle (Base / Alpine + Woodland Edge) | random + hidden info | ✓ | — | — | — |
+| 7 Wonders Duel (Base / Pantheon + Agora) | random + hidden info | ✓ | — | — | ✓ |
+| Ticket to Ride | random + hidden info | ✓ | — | — | ✓ |
+| Sea Salt & Paper (Base / Salt + Pepper) | random + hidden info | ✓ | — | — | — |
+| Wingspan (BGA Competitive / Full 180) | random + hidden info | ✓ | — | — | — |
+| Brass: Lancashire | random + hidden info | ✓ | ✓ | ✓ | — |
+| Castle Combo (Base + Out of the Woods) | random + hidden info | ✓ | — | — | — |
+| Terraforming Mars | random + hidden info | ✗ | — | — | — |
+| Lost Ruins of Arnak (Bird / Snake Temple) | random + hidden info | ✓ | — | — | — |
+| The White Castle | random + hidden info | ✗ | ✗ | ✗ | — |
 
-> Cell legend: ✓ = trained network available (or built-in Web UI), ✗ = supported variant without a trained network yet, — = not supported / no built-in Web UI.
+> Cell legend: ✓ = trained network available (or built-in Web UI), ✗ = supported variant (C++ rules engine & encoder ready) without a trained network yet, — = not supported / no built-in Web UI.
+>
+> Notable variants & models: **Splendor** includes 4p 2v2 partnership (`splendor_tok_v2_4p_2v2` + belief); **Harmonies** supports Side A/B mix & Nature's Pulse (`harmonies_mix` / `harmonies_pulse`); **Carcassonne** ships `carcassonne_rtok_v2` with an exact endgame solver; **Ark Nova** covers Marine Worlds (`arknova_mw`) and BGA maps with a 3-layer `type_pool` encoder and autoregressive Transformer belief; **The Castles of Burgundy** supports both 2019 and 2011 1st editions (`burgundy_v2_fix`); **Forest Shuffle**, **7 Wonders Duel**, and **Sea Salt & Paper** (`base`/`salt`/`pepper`/`full`) train unified expansion-mix networks; **Wingspan** supports BGA competitive and `wingspan_full180`.
 
 ---
 
@@ -155,4 +165,4 @@ schema. Two structural mismatches don't fit:
 - [docs/INFERENCE_OPTIMIZATION.md](docs/INFERENCE_OPTIMIZATION.md) — ONNX opset 17, fused attention, CUDA Graphs, IoBinding & FP16 sidecar
 - [docs/FRAMEWORK_DESIGN_RATIONALE.md](docs/FRAMEWORK_DESIGN_RATIONALE.md) — design motivation
 - [docs/experiments/](docs/experiments/README.md) — reproducible experiment bundles (Splendor KLENT 1h & 12h, CRN Gumbel 4-game tuning, Gumbel/world_cap Q-fluctuation analysis, Harmonies multi-action search)
-- `docs/games/<game>_api.md` — per-game API integration docs (including `brass_api.md`, `burgundy_api.md`, `forestshuffle_api.md`, `sevenwondersduel_api.md`)
+- `docs/games/<game>_api.md` — per-game API integration specifications (`docs/games/*.md`, including `arknova_api.md`, `brass_api.md`, `burgundy_api.md`, `forestshuffle_api.md`, `sevenwondersduel_api.md`, `tickettoride_api.md`, `thewhitecastle_api.md`)

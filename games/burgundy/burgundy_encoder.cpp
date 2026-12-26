@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
+#include <functional>
 #include <numeric>
 #include <stdexcept>
 
@@ -330,6 +332,232 @@ inline void extract_active_dice(const BurgundyData& d, int seat, int* out_d0, in
   } else if (b > 0) {
     *out_d0 = b;
   }
+}
+
+inline bool is_chain_placer_tid(int tid) {
+  return tid >= 0 && (tile_color(tid) == kColCastle ||
+                      (tile_color(tid) == kColBuilding && tile_building(tid) == kBldTownHall));
+}
+
+struct V3StoragePlan {
+  int cur_round_dice = 0;
+  int rem_total_game_dice = 0;
+  int in_flight_placements = 0;
+  int max_placements_left = 0;
+  int non_chain_assigned = 0;
+  int dead_storage_count = 0;
+  int realizable_storage_vp = 0;
+  int sellable_goods_net_vp = 0;
+  int full_proj_vp = 0;
+  std::array<bool, kStorageCap> assigned{{false, false, false}};
+  std::array<int, kStorageCap> assigned_total_vp{{0, 0, 0}};
+  std::array<BurgundyData, kStorageCap> pre_d{};
+  std::array<uint64_t, kStorageCap> pre_frontier{};
+  std::array<PlayerBoardSummary, kStorageCap> pre_sum{};
+  PlayerState final_vps{};
+};
+
+void v3_marginal_tile_vp(const BurgundyData& cur_d, int seat, int tid, int h,
+                         int* out_real_vp, int* out_order_score, bool* out_completes_color) {
+  const auto& cur_ps = cur_d.players[at(seat)];
+  const auto& topo = board_topology(cur_d.board_for(seat));
+  // preview_placement_immediate_vp already includes color-completion bonus (5/2)
+  const int imm_vp = BurgundyRules::preview_placement_immediate_vp(cur_d, seat, tid, h);
+  PlayerState after_ps = cur_ps;
+  after_ps.duchy[at(h)] = static_cast<int8_t>(tid);
+  after_ps.filled_mask |= (uint64_t{1} << h);
+  const int col = tile_color(tid);
+  const uint64_t col_mask = topo.color_mask[at(col)];
+  const bool completes_color = ((after_ps.filled_mask & col_mask) == col_mask) &&
+                               (cur_d.color_bonus_claimed[at(col)] < 2);
+  if (completes_color) after_ps.bonus_tiles_count += 1;
+  if (col == kColKnowledge) {
+    const int k = tile_knowledge(tid);
+    if (k >= 1 && k <= kNumKnowledge) after_ps.knowledge_mask |= (uint32_t{1} << (k - 1));
+  }
+  const int k_delta =
+      BurgundyRules::compute_endgame_knowledge_vp(after_ps, cur_d.is_1st_edition) -
+      BurgundyRules::compute_endgame_knowledge_vp(cur_ps, cur_d.is_1st_edition);
+  const int real_vp = imm_vp + k_delta;
+  int active_k_bonus = 0;
+  if (col == kColKnowledge) {
+    const int k = tile_knowledge(tid);
+    if (k >= 1 && k <= 14) {
+      active_k_bonus = static_cast<int>(
+          std::lround(12.0f * estimate_knowledge_value(cur_ps, k, cur_d.phase, cur_d.is_1st_edition)));
+    }
+  }
+  *out_real_vp = real_vp;
+  *out_order_score = real_vp + active_k_bonus;
+  *out_completes_color = completes_color;
+}
+
+void v3_apply_virtual_place(BurgundyData& vd, int seat, int tid, int h, bool completes_color) {
+  auto& vps = vd.players[at(seat)];
+  vps.duchy[at(h)] = static_cast<int8_t>(tid);
+  vps.filled_mask |= (uint64_t{1} << h);
+  const int col = tile_color(tid);
+  if (completes_color && col >= 0 && col < kNumColors) {
+    vps.bonus_tiles_count += 1;
+    vd.color_bonus_claimed[at(col)] += 1;
+  }
+  if (col == kColKnowledge) {
+    const int k = tile_knowledge(tid);
+    if (k >= 1 && k <= kNumKnowledge) vps.knowledge_mask |= (uint32_t{1} << (k - 1));
+  }
+}
+
+V3StoragePlan compute_v3_storage_plan(const BurgundyData& d, int seat) {
+  V3StoragePlan plan;
+  const auto& ps = d.players[at(seat)];
+  const int sbid = d.board_for(seat);
+  const auto& stopo = board_topology(sbid);
+
+  if (d.current_player == seat) {
+    plan.cur_round_dice = (d.dice[at(seat)][0] > 0 ? 1 : 0) + (d.dice[at(seat)][1] > 0 ? 1 : 0);
+  } else if (d.turn_in_round == 0 && d.round_order[1] == seat) {
+    plan.cur_round_dice = 2;
+  }
+  const int future_rounds = std::max(0, (4 - d.phase) * 5 + (4 - d.round));
+  plan.rem_total_game_dice = std::max(0, 2 * future_rounds + plan.cur_round_dice);
+
+  int in_flight_pending_placements = 0;
+  int in_flight_warehouse = 0;
+  if (d.current_player == seat) {
+    for (int p = 0; p < d.pending_len; ++p) {
+      const int kind = d.pending[at(p)].kind;
+      if (kind == kPendPlaceHex || kind == kPendTownHall) ++in_flight_pending_placements;
+      else if (kind == kPendWarehouse) ++in_flight_warehouse;
+    }
+    plan.in_flight_placements = std::max(0, static_cast<int>(d.free_actions)) + in_flight_pending_placements;
+  }
+  plan.max_placements_left =
+      (d.phase < 4) ? 99 : (2 * std::max(0, 4 - d.round) + plan.cur_round_dice + plan.in_flight_placements);
+
+  BurgundyData vd = d;
+  PlayerState& vps = vd.players[at(seat)];
+  int rem_budget = plan.max_placements_left;
+  int assigned_warehouses = 0;
+
+  // 1) Prioritize active kPendPlaceHex slot for current_player
+  const PendingFrame& top_pf = d.top_pending();
+  if (d.current_player == seat && top_pf.kind == kPendPlaceHex &&
+      top_pf.param0 >= 0 && top_pf.param0 < kStorageCap &&
+      ps.storage[at(top_pf.param0)] >= 0 && rem_budget >= 1) {
+    const int s = top_pf.param0;
+    const int stid = ps.storage[at(s)];
+    const int scol = tile_color(stid);
+    const uint64_t v_frontier = compute_frontier_mask(vps, stopo);
+    uint64_t cand = v_frontier & stopo.color_mask[at(scol)];
+    int best_h = -1, best_order = -1000000, best_real = 0;
+    bool best_comp_col = false;
+    while (cand) {
+      const int h = __builtin_ctzll(cand);
+      cand &= (cand - 1);
+      if (!BurgundyRules::can_place_tile_on_hex(vps, sbid, stid, h)) continue;
+      int rvp = 0, osc = 0;
+      bool ccol = false;
+      v3_marginal_tile_vp(vd, seat, stid, h, &rvp, &osc, &ccol);
+      if (best_h < 0 || osc > best_order) {
+        best_h = h;
+        best_order = osc;
+        best_real = rvp;
+        best_comp_col = ccol;
+      }
+    }
+    if (best_h >= 0) {
+      plan.pre_d[at(s)] = vd;
+      plan.pre_frontier[at(s)] = v_frontier;
+      plan.pre_sum[at(s)] = summarize_player_board(vps, stopo);
+      plan.assigned[at(s)] = true;
+      plan.assigned_total_vp[at(s)] = best_real;
+      plan.realizable_storage_vp += best_real;
+      v3_apply_virtual_place(vd, seat, stid, best_h, best_comp_col);
+      if (scol == kColBuilding && tile_building(stid) == kBldWarehouse) ++assigned_warehouses;
+      if (!is_chain_placer_tid(stid)) {
+        --rem_budget;
+        ++plan.non_chain_assigned;
+      }
+    }
+  }
+
+  // 2) Multi-pass greedy virtual placement over remaining storage slots
+  for (int pass = 0; pass < kStorageCap && rem_budget >= 1; ++pass) {
+    const uint64_t v_frontier = compute_frontier_mask(vps, stopo);
+    int best_s = -1, best_h = -1, best_score = -1000000, best_real = 0;
+    bool best_comp_col = false;
+    for (int s = 0; s < kStorageCap; ++s) {
+      const int stid = ps.storage[at(s)];
+      if (stid < 0 || plan.assigned[at(s)]) continue;
+      const int scol = tile_color(stid);
+      const int chain_bonus = is_chain_placer_tid(stid) ? 1000 : 0;
+      uint64_t cand = v_frontier & stopo.color_mask[at(scol)];
+      while (cand) {
+        const int h = __builtin_ctzll(cand);
+        cand &= (cand - 1);
+        if (!BurgundyRules::can_place_tile_on_hex(vps, sbid, stid, h)) continue;
+        int rvp = 0, osc = 0;
+        bool ccol = false;
+        v3_marginal_tile_vp(vd, seat, stid, h, &rvp, &osc, &ccol);
+        const int sc = chain_bonus + osc;
+        if (best_s < 0 || sc > best_score) {
+          best_s = s;
+          best_h = h;
+          best_score = sc;
+          best_real = rvp;
+          best_comp_col = ccol;
+        }
+      }
+    }
+    if (best_s < 0) break;
+    const int stid = ps.storage[at(best_s)];
+    plan.pre_d[at(best_s)] = vd;
+    plan.pre_frontier[at(best_s)] = v_frontier;
+    plan.pre_sum[at(best_s)] = summarize_player_board(vps, stopo);
+    plan.assigned[at(best_s)] = true;
+    plan.assigned_total_vp[at(best_s)] = best_real;
+    plan.realizable_storage_vp += best_real;
+    v3_apply_virtual_place(vd, seat, stid, best_h, best_comp_col);
+    if (tile_color(stid) == kColBuilding && tile_building(stid) == kBldWarehouse) ++assigned_warehouses;
+    if (!is_chain_placer_tid(stid)) {
+      --rem_budget;
+      ++plan.non_chain_assigned;
+    }
+  }
+
+  for (int s = 0; s < kStorageCap; ++s) {
+    if (ps.storage[at(s)] >= 0 && !plan.assigned[at(s)]) ++plan.dead_storage_count;
+  }
+  plan.final_vps = vps;
+
+  // 3) Remaining sellable goods net VP within remaining action budget
+  const int total_actions_for_place_or_sell =
+      plan.rem_total_game_dice +
+      (d.current_player == seat ? std::max(0, static_cast<int>(d.free_actions)) : 0) +
+      in_flight_pending_placements;
+  const int rem_dice_for_goods =
+      std::max(0, total_actions_for_place_or_sell - plan.non_chain_assigned) +
+      in_flight_warehouse + assigned_warehouses;
+  std::array<int, kNumGoodsColors> gains{};
+  int ng = 0;
+  for (int c = 0; c < kNumGoodsColors; ++c) {
+    const int cnt = ps.goods[at(c)];
+    if (cnt <= 0) continue;
+    const int k25_gain = ps.has_k(25) ? cnt : 0;
+    const int k15_gain = (ps.has_k(15) && ps.sold_goods[at(c)] == 0) ? (d.is_1st_edition ? 3 : 2) : 0;
+    const int net_gain = cnt + 1 + k25_gain + k15_gain;
+    if (net_gain > 0) gains[at(ng++)] = net_gain;
+  }
+  std::sort(gains.begin(), gains.begin() + ng, std::greater<int>());
+  const int take_k = std::min(ng, std::min(6, rem_dice_for_goods));
+  for (int i = 0; i < take_k; ++i) plan.sellable_goods_net_vp += gains[at(i)];
+
+  int unsold = 0;
+  for (int c = 0; c < kNumGoodsColors; ++c) unsold += ps.goods[at(c)];
+  const int eg_k_vp = BurgundyRules::compute_endgame_knowledge_vp(ps, d.is_1st_edition);
+  const int proj_vp = ps.vp + unsold + ps.silver + (ps.workers / 2) + eg_k_vp;
+  plan.full_proj_vp = proj_vp + plan.realizable_storage_vp + plan.sellable_goods_net_vp;
+  return plan;
 }
 
 }  // namespace
@@ -790,6 +1018,43 @@ std::string BurgundyTokenEncoder::layout_json() {
 void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int perspective_player,
                                            const IBeliefTracker* /*tracker*/,
                                            std::vector<float>* out) const {
+  encode_features_impl(masked_state, perspective_player, out, EncoderMode::kV2);
+}
+
+void BurgundyTokenEncoderV2Surgical::encode_features(const IGameState& masked_state,
+                                                     int perspective_player,
+                                                     const IBeliefTracker* /*tracker*/,
+                                                     std::vector<float>* out) const {
+  encode_features_impl(masked_state, perspective_player, out, EncoderMode::kV2Surgical);
+}
+
+BurgundyTokenEncoderV3::BurgundyTokenEncoderV3() {
+  layout_v3_ = *BurgundyTokenEncoder::token_layout();
+  layout_v3_.token_dim = kTokenDim;
+  layout_v3_.relation_key_column = kRelKeyCol;
+  layout_v3_.relation_link_column = kRelLinkCol;
+}
+
+std::string BurgundyTokenEncoderV3::layout_json() {
+  return "{\"token_dim\":88,\"header\":7,"
+         "\"header_fields\":[\"valid\",\"entity\",\"anchor\",\"type\",\"grp\",\"q\",\"r\"],"
+         "\"num_heads\":5,\"relation_key_column\":84,\"relation_link_column\":85,"
+         "\"relation_link_count\":3,\"relation_max_id\":64,"
+         "\"token_positions\":true,\"graph_sparse_mask\":false,"
+         "\"types\":[\"global\",\"player\",\"depot_goods\",\"depot_tile\","
+         "\"black_tile\",\"storage_tile\",\"own_hex\",\"opp_hex\"]}";
+}
+
+void BurgundyTokenEncoderV3::encode_features(const IGameState& masked_state, int perspective_player,
+                                             const IBeliefTracker* /*tracker*/,
+                                             std::vector<float>* out) const {
+  encode_features_impl(masked_state, perspective_player, out, EncoderMode::kV3);
+}
+
+void BurgundyTokenEncoder::encode_features_impl(const IGameState& masked_state, int perspective_player,
+                                                std::vector<float>* out, EncoderMode mode) {
+  const bool v3_mode = (mode == EncoderMode::kV3);
+  const bool surgical_v2_mode = (mode == EncoderMode::kV2Surgical);
   const auto& st = checked_cast<BurgundyState>(masked_state);
   const auto& d = st.data;
   const int me = perspective_player;
@@ -804,14 +1069,61 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
   const PlayerBoardSummary me_sum = summarize_player_board(me_ps, me_topo);
   const PlayerBoardSummary opp_sum = summarize_player_board(opp_ps, opp_topo);
 
+  V3StoragePlan me_plan, opp_plan;
+  uint64_t me_final_frontier = 0;
+  std::array<std::array<bool, kStorageCap>, 2> suppress_frontier_dup{{
+      {{false, false, false}},
+      {{false, false, false}},
+  }};
+  if (v3_mode || surgical_v2_mode) {
+    me_plan = compute_v3_storage_plan(d, me);
+    opp_plan = compute_v3_storage_plan(d, opp);
+    if (v3_mode) {
+      me_final_frontier = compute_frontier_mask(me_plan.final_vps, me_topo);
+    }
+    if (surgical_v2_mode) {
+      for (int side = 0; side < 2; ++side) {
+        const int seat = (side == 0) ? me : opp;
+        const auto& ps = d.players[at(seat)];
+        const auto& psum = (side == 0) ? me_sum : opp_sum;
+        const auto& splan = (side == 0) ? me_plan : opp_plan;
+        for (int s = 0; s < kStorageCap; ++s) {
+          const int tid = ps.storage[at(s)];
+          if (tid >= 0 &&
+              eval_tile_fast(d, seat, tid, psum.frontier_mask).legal_hexes > 0 &&
+              !splan.assigned[at(s)]) {
+            suppress_frontier_dup[at(side)][at(s)] = true;
+          }
+        }
+      }
+    }
+  }
+  auto can_place_on_me_final = [&](int tid_check) -> bool {
+    if (tid_check < 0) return false;
+    const int c = tile_color(tid_check);
+    uint64_t cand = me_final_frontier & me_topo.color_mask[at(c)];
+    while (cand) {
+      const int h = __builtin_ctzll(cand);
+      cand &= (cand - 1);
+      if (BurgundyRules::can_place_tile_on_hex(me_plan.final_vps, d.board_for(me), tid_check, h)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const int tok_dim = v3_mode ? BurgundyTokenEncoderV3::kTokenDim : kTokenDim;
+  const int rel_key_col = v3_mode ? BurgundyTokenEncoderV3::kRelKeyCol : kRelKeyCol;
+  const int rel_link_col = v3_mode ? BurgundyTokenEncoderV3::kRelLinkCol : kRelLinkCol;
+
   out->clear();
-  out->reserve(105 * kTokenDim);
+  out->reserve(105 * static_cast<size_t>(tok_dim));
 
   auto push_token = [&](int entity_id, int anchor_1based, int type_id,
                         int pos_grp, int pos_q, int pos_r,
                         int rel_key, int link0, int link1, int link2) -> float* {
     const size_t off = out->size();
-    out->resize(off + kTokenDim, 0.0f);
+    out->resize(off + static_cast<size_t>(tok_dim), 0.0f);
     float* row = out->data() + off;
     row[0] = 1.0f;
     row[1] = static_cast<float>(entity_id);
@@ -820,11 +1132,11 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
     row[4] = static_cast<float>(pos_grp);
     row[5] = static_cast<float>(pos_q);
     row[6] = static_cast<float>(pos_r);
-    row[kRelKeyCol] = static_cast<float>(rel_key);
-    row[kRelLinkCol] = static_cast<float>(link0);
-    row[kRelLinkCol + 1] = static_cast<float>(link1);
-    row[kRelLinkCol + 2] = static_cast<float>(link2);
-    return row + kHeader;  // 69 floats [0..68]
+    row[rel_key_col] = static_cast<float>(rel_key);
+    row[rel_link_col] = static_cast<float>(link0);
+    row[rel_link_col + 1] = static_cast<float>(link1);
+    row[rel_link_col + 2] = static_cast<float>(link2);
+    return row + kHeader;  // 69 floats [0..68] in V2, 77 floats [0..76] in V3
   };
 
   int me_d0 = 0, me_d1 = 0, opp_d0 = 0, opp_d1 = 0;
@@ -1004,6 +1316,16 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
     f[67] = (ps.silver >= 2 && (d.current_player != seat || !d.bought_this_turn)) ? 1.0f : 0.0f;
     int proj_vp = ps.vp + unsold + ps.silver + (ps.workers / 2) + eg_k_vp;
     f[68] = clampf(static_cast<float>(proj_vp) / 220.0f, 0.0f, 1.5f);
+    if (v3_mode) {
+      const auto& plan = (idx == 0) ? me_plan : opp_plan;
+      const auto& other_plan = (idx == 0) ? opp_plan : me_plan;
+      f[69] = clampf(static_cast<float>(plan.rem_total_game_dice) / 20.0f, 0.0f, 1.5f);
+      f[70] = static_cast<float>(plan.dead_storage_count) / 3.0f;
+      f[71] = clampf(static_cast<float>(plan.realizable_storage_vp) / 40.0f, 0.0f, 1.5f);
+      f[72] = clampf(static_cast<float>(plan.sellable_goods_net_vp) / 25.0f, 0.0f, 1.5f);
+      f[73] = clampf(static_cast<float>(plan.full_proj_vp) / 220.0f, 0.0f, 1.5f);
+      f[74] = clampf(static_cast<float>(plan.full_proj_vp - other_plan.full_proj_vp) / 60.0f, -1.0f, 1.0f);
+    }
   }
 
   // ---- 3. DepotGoods / ColorHub tokens (type 2, 6 tokens, rel_key = 1+dep, link0 = 7+dep) ----
@@ -1151,6 +1473,12 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
                                    BurgundyRules::can_buy_tile_now(d, me) &&
                                    me_ps.has_k(6) && (me_ps.silver >= 2 || me_ps.workers >= 2);
       f[57] = (can_buy_dep_now && mr.legal_hexes > 0) ? 1.0f : 0.0f;
+      if (v3_mode) {
+        const bool dead_take =
+            !can_place_on_me_final(tid) ||
+            (!is_chain_placer_tid(tid) && (me_plan.rem_total_game_dice + me_plan.in_flight_placements < 2));
+        f[58] = dead_take ? 1.0f : 0.0f;
+      }
     }
   }
 
@@ -1192,6 +1520,12 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
                                    BurgundyRules::can_buy_tile_now(d, me) &&
                                    (me_ps.silver >= 2 || (me_ps.has_k(6) && me_ps.workers >= 2));
       f[57] = (can_buy_blk_now && mr.legal_hexes > 0) ? 1.0f : 0.0f;
+      if (v3_mode) {
+        const bool dead_take =
+            !can_place_on_me_final(tid) ||
+            (!is_chain_placer_tid(tid) && (me_plan.rem_total_game_dice + me_plan.in_flight_placements < 1));
+        f[58] = dead_take ? 1.0f : 0.0f;
+      }
     }
   }
 
@@ -1213,29 +1547,104 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
       f[1] = (side == 0) ? 1.0f : 0.0f;
       f[65] = is_1st_f;
       if (tid >= 0) {
-        write_tile_identity_v2(f, 2, tid, ps, other_ps, psum, osum, d.phase, d.is_1st_edition);
-        f[66] = compute_tile_edition_vp_delta(tid, ps, d.phase, d.is_1st_edition);
-        auto r = eval_tile_fast(d, seat, tid, psum.frontier_mask);
-        f[36] = clampf(static_cast<float>(r.legal_hexes) / 4.0f, 0.0f, 1.0f);
-        f[37] = clampf(static_cast<float>(r.best_vp) / 25.0f, 0.0f, 1.5f);
-        f[42] = r.completes_area ? 1.0f : 0.0f;
-        f[43] = r.completes_color_bonus ? 1.0f : 0.0f;
-        f[44] = clampf(static_cast<float>(r.legal_hexes) / 6.0f, 0.0f, 1.0f);
-        if (side == 0) {
-          int min_w0 = 99, min_w1 = 99;
-          uint64_t cand = psum.frontier_mask & me_topo.color_mask[at(col)];
-          while (cand) {
-            int h = __builtin_ctzll(cand);
-            cand &= (cand - 1);
-            if (!BurgundyRules::can_place_tile_on_hex(ps, d.board_for(me), tid, h)) continue;
-            if (me_free) min_w0 = 0;
-            else if (me_d0 > 0) min_w0 = std::min(min_w0, BurgundyRules::placement_workers_needed(ps, tid, h, me_d0, false));
-            if (!me_free && me_d1 > 0) min_w1 = std::min(min_w1, BurgundyRules::placement_workers_needed(ps, tid, h, me_d1, false));
+        if (!v3_mode) {
+          if (surgical_v2_mode && suppress_frontier_dup[at(side)][at(s)]) {
+            write_tile_identity_v2(f, 2, tid, ps, other_ps, psum, osum, d.phase, d.is_1st_edition);
+            if (col == kColBuilding) {
+              f[2 + 14] = 0.0f;
+              f[2 + 15] = 0.0f;
+            } else if (col == kColLivestock) {
+              f[2 + 11] = 0.0f;
+            } else if (col == kColKnowledge) {
+              f[2 + 32] = 0.0f;
+              f[2 + 33] = 0.0f;
+              f[66] = 0.0f;
+            }
+            f[36] = f[37] = f[38] = f[39] = 0.0f;
+            f[42] = f[43] = f[44] = 0.0f;
+            if (side == 0 && pf.kind == kPendDiscardForTile) f[41] = 1.0f;
+          } else {
+            write_tile_identity_v2(f, 2, tid, ps, other_ps, psum, osum, d.phase, d.is_1st_edition);
+            f[66] = compute_tile_edition_vp_delta(tid, ps, d.phase, d.is_1st_edition);
+            auto r = eval_tile_fast(d, seat, tid, psum.frontier_mask);
+            f[36] = clampf(static_cast<float>(r.legal_hexes) / 4.0f, 0.0f, 1.0f);
+            f[37] = clampf(static_cast<float>(r.best_vp) / 25.0f, 0.0f, 1.5f);
+            f[42] = r.completes_area ? 1.0f : 0.0f;
+            f[43] = r.completes_color_bonus ? 1.0f : 0.0f;
+            f[44] = clampf(static_cast<float>(r.legal_hexes) / 6.0f, 0.0f, 1.0f);
+            if (side == 0) {
+              int min_w0 = 99, min_w1 = 99;
+              uint64_t cand = psum.frontier_mask & me_topo.color_mask[at(col)];
+              while (cand) {
+                int h = __builtin_ctzll(cand);
+                cand &= (cand - 1);
+                if (!BurgundyRules::can_place_tile_on_hex(ps, d.board_for(me), tid, h)) continue;
+                if (me_free) min_w0 = 0;
+                else if (me_d0 > 0) min_w0 = std::min(min_w0, BurgundyRules::placement_workers_needed(ps, tid, h, me_d0, false));
+                if (!me_free && me_d1 > 0) min_w1 = std::min(min_w1, BurgundyRules::placement_workers_needed(ps, tid, h, me_d1, false));
+              }
+              if (min_w0 <= ps.workers) f[38] = 1.0f - 0.25f * static_cast<float>(min_w0);
+              if (min_w1 <= ps.workers) f[39] = 1.0f - 0.25f * static_cast<float>(min_w1);
+              if (pf.kind == kPendPlaceHex && pf.param0 == s) f[40] = 1.0f;
+              if (pf.kind == kPendDiscardForTile) f[41] = 1.0f;
+            }
           }
-          if (min_w0 <= ps.workers) f[38] = 1.0f - 0.25f * static_cast<float>(min_w0);
-          if (min_w1 <= ps.workers) f[39] = 1.0f - 0.25f * static_cast<float>(min_w1);
-          if (pf.kind == kPendPlaceHex && pf.param0 == s) f[40] = 1.0f;
-          if (pf.kind == kPendDiscardForTile) f[41] = 1.0f;
+        } else {
+          const auto& splan = (side == 0) ? me_plan : opp_plan;
+          if (!splan.assigned[at(s)]) {
+            write_tile_identity_v2(f, 2, tid, ps, other_ps, psum, osum, d.phase, d.is_1st_edition);
+            const uint64_t all_empty = (~ps.filled_mask) & ((uint64_t{1} << kNumHexes) - 1);
+            const bool phase_ad_nonfrontier_live =
+                (d.phase < 4) &&
+                (eval_tile_fast(d, seat, tid, psum.frontier_mask).legal_hexes == 0) &&
+                (eval_tile_fast(d, seat, tid, all_empty).legal_hexes > 0);
+            if (phase_ad_nonfrontier_live) {
+              f[66] = compute_tile_edition_vp_delta(tid, ps, d.phase, d.is_1st_edition);
+              if (side == 0 && pf.kind == kPendDiscardForTile) f[41] = 1.0f;
+            } else {
+              // Zero out synergy/value fields for dead/excess storage tiles
+              f[2 + 14] = 0.0f;
+              f[2 + 15] = 0.0f;
+              f[2 + 11] = 0.0f;
+              if (col == kColKnowledge) {
+                f[2 + 32] = 0.0f;
+                f[2 + 33] = 0.0f;
+                f[66] = 0.0f;
+              }
+              if (side == 0 && pf.kind == kPendDiscardForTile) f[41] = 1.0f;
+              f[45] = 1.0f;  // is_dead_or_excess
+            }
+          } else {
+            const auto& pre_d = splan.pre_d[at(s)];
+            const auto& pre_vps = pre_d.players[at(seat)];
+            const auto& pre_psum = splan.pre_sum[at(s)];
+            const uint64_t pre_front = splan.pre_frontier[at(s)];
+            write_tile_identity_v2(f, 2, tid, pre_vps, other_ps, pre_psum, osum, d.phase, d.is_1st_edition);
+            f[66] = compute_tile_edition_vp_delta(tid, pre_vps, d.phase, d.is_1st_edition);
+            auto r = eval_tile_fast(pre_d, seat, tid, pre_front);
+            f[36] = clampf(static_cast<float>(r.legal_hexes) / 4.0f, 0.0f, 1.0f);
+            f[37] = clampf(static_cast<float>(r.best_vp) / 25.0f, 0.0f, 1.5f);
+            f[42] = r.completes_area ? 1.0f : 0.0f;
+            f[43] = r.completes_color_bonus ? 1.0f : 0.0f;
+            f[44] = clampf(static_cast<float>(r.legal_hexes) / 6.0f, 0.0f, 1.0f);
+            if (side == 0) {
+              int min_w0 = 99, min_w1 = 99;
+              uint64_t cand = pre_front & me_topo.color_mask[at(col)];
+              while (cand) {
+                int h = __builtin_ctzll(cand);
+                cand &= (cand - 1);
+                if (!BurgundyRules::can_place_tile_on_hex(pre_vps, d.board_for(me), tid, h)) continue;
+                if (me_free) min_w0 = 0;
+                else if (me_d0 > 0) min_w0 = std::min(min_w0, BurgundyRules::placement_workers_needed(pre_vps, tid, h, me_d0, false));
+                if (!me_free && me_d1 > 0) min_w1 = std::min(min_w1, BurgundyRules::placement_workers_needed(pre_vps, tid, h, me_d1, false));
+              }
+              if (min_w0 <= pre_vps.workers) f[38] = 1.0f - 0.25f * static_cast<float>(min_w0);
+              if (min_w1 <= pre_vps.workers) f[39] = 1.0f - 0.25f * static_cast<float>(min_w1);
+              if (pf.kind == kPendPlaceHex && pf.param0 == s) f[40] = 1.0f;
+              if (pf.kind == kPendDiscardForTile) f[41] = 1.0f;
+            }
+            f[46] = clampf(static_cast<float>(splan.assigned_total_vp[at(s)]) / 30.0f, 0.0f, 1.5f);
+          }
         }
       }
     }
@@ -1322,22 +1731,50 @@ void BurgundyTokenEncoder::encode_features(const IGameState& masked_state, int p
         }
       } else {
         // Per-slot storage placement preview [43..51] for BOTH OwnHex & OppHex!
-        if (frontier) {
+        if (!v3_mode) {
+          if (frontier) {
+            bool any_st = false;
+            for (int s = 0; s < kStorageCap; ++s) {
+              if (surgical_v2_mode && suppress_frontier_dup[at(side)][at(s)]) continue;
+              int stid = ps.storage[at(s)];
+              if (stid < 0) continue;
+              if (BurgundyRules::can_place_tile_on_hex(ps, sbid, stid, h)) {
+                any_st = true;
+                f[43 + s * 3 + 0] = 1.0f;
+                int mw = 99;
+                if (sfree) mw = 0;
+                else {
+                  if (sd0 > 0) mw = std::min(mw, BurgundyRules::placement_workers_needed(ps, stid, h, sd0, false));
+                  if (sd1 > 0) mw = std::min(mw, BurgundyRules::placement_workers_needed(ps, stid, h, sd1, false));
+                }
+                if (mw <= ps.workers) f[43 + s * 3 + 1] = 1.0f - 0.25f * static_cast<float>(mw);
+                int ivp = BurgundyRules::preview_placement_immediate_vp(d, seat, stid, h);
+                f[43 + s * 3 + 2] = clampf(static_cast<float>(ivp) / 25.0f, 0.0f, 1.5f);
+              }
+            }
+            if (side == 0) f[34] = any_st ? 1.0f : 0.0f;
+          }
+        } else {
+          const auto& splan = (side == 0) ? me_plan : opp_plan;
           bool any_st = false;
           for (int s = 0; s < kStorageCap; ++s) {
+            if (!splan.assigned[at(s)]) continue;
+            if ((splan.pre_frontier[at(s)] & (uint64_t{1} << h)) == 0) continue;
             int stid = ps.storage[at(s)];
             if (stid < 0) continue;
-            if (BurgundyRules::can_place_tile_on_hex(ps, sbid, stid, h)) {
+            const auto& pre_d = splan.pre_d[at(s)];
+            const auto& pre_vps = pre_d.players[at(seat)];
+            if (BurgundyRules::can_place_tile_on_hex(pre_vps, sbid, stid, h)) {
               any_st = true;
               f[43 + s * 3 + 0] = 1.0f;
               int mw = 99;
               if (sfree) mw = 0;
               else {
-                if (sd0 > 0) mw = std::min(mw, BurgundyRules::placement_workers_needed(ps, stid, h, sd0, false));
-                if (sd1 > 0) mw = std::min(mw, BurgundyRules::placement_workers_needed(ps, stid, h, sd1, false));
+                if (sd0 > 0) mw = std::min(mw, BurgundyRules::placement_workers_needed(pre_vps, stid, h, sd0, false));
+                if (sd1 > 0) mw = std::min(mw, BurgundyRules::placement_workers_needed(pre_vps, stid, h, sd1, false));
               }
-              if (mw <= ps.workers) f[43 + s * 3 + 1] = 1.0f - 0.25f * static_cast<float>(mw);
-              int ivp = BurgundyRules::preview_placement_immediate_vp(d, seat, stid, h);
+              if (mw <= pre_vps.workers) f[43 + s * 3 + 1] = 1.0f - 0.25f * static_cast<float>(mw);
+              int ivp = BurgundyRules::preview_placement_immediate_vp(pre_d, seat, stid, h);
               f[43 + s * 3 + 2] = clampf(static_cast<float>(ivp) / 25.0f, 0.0f, 1.5f);
             }
           }

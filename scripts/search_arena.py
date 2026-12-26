@@ -48,14 +48,85 @@ if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
 from arena_utils import (  # noqa: E402
+    PlayerSpec,
     atomic_write_json,
     bootstrap_bradley_terry,
     calibrate_agents_abba,
+    infer_compatible_encoder_variant,
     load_agents,
+    normalize_seat_config,
     paired_score_stats,
+    parse_player_spec,
     resolve_max_plies,
     run_arena_tasks,
 )
+
+
+def _resolve_agents_from_args(
+    args,
+    requested_names: list[str] | None = None,
+) -> dict[str, dict]:
+    """Load agents from `--agents` JSON, repeatable `--player` specs, or `--model-a`/`--model-b`."""
+    agents: dict[str, dict] = {}
+    if getattr(args, "agents", None):
+        names_to_load = requested_names if requested_names else (args.names or None)
+        agents.update(load_agents(args.agents, names_to_load, game=args.game))
+
+    shared_defaults: dict = {}
+    if getattr(args, "sims", None) is not None:
+        shared_defaults["simulations"] = int(args.sims)
+    if getattr(args, "world_cap", None) is not None:
+        shared_defaults["world_cap"] = int(args.world_cap)
+    if getattr(args, "c_puct", None) is not None:
+        shared_defaults["c_puct"] = float(args.c_puct)
+    if getattr(args, "leaf_batch_size", None) is not None:
+        shared_defaults["leaf_batch_size"] = int(args.leaf_batch_size)
+
+    for idx, raw_spec in enumerate(getattr(args, "player", None) or []):
+        ps: PlayerSpec = parse_player_spec(
+            raw_spec, game=args.game, default_name=f"player_{idx}"
+        )
+        seat = dict(shared_defaults)
+        seat.update(ps.to_seat_config(game=args.game))
+        name = ps.name
+        if name in agents:
+            name = f"{name}_{idx}"
+        agents[name] = seat
+
+    model_a = getattr(args, "model_a", None)
+    model_b = getattr(args, "model_b", None)
+    if model_a or model_b:
+        if not (model_a and model_b):
+            raise SystemExit("--model-a and --model-b must be specified together")
+        for tag, mp, bp, vp, nm in (
+            ("a", model_a, getattr(args, "belief_a", None), getattr(args, "variant_a", None), getattr(args, "name_a", None)),
+            ("b", model_b, getattr(args, "belief_b", None), getattr(args, "variant_b", None), getattr(args, "name_b", None)),
+        ):
+            seat = dict(shared_defaults)
+            seat["model_path"] = mp
+            seat.setdefault("temperature", 0.0)
+            eff_bp = bp or getattr(args, "belief", None) or ""
+            if eff_bp:
+                seat["belief_model_path"] = eff_bp
+            if vp:
+                seat["encoder_variant"] = vp
+            seat = normalize_seat_config(args.game, seat)
+            label = nm or Path(mp).stem
+            if label in agents:
+                label = f"{label}_{tag}"
+            agents[label] = seat
+
+    if not agents:
+        raise SystemExit(
+            "Provide either `--agents <json> --names ...`, repeatable `--player <spec>`, "
+            "or `--model-a <onnx> --model-b <onnx>`."
+        )
+    if requested_names:
+        missing = [n for n in requested_names if n not in agents]
+        if missing:
+            raise KeyError(f"agents not found: {missing} (available: {list(agents)})")
+        return {n: agents[n] for n in requested_names}
+    return agents
 
 
 def run_tasks(tasks, args, threads, max_plies):
@@ -74,7 +145,7 @@ def run_tasks(tasks, args, threads, max_plies):
 
 def calibrate(args):
     try:
-        agents = load_agents(args.agents, args.names)
+        agents = _resolve_agents_from_args(args, list(args.names) if args.names else None)
     except KeyError as exc:
         raise SystemExit(str(exc))
     max_plies = resolve_max_plies(args.game, args.max_plies)
@@ -143,17 +214,22 @@ def _should_futility_stop(
 
 
 def match(args):
-    req_names = list(args.names)
+    req_names = list(args.names) if args.names else None
     anchor_name = args.anchor
-    if anchor_name is not None:
+    if anchor_name is not None and req_names is not None:
         if anchor_name in req_names:
             req_names = [anchor_name] + [n for n in req_names if n != anchor_name]
         else:
             req_names = [anchor_name] + req_names
     try:
-        agents = load_agents(args.agents, req_names)
+        agents = _resolve_agents_from_args(args, req_names)
     except KeyError as exc:
         raise SystemExit(str(exc))
+    if anchor_name is not None and req_names is None:
+        if anchor_name not in agents:
+            raise SystemExit(f"--anchor {anchor_name!r} not in agents {list(agents)}")
+        ordered = [anchor_name] + [n for n in agents if n != anchor_name]
+        agents = {n: agents[n] for n in ordered}
     names = list(agents)
     n = len(names)
     if n < 2:
@@ -323,8 +399,26 @@ def match(args):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("mode", choices=["calibrate", "match"])
-    p.add_argument("--agents", required=True)
-    p.add_argument("--names", nargs="+", required=True)
+    p.add_argument("--agents", default=None, help="JSON file mapping agent names to seat configs")
+    p.add_argument("--names", nargs="+", default=None, help="Agent names to load from --agents")
+    p.add_argument("--player", action="append", default=None,
+                   help="Inline player spec (repeatable): e.g. "
+                        "'name=v1,model=games/forestshuffle/model/forestshuffle_2p.onnx,"
+                        "belief=games/forestshuffle/model/forestshuffle_belief_2p.onnx,"
+                        "variant=forestshuffle_v1,sims=1000,world_cap=32'")
+    p.add_argument("--model-a", default=None, help="Shorthand seat A ONNX path")
+    p.add_argument("--model-b", default=None, help="Shorthand seat B ONNX path")
+    p.add_argument("--name-a", default=None, help="Display name for --model-a")
+    p.add_argument("--name-b", default=None, help="Display name for --model-b")
+    p.add_argument("--belief", default=None, help="Shared belief ONNX path for --model-a/--model-b")
+    p.add_argument("--belief-a", default=None, help="Belief ONNX path for --model-a")
+    p.add_argument("--belief-b", default=None, help="Belief ONNX path for --model-b")
+    p.add_argument("--variant-a", default=None, help="Explicit encoder_variant for --model-a")
+    p.add_argument("--variant-b", default=None, help="Explicit encoder_variant for --model-b")
+    p.add_argument("--sims", type=int, default=None, help="Default simulations for --player / --model-a / --model-b")
+    p.add_argument("--world-cap", type=int, default=None, help="Default world_cap for --player / --model-a / --model-b")
+    p.add_argument("--c-puct", type=float, default=None, help="Default c_puct for --player / --model-a / --model-b")
+    p.add_argument("--leaf-batch-size", type=int, default=None, help="Default leaf_batch_size for --player / --model-a / --model-b")
     p.add_argument("--game", required=True, help="Game ID (e.g. burgundy, splendor_tok, harmonies)")
     p.add_argument("--games", type=int, default=4, help="calibrate: games per agent (even for symmetric A-B-B-A)")
     p.add_argument("--no-abba", action="store_true", help="calibrate: run agents sequentially instead of A-B-B-A")

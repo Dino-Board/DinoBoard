@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Phase 4A unit tests for 96-dim FP16-aligned WingspanEncoder + RelationBias + TokenTransformerNet."""
+"""Phase 4A unit tests for 112-dim FP16-aligned WingspanEncoder + RelationBias + TokenTransformerNet."""
 
 from __future__ import annotations
 
@@ -20,10 +20,10 @@ from training.model import (
     padded_token_count,
 )
 
-TOKEN_DIM = 96
-REL_KEY_COL = 90
-REL_LINK_COL = 91
-REL_LINK_COUNT = 5
+TOKEN_DIM = 112
+REL_KEY_COL = 105
+REL_LINK_COL = 106
+REL_LINK_COUNT = 6
 REL_MAX_ID = 64
 
 TOK_GLOBAL = 0
@@ -466,3 +466,428 @@ def test_96d_tactical_upgrades_opp_known_hand_setup_pending_reroll_predator_and_
         if found_opp_kh:
             break
     assert found_opp_kh, "Expected kTokOppKnownHandBird after opponent tray draw!"
+
+
+def test_112d_unseen_pool_white_bonus_ev_maybe_hand_reroll_gift_and_full_game_vp():
+    # 1) Unseen pool stats & analytical white_draw2_keep1_bonus_ev + full-game projected VP
+    sess = eng.GameSession("wingspan", seed=1201)
+    rng = random.Random(1201)
+    while sess.get_state_dict()["phase"] == 0:
+        sess.apply_action(rng.choice(sess.get_legal_actions()))
+
+    # Find a kPowerDrawBonusKeep bird (white bonus draw) — e.g. Bell's Vireo / Great Egret / etc.
+    # Put bird #134 (or check via hand_has_bird) or check unseen_bonuses count changes.
+    tok0 = _as_tokens(sess._encode(0)["features"])
+    g0 = tok0[tok0[:, 3].astype(np.int64) == TOK_GLOBAL][0]
+    p0 = tok0[tok0[:, 3].astype(np.int64) == TOK_PLAYER][0]
+    # f[86..100] -> cols 90..104 in [0, 1]
+    assert np.all((g0[90:105] >= 0.0) & (g0[90:105] <= 1.0))
+    # unseen_bonuses / 26.0 in col 104 (> 0)
+    assert g0[104] > 0.0
+    # white_draw2_keep1_bonus_ev[me] / 8.0 in player col 82 (f[78]) > 0
+    assert p0[82] > 0.0
+    # true_full_game_projected_vp (f[75], col 79) >= remaining-round total_projected_vp (f[55], col 59)
+    assert p0[79] >= p0[59]
+
+    # Marking 2 more bonuses as public discarded reduces g[104] (unseen_bonuses)
+    for bn in range(26):
+        if sess._read_field("bonus_has_card", [0, bn]) == 0:
+            sess._force_write_field("bonus_known_discarded", [bn], 1)
+            break
+    tok1 = _as_tokens(sess._encode(0)["features"])
+    g1 = tok1[tok1[:, 3].astype(np.int64) == TOK_GLOBAL][0]
+    assert g1[104] < g0[104] or g0[104] == 0.0
+
+    # 2) Feeder free-reroll gifting (f[24], col 28) vs pending_can_reroll (f[23], col 27)
+    sess._force_write_field("phase", [], 1)  # kPhaseMainTurn (pending_count=0, pending_can_reroll=0)
+    sess._force_write_field("pending_count", [], 0)
+    sess._force_write_field("pending_can_reroll", [], 0)
+    sess._force_write_field("feeder_count", [], 3)
+    sess._force_write_field("feeder_dice", [0], 0)
+    sess._force_write_field("feeder_dice", [1], 1)
+    sess._force_write_field("feeder_dice", [2], 1)
+    tok_f = _as_tokens(sess._encode(0)["features"])
+    ff = tok_f[tok_f[:, 3].astype(np.int64) == TOK_FEEDER_FACE]
+    assert ff[0, 26] == pytest.approx(0.0)  # can_reroll_feeder == 0
+    assert ff[0, 27] == pytest.approx(0.0)  # pending_can_reroll == 0
+    assert ff[0, 28] == pytest.approx(1.0)  # taking face 0 gifts free reroll!
+    assert ff[1, 28] == pytest.approx(0.0)  # taking face 1 does not
+
+    # 3) 2P green goal zero-out trap (f[35], col 39)
+    sess._force_write_field("goal_board_type", [], 0)  # kGoalBoardGreen
+    sess._force_write_field("round", [], 1)
+    sess._force_write_field("round_goals", [1], 4)  # Birds in Forest
+    sess._force_write_field("hab_count", [0, 0], 0)
+    tok_rg = _as_tokens(sess._encode(0)["features"])
+    rg = tok_rg[tok_rg[:, 3].astype(np.int64) == TOK_ROUND_GOAL]
+    assert rg[1, 39] == pytest.approx(1.0)  # green zero-out trap active for round 1
+    assert rg[1, 44] > 0.0  # f[40] exact 2nd-place VP value > 0
+
+    # 4) hand_maybe_public opponent tokens with survival_prob & tucks_since_take
+    sess_m = eng.GameSession("wingspan", seed=1205)
+    rng_m = random.Random(1205)
+    while sess_m.get_state_dict()["phase"] == 0:
+        sess_m.apply_action(rng_m.choice(sess_m.get_legal_actions()))
+    # Pick an unused bird and mark it as hand_maybe_public for opp=1 (and ensure hand_count[1] >= 1)
+    used = set()
+    for p in (0, 1):
+        for b in range(180):
+            if sess_m._read_field("hand_has_bird", [p, b]) == 1:
+                used.add(b)
+    cand_b = next(b for b in range(180) if b not in used)
+    sess_m._force_write_field("hand_count", [1], max(1, sess_m._read_field("hand_count", [1])))
+    sess_m._force_write_field("hand_maybe_public", [1, cand_b], 1)
+    tok_m = _as_tokens(sess_m._encode(0)["features"])
+    opp_m = tok_m[(tok_m[:, 3].astype(np.int64) == TOK_OPP_KNOWN_HAND_BIRD) & (tok_m[:, 1].astype(np.int64) == 1 + cand_b)]
+    assert opp_m.shape[0] == 1
+    assert opp_m[0, 65] == pytest.approx(0.0)  # is_certain = 0
+    assert opp_m[0, 66] == pytest.approx(1.0)  # is_maybe = 1
+    assert opp_m[0, 67] == pytest.approx(0.75)  # default heuristic survival_prob without belief memory
+    # Verify kTokTrayOrDisplayBird links both me & opp habitats via rel_links without me_hab<->opp_hab leak
+    trays = tok_m[tok_m[:, 3].astype(np.int64) == TOK_TRAY_DISPLAY]
+    assert trays.shape[0] >= 1
+    for row in trays:
+        rlinks = set(row[REL_LINK_COL : REL_LINK_COL + REL_LINK_COUNT].astype(np.int64).tolist())
+        assert any(1 <= x <= 3 for x in rlinks) and any(4 <= x <= 6 for x in rlinks)
+
+
+def _build_endgame_critical_session(
+    hand_birds: list[int],
+    tray_birds: list[int],
+    *,
+    cubes_me: int = 1,
+    cubes_opp: int = 1,
+    played_last: bool = False,
+    terminal: bool = False,
+    goal3: int = 4,
+    use_forester: bool = True,
+    food_vec: list[int] | None = None,
+) -> eng.GameSession:
+    """Build a Round-4 critical board: Forest 4/5 (1 empty slot, egg_cost=2), Grass 5/5, Wet 5/5.
+
+    Birds 81 (Great Crested Flycatcher, 5 VP, Forest-only, Inv+Fruit),
+          48 (Cassin's Finch, 4 VP, Forest-only, Seed+Fruit),
+          51 (Cerulean Warbler, 4 VP, Forest-only, Inv+Seed),
+          33 (Blue Jay, 3 VP, Forest-only, Seed+Wild),
+          46 (Carolina Chickadee, 2 VP, Forest-only, Inv+Seed).
+    """
+    board_forest_only = [0, 17]  # Acorn Woodpecker, Baltimore Oriole -> 2 Forester matches
+    board_forest_multi = [4, 12]  # American Crow, Anna's Hummingbird -> non-Forester Forest birds
+    grass_birds = [5, 6, 15, 36, 37]
+    wet_birds = [1, 2, 3, 7, 9]
+
+    s = eng.GameSession("wingspan", seed=1337)
+    rng = random.Random(1337)
+    while s.get_state_dict()["phase"] == 0:
+        s.apply_action(rng.choice(s.get_legal_actions()))
+    s._force_write_field("round", [], 3)
+    s._force_write_field("phase", [], 1)  # kPhaseMainTurn
+    s._force_write_field("turn_owner", [], 0)
+    s._force_write_field("cubes_left", [0], 0 if (played_last or terminal) else cubes_me)
+    s._force_write_field("cubes_left", [1], 0 if terminal else cubes_opp)
+    s._force_write_field("terminal", [], 1 if terminal else 0)
+    s._force_write_field("round_goals", [3], goal3)
+
+    for bn in range(26):
+        s._force_write_field("bonus_has_card", [0, bn], 1 if (use_forester and bn == 11) else 0)
+    s._force_write_field("bonus_count", [0], 1 if use_forester else 0)
+
+    for p in (0, 1):
+        for h in range(3):
+            for c in range(5):
+                s._force_write_field("slot_bird", [p, h, c], -1)
+                s._force_write_field("slot_eggs", [p, h, c], 0)
+                s._force_write_field("slot_cached", [p, h, c], 0)
+                s._force_write_field("slot_tucked", [p, h, c], 0)
+
+    f0 = board_forest_only + board_forest_multi + ([48] if played_last else [])
+    s._force_write_field("hab_count", [0, 0], len(f0))
+    s._force_write_field("hab_count", [0, 1], 5)
+    s._force_write_field("hab_count", [0, 2], 5)
+    for c, b in enumerate(f0):
+        s._force_write_field("slot_bird", [0, 0, c], b)
+    for c, b in enumerate(grass_birds):
+        s._force_write_field("slot_bird", [0, 1, c], b)
+    for c, b in enumerate(wet_birds):
+        s._force_write_field("slot_bird", [0, 2, c], b)
+    if not played_last:
+        s._force_write_field("slot_eggs", [0, 0, 0], 2)
+
+    opp_f = [10, 20, 24, 32]
+    opp_g = [38, 40, 41, 49, 52]
+    opp_w = [11, 14, 16, 19, 21]
+    s._force_write_field("hab_count", [1, 0], 4)
+    s._force_write_field("hab_count", [1, 1], 5)
+    s._force_write_field("hab_count", [1, 2], 5)
+    for c, b in enumerate(opp_f):
+        s._force_write_field("slot_bird", [1, 0, c], b)
+    for c, b in enumerate(opp_g):
+        s._force_write_field("slot_bird", [1, 1, c], b)
+    for c, b in enumerate(opp_w):
+        s._force_write_field("slot_bird", [1, 2, c], b)
+    s._force_write_field("slot_eggs", [1, 0, 0], 2)
+
+    if food_vec is None:
+        food_vec = [0, 0, 0, 0, 0] if played_last else [1, 1, 0, 1, 0]
+    for fd, val in enumerate(food_vec):
+        s._force_write_field("food", [0, fd], val)
+        s._force_write_field("food", [1, fd], 2)
+
+    for b in range(180):
+        s._force_write_field("hand_has_bird", [0, b], 0)
+    for b in hand_birds:
+        s._force_write_field("hand_has_bird", [0, b], 1)
+    s._force_write_field("hand_count", [0], len(hand_birds))
+
+    for i in range(3):
+        s._force_write_field("tray_birds", [i], tray_birds[i])
+    return s
+
+
+def test_three_layer_per_card_facts_and_order_invariance():
+    # Section 4.1: Two competing cards can BOTH enter the single empty Forest slot while budget allows ONLY ONE.
+    # 1) Hand competition: 48 (4 VP, Forest-only, Seed+Fruit) & 51 (4 VP, Forest-only, Inv+Seed)
+    s_hand = _build_endgame_critical_session([48, 51], [10, 20, 24], cubes_me=1, cubes_opp=1)
+    tok_h = _as_tokens(s_hand._encode(0)["features"])
+    hb = tok_h[tok_h[:, 3].astype(np.int64) == TOK_HAND_BIRD][:, 4:]
+    assert hb.shape[0] == 2
+
+    # Layer 1 independent facts remain truthful (=1) on BOTH competing cards (never zeroed for Policy!)
+    assert np.all(hb[:, 47] == 1.0)  # playable_anywhere
+    assert np.all(hb[:, 48] == 1.0)  # playable_hab[Forest]
+    assert np.all(hb[:, 51] == 1.0)  # food_affordable
+    assert np.all(hb[:, 57] > 0.0)   # b_cnt (Forester matches)
+    assert np.all(hb[:, 58] == 1.0)  # cur_g (Round-4 Forest goal)
+
+    # Layer 2 plan flags select exactly ONE winner
+    assert float(hb[:, 71].sum()) == pytest.approx(1.0)  # in_budget_plan
+    assert float(hb[:, 70].sum()) == pytest.approx(1.0)  # in_immediate_budget_plan
+    assert float(hb[:, 72].sum()) == pytest.approx(1.0)  # !in_budget_plan
+    win_h = hb[hb[:, 71] == 1.0]
+    lose_h = hb[hb[:, 71] == 0.0]
+    assert win_h.shape[0] == 1 and lose_h.shape[0] == 1
+    # Layer 3 deduplicated preview yields are strictly 0.0 on the runner-up
+    for col in (56, 60, 62, 69, 86):
+        assert lose_h[0, col] == pytest.approx(0.0, abs=1e-7), f"Hand runner-up leaked L3 col f[{col}]"
+    assert win_h[0, 56] > 0.0 and win_h[0, 62] > 0.0 and win_h[0, 69] > 0.0
+
+    # 2) Tray competition + strict order invariance across tray permutations (equal-VP tiebreak 48 vs 51):
+    # cubes_me=2 gives 1 draw + 1 play budget for 1 tray bird into the single empty Forest slot.
+    tray_perms = [
+        [48, 51, 10],
+        [51, 48, 10],
+        [10, 51, 48],
+    ]
+    ref_tray_by_ent: dict[int, np.ndarray] | None = None
+    ref_tray_l3_sum: np.ndarray | None = None
+    ref_player: np.ndarray | None = None
+
+    for perm in tray_perms:
+        s_tr = _build_endgame_critical_session([], perm, cubes_me=3, cubes_opp=3, food_vec=[1, 1, 0, 1, 0])
+        # Keep Grassland/Wetland at 1 bird so best_row_yield < tray bird net_vp/2 (2-turn draw+play)
+        s_tr._force_write_field("hab_count", [0, 1], 1)
+        s_tr._force_write_field("hab_count", [0, 2], 1)
+        s_tr._force_write_field("slot_bird", [0, 1, 0], 105)
+        s_tr._force_write_field("slot_bird", [0, 2, 0], 101)
+        for c in range(1, 5):
+            s_tr._force_write_field("slot_bird", [0, 1, c], -1)
+            s_tr._force_write_field("slot_bird", [0, 2, c], -1)
+        tok_tr = _as_tokens(s_tr._encode(0)["features"])
+        tr_rows = tok_tr[(tok_tr[:, 3].astype(np.int64) == TOK_TRAY_DISPLAY) & (tok_tr[:, 44] == 1.0)]
+        assert tr_rows.shape[0] == 3
+        tr_comp = tr_rows[np.isin(tr_rows[:, 1].astype(np.int64), [1 + 48, 1 + 51])]
+        assert tr_comp.shape[0] == 2
+        trf = tr_comp[:, 4:]
+
+        # Layer 1 objective facts truthful on BOTH competing tray cards
+        assert np.all(trf[:, 45] == 1.0)  # me_food_affordable
+        assert np.all(trf[:, 46] == 1.0)  # can_play_anywhere(me)
+        assert np.all(trf[:, 50] > 0.0)   # me b_cnt
+        assert np.all(trf[:, 51] == 1.0)  # me cur_g
+        assert np.all(trf[:, 72] == 1.0)  # me_unlocks_row
+
+        # Layer 2 plan flag selects exactly 1 tray winner (48 wins deterministic bird_id tie-break)
+        assert float(trf[:, 87].sum()) == pytest.approx(1.0)
+        win_tr = tr_comp[tr_comp[:, 4 + 87] == 1.0]
+        lose_tr = tr_comp[tr_comp[:, 4 + 87] == 0.0]
+        assert int(win_tr[0, 1]) == 1 + 48
+        for col in (49, 57, 86):
+            assert lose_tr[0, 4 + col] == pytest.approx(0.0, abs=1e-7), f"Tray runner-up leaked L3 col f[{col}]"
+        assert win_tr[0, 4 + 49] > 0.0 and win_tr[0, 4 + 57] > 0.0
+
+        # Order invariance: match by entity_id (masking only slot one-hot f[42..44])
+        by_ent = {}
+        for r in tr_rows:
+            ent = int(r[1])
+            fv = r[4:].copy()
+            fv[42:45] = 0.0
+            by_ent[ent] = fv
+        l3_sum = tr_rows[:, [4 + 49, 4 + 57, 4 + 86]].sum(axis=0)
+        p_me = tok_tr[tok_tr[:, 3].astype(np.int64) == TOK_PLAYER][0, 4:]
+
+        if ref_tray_by_ent is None:
+            ref_tray_by_ent = by_ent
+            ref_tray_l3_sum = l3_sum
+            ref_player = p_me
+        else:
+            for ent, fv in by_ent.items():
+                assert np.allclose(fv, ref_tray_by_ent[ent], atol=1e-7)
+            assert np.allclose(l3_sum, ref_tray_l3_sum, atol=1e-7)
+            assert np.allclose(p_me, ref_player, atol=1e-7)
+
+
+def test_three_layer_competing_hoard_budget_cap_ablation():
+    # Section 4.2: Round-4 endgame T_rem == 1, 1 empty Forest slot, 1-card food+egg budget.
+    # Competing Forest birds: 48 (4 VP), 81 (5 VP), 51 (4 VP), 33 (3 VP), 46 (2 VP)
+    competing_forest_birds = [48, 81, 51, 33, 46]
+
+    s1_tray = _build_endgame_critical_session([competing_forest_birds[0]], [48, 51, 33])
+    s1 = _build_endgame_critical_session([competing_forest_birds[0]], [10, 20, 24])
+    s2 = _build_endgame_critical_session(competing_forest_birds[:2], [10, 20, 24])
+    s4 = _build_endgame_critical_session(competing_forest_birds[:4], [10, 20, 24])
+    s5 = _build_endgame_critical_session(competing_forest_birds, [10, 20, 24])
+
+    tok1 = _as_tokens(s1._encode(0)["features"])
+    tok2 = _as_tokens(s2._encode(0)["features"])
+    tok4 = _as_tokens(s4._encode(0)["features"])
+    tok5 = _as_tokens(s5._encode(0)["features"])
+
+    hb1 = tok1[tok1[:, 3].astype(np.int64) == TOK_HAND_BIRD][:, 4:]
+    hb2 = tok2[tok2[:, 3].astype(np.int64) == TOK_HAND_BIRD][:, 4:]
+    hb4 = tok4[tok4[:, 3].astype(np.int64) == TOK_HAND_BIRD][:, 4:]
+    hb5 = tok5[tok5[:, 3].astype(np.int64) == TOK_HAND_BIRD][:, 4:]
+    assert hb1.shape[0] == 1 and hb2.shape[0] == 2 and hb4.shape[0] == 4 and hb5.shape[0] == 5
+
+    # 1) Layer 1 Policy vision stays truthful & uncapped: playable_anywhere == 1, 2, 4, 5
+    for hb, expected_n in ((hb1, 1), (hb2, 2), (hb4, 4), (hb5, 5)):
+        assert int((hb[:, 47] == 1.0).sum()) == expected_n
+        assert int((hb[:, 48] == 1.0).sum()) == expected_n
+        assert int((hb[:, 51] == 1.0).sum()) == expected_n
+        assert int((hb[:, 0] > 0.0).sum()) == expected_n
+
+    # 2) Layer 2 plan flags strictly capped at 1 across 1 -> 2 -> 4 -> 5
+    for hb, expected_n in ((hb1, 1), (hb2, 2), (hb4, 4), (hb5, 5)):
+        assert int((hb[:, 70] == 1.0).sum()) == 1
+        assert int((hb[:, 71] == 1.0).sum()) == 1
+        assert int((hb[:, 72] == 1.0).sum()) == expected_n - 1
+
+    # 3) Layer 3 deduplicated preview channels strictly 0 on dead cards and constant/capped across 1 -> 2 -> 4 -> 5
+    # Note: s2/s4/s5 include bird 81 (5 VP) while s1 has bird 48 (4 VP), so compare s2 vs s4 vs s5 (all pick 81)
+    # for exact constant equality within 1e-6, and verify s2..s5 have at most 1 non-zero L3 row.
+    l3_hand_cols = (56, 60, 62, 69, 86)
+    for col in l3_hand_cols:
+        assert int((hb1[:, col] != 0.0).sum()) <= 1
+        assert int((hb2[:, col] != 0.0).sum()) <= 1
+        assert int((hb4[:, col] != 0.0).sum()) <= 1
+        assert int((hb5[:, col] != 0.0).sum()) <= 1
+        tol = 0.03 if col == 86 else 1e-6
+        assert float(hb4[:, col].sum()) == pytest.approx(float(hb2[:, col].sum()), abs=tol)
+        assert float(hb5[:, col].sum()) == pytest.approx(float(hb2[:, col].sum()), abs=tol)
+
+    dead_rows = hb5[hb5[:, 71] == 0.0]
+    assert dead_rows.shape[0] == 4
+    for col in l3_hand_cols:
+        assert np.all(dead_rows[:, col] == 0.0), f"Dead hand bird leaked L3 col f[{col}]"
+    assert np.all(dead_rows[:, 72] == 1.0)
+    assert np.all(dead_rows[:, 47] == 1.0)  # Layer-1 playability intact!
+
+    # kTokPlayer: L1 f[59] grows (1, 2, 4, 5)/6 while L2 f[89] stays 1/6 and L3 projected VP stays constant (2->4->5)
+    p1 = tok1[tok1[:, 3].astype(np.int64) == TOK_PLAYER][0, 4:]
+    p2 = tok2[tok2[:, 3].astype(np.int64) == TOK_PLAYER][0, 4:]
+    p4 = tok4[tok4[:, 3].astype(np.int64) == TOK_PLAYER][0, 4:]
+    p5 = tok5[tok5[:, 3].astype(np.int64) == TOK_PLAYER][0, 4:]
+    assert p1[59] == pytest.approx(1.0 / 6.0, abs=1e-6)
+    assert p2[59] == pytest.approx(2.0 / 6.0, abs=1e-6)
+    assert p4[59] == pytest.approx(4.0 / 6.0, abs=1e-6)
+    assert p5[59] == pytest.approx(5.0 / 6.0, abs=1e-6)
+    for p_row in (p1, p2, p4, p5):
+        assert p_row[89] == pytest.approx(1.0 / 6.0, abs=1e-6)
+    for p_col in (43, 44, 45, 52, 55, 56, 75):
+        assert p4[p_col] == pytest.approx(p2[p_col], abs=1e-6), f"kTokPlayer L3 f[{p_col}] grew 2->4"
+        assert p5[p_col] == pytest.approx(p2[p_col], abs=1e-6), f"kTokPlayer L3 f[{p_col}] grew 2->5"
+
+    # 4) Cross-category T_rem == 1 mutual exclusion
+    assert p1[52] == pytest.approx(0.0)  # playing bird beats Grassland -> 0 remaining_engine_vp
+    bb_me_play = tok1[(tok1[:, 3].astype(np.int64) == TOK_BOARD_BIRD) & (tok1[:, 4 + 40] == 1.0)][:, 4:]
+    assert bb_me_play.shape[0] == 14
+    assert np.all(bb_me_play[:, 70] == 0.0)
+    assert np.all(bb_me_play[:, 71] == 0.0)
+    assert np.all(bb_me_play[:, 87] == 0.0)
+
+    s_chaff = _build_endgame_critical_session([105, 101], [10, 20, 24], goal3=0, use_forester=False)
+    tok_chaff = _as_tokens(s_chaff._encode(0)["features"])
+    hb_chaff = tok_chaff[tok_chaff[:, 3].astype(np.int64) == TOK_HAND_BIRD][:, 4:]
+    p_chaff = tok_chaff[tok_chaff[:, 3].astype(np.int64) == TOK_PLAYER][0, 4:]
+    bb_me_chaff = tok_chaff[(tok_chaff[:, 3].astype(np.int64) == TOK_BOARD_BIRD) & (tok_chaff[:, 4 + 40] == 1.0)][:, 4:]
+    assert np.all(hb_chaff[:, 71] == 0.0)
+    assert np.all(hb_chaff[:, 72] == 1.0)
+    assert p_chaff[52] > 0.0
+    assert np.any(bb_me_chaff[:, 70] > 0.0)
+    assert np.any(bb_me_chaff[:, 87] == 1.0)
+
+    # 5) Last-cube tray gate: T_rem == 1 -> me_in_tray_budget_plan == 0 & tray L3 == 0, while tray L1 stays truthful!
+    tok_tray = _as_tokens(s1_tray._encode(0)["features"])
+    tr = tok_tray[(tok_tray[:, 3].astype(np.int64) == TOK_TRAY_DISPLAY) & (tok_tray[:, 44] == 1.0)]
+    assert tr.shape[0] == 3
+    trf = tr[:, 4:]
+    assert np.all(trf[:, 46] == 1.0)  # Layer-1 can_play_anywhere(me) stays truthful
+    assert np.all(trf[:, 87] == 0.0)  # Layer-2 me_in_tray_budget_plan == 0 (needs >= 2 cubes)
+    assert np.all(trf[:, 49] == 0.0)  # Layer-3 me_b_delta == 0
+    assert np.all(trf[:, 57] == 0.0)  # Layer-3 me_cur_swing == 0
+    assert np.all(trf[:, 86] == 0.0)  # Layer-3 me_white_ev == 0
+
+    # 6) type_pool Value head ablation: no inflation 1 -> 2 -> 4 -> 5, no post-play inversion
+    meta = eng.game_metadata("wingspan")
+    torch.manual_seed(77)
+    net = create_model_from_config(
+        {
+            "type": "token_transformer",
+            "d_model": 64,
+            "num_layers": 2,
+            "num_heads": 4,
+            "ffn_dim": 128,
+            "value_pool": "type_pool",
+        },
+        input_dim=0,
+        policy_dim=meta["action_space"],
+        num_players=meta["num_players"],
+        token_layout=meta["token_layout"],
+    )
+
+    s_played_win = _build_endgame_critical_session([], [10, 20, 24], played_last=True, terminal=True)
+    s_unplayed_1 = _build_endgame_critical_session([competing_forest_birds[0]], [10, 20, 24], played_last=False, terminal=True)
+    s_unplayed_5 = _build_endgame_critical_session(competing_forest_birds, [10, 20, 24], played_last=False, terminal=True)
+
+    t_played = _as_tokens(s_played_win._encode(0)["features"])
+    t_unplayed_1 = _as_tokens(s_unplayed_1._encode(0)["features"])
+    t_unplayed_5 = _as_tokens(s_unplayed_5._encode(0)["features"])
+
+    train_x = torch.from_numpy(_pad_batch([t_played, t_unplayed_1, tok1]))
+    train_y = torch.tensor([[1.0, -1.0], [-1.0, 1.0], [0.8, -0.8]], dtype=torch.float32)
+
+    opt = torch.optim.Adam(net.parameters(), lr=3e-3)
+    net.train()
+    for _ in range(35):
+        opt.zero_grad()
+        _, v_pred = net(train_x)
+        loss = (v_pred - train_y).square().mean()
+        loss.backward()
+        opt.step()
+
+    net.eval()
+    eval_x = torch.from_numpy(_pad_batch([t_played, tok1, tok2, tok4, tok5, t_unplayed_5]))
+    with torch.no_grad():
+        _, eval_v = net(eval_x)
+    v_played = float(eval_v[0, 0])
+    v_1bird = float(eval_v[1, 0])
+    v_2birds = float(eval_v[2, 0])
+    v_4birds = float(eval_v[3, 0])
+    v_5birds = float(eval_v[4, 0])
+    v_unplayed_5 = float(eval_v[5, 0])
+
+    assert v_2birds <= v_1bird + 0.05, f"2 competing dead birds inflated Value: 1bird={v_1bird:.3f}, 2birds={v_2birds:.3f}"
+    assert v_4birds <= v_1bird + 0.05, f"4 competing dead birds inflated Value: 1bird={v_1bird:.3f}, 4birds={v_4birds:.3f}"
+    assert v_5birds <= v_1bird + 0.05, f"5 competing dead birds inflated Value: 1bird={v_1bird:.3f}, 5birds={v_5birds:.3f}"
+    assert v_played > v_unplayed_5, f"Played win ({v_played:.3f}) should beat 5 unplayed ({v_unplayed_5:.3f})"
+    assert v_played > v_4birds or abs(v_played - v_1bird) < 0.25
+    assert v_played > v_5birds or abs(v_played - v_1bird) < 0.25

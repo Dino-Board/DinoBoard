@@ -151,7 +151,8 @@ def test_all_24_option_combinations_rule_v1_belief_encoder_and_blue_scoring() ->
                 cur = sess.current_player
                 st = sess.get_state_dict()
                 if sess._read_field("ply", []) in (0, 6, 40, 95):
-                    tok = np.asarray(sess._encode(cur)["features"], dtype=np.float32).reshape(-1, 96)
+                    tok_dim = int(eng.game_metadata("wingspan")["token_layout"]["token_dim"])
+                    tok = np.asarray(sess._encode(cur)["features"], dtype=np.float32).reshape(-1, tok_dim)
                     assert np.all(np.isfinite(tok))
                     # kTokGlobal f[38..41] = tok[0, 42..45] must match (gb, lb, pb/2, ss)
                     assert np.isclose(tok[0, 42], float(gb))

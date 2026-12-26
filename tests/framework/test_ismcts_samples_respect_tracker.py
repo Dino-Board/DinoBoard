@@ -186,12 +186,118 @@ def _check_wingspan(snap: dict, original: dict, trial_state: dict) -> int:
     return known_constraints
 
 
+def _check_terraformingmars(snap: dict, original: dict, trial_state: dict) -> int:
+    """Known to observer (seat 0):
+      - own hand, setup_corps/deal/kept/corp_choice, draft_pool/kept, draw_peek
+      - public hand_count, deck_size, discard_size, played_cards
+      - observer's known cards & setup_corps never appear in opponent's sampled hidden slots
+      - any tracker known_hand[opp] card is preserved in sampled opponent hand.
+    """
+    opp = 1 - OBSERVER
+    orig_me = original["players"][OBSERVER]
+    samp_me = trial_state["players"][OBSERVER]
+    orig_opp = original["players"][opp]
+    samp_opp = trial_state["players"][opp]
+
+    for key in ("hand", "setup_corps", "setup_deal", "setup_kept",
+                "setup_corp_choice", "draft_pool", "draft_kept", "draw_peek"):
+        assert samp_me[key] == orig_me[key]
+
+    assert samp_opp["hand_count"] == orig_opp["hand_count"]
+    assert len(samp_opp["hand"]) == orig_opp["hand_count"]
+    assert trial_state["deck_size"] == original["deck_size"]
+    assert trial_state["discard_size"] == original["discard_size"]
+
+    obs_cards = (
+        set(orig_me["hand"]) | set(orig_me["setup_deal"]) | set(orig_me["draft_pool"])
+        | set(orig_me["draft_kept"]) | set(orig_me["draw_peek"])
+        | set(orig_me["played_cards"]) | set(orig_opp["played_cards"])
+    )
+    opp_sampled = (
+        set(samp_opp["hand"]) | set(samp_opp["setup_deal"]) | set(samp_opp["draft_pool"])
+        | set(samp_opp["draft_kept"]) | set(samp_opp["draw_peek"])
+    )
+    assert obs_cards.isdisjoint(opp_sampled), (
+        f"terraformingmars sample leaked observer/played cards {obs_cards & opp_sampled}"
+    )
+    assert set(orig_me["setup_corps"]).isdisjoint(set(samp_opp["setup_corps"])), (
+        f"terraformingmars sample reused observer setup_corps {orig_me['setup_corps']}"
+    )
+    known_constraints = len(obs_cards) + len(orig_me["setup_corps"])
+    for code in snap.get("known_hand", []):
+        p, cid = divmod(code, 208)
+        if p == opp:
+            assert cid in samp_opp["hand"]
+            known_constraints += 1
+    return known_constraints
+
+
+def _check_arnak(snap: dict, original: dict, trial_state: dict) -> int:
+    """Known to observer (seat 0):
+      - own hand, public board/market row, deck counts, temple_id, round, resources, research nodes
+      - observer's own hand and market card_row never leak into opponent's sampled hand
+      - basic starter exclusivity: P0 basics (0..3) never in P1 hand, P1 basics (4..7) never in P0 hand
+      - any tracker hand_known_flat[opp * 102 + c] != 0 is preserved in sampled opponent hand.
+    """
+    opp = 1 - OBSERVER
+    orig_me = original["players"][OBSERVER]
+    samp_me = trial_state["players"][OBSERVER]
+    orig_opp = original["players"][opp]
+    samp_opp = trial_state["players"][opp]
+
+    assert samp_me["hand"] == orig_me["hand"]
+    assert samp_opp["hand_count"] == orig_opp["hand_count"]
+    assert len(samp_opp["hand"]) == orig_opp["hand_count"]
+
+    for key in (
+        "temple_id", "round", "card_row", "temple_stack_counts",
+        "item_deck_count", "artifact_deck_count", "fear_deck_count",
+        "l1_site_deck_count", "l2_site_deck_count", "guardian_deck_count",
+        "lost_temple_bonus_count", "snake_rescue_top", "snake_rescue_count",
+    ):
+        assert trial_state[key] == original[key], f"arnak sample modified public field {key}"
+
+    for p in range(2):
+        for pkey in (
+            "passed", "free_archaeologists", "supply_idols", "idol_slots_used",
+            "fear_tiles", "mag_node", "note_node", "lost_temple_rank",
+            "hand_count", "deck_count", "play_area_count", "resources",
+        ):
+            assert trial_state["players"][p][pkey] == original["players"][p][pkey], (
+                f"arnak sample modified public player[{p}].{pkey}"
+            )
+
+    obs_cards = set(orig_me["hand"]) | {c for c in original["card_row"] if c >= 0}
+    opp_hand = set(samp_opp["hand"])
+    assert obs_cards.isdisjoint(opp_hand), (
+        f"arnak sample leaked observer/market cards into opp hand: {obs_cards & opp_hand}"
+    )
+    assert len(set(samp_me["hand"]) | opp_hand) == len(samp_me["hand"]) + len(samp_opp["hand"])
+    assert all(not (4 <= c <= 7) for c in samp_me["hand"])
+    assert all(not (0 <= c <= 3) for c in samp_opp["hand"])
+
+    known_constraints = len(orig_me["hand"])
+    hand_known = snap.get("hand_known_flat", [])
+    if len(hand_known) == 204:
+        for c in range(102):
+            if hand_known[opp * 102 + c] != 0:
+                assert c in opp_hand, (
+                    f"arnak sample dropped tracker-known opp card {c}; sampled {sorted(opp_hand)}"
+                )
+                known_constraints += 1
+    return known_constraints
+
+
 _CHECKERS = {
     "loveletter": _check_loveletter,
     "loveletter_3p": _check_loveletter,
     "tickettoride": _check_tickettoride,
     "seasalt": _check_seasalt,
     "wingspan": _check_wingspan,
+    "terraformingmars": _check_terraformingmars,
+    "arnak": _check_arnak,
+    "arnak_bird": _check_arnak,
+    "arnak_snake": _check_arnak,
 }
 
 ISMCTS_SAMPLE_GAMES = list(_CHECKERS.keys())

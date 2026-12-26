@@ -118,12 +118,19 @@ namespace board_ai::arknova {
   X(hand_endgame_cp, 1) X(reef_dwellers, 1)                                                        \
   X(next_linked, ARKNOVA_SIDE_EFFECT_WIDTH) X(linked_pairs, 1) X(linked_claimed, 3)                \
   X(linked_available, 3) X(hand_boost_map, 1) X(hand_boost_free, 1) X(hand_boost_used, 1)          \
-  X(snapping_available, 1) X(snapping_active, 1)
+  X(snapping_available, 1) X(snapping_active, 1)                                                   \
+  X(plain_cells_left, 1) X(conservation_region_3x, 1) X(next_cons_bonus_dist, 1)                   \
+  X(projected_gap_to_cross, 1) X(multipliers_on_cards, 1) X(poison_on_cards, 1)                    \
+  X(hand_over_limit, 1) X(reef_dwellers_count, 1) X(reef_cascade_value, 1)                         \
+  X(mem_dark_discards, 1) X(mem_active_discards, 1) X(mem_public_takes, 1)                         \
+  X(mem_discard_animals_ratio, 1) X(mem_discard_avg_cost, 1)
 
 #define ARKNOVA_ACTION_CARD_FEATURES(X)                                                            \
   X(mine, 1) X(opponent, 1) X(action, 5) X(slot, 5) X(strength, 1) X(effective_strength, 1)        \
   X(upgraded, 1) X(venom, 1) X(constriction, 1) X(multiplier, 1) X(venom_cost, 1) X(in_use, 1)     \
-  X(variant, 5) X(triggers_break, 1)
+  X(variant, 5) X(triggers_break, 1)                                                               \
+  X(max_strength_with_x, 1) X(is_constricted_or_venomed, 1) X(shift_cards_ahead, 1)                \
+  X(break_money_if_sponsors, 1)
 
 // Where a card is; shared by card and project tokens (same offsets). Only a card token can be
 // unknown, in a zoo, a final card or a sponsor placing its building; only a project can be in play.
@@ -145,7 +152,9 @@ namespace board_ai::arknova {
   X(rescued, 1) X(wave, 1) X(reef, 15) X(vacates_size, 1) X(vacates_rock, 1) X(vacates_water, 1)   \
   X(final_progress, 1) X(final_to_next, 1) X(final_next_cp, 1) X(post_refill_pos, 1)               \
   X(dies_on_break, 1) X(build_and_play_cost, 1) X(can_build_and_play, 1) X(hits_opp_now, 1)        \
-  X(opp_build_and_play_cost, 1) X(opp_can_build_and_play, 1) X(human, 1)
+  X(opp_build_and_play_cost, 1) X(opp_can_build_and_play, 1) X(human, 1)                           \
+  X(can_build_place, 1) X(needs_build2_for_place, 1) X(wave_flush_risk, 1)                         \
+  X(project_synergy, 1) X(final_card_synergy, 1) X(in_budget_plan, 1)
 
 #define ARKNOVA_PROJECT_FEATURES(X)                                                                \
   ARKNOVA_LOCATION_FEATURES(X)                                                                     \
@@ -155,7 +164,10 @@ namespace board_ai::arknova {
   X(can_opp, 3) X(count_me, 1) X(count_opp, 1) X(affordable, 1) X(strength_short, 1)               \
   X(appeal_lost, 3) X(opp_appeal_lost, 3)                                                          \
   X(deficit_me, 3) X(deficit_opp, 3) X(opp_affordable, 1) X(opp_strength_short, 1)                 \
-  X(opp_assoc_strength, 1) X(opp_active_workers, 1) X(opp_project_ready, 1)
+  X(opp_assoc_strength, 1) X(opp_active_workers, 1) X(opp_project_ready, 1)                        \
+  X(worker_cost_two, 1) X(opp_can_snipe_top, 1) X(is_release_project, 1)                           \
+  X(has_releasable_animal, 1) X(release_min_appeal_loss, 1) X(release_flips_enclosure, 1)          \
+  X(in_budget_plan, 1)
 
 // A cell's map rule features say what covering it does under the map's special rule, in terms of
 // the effect rather than of the map: the rule cells themselves are landmarks.
@@ -166,7 +178,9 @@ namespace board_ai::arknova {
   X(landmark, 1) X(fill_appeal, 1) X(extra_capacity, 1) X(break_money, 1) X(unlocks_trade, 1)      \
   X(unlocks_condition, 1) X(cover_draw_sponsor, 1) X(group, 1) X(group_kiosk_income, 1)            \
   X(group_sponsor_discount, 1) X(opp_kind, 9) X(opp_adjacent, 1) X(continent_area, 5)              \
-  X(marker_left, 1) X(quarter, 4) X(quarter_covered, 1)
+  X(marker_left, 1) X(quarter, 4) X(quarter_covered, 1)                                            \
+  X(kiosk_legal, 1) X(potential_kiosk_income, 1) X(occupied_neighbors, 1)                          \
+  X(uncovered_rock_adj, 1) X(uncovered_water_adj, 1) X(engineer_cash_bonus, 1)
 
 #define ARKNOVA_ENCLOSURE_FEATURES(X)                                                              \
   X(mine, 1) X(opponent, 1) X(kind, 9) X(size, 1) X(capacity, 1) X(occupied, 1) X(used, 1)         \
@@ -213,7 +227,7 @@ class ArknovaTokenEncoder final : public IFeatureEncoder {
   static constexpr int kRelCols = 1 + kRelLinkCount;
   static constexpr int kRelKeyCol = kHeader + kFeatures;
   static constexpr int kRelLinkCol = kRelKeyCol + 1;
-  static constexpr int kRelMaxId = 120;
+  static constexpr int kRelMaxId = 160;
   static constexpr int kTokenDim = ((kHeader + kFeatures + kRelCols + 7) / 8) * 8;   // 8-aligned for FP16 Tensor Cores
 
   // Entity ids: 0 = none.

@@ -115,7 +115,11 @@ def load_game_config(game_id: str) -> dict:
     """Load a game's game.json plus C++-side metadata. Generic helper —
     works for any registered game, framework or per-game test."""
     import re
-    base = re.sub(r"(_bga|_mw|_[a-z])?(_[rv]?tok)?(_v\d+)?(_\d+p)?$", "", game_id)
+    base = re.sub(
+        r"(_v\d+)?(_bga|_mw|_1st|_2019|_mix|_base|_pantheon|_agora|_pa|_bird|_snake|_[a-z])?(_[rv]?tok)?(_v\d+)?(_\d+p)?(_2v2)?$",
+        "",
+        game_id,
+    )
     config_path = PROJECT_ROOT / "games" / base / "config" / "game.json"
     with open(config_path, encoding="utf-8") as f:
         cfg = json.load(f)

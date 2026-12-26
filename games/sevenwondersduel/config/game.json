@@ -13,8 +13,43 @@
       "num_players": 2,
       "feature_dim": 0,
       "action_space": 542,
-      "belief_feature_dim": 192,
-      "belief_logit_count": 16
+      "belief_feature_dim": 2240,
+      "belief_logit_count": 31
+    },
+    "sevenwondersduel_mix": {
+      "num_players": 2,
+      "feature_dim": 0,
+      "action_space": 542,
+      "belief_feature_dim": 2240,
+      "belief_logit_count": 31
+    },
+    "sevenwondersduel_base": {
+      "num_players": 2,
+      "feature_dim": 0,
+      "action_space": 542,
+      "belief_feature_dim": 0,
+      "belief_logit_count": 0
+    },
+    "sevenwondersduel_pantheon": {
+      "num_players": 2,
+      "feature_dim": 0,
+      "action_space": 542,
+      "belief_feature_dim": 2240,
+      "belief_logit_count": 31
+    },
+    "sevenwondersduel_agora": {
+      "num_players": 2,
+      "feature_dim": 0,
+      "action_space": 542,
+      "belief_feature_dim": 2240,
+      "belief_logit_count": 31
+    },
+    "sevenwondersduel_pa": {
+      "num_players": 2,
+      "feature_dim": 0,
+      "action_space": 542,
+      "belief_feature_dim": 2240,
+      "belief_logit_count": 31
     }
   }
 }

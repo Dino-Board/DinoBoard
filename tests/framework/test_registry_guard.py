@@ -43,7 +43,7 @@ def _register_cpp(game_id: str) -> Path:
     """Locate <game>_register.cpp for a base game id. Tracker games all
     register through a single register.cpp shared across player-count
     variants (e.g. harmonies_3p uses harmonies_register.cpp)."""
-    base = re.sub(r"_\d+p$", "", game_id)
+    base = re.sub(r"(_[rv]?tok)?(_v\d+)?(_\d+p)?(_2v2)?$", "", game_id)
     # games_with_tracker() returns base ids (manifest capability), but be
     # defensive: strip any variant suffix.
     candidates = sorted(GAMES_DIR.glob(f"{base}/*register*.cpp"))

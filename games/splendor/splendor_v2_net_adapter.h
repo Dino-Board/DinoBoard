@@ -8,6 +8,7 @@
 #include "../../engine/core/belief_tracker.h"
 #include "../../engine/core/feature_encoder.h"
 #include "../../engine/core/game_interfaces.h"
+#include "splendor_v2_belief.h"
 #include "splendor_v2_state.h"
 
 namespace board_ai::splendor_v2 {
@@ -79,38 +80,11 @@ class SplendorV2TokenEncoder final : public IFeatureEncoder {
   TokenLayout layout_;
 };
 
-template <int NPlayers>
-class SplendorV2BeliefTracker final : public IBeliefTracker {
- public:
-  using Cfg = SplendorV2Config<NPlayers>;
-  void init(IGameState& state, int perspective,
-            const AnyMap& payload) override;
-  AnyMap pack_init_payload(const IGameState& gt_state,
-                           int perspective) const override;
-  void observe_public_event(
-      int actor,
-      ActionId action,
-      const std::vector<PublicEvent>& events) override;
-  void randomize_unseen(IGameState& state, int observer,
-                        std::mt19937_64& rng) const override;
-  std::unique_ptr<IBeliefTracker> clone() const override {
-    return std::make_unique<SplendorV2BeliefTracker<NPlayers>>(*this);
-  }
-  AnyMap serialize() const override;
-
- private:
-  std::unordered_set<int> seen_cards_;
-  bool initialized_ = false;
-};
-
 extern template class SplendorV2FeatureEncoder<2>;
 extern template class SplendorV2FeatureEncoder<3>;
 extern template class SplendorV2FeatureEncoder<4>;
 extern template class SplendorV2TokenEncoder<2>;
 extern template class SplendorV2TokenEncoder<3>;
 extern template class SplendorV2TokenEncoder<4>;
-extern template class SplendorV2BeliefTracker<2>;
-extern template class SplendorV2BeliefTracker<3>;
-extern template class SplendorV2BeliefTracker<4>;
 
 }  // namespace board_ai::splendor_v2

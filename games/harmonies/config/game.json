@@ -65,6 +65,31 @@
       "feature_dim": 0,
       "action_space": 988,
       "num_players": 2
+    },
+    "harmonies_mix": {
+      "feature_dim": 0,
+      "action_space": 1248,
+      "num_players": 2
+    },
+    "harmonies_b_v2": {
+      "feature_dim": 0,
+      "action_space": 1248,
+      "num_players": 2
+    },
+    "harmonies_a_v2": {
+      "feature_dim": 0,
+      "action_space": 1248,
+      "num_players": 2
+    },
+    "harmonies_pulse": {
+      "feature_dim": 0,
+      "action_space": 1248,
+      "num_players": 2
+    },
+    "harmonies_a_pulse": {
+      "feature_dim": 0,
+      "action_space": 1248,
+      "num_players": 2
     }
   }
 }

@@ -55,11 +55,17 @@ AnyMap serialize_wingspan(const IGameState& state) {
   out["display_birds"] = std::any(std::vector<int>{d.display_birds[0], d.display_birds[1], d.display_birds[2]});
   out["pending_bird"] = std::any(static_cast<int>(d.pending_bird));
 
-  std::vector<int> known_disc;
+  std::vector<int> known_disc, known_tucked, bonus_known_disc;
   for (int b = 0; b < kNumBirds; ++b) {
     if (d.bird_known_discarded[at(b)] == 1) known_disc.push_back(b);
+    if (d.bird_known_tucked[at(b)] == 1) known_tucked.push_back(b);
+  }
+  for (int bn = 0; bn < kNumBonuses; ++bn) {
+    if (d.bonus_known_discarded[at(bn)] == 1) bonus_known_disc.push_back(bn);
   }
   out["bird_known_discarded"] = std::any(std::move(known_disc));
+  out["bird_known_tucked"] = std::any(std::move(known_tucked));
+  out["bonus_known_discarded"] = std::any(std::move(bonus_known_disc));
 
   std::vector<AnyMap> players;
   players.reserve(kNumPlayers);
@@ -69,9 +75,11 @@ AnyMap serialize_wingspan(const IGameState& state) {
     pm["bonus_count"] = std::any(static_cast<int>(d.bonus_count[at(p)]));
     pm["food"] = std::any(std::vector<int>(d.food[at(p)].begin(), d.food[at(p)].end()));
     pm["hab_count"] = std::any(std::vector<int>(d.hab_count[at(p)].begin(), d.hab_count[at(p)].end()));
-    std::vector<int> hand, bonuses, seen_disc_bn, setup_birds, setup_bonuses, pending_bn, board_birds;
+    std::vector<int> hand, hand_known, hand_maybe, bonuses, seen_disc_bn, setup_birds, setup_bonuses, pending_bn, board_birds;
     for (int b = 0; b < kNumBirds; ++b) {
       if (d.hand_has_bird[at(p)][at(b)] == 1) hand.push_back(b);
+      if (d.hand_known_public[at(p)][at(b)] == 1) hand_known.push_back(b);
+      if (d.hand_maybe_public[at(p)][at(b)] == 1) hand_maybe.push_back(b);
     }
     for (int bn = 0; bn < kNumBonuses; ++bn) {
       if (d.bonus_has_card[at(p)][at(bn)] == 1) bonuses.push_back(bn);
@@ -94,6 +102,8 @@ AnyMap serialize_wingspan(const IGameState& state) {
       }
     }
     pm["hand"] = std::any(std::move(hand));
+    pm["hand_known_public"] = std::any(std::move(hand_known));
+    pm["hand_maybe_public"] = std::any(std::move(hand_maybe));
     pm["bonuses"] = std::any(std::move(bonuses));
     pm["seen_discarded_bonuses"] = std::any(std::move(seen_disc_bn));
     pm["setup_dealt_birds"] = std::any(std::move(setup_birds));

@@ -85,9 +85,19 @@ class ForestShuffleBeliefTracker final : public IBeliefTracker {
     int deck_size = -1;
     int winter_revealed = -1;
     int clearing_count = -1;
+    std::uint8_t expansion_mask = kExpBoth;
     std::array<int, kNumPlayers> hand_count{};
     std::array<int, kNumPlayers> tree_count{};
     std::array<int, kNumPlayers> cave_count{};
+
+    bool operator==(const RootSampleStamp& o) const noexcept {
+      return valid == o.valid && ply == o.ply && turn_number == o.turn_number &&
+             phase == o.phase && current_player == o.current_player &&
+             deck_size == o.deck_size && winter_revealed == o.winter_revealed &&
+             clearing_count == o.clearing_count && expansion_mask == o.expansion_mask &&
+             hand_count == o.hand_count && tree_count == o.tree_count && cave_count == o.cave_count;
+    }
+    bool operator!=(const RootSampleStamp& o) const noexcept { return !(*this == o); }
   };
 
   std::shared_ptr<const std::vector<std::vector<std::vector<int>>>> samples_;

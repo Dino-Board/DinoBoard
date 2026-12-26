@@ -335,10 +335,16 @@ PYBIND11_MODULE(dinoboard_engine, m) {
         if (sl.classes != belief_logit_count || sl.segments <= 0) {
           throw std::logic_error("game_metadata: belief sequence layout disagrees with the logit count");
         }
+        if (!sl.class_groups.empty() && static_cast<int>(sl.class_groups.size()) != sl.classes) {
+          throw std::logic_error("game_metadata: belief sequence class_groups disagrees with classes");
+        }
         py::dict layout;
         layout["classes"] = sl.classes;
         layout["segments"] = sl.segments;
         layout["prefix_dim"] = belief_sequence::prefix_dim(sl);
+        if (!sl.class_groups.empty()) {
+          layout["class_groups"] = sl.class_groups;
+        }
         out["belief_sequence_layout"] = layout;
       }
     }
@@ -549,12 +555,16 @@ PYBIND11_MODULE(dinoboard_engine, m) {
   // "position" [R] (the row's index in the batch).
   m.def("belief_sequence_training_rows",
         [](int classes, int segments, py::array_t<int, py::array::c_style | py::array::forcecast> pool,
-           py::array_t<int, py::array::c_style | py::array::forcecast> hands) {
+           py::array_t<int, py::array::c_style | py::array::forcecast> hands,
+           const std::vector<int>& class_groups) {
     if (pool.ndim() != 2 || hands.ndim() != 3 || pool.shape(0) != hands.shape(0) || pool.shape(1) != classes ||
         hands.shape(1) != segments || hands.shape(2) != classes) {
       throw std::invalid_argument("belief_sequence_training_rows: expected pool [B, classes] and hands [B, segments, classes]");
     }
-    const BeliefSequenceLayout layout{classes, segments};
+    if (!class_groups.empty() && static_cast<int>(class_groups.size()) != classes) {
+      throw std::invalid_argument("belief_sequence_training_rows: expected empty class_groups or length == classes");
+    }
+    const BeliefSequenceLayout layout{classes, segments, class_groups};
     const py::ssize_t batch = pool.shape(0);
     const int* pool_data = pool.data();
     const int* hand_data = hands.data();
@@ -571,7 +581,7 @@ PYBIND11_MODULE(dinoboard_engine, m) {
           h[static_cast<std::size_t>(s)].assign(first, first + classes);
         }
         const std::size_t before = rows.target.size();
-        belief_sequence::append_training_rows(layout, p, h, &rows);
+        belief_sequence::append_training_rows(layout, p, h, &rows, class_groups);
         position.insert(position.end(), rows.target.size() - before, static_cast<std::int64_t>(b));
       }
     }
@@ -589,7 +599,8 @@ PYBIND11_MODULE(dinoboard_engine, m) {
     out["target"] = target;
     out["position"] = to_ndarray(position);
     return out;
-  }, py::arg("classes"), py::arg("segments"), py::arg("pool"), py::arg("hands"));
+  }, py::arg("classes"), py::arg("segments"), py::arg("pool"), py::arg("hands"),
+     py::arg("class_groups") = std::vector<int>{});
 
   // Samples hands the way a tracker does (belief_sequence::sample), for
   // tests: from the belief model at `model_path` given the position

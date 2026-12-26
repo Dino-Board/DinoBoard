@@ -19,6 +19,10 @@ def test_base_game_id_strips_variant_suffix():
     assert base_game_id("azul") == "azul"
     assert base_game_id("azul_3p") == "azul"
     assert base_game_id("splendor_4p") == "splendor"
+    assert base_game_id("arnak") == "arnak"
+    assert base_game_id("arnak_mix") == "arnak"
+    assert base_game_id("arnak_bird") == "arnak"
+    assert base_game_id("arnak_snake") == "arnak"
 
 
 def test_base_game_id_keeps_unrelated_suffix():

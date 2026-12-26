@@ -15,6 +15,7 @@ from training.cpo import CpoFollowerHeads, FusedKlentCpoSelfplayWrapper
 from training.config import (
     parse_algorithm,
     parse_compact_replay,
+    parse_klent_q_warmstart,
     parse_midgame_start,
     parse_opening_exploration,
     parse_selfplay_search,
@@ -22,6 +23,7 @@ from training.config import (
 from training.klent import KlentQHead, parse_klent_config
 from training.model import create_belief_model_from_config, create_model_from_config, validate_belief_config
 from training.opponent_pool import parse_pool_config
+from training.optimizer import parse_optimizer_config
 
 ROOT = Path(__file__).resolve().parents[2]
 CFG_DIR = ROOT / "games" / "wingspan" / "config"
@@ -84,6 +86,8 @@ def test_wingspan_configs_schema_and_warmstart_transfer():
     belief_cfg = json.loads((CFG_DIR / "belief.json").read_text())
     klent_full = json.loads((CFG_DIR / "train_klent.json").read_text())
     warm_full = json.loads((CFG_DIR / "train.json").read_text())
+    puct_warm_full = json.loads((CFG_DIR / "train_puct_warmstart.json").read_text())
+    puct800_full = json.loads((CFG_DIR / "train_puct800_finetune.json").read_text())
 
     assert game_cfg["max_game_plies"] == 320
     assert heur_cfg["selectors"]["eval_vs_heuristic"]["name"] == "rule_v1"
@@ -91,6 +95,7 @@ def test_wingspan_configs_schema_and_warmstart_transfer():
 
     t_kl = klent_full["training"]
     assert parse_algorithm(t_kl) == "klent"
+    assert parse_optimizer_config(t_kl)["type"] == "muon"
     kl_cfg = parse_klent_config(t_kl)
     assert kl_cfg is not None and kl_cfg.cpo is not None
     assert kl_cfg.cpo.num_followers == 3
@@ -99,7 +104,8 @@ def test_wingspan_configs_schema_and_warmstart_transfer():
 
     g_max = max_game_plies("wingspan")
     assert parse_opening_exploration(t_kl, g_max) is not None
-    assert parse_midgame_start(t_kl, g_max) is not None
+    mid_kl = parse_midgame_start(t_kl, g_max)
+    assert mid_kl is not None and mid_kl["min_plies"] == 50 and mid_kl["max_plies"] == 235
     max_dist = t_kl["selfplay_concurrency"]["opponent_pool_max_distinct"]
     pool_cfg = parse_pool_config(t_kl, max_dist)
     assert pool_cfg is not None and pool_cfg.target_score == pytest.approx(0.55)
@@ -109,22 +115,61 @@ def test_wingspan_configs_schema_and_warmstart_transfer():
     eval_prof = apply_profile_overrides("wingspan", resolve_profile("wingspan", "eval"), t_kl["mcts_eval_overrides"])
     assert eval_prof.simulations == 1000 and eval_prof.world_cap == 32
 
+    t_pw = puct_warm_full["training"]
+    assert parse_algorithm(t_pw) == "alphazero"
+    assert parse_optimizer_config(t_pw)["type"] == "muon"
+    assert parse_compact_replay(t_pw) is not None
+    kq_pw = parse_klent_q_warmstart(t_pw)
+    assert kq_pw is not None and kq_pw["loss_weight"] == pytest.approx(1.0) and kq_pw["zero_init_q"] is True
+    assert parse_opening_exploration(t_pw, g_max) is not None
+    mid_pw = parse_midgame_start(t_pw, g_max)
+    assert mid_pw is not None and mid_pw["min_plies"] == 50 and mid_pw["max_plies"] == 235
+    assert parse_pool_config(t_pw, t_pw["selfplay_concurrency"]["opponent_pool_max_distinct"]) is not None
+    sp_pw = apply_profile_overrides("wingspan", resolve_profile("wingspan", "selfplay"), t_pw["mcts_selfplay_overrides"])
+    ev_pw = apply_profile_overrides("wingspan", resolve_profile("wingspan", "eval"), t_pw["mcts_eval_overrides"])
+    assert sp_pw.simulations == 256 and sp_pw.world_cap == 32 and sp_pw.c_puct == pytest.approx(1.4)
+    assert ev_pw.simulations == 1000 and ev_pw.world_cap == 32
+    assert puct_warm_full["heuristic_guidance"]["name"] == "rule_v1"
+
+    t_ft = puct800_full["training"]
+    assert parse_algorithm(t_ft) == "alphazero"
+    assert parse_optimizer_config(t_ft)["type"] == "muon"
+    assert parse_compact_replay(t_ft) is not None
+    assert parse_opening_exploration(t_ft, g_max) is not None
+    mid_ft = parse_midgame_start(t_ft, g_max)
+    assert mid_ft is not None and mid_ft["min_plies"] == 50 and mid_ft["max_plies"] == 235
+    assert parse_pool_config(t_ft, t_ft["selfplay_concurrency"]["opponent_pool_max_distinct"]) is not None
+    sp_ft = apply_profile_overrides("wingspan", resolve_profile("wingspan", "selfplay"), t_ft["mcts_selfplay_overrides"])
+    ev_ft = apply_profile_overrides("wingspan", resolve_profile("wingspan", "eval"), t_ft["mcts_eval_overrides"])
+    assert sp_ft.simulations == 800 and sp_ft.world_cap == 32 and sp_ft.c_puct == pytest.approx(1.4)
+    assert ev_ft.simulations == 1000 and ev_ft.world_cap == 32
+    assert puct800_full["heuristic_guidance"]["name"] == "rule_v1"
+    assert puct800_full["heuristic_guidance"]["initial_ratio"] == 0.0
+
     t_wm = warm_full["training"]
     assert parse_algorithm(t_wm) == "alphazero"
     assert parse_compact_replay(t_wm) is not None
     assert warm_full["mcts"]["selfplay"]["simulations"] == 192
     assert warm_full["heuristic_guidance"]["name"] == "rule_v1"
 
-    # Verify exact state_dict transfer from train.json warmstart -> train_klent.json + fused CPO wrapper
+    # Verify exact state_dict transfer across train.json / train_puct_warmstart.json / train_klent.json / train_puct800_finetune.json
     meta = eng.game_metadata("wingspan")
     tl = meta["token_layout"]
     net_warm = create_model_from_config(
         warm_full["network"], input_dim=0, policy_dim=283, num_players=2, token_layout=tl
     )
+    net_pw = create_model_from_config(
+        puct_warm_full["network"], input_dim=0, policy_dim=283, num_players=2, token_layout=tl
+    )
     net_klent = create_model_from_config(
         klent_full["network"], input_dim=0, policy_dim=283, num_players=2, token_layout=tl
     )
-    net_klent.load_state_dict(net_warm.state_dict(), strict=True)
+    net_ft = create_model_from_config(
+        puct800_full["network"], input_dim=0, policy_dim=283, num_players=2, token_layout=tl
+    )
+    net_pw.load_state_dict(net_warm.state_dict(), strict=True)
+    net_klent.load_state_dict(net_pw.state_dict(), strict=True)
+    net_ft.load_state_dict(net_klent.state_dict(), strict=True)
 
     q_head = KlentQHead(net_klent, 283, zero_init=kl_cfg.zero_init_q)
     cpo_heads = CpoFollowerHeads(
@@ -141,17 +186,25 @@ def test_wingspan_configs_schema_and_warmstart_transfer():
     )
     assert fused.num_heads == 4
     enc = eng.GameSession("wingspan", 42)._encode(0)["features"]
-    tok = torch.tensor(enc, dtype=torch.float32).view(1, -1, 96)
+    tok_dim = int(meta["token_layout"]["token_dim"])
+    tok = torch.tensor(enc, dtype=torch.float32).view(1, -1, tok_dim)
     logits, vals = fused(tok)
     assert logits.shape == (1, 4 * 283) and vals.shape == (1, 2)
 
     # Verify belief.json AutoregressiveTransformerBeliefNet instantiation & forward
     validate_belief_config(belief_cfg)
+    b_dim = meta['belief_feature_dim']
+    b_out_dim = meta['belief_logit_count']
+    b_seq = meta['belief_sequence_layout']
     b_net = create_belief_model_from_config(
-        belief_cfg, input_dim=2048, output_dim=26, sequence_layout=meta["belief_sequence_layout"]
+        belief_cfg, input_dim=b_dim, output_dim=b_out_dim, sequence_layout=b_seq
     )
-    b_out = b_net(torch.zeros((2, 2048)), torch.zeros((2, 53)), torch.tensor([0, 1], dtype=torch.long))
-    assert b_out.shape == (2, 26)
+    b_out = b_net(
+        torch.zeros((2, b_dim)),
+        torch.zeros((2, b_seq['prefix_dim'])),
+        torch.tensor([0, 1], dtype=torch.long),
+    )
+    assert b_out.shape == (2, b_out_dim)
 
 
 def test_wingspan_deployed_models_mcts_profiles_and_gumbel_session():

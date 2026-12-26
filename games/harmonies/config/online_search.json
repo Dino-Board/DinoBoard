@@ -67,6 +67,33 @@
         "gumbel_noise": false
       },
       "notes": "Board Side A (23 hexes), sharing the calibrated 3.0s Gumbel search parameters."
+    },
+    "mix_v2": {
+      "status": "timed_puct_baseline",
+      "variant": "harmonies_mix",
+      "game_id": "harmonies_mix",
+      "model": null,
+      "model_path": "games/harmonies/model/harmonies_mix_2p.onnx",
+      "budget_mode": "wall_clock_ms",
+      "time_limit_ms": 3000,
+      "simulation_ceiling": 1000000,
+      "world_cap": 128,
+      "c_puct": 1.4,
+      "fpu_reduction": 0.2,
+      "opponent_selection": "puct",
+      "temperature": 0.0,
+      "gpu": {
+        "leaf_batch_size": 128,
+        "sims_per_sec": 21500,
+        "prefer_fp16": true
+      },
+      "cpu": {
+        "leaf_batch_size": 16,
+        "sims_per_sec": 1650,
+        "intra_op_num_threads": 8
+      },
+      "search": {},
+      "notes": "Upcoming unified V2 Side A/B + Harmonies: Pulse (42 cards, 1248 actions) profile (`game_id: harmonies_mix`, target shipped `model_path: games/harmonies/model/harmonies_mix_2p.onnx`; `model` set to null until V2 training completes). Before promoting to `default_profile` or switching to `gumbel`, 3.0s tuning MUST run the 1.0s `c -> m -> w` bare-Gumbel sweep and pass the equal-wall-clock 3.0s `PUCT (c_puct=1.4, w_3s*, lb_puct*)` hard gatekeeper on held-out seeds."
     }
   }
 }

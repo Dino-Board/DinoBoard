@@ -8,8 +8,16 @@ import {
 
 register({
   zh: {
-    'swd.title': '七大奇迹：对决（万神殿+议会）',
-    'swd.intro': 'BGA 高清晰版双扩界面：悬停任意卡牌/奇迹/神祇/法令即刻弹出大卡详情；完整展示双方建造成本、资源买价、连锁、科技符号、弃牌堆与左中右三区议会。',
+    'swd.title': '七大奇迹：对决',
+    'swd.intro': '支持全部 4 种官方模式（基础版 / 万神殿 / 议会 / 万神殿+议会）：悬停任意卡牌/奇迹/神祇/法令即刻弹出详情，完整展示双方建造成本、资源买价、连锁、科技符号与弃牌堆。',
+    'swd.mode_0': '基础版',
+    'swd.mode_1': '基础+万神殿',
+    'swd.mode_2': '基础+议会',
+    'swd.mode_3': '万神殿+议会',
+    'swd.mode_mix': '随机四模式',
+    'swd.nk_6_0': '主回合：建牌 / 弃牌 / 造奇迹',
+    'swd.nk_6_1': '主回合：建牌 / 弃牌 / 造奇迹 / 激活神祇',
+    'swd.nk_6_2': '主回合：建牌 / 弃牌 / 造奇迹 / 准备或发动阴谋',
     'swd.p0': '蓝方 (P0)',
     'swd.p1': '红方 (P1)',
     'swd.you': '你',
@@ -126,8 +134,16 @@ register({
     'swd.nk_49': '选择支付方式（如使用阿施塔特金币或供奉标记组合）',
   },
   en: {
-    'swd.title': '7 Wonders Duel (Pantheon + Agora)',
-    'swd.intro': 'BGA-grade dual-expansion UI: hover any card/Wonder/Divinity/Decree for an instant rich preview; see exact costs for both players, bank trade prices, chains, science symbols, Discard Pile viewer, and 3-zone Senate.',
+    'swd.title': '7 Wonders Duel',
+    'swd.intro': 'Supports all 4 official modes (Base / Base+Pantheon / Base+Agora / Pantheon+Agora): hover any card/Wonder/Divinity/Decree for rich details, exact costs for both players, trade prices, chains, and Discard viewer.',
+    'swd.mode_0': 'Base',
+    'swd.mode_1': 'Base + Pantheon',
+    'swd.mode_2': 'Base + Agora',
+    'swd.mode_3': 'Pantheon + Agora',
+    'swd.mode_mix': '4-Mode Mix',
+    'swd.nk_6_0': 'Main Turn: Build / Discard / Construct Wonder',
+    'swd.nk_6_1': 'Main Turn: Build / Discard / Wonder / Activate Divinity',
+    'swd.nk_6_2': 'Main Turn: Build / Discard / Wonder / Prepare or Trigger Conspiracy',
     'swd.p0': 'Blue (P0)',
     'swd.p1': 'Red (P1)',
     'swd.you': 'You',
@@ -304,6 +320,24 @@ function seatLabel(p, human) {
   return p === human ? `${base} · ${t('swd.you')}` : base;
 }
 
+function getModeFlags(st) {
+  const rawMask = typeof st?.expansion_mask === 'number'
+    ? st.expansion_mask
+    : ((st?.has_pantheon !== false ? 1 : 0) | (st?.has_agora !== false ? 2 : 0));
+  const hasPantheon = typeof st?.has_pantheon === 'boolean' ? st.has_pantheon : ((rawMask & 1) !== 0);
+  const hasAgora = typeof st?.has_agora === 'boolean' ? st.has_agora : ((rawMask & 2) !== 0);
+  return { mask: (hasPantheon ? 1 : 0) | (hasAgora ? 2 : 0), hasPantheon, hasAgora };
+}
+
+function buildingTypeLabel(bd) {
+  if (!bd) return '';
+  if (bd.type === 7) {
+    if (bd.age === 6) return isZh() ? '大神庙' : 'Grand Temple';
+    if (bd.age === 4) return isZh() ? '行会' : 'Guild';
+  }
+  return itemName(BT_META[bd.type] || BT_META[3]);
+}
+
 function formatCostIcons(cost) {
   if (!Array.isArray(cost)) return '';
   const parts = [];
@@ -340,7 +374,15 @@ function buildingShortEffect(b) {
   if (b.cpw > 0) parts.push(`+${b.cpw}🪙/${isZh() ? '奇' : 'Wnd'}`);
   if (b.gw) parts.push(isZh() ? '2分/奇(多)' : '2VP/Wnd');
   if (b.gc) parts.push(isZh() ? '1分/3币(多)' : '1VP/3🪙');
-  if (b.gm > 0) parts.push(isZh() ? '行会(多方计分)' : 'Guild Majority');
+  if (b.gm > 0) {
+    const shortZh = { 1: '棕', 2: '灰', 3: '蓝', 4: '绿', 5: '黄', 6: '红' };
+    const shortEn = { 1: 'Brn', 2: 'Gry', 3: 'Blu', 4: 'Grn', 5: 'Yel', 6: 'Red' };
+    const cols = [];
+    for (let tIdx = 1; tIdx <= 6; tIdx++) {
+      if ((b.gm & (1 << tIdx)) !== 0) cols.push(isZh() ? shortZh[tIdx] : shortEn[tIdx]);
+    }
+    parts.push(isZh() ? `+1🪙&1分/${cols.join('')}(多)` : `+1🪙&1VP/${cols.join('+')}`);
+  }
   if (b.type === 8) {
     if (b.sub === 1) {
       const s = b.sec === 1 ? (isZh() ? '左#1-2' : 'L#1-2') : (b.sec === 2 ? (isZh() ? '中#3-4' : 'C#3-4') : (isZh() ? '右#5-6' : 'R#5-6'));
@@ -393,6 +435,7 @@ function buildingDetailedDesc(b) {
 
 // ── Economy & Rules Derivation Helpers ────────────────────────────────────
 function controlsDecree(st, decreeId, p) {
+  if (!getModeFlags(st).hasAgora) return false;
   const inf0 = st.senate_influence_p0 || [0, 0, 0, 0, 0, 0];
   const inf1 = st.senate_influence_p1 || [0, 0, 0, 0, 0, 0];
   for (const dec of (st.senate_decrees || [])) {
@@ -546,7 +589,7 @@ function buildingHoverHtml(bd, extra = {}) {
     chains.push(`<div class="swd-hc-chain">${t('swd.hc_chain_to', { names })}</div>`);
   }
   return (
-    `<div class="swd-hc-head ${bt.cls}"><span>${itemName(bd)}</span><span>${itemName(bt)}</span></div>` +
+    `<div class="swd-hc-head ${bt.cls}"><span>${itemName(bd)}</span><span>${buildingTypeLabel(bd)}</span></div>` +
     `<div class="swd-hc-body">${rows.join('')}<div>${buildingDetailedDesc(bd)}</div>${chains.join('')}</div>`
   );
 }
@@ -692,6 +735,10 @@ function nodePrompt(st, human, gs) {
   if (st.prefix) {
     return t('swd.prefix_hint', { p: st.prefix });
   }
+  const { mask } = getModeFlags(st);
+  if (st.node_kind === NK.PLAYER_TURN && mask < 3) {
+    return t(`swd.nk_6_${mask}`);
+  }
   const key = `swd.nk_${st.node_kind}`;
   const msg = t(key);
   return msg === key ? `Node #${st.node_kind}` : msg;
@@ -716,12 +763,15 @@ function renderBoard(container, gs, ctx) {
   const hasPrefix = !!(st.prefix && st.prefix.length > 0);
   const myCoins = (st.players?.[human]?.coins ?? 0) + (st.players?.[human]?.astarte_coins ?? 0);
   const myDiscGain = computeDiscardGain(st, human);
+  const { mask: modeMask, hasPantheon, hasAgora } = getModeFlags(st);
+  const modeLbl = t(`swd.mode_${modeMask}`);
+  document.title = `DinoBoard - ${t('swd.title')} · ${modeLbl}`;
 
   const root = document.createElement('div');
   root.className = 'swd-board-root';
   container.appendChild(root);
 
-  // ── 1. Top Banner + Wonder Cap + Discard Viewer ─────────────────────────
+  // ── 1. Top Banner + Mode Badge + Wonder Cap + Discard Viewer ────────────
   const banner = document.createElement('div');
   let bCls = 'swd-banner';
   if (isTerm) bCls += ' is-done';
@@ -736,6 +786,7 @@ function renderBoard(container, gs, ctx) {
   const builtWnd = st.built_wonder_count ?? 0;
   bLeft.innerHTML =
     `<span class="swd-age-badge">${ageLbl}</span>` +
+    `<span class="swd-mode-badge mode-${modeMask}">${modeLbl}</span>` +
     `<span class="swd-wonder-cap-badge${builtWnd >= 6 ? ' cap-warn' : ''}">🏛️ ${t('swd.wonder_cap', { n: builtWnd })}</span>` +
     (st.pending_turn_extra ? `<span class="swd-extra-badge">${t('swd.extra_turn')}</span>` : '') +
     `<span>${nodePrompt(st, human, gs)}</span>`;
@@ -807,11 +858,13 @@ function renderBoard(container, gs, ctx) {
     if (pos === -7 || pos === 7) {
       const idx = pos < 0 ? 0 : 3;
       const avail = mToks[idx] === 0;
-      subHtml = `<span class="swd-mil-loot${avail ? '' : ' spent'}">${t('swd.mil_tok_rm')}</span>`;
+      const lootLbl = hasAgora ? t('swd.mil_tok_rm') : '-5🪙';
+      subHtml = `<span class="swd-mil-loot${avail ? '' : ' spent'}">${lootLbl}</span>`;
     } else if (pos === -4 || pos === 4) {
       const idx = pos < 0 ? 1 : 2;
       const avail = mToks[idx] === 0;
-      subHtml = `<span class="swd-mil-loot${avail ? '' : ' spent'}">${t('swd.mil_tok_place')}</span>`;
+      const lootLbl = hasAgora ? t('swd.mil_tok_place') : '-2🪙';
+      subHtml = `<span class="swd-mil-loot${avail ? '' : ' spent'}">${lootLbl}</span>`;
     } else if (dist === 1 || dist === 2) {
       subHtml = `<span class="swd-mil-vp-tag">2VP</span>`;
     } else if (dist === 3 || dist === 5) {
@@ -859,27 +912,31 @@ function renderBoard(container, gs, ctx) {
   const dc = st.deck_counts || {};
   const decksBar = document.createElement('div');
   decksBar.className = 'swd-decks-bar';
-  const divCounts = dc.divinity_decks || [0, 0, 0, 0, 0];
-  for (let dIdx = 1; dIdx <= 5; dIdx++) {
-    const pMeta = PANTHEON_TYPES[dIdx];
-    const pill = document.createElement('span');
-    pill.className = 'swd-deck-pill';
-    pill.style.background = pMeta.bg;
-    pill.style.borderColor = pMeta.color;
-    pill.style.color = pMeta.color;
-    pill.textContent = `${pMeta.icon}${divCounts[dIdx - 1] ?? 0}`;
-    attachHover(pill, () => simpleHoverHtml(
-      `${pMeta.icon} ${itemName(pMeta)}`,
-      `${divCounts[dIdx - 1] ?? 0}`,
-      isZh() ? `该神系神祇牌堆剩余 ${divCounts[dIdx - 1] ?? 0} 张。` : `${divCounts[dIdx - 1] ?? 0} Divinity cards left in this deck.`,
-      pMeta.color,
-    ));
-    decksBar.appendChild(pill);
+  if (hasPantheon) {
+    const divCounts = dc.divinity_decks || [0, 0, 0, 0, 0];
+    for (let dIdx = 1; dIdx <= 5; dIdx++) {
+      const pMeta = PANTHEON_TYPES[dIdx];
+      const pill = document.createElement('span');
+      pill.className = 'swd-deck-pill';
+      pill.style.background = pMeta.bg;
+      pill.style.borderColor = pMeta.color;
+      pill.style.color = pMeta.color;
+      pill.textContent = `${pMeta.icon}${divCounts[dIdx - 1] ?? 0}`;
+      attachHover(pill, () => simpleHoverHtml(
+        `${pMeta.icon} ${itemName(pMeta)}`,
+        `${divCounts[dIdx - 1] ?? 0}`,
+        isZh() ? `该神系神祇牌堆剩余 ${divCounts[dIdx - 1] ?? 0} 张。` : `${divCounts[dIdx - 1] ?? 0} Divinity cards left in this deck.`,
+        pMeta.color,
+      ));
+      decksBar.appendChild(pill);
+    }
   }
-  const cPill = document.createElement('span');
-  cPill.className = 'swd-deck-pill';
-  cPill.textContent = `🗡️${dc.conspiracy_deck ?? 0}`;
-  decksBar.appendChild(cPill);
+  if (hasAgora) {
+    const cPill = document.createElement('span');
+    cPill.className = 'swd-deck-pill';
+    cPill.textContent = `🗡️${dc.conspiracy_deck ?? 0}`;
+    decksBar.appendChild(cPill);
+  }
 
   const dPill = document.createElement('span');
   dPill.className = 'swd-deck-pill clickable';
@@ -894,9 +951,11 @@ function renderBoard(container, gs, ctx) {
   // ── 3. Pantheon (6 Shrines) + Agora Senate (3 Zones × 2 Chambers) ───────
   const tracksGrid = document.createElement('div');
   tracksGrid.className = 'swd-tracks-grid';
-  root.appendChild(tracksGrid);
+  if (!(hasPantheon && hasAgora)) tracksGrid.style.gridTemplateColumns = '1fr';
+  if (hasPantheon || hasAgora) root.appendChild(tracksGrid);
 
   // Pantheon Panel
+  if (hasPantheon) {
   const panPanel = document.createElement('div');
   panPanel.className = 'swd-panel';
   panPanel.innerHTML =
@@ -955,8 +1014,10 @@ function renderBoard(container, gs, ctx) {
   }
   panPanel.appendChild(panRow);
   tracksGrid.appendChild(panPanel);
+  }
 
   // Agora Senate Panel — Explicitly Grouped into Left / Center / Right Zones!
+  if (hasAgora) {
   const senPanel = document.createElement('div');
   senPanel.className = 'swd-panel';
   const inf0 = st.senate_influence_p0 || [0, 0, 0, 0, 0, 0];
@@ -1070,6 +1131,7 @@ function renderBoard(container, gs, ctx) {
   }
   senPanel.appendChild(zonesWrap);
   tracksGrid.appendChild(senPanel);
+  }
 
   // ── 4. Wonder Draft Panel OR Active Selection Panel ─────────────────────
   if (st.node_kind === NK.SELECT_WONDER && Array.isArray(st.wonders_draft) && st.wonders_draft.length > 0) {
@@ -1143,7 +1205,7 @@ function renderBoard(container, gs, ctx) {
       } else if (it.kind === MK.BUILDING) {
         const b = BUILDINGS[it.id];
         title = itemName(b);
-        meta = `${itemName(BT_META[b?.type])} · ${formatCostIcons(b?.cost)}`;
+        meta = `${buildingTypeLabel(b)} · ${formatCostIcons(b?.cost)}`;
         desc = buildingDetailedDesc(b);
       } else if (it.kind === MK.WONDER) {
         const w = WONDERS[it.id];
@@ -1172,15 +1234,17 @@ function renderBoard(container, gs, ctx) {
     const stage = document.createElement('div');
     stage.className = 'swd-pyramid-stage';
 
-    const maxRow = pyrCards.reduce((m, c) => Math.max(m, c.row || 1), 1);
+    const displayAge = st.age === 0 ? 1 : (st.age || 1);
+    const maxRow = pyrCards.reduce((m, c) => Math.max(m, c.row || 1), displayAge === 3 ? 7 : 5);
     const rowStep = maxRow >= 6 ? 58 : 68;
     const cardW = 138;
     const cardH = 92;
-    const colStep = 76;
+    const colStep = hasAgora ? 76 : 80;
+    const centerCol = hasAgora ? 7 : 6;
     stage.style.height = `${(maxRow - 1) * rowStep + cardH + 6}px`;
 
     for (const pc of pyrCards) {
-      const left = Math.round(((pc.col || 1) - 1) * colStep + (1072 - 12 * colStep - cardW) / 2);
+      const left = Math.round(536 - cardW / 2 + ((pc.col || 1) - centerCol) * colStep);
       const top = Math.round(((pc.row || 1) - 1) * rowStep);
 
       const cardEl = document.createElement('div');
@@ -1360,6 +1424,7 @@ function renderPlayerArea(container, gs, ctx) {
   const isTerm = !!(gs.is_terminal || st.is_terminal);
   const revealOpp = isTerm || ctx.revealHidden;
   const builtWndTotal = st.built_wonder_count ?? 0;
+  const { hasPantheon, hasAgora } = getModeFlags(st);
 
   const root = document.createElement('div');
   root.className = 'swd-player-root';
@@ -1397,7 +1462,7 @@ function renderPlayerArea(container, gs, ctx) {
       `<span class="swd-stat-chip vp" data-vp="${p}">⭐ ${pd.score ?? 0}</span>` +
       `<span class="swd-stat-chip coin">🪙 ${pd.coins ?? 0}${astStr}</span>` +
       `<span class="swd-stat-chip sci">🧪 ${pd.distinct_science ?? 0}/6</span>` +
-      `<span class="swd-stat-chip">🏛️ ${chCtrl}/6 (${pd.senate_reserve ?? 0})</span>` +
+      (hasAgora ? `<span class="swd-stat-chip">🏛️ ${chCtrl}/6 (${pd.senate_reserve ?? 0})</span>` : '') +
       `<span class="swd-stat-chip disc">${t('swd.disc_gain', { c: discGain })}</span>`;
     head.appendChild(stats);
     emp.appendChild(head);
@@ -1604,6 +1669,8 @@ function renderPlayerArea(container, gs, ctx) {
     bdLine.className = 'swd-score-bd';
     for (let i = 0; i < 10; i++) {
       const v = sc[i] ?? 0;
+      if (i === 4 && !hasPantheon && v === 0) continue;
+      if (i === 9 && !hasAgora && v === 0) continue;
       const pill = document.createElement('span');
       pill.className = 'swd-bd-pill' + (v > 0 ? ' nonzero' : '');
       pill.textContent = `${labels[i]} ${v}`;
@@ -1645,6 +1712,14 @@ createApp({
   gameTitle: t('swd.title'),
   gameIntro: t('swd.intro'),
   players: { min: 2, max: 2 },
+  variants: [
+    { id: 'sevenwondersduel', label: t('swd.mode_3') },
+    { id: 'sevenwondersduel_base', label: t('swd.mode_0') },
+    { id: 'sevenwondersduel_pantheon', label: t('swd.mode_1') },
+    { id: 'sevenwondersduel_agora', label: t('swd.mode_2') },
+    { id: 'sevenwondersduel_mix', label: t('swd.mode_mix') },
+  ],
+  defaultVariant: 'sevenwondersduel',
   renderBoard,
   renderPlayerArea,
   describeTransition,

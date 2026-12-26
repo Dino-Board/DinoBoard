@@ -29,6 +29,7 @@ sys.path.insert(0, str(PROJECT_ROOT / "platform"))
 
 import dinoboard_engine  # noqa: E402
 from model_paths import expected_belief_model_path, expected_model_path  # noqa: E402
+from training.cli import find_belief_config  # noqa: E402
 from training.game_ids import base_game_id as _base_game_id  # noqa: E402
 from training.model import (  # noqa: E402
     create_belief_model_from_config,
@@ -51,12 +52,8 @@ def _load_train_config(game_id: str, cfg_path: Path | None) -> dict:
 
 
 def _load_belief_config(game_id: str) -> dict | None:
-    base = _base_game_id(game_id)
-    cfg_path = PROJECT_ROOT / "games" / base / "config" / "belief.json"
-    if not cfg_path.exists():
-        return None
-    with open(cfg_path) as f:
-        return json.load(f)
+    cfg, _ = find_belief_config(game_id)
+    return cfg
 
 
 def _init_one(game_id: str, out_path: Path, belief_out_path: Path | None,

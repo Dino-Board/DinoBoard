@@ -31,10 +31,14 @@ enum : viz::FieldId {
   kFPendingDrawnCount,
   kFScores,
   kFLastRoundScores,
+  kFCumScoreBreakdown,
   kFTableEvent,
   kFPlayerEvent,
   kFEventDeckSize,
   kFEventDiscardMask,
+  kFieldExtraSalt,
+  kFieldExtraPepper,
+  kFieldBgaRules,
   kFDeckSize,
   kFDiscardSize,
   kFDiscardTop,
@@ -47,6 +51,7 @@ enum : viz::FieldId {
   kFPlayedTrioCount,
   kFHandCounts,
   kFDrawnCounts,
+  kFPeekedOppHand,
   kFPrivatePendingArch,
   kFShieldArch,
   kFDiscardBuriedCounts,
@@ -67,6 +72,7 @@ int collector_points(int kind, int count, bool dance_shells, bool kraken) {
 }  // namespace
 
 bool player_has_event(const SeaSaltData& d, int p, int event_id) {
+  if (d.extra_pepper == 0) return false;
   return d.table_event == event_id || d.player_event[at(p)] == event_id;
 }
 
@@ -117,25 +123,50 @@ SeaSaltScoreBreakdown compute_score_breakdown(const SeaSaltData& d, int p) {
   };
 
   SeaSaltScoreBreakdown out;
-  out.pairs = 3 * static_cast<int>(d.played_trio_count[at(p)]);
-  const int crabs = kind_sum(duo_pool_arch, kKindCrab);
-  const int lobsters = kind_sum(duo_pool_arch, kKindLobster);
-  out.pairs += (crabs + std::min(crabs, lobsters)) / 2;
-  out.pairs += kind_sum(duo_pool_arch, kKindBoat) / 2;
-  out.pairs += kind_sum(duo_pool_arch, kKindFish) / 2;
-
-  const int swimmers = kind_sum(duo_pool_arch, kKindSwimmer);
-  const int sharks = kind_sum(duo_pool_arch, kKindShark);
-  const int jellies = kind_sum(duo_pool_arch, kKindJellyfish);
-  const bool rodeo = player_has_event(d, p, kEventWaterRodeo);
-  int best_ssj = 0;
-  for (int f = 0; f <= std::min(swimmers, jellies); ++f) {
-    for (int h = 0; h <= std::min(swimmers - f, sharks); ++h) {
-      const int extra = rodeo ? (((swimmers - f - h) / 2) + ((sharks - h) / 2)) : 0;
-      best_ssj = std::max(best_ssj, f + h + extra);
+  if (d.bga_rules != 0) {
+    std::array<int, kNumArchetypes> hand_arch{};
+    for (int a = 0; a < kNumArchetypes; ++a) {
+      hand_arch[at(a)] = std::max(0, static_cast<int>(d.hand_counts[at(p)][at(a)]));
     }
+    const int played_pairs = total_played_duos(d, p);
+    const int hand_crabs = kind_sum(hand_arch, kKindCrab);
+    const int hand_lobsters = (d.extra_salt != 0) ? kind_sum(hand_arch, kKindLobster) : 0;
+    const int hand_swimmers = kind_sum(hand_arch, kKindSwimmer);
+    const int hand_sharks = kind_sum(hand_arch, kKindShark);
+    const int hand_jellies = (d.extra_salt != 0) ? kind_sum(hand_arch, kKindJellyfish) : 0;
+    const int unplayed_hand_pairs =
+        ((hand_crabs + std::min(hand_crabs, hand_lobsters)) / 2) +
+        (kind_sum(hand_arch, kKindBoat) / 2) +
+        (kind_sum(hand_arch, kKindFish) / 2) +
+        std::min(hand_swimmers, hand_sharks + hand_jellies);
+    const int hand_sf =
+        (d.extra_salt != 0)
+            ? (hand_arch[at(kFirstStarfishArch)] + hand_arch[at(kFirstStarfishArch + 1)] +
+               hand_arch[at(kFirstStarfishArch + 2)])
+            : 0;
+    out.pairs = 3 * static_cast<int>(d.played_trio_count[at(p)]) + played_pairs +
+                unplayed_hand_pairs + 2 * std::min(hand_sf, unplayed_hand_pairs);
+  } else {
+    out.pairs = 3 * static_cast<int>(d.played_trio_count[at(p)]);
+    const int crabs = kind_sum(duo_pool_arch, kKindCrab);
+    const int lobsters = kind_sum(duo_pool_arch, kKindLobster);
+    out.pairs += (crabs + std::min(crabs, lobsters)) / 2;
+    out.pairs += kind_sum(duo_pool_arch, kKindBoat) / 2;
+    out.pairs += kind_sum(duo_pool_arch, kKindFish) / 2;
+
+    const int swimmers = kind_sum(duo_pool_arch, kKindSwimmer);
+    const int sharks = kind_sum(duo_pool_arch, kKindShark);
+    const int jellies = kind_sum(duo_pool_arch, kKindJellyfish);
+    const bool rodeo = player_has_event(d, p, kEventWaterRodeo);
+    int best_ssj = 0;
+    for (int f = 0; f <= std::min(swimmers, jellies); ++f) {
+      for (int h = 0; h <= std::min(swimmers - f, sharks); ++h) {
+        const int extra = rodeo ? (((swimmers - f - h) / 2) + ((sharks - h) / 2)) : 0;
+        best_ssj = std::max(best_ssj, f + h + extra);
+      }
+    }
+    out.pairs += best_ssj;
   }
-  out.pairs += best_ssj;
 
   const bool dance_shells = player_has_event(d, p, kEventDanceShells);
   const bool kraken = player_has_event(d, p, kEventKraken);
@@ -272,10 +303,16 @@ const viz::VisibilitySchema& SeaSaltState::schema() {
     viz::declare_field(sc, "pending_drawn_count", viz::all_public({}, kNumPlayers));
     viz::declare_field(sc, "scores", viz::all_public({kNumPlayers}, kNumPlayers));
     viz::declare_field(sc, "last_round_scores", viz::all_public({kNumPlayers}, kNumPlayers));
+    viz::declare_field(
+        sc, "cum_score_breakdown",
+        viz::all_public({kNumPlayers, SeaSaltData::kNumScoreCategories}, kNumPlayers));
     viz::declare_field(sc, "table_event", viz::all_public({}, kNumPlayers));
     viz::declare_field(sc, "player_event", viz::all_public({kNumPlayers}, kNumPlayers));
     viz::declare_field(sc, "event_deck_size", viz::all_public({}, kNumPlayers));
     viz::declare_field(sc, "event_discard_mask", viz::all_public({}, kNumPlayers));
+    viz::declare_field(sc, "extra_salt", viz::all_public({}, kNumPlayers));
+    viz::declare_field(sc, "extra_pepper", viz::all_public({}, kNumPlayers));
+    viz::declare_field(sc, "bga_rules", viz::all_public({}, kNumPlayers));
     viz::declare_field(sc, "deck_size", viz::all_public({}, kNumPlayers));
     viz::declare_field(sc, "discard_size", viz::all_public({2}, kNumPlayers));
     viz::declare_field(sc, "discard_top", viz::all_public({2}, kNumPlayers));
@@ -293,6 +330,9 @@ const viz::VisibilitySchema& SeaSaltState::schema() {
                        viz::owner_only_first_axis({kNumPlayers, kNumArchetypes}, kNumPlayers),
                        viz::VizSync::kAllViewers);
     viz::declare_field(sc, "drawn_counts",
+                       viz::owner_only_first_axis({kNumPlayers, kNumArchetypes}, kNumPlayers),
+                       viz::VizSync::kAllViewers);
+    viz::declare_field(sc, "peeked_opp_hand",
                        viz::owner_only_first_axis({kNumPlayers, kNumArchetypes}, kNumPlayers),
                        viz::VizSync::kAllViewers);
     viz::declare_field(sc, "private_pending_arch",
@@ -313,7 +353,17 @@ const viz::VisibilitySchema& SeaSaltState::schema() {
   return s;
 }
 
-SeaSaltState::SeaSaltState() { viz::init_viz(*this, schema()); }
+SeaSaltState::SeaSaltState(int default_extra_salt, int default_extra_pepper,
+                           bool randomize_on_reset, int default_bga_rules)
+    : default_extra_salt_(default_extra_salt ? 1 : 0),
+      default_extra_pepper_(default_extra_pepper ? 1 : 0),
+      default_bga_rules_(default_bga_rules ? 1 : 0),
+      randomize_on_reset_(randomize_on_reset) {
+  data.extra_salt = default_extra_salt_;
+  data.extra_pepper = default_extra_pepper_;
+  data.bga_rules = default_bga_rules_;
+  viz::init_viz(*this, schema());
+}
 
 void SeaSaltState::start_new_round(int starting_player, std::mt19937_64& rng) {
   auto& d = data;
@@ -339,6 +389,7 @@ void SeaSaltState::start_new_round(int starting_player, std::mt19937_64& rng) {
     d.played_trio_count[at(p)] = 0;
     d.hand_counts[at(p)].fill(0);
     d.drawn_counts[at(p)].fill(0);
+    d.peeked_opp_hand[at(p)].fill(0);
     d.private_pending_arch[at(p)] = -1;
     d.shield_arch[at(p)] = -1;
   }
@@ -350,14 +401,18 @@ void SeaSaltState::start_new_round(int starting_player, std::mt19937_64& rng) {
     }
   };
 
+  const bool use_extra_salt = d.extra_salt != 0;
+  const int total_cards = active_num_cards(use_extra_salt);
+  d.deck.fill(0);
   int pos = 0;
   for (int a = 0; a < kNumArchetypes; ++a) {
-    for (int k = 0; k < kArchetypes[at(a)].copies; ++k) {
+    const int copies = active_arch_copies(a, use_extra_salt);
+    for (int k = 0; k < copies; ++k) {
       d.deck[at(pos++)] = static_cast<std::int8_t>(a);
     }
   }
-  fy_shuffle(d.deck.data(), kNumCards);
-  d.deck_size = kNumCards;
+  fy_shuffle(d.deck.data(), total_cards);
+  d.deck_size = static_cast<std::int8_t>(total_cards);
 
   for (int pile = 0; pile < 2; ++pile) {
     d.discard_size[at(pile)] = 0;
@@ -368,38 +423,79 @@ void SeaSaltState::start_new_round(int starting_player, std::mt19937_64& rng) {
   push_discard(d, 0, draw_top_card(d));
   push_discard(d, 1, draw_top_card(d));
 
-  if (d.event_deck_size == 0) {
-    int ecnt = 0;
-    for (int ev = 1; ev <= kNumEvents; ++ev) {
-      if ((d.event_discard_mask & (1 << (ev - 1))) != 0) {
-        d.event_deck[at(ecnt++)] = static_cast<std::int8_t>(ev);
+  if (d.extra_pepper != 0) {
+    if (d.event_deck_size == 0) {
+      int ecnt = 0;
+      for (int ev = 1; ev <= kNumEvents; ++ev) {
+        if ((d.event_discard_mask & (1 << (ev - 1))) != 0) {
+          d.event_deck[at(ecnt++)] = static_cast<std::int8_t>(ev);
+        }
       }
+      fy_shuffle(d.event_deck.data(), ecnt);
+      d.event_deck_size = static_cast<std::int8_t>(ecnt);
+      d.event_discard_mask = 0;
     }
-    fy_shuffle(d.event_deck.data(), ecnt);
-    d.event_deck_size = static_cast<std::int8_t>(ecnt);
+    if (d.event_deck_size > 0) {
+      d.table_event = d.event_deck[at(--d.event_deck_size)];
+    }
+  } else {
+    d.table_event = 0;
+    d.event_deck_size = 0;
     d.event_discard_mask = 0;
-  }
-  if (d.event_deck_size > 0) {
-    d.table_event = d.event_deck[at(--d.event_deck_size)];
+    d.player_event = {0, 0};
   }
 }
 
 void SeaSaltState::reset_with_seed(std::uint64_t seed) {
+  int es = default_extra_salt_;
+  int ep = default_extra_pepper_;
+  int br = default_bga_rules_;
+  if (randomize_on_reset_) {
+    std::uint64_t z = seed ^ 0x9E3779B97F4A7C15ULL;
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    const int rule = static_cast<int>(z & 3ULL);
+    es = rule & 1;
+    ep = (rule >> 1) & 1;
+
+    std::uint64_t zb = seed ^ 0xD1B54A32D192ED03ULL;
+    zb = (zb ^ (zb >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    zb = (zb ^ (zb >> 27)) * 0x94D049BB133111EBULL;
+    zb = zb ^ (zb >> 31);
+    br = static_cast<int>(zb & 1ULL);
+  }
+  reset_with_seed_and_options(seed, es, ep, br);
+}
+
+void SeaSaltState::reset_with_seed_and_options(std::uint64_t seed, int extra_salt,
+                                               int extra_pepper, int bga_rules) {
   IGameState::reset_step_count_base();
   std::mt19937_64 rng;
   rng.seed(board_ai::rng::derive_subseed(seed, "seasalt.setup"));
   data = SeaSaltData{};
   undo_stack.clear();
+  data.extra_salt = extra_salt ? 1 : 0;
+  data.extra_pepper = extra_pepper ? 1 : 0;
+  data.bga_rules = (bga_rules < 0) ? default_bga_rules_ : (bga_rules ? 1 : 0);
 
-  for (int ev = 1; ev <= kNumEvents; ++ev) {
-    data.event_deck[at(ev - 1)] = static_cast<std::int8_t>(ev);
+  if (data.extra_pepper != 0) {
+    for (int ev = 1; ev <= kNumEvents; ++ev) {
+      data.event_deck[at(ev - 1)] = static_cast<std::int8_t>(ev);
+    }
+    for (int i = kNumEvents - 1; i > 0; --i) {
+      const int j = static_cast<int>(rng() % static_cast<std::uint64_t>(i + 1));
+      std::swap(data.event_deck[at(i)], data.event_deck[at(j)]);
+    }
+    data.event_deck_size = kNumEvents;
+    data.event_discard_mask = 0;
+  } else {
+    data.table_event = 0;
+    data.player_event = {0, 0};
+    data.event_deck_size = 0;
+    data.event_discard_mask = 0;
+    data.event_deck.fill(0);
   }
-  for (int i = kNumEvents - 1; i > 0; --i) {
-    const int j = static_cast<int>(rng() % static_cast<std::uint64_t>(i + 1));
-    std::swap(data.event_deck[at(i)], data.event_deck[at(j)]);
-  }
-  data.event_deck_size = kNumEvents;
-  data.event_discard_mask = 0;
   data.round = 1;
 
   const int first_p = static_cast<int>(rng() % kNumPlayers);
@@ -409,25 +505,71 @@ void SeaSaltState::reset_with_seed(std::uint64_t seed) {
 
 void SeaSaltState::reset_from_setup(const std::vector<int>& deck_top_first,
                                     const std::vector<int>& event_top_first,
-                                    int first_player) {
+                                    int first_player,
+                                    int extra_salt,
+                                    int extra_pepper,
+                                    int bga_rules) {
   IGameState::reset_step_count_base();
-  if (static_cast<int>(deck_top_first.size()) != kNumCards ||
-      static_cast<int>(event_top_first.size()) != kNumEvents) {
-    throw std::invalid_argument("seasalt reset_from_setup: invalid deck lengths");
+  const int dsz = static_cast<int>(deck_top_first.size());
+  const int esz = static_cast<int>(event_top_first.size());
+
+  int es = extra_salt < 0 ? -1 : (extra_salt ? 1 : 0);
+  if (es < 0) {
+    if (dsz == kNumCards) {
+      es = 1;
+    } else if (dsz == kNumBaseCards) {
+      es = 0;
+    } else {
+      throw std::invalid_argument("seasalt reset_from_setup: cannot infer extra_salt from deck size");
+    }
   }
+  if (dsz != active_num_cards(es != 0)) {
+    throw std::invalid_argument("seasalt reset_from_setup: invalid deck length");
+  }
+  for (int arch : deck_top_first) {
+    if (arch < 0 || arch >= kNumArchetypes || (es == 0 && arch >= kNumBaseArchetypes)) {
+      throw std::invalid_argument("seasalt reset_from_setup: invalid card archetype for extra_salt");
+    }
+  }
+
+  int ep = extra_pepper < 0 ? -1 : (extra_pepper ? 1 : 0);
+  if (ep < 0) {
+    if (esz == 0) {
+      ep = 0;
+    } else if (esz == kNumEvents) {
+      ep = 1;
+    } else {
+      throw std::invalid_argument("seasalt reset_from_setup: cannot infer extra_pepper from event size");
+    }
+  }
+  if (esz != (ep ? kNumEvents : 0)) {
+    throw std::invalid_argument("seasalt reset_from_setup: invalid event deck length");
+  }
+
   data = SeaSaltData{};
   undo_stack.clear();
+  data.extra_salt = static_cast<std::int8_t>(es);
+  data.extra_pepper = static_cast<std::int8_t>(ep);
+  data.bga_rules = bga_rules ? 1 : 0;
 
-  for (int i = 0; i < kNumEvents; ++i) {
-    data.event_deck[at(kNumEvents - 1 - i)] = static_cast<std::int8_t>(event_top_first[at(i)]);
+  if (ep != 0) {
+    for (int i = 0; i < kNumEvents; ++i) {
+      data.event_deck[at(kNumEvents - 1 - i)] = static_cast<std::int8_t>(event_top_first[at(i)]);
+    }
+    data.event_deck_size = kNumEvents;
+    data.table_event = data.event_deck[at(--data.event_deck_size)];
+  } else {
+    data.table_event = 0;
+    data.player_event = {0, 0};
+    data.event_deck_size = 0;
+    data.event_discard_mask = 0;
+    data.event_deck.fill(0);
   }
-  data.event_deck_size = kNumEvents;
-  data.table_event = data.event_deck[at(--data.event_deck_size)];
 
-  for (int i = 0; i < kNumCards; ++i) {
-    data.deck[at(kNumCards - 1 - i)] = static_cast<std::int8_t>(deck_top_first[at(i)]);
+  for (int i = 0; i < dsz; ++i) {
+    data.deck[at(dsz - 1 - i)] = static_cast<std::int8_t>(deck_top_first[at(i)]);
   }
-  data.deck_size = kNumCards;
+  data.deck_size = static_cast<std::int8_t>(dsz);
   for (int pile = 0; pile < 2; ++pile) {
     data.discard_size[at(pile)] = 0;
     data.discard_top[at(pile)] = -1;
@@ -490,10 +632,16 @@ void SeaSaltState::hash_field_slot(Hasher& h, viz::FieldId fid,
     case kFPendingDrawnCount: h.add(static_cast<int>(d.pending_drawn_count)); return;
     case kFScores: h.add(d.scores[at(idx[0])]); return;
     case kFLastRoundScores: h.add(d.last_round_scores[at(idx[0])]); return;
+    case kFCumScoreBreakdown:
+      h.add(d.cum_score_breakdown[at(idx[0])][at(idx[1])]);
+      return;
     case kFTableEvent: h.add(static_cast<int>(d.table_event)); return;
     case kFPlayerEvent: h.add(static_cast<int>(d.player_event[at(idx[0])])); return;
     case kFEventDeckSize: h.add(static_cast<int>(d.event_deck_size)); return;
     case kFEventDiscardMask: h.add(d.event_discard_mask); return;
+    case kFieldExtraSalt: h.add(static_cast<int>(d.extra_salt)); return;
+    case kFieldExtraPepper: h.add(static_cast<int>(d.extra_pepper)); return;
+    case kFieldBgaRules: h.add(static_cast<int>(d.bga_rules)); return;
     case kFDeckSize: h.add(static_cast<int>(d.deck_size)); return;
     case kFDiscardSize: h.add(static_cast<int>(d.discard_size[at(idx[0])])); return;
     case kFDiscardTop: h.add(static_cast<int>(d.discard_top[at(idx[0])]) + 2); return;
@@ -508,6 +656,9 @@ void SeaSaltState::hash_field_slot(Hasher& h, viz::FieldId fid,
     case kFPlayedTrioCount: h.add(static_cast<int>(d.played_trio_count[at(idx[0])])); return;
     case kFHandCounts: h.add(static_cast<int>(d.hand_counts[at(idx[0])][at(idx[1])])); return;
     case kFDrawnCounts: h.add(static_cast<int>(d.drawn_counts[at(idx[0])][at(idx[1])])); return;
+    case kFPeekedOppHand:
+      h.add(static_cast<int>(d.peeked_opp_hand[at(idx[0])][at(idx[1])]));
+      return;
     case kFPrivatePendingArch: h.add(static_cast<int>(d.private_pending_arch[at(idx[0])]) + 2); return;
     case kFShieldArch: h.add(static_cast<int>(d.shield_arch[at(idx[0])]) + 2); return;
     case kFDiscardBuriedCounts:
@@ -524,6 +675,7 @@ void SeaSaltState::mask_field_slot(viz::FieldId fid, const std::vector<int>& idx
   switch (fid) {
     case kFHandCounts: d.hand_counts[at(idx[0])][at(idx[1])] = kPlaceholderInt8; return;
     case kFDrawnCounts: d.drawn_counts[at(idx[0])][at(idx[1])] = kPlaceholderInt8; return;
+    case kFPeekedOppHand: d.peeked_opp_hand[at(idx[0])][at(idx[1])] = kPlaceholderInt8; return;
     case kFPrivatePendingArch: d.private_pending_arch[at(idx[0])] = kPlaceholderInt8; return;
     case kFShieldArch: d.shield_arch[at(idx[0])] = kPlaceholderInt8; return;
     case kFDiscardBuriedCounts:
@@ -555,10 +707,14 @@ std::any SeaSaltState::read_field_slot(viz::FieldId fid, const std::vector<int>&
     case kFPendingDrawnCount: return std::any(static_cast<int>(d.pending_drawn_count));
     case kFScores: return std::any(d.scores[at(idx[0])]);
     case kFLastRoundScores: return std::any(d.last_round_scores[at(idx[0])]);
+    case kFCumScoreBreakdown: return std::any(d.cum_score_breakdown[at(idx[0])][at(idx[1])]);
     case kFTableEvent: return std::any(static_cast<int>(d.table_event));
     case kFPlayerEvent: return std::any(static_cast<int>(d.player_event[at(idx[0])]));
     case kFEventDeckSize: return std::any(static_cast<int>(d.event_deck_size));
     case kFEventDiscardMask: return std::any(d.event_discard_mask);
+    case kFieldExtraSalt: return std::any(static_cast<int>(d.extra_salt));
+    case kFieldExtraPepper: return std::any(static_cast<int>(d.extra_pepper));
+    case kFieldBgaRules: return std::any(static_cast<int>(d.bga_rules));
     case kFDeckSize: return std::any(static_cast<int>(d.deck_size));
     case kFDiscardSize: return std::any(static_cast<int>(d.discard_size[at(idx[0])]));
     case kFDiscardTop: return std::any(static_cast<int>(d.discard_top[at(idx[0])]));
@@ -572,6 +728,8 @@ std::any SeaSaltState::read_field_slot(viz::FieldId fid, const std::vector<int>&
     case kFPlayedTrioCount: return std::any(static_cast<int>(d.played_trio_count[at(idx[0])]));
     case kFHandCounts: return std::any(static_cast<int>(d.hand_counts[at(idx[0])][at(idx[1])]));
     case kFDrawnCounts: return std::any(static_cast<int>(d.drawn_counts[at(idx[0])][at(idx[1])]));
+    case kFPeekedOppHand:
+      return std::any(static_cast<int>(d.peeked_opp_hand[at(idx[0])][at(idx[1])]));
     case kFPrivatePendingArch: return std::any(static_cast<int>(d.private_pending_arch[at(idx[0])]));
     case kFShieldArch: return std::any(static_cast<int>(d.shield_arch[at(idx[0])]));
     case kFDiscardBuriedCounts:
@@ -604,10 +762,14 @@ void SeaSaltState::write_field_slot(viz::FieldId fid, const std::vector<int>& id
     case kFPendingDrawnCount: d.pending_drawn_count = static_cast<std::int8_t>(v); return;
     case kFScores: d.scores[at(idx[0])] = v; return;
     case kFLastRoundScores: d.last_round_scores[at(idx[0])] = v; return;
+    case kFCumScoreBreakdown: d.cum_score_breakdown[at(idx[0])][at(idx[1])] = v; return;
     case kFTableEvent: d.table_event = static_cast<std::int8_t>(v); return;
     case kFPlayerEvent: d.player_event[at(idx[0])] = static_cast<std::int8_t>(v); return;
     case kFEventDeckSize: d.event_deck_size = static_cast<std::int8_t>(v); return;
     case kFEventDiscardMask: d.event_discard_mask = v; return;
+    case kFieldExtraSalt: d.extra_salt = static_cast<std::int8_t>(v); return;
+    case kFieldExtraPepper: d.extra_pepper = static_cast<std::int8_t>(v); return;
+    case kFieldBgaRules: d.bga_rules = static_cast<std::int8_t>(v); return;
     case kFDeckSize: d.deck_size = static_cast<std::int8_t>(v); return;
     case kFDiscardSize: d.discard_size[at(idx[0])] = static_cast<std::int8_t>(v); return;
     case kFDiscardTop: d.discard_top[at(idx[0])] = static_cast<std::int8_t>(v); return;
@@ -624,6 +786,9 @@ void SeaSaltState::write_field_slot(viz::FieldId fid, const std::vector<int>& id
     case kFPlayedTrioCount: d.played_trio_count[at(idx[0])] = static_cast<std::int8_t>(v); return;
     case kFHandCounts: d.hand_counts[at(idx[0])][at(idx[1])] = static_cast<std::int8_t>(v); return;
     case kFDrawnCounts: d.drawn_counts[at(idx[0])][at(idx[1])] = static_cast<std::int8_t>(v); return;
+    case kFPeekedOppHand:
+      d.peeked_opp_hand[at(idx[0])][at(idx[1])] = static_cast<std::int8_t>(v);
+      return;
     case kFPrivatePendingArch: d.private_pending_arch[at(idx[0])] = static_cast<std::int8_t>(v); return;
     case kFShieldArch: d.shield_arch[at(idx[0])] = static_cast<std::int8_t>(v); return;
     case kFDiscardBuriedCounts:

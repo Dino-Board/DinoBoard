@@ -1,0 +1,139 @@
+{
+  "network": {
+    "type": "token_transformer",
+    "d_model": 256,
+    "num_layers": 6,
+    "num_heads": 8,
+    "ffn_dim": 512,
+    "attention": "fused",
+    "value_pool": "type_pool",
+    "anchor_embedding": false
+  },
+  "training": {
+    "algorithm": "alphazero",
+    "steps": 6000,
+    "episodes_per_step": 64,
+    "batch_size": 2048,
+    "target_replay_ratio": 0.8,
+    "belief_target_replay_ratio": 0.8,
+    "replay_buffer_size": 524288,
+    "learning_rate": 0.00025,
+    "lr_schedule": {
+      "type": "cosine",
+      "lr_min": 1e-05,
+      "start_step": 31,
+      "end_step": 6000
+    },
+    "optimizer": {
+      "type": "muon",
+      "momentum": 0.95,
+      "ns_steps": 5
+    },
+    "grad_clip_norm": 1.0,
+    "weight_decay": 0.0001,
+    "alphazero_amp": "bf16",
+    "alphazero_microbatch_size": 1024,
+    "compact_replay": {
+      "features_dtype": "float16"
+    },
+    "opening_exploration": {
+      "episode_ratio": 0.25,
+      "min_plies": 4,
+      "max_plies": 20,
+      "temperature": 1.25,
+      "uniform_mix": 0.15
+    },
+    "midgame_start": {
+      "episode_ratio": 0.15,
+      "min_plies": 30,
+      "max_plies": 260,
+      "temperature": 0.75,
+      "fork_min_choices": 3,
+      "fork_max_choices": 8
+    },
+    "playout_cap": {
+      "full_simulations": 256,
+      "fast_simulations": 64,
+      "full_search_prob": 0.25
+    },
+    "score_head": {
+      "loss_weight": 0.5,
+      "scale": 40.0
+    },
+    "score_breakdown_head": {
+      "loss_weight": 0.25,
+      "scale": 25.0
+    },
+    "ema": {
+      "decay": 0.99
+    },
+    "opponent_pool_enabled": true,
+    "opponent_pool_self_ratio": 0.8,
+    "opponent_pool_size": 24,
+    "opponent_pool_target_score": 0.55,
+    "inference_precision": "fp16",
+    "eval_benchmarks": [
+      "heuristic_free"
+    ],
+    "selfplay_concurrency": {
+      "enabled": true,
+      "leaf_batch_size": 16,
+      "eval_leaf_batch_size": 16,
+      "opponent_pool_max_distinct": 4,
+      "evaluator": {
+        "batch_size": 1024,
+        "batch_timeout_us": 45,
+        "max_queue_size": 65536,
+        "intra_op_num_threads": 1,
+        "num_inference_threads": 4,
+        "providers": []
+      }
+    }
+  },
+  "mcts": {
+    "selfplay": {
+      "dirichlet_alpha": 0.0,
+      "dirichlet_total_alpha": 10.83,
+      "dirichlet_shaped": true,
+      "dirichlet_epsilon": 0.25,
+      "root_policy_temperature": {
+        "initial": 1.25,
+        "final": 1.05,
+        "halflife_plies": 24
+      },
+      "simulations": 256,
+      "world_cap": 32,
+      "temperature": 1.0,
+      "temperature_schedule": {
+        "enabled": true,
+        "initial": 0.85,
+        "final": 0.1,
+        "halflife_plies": 24
+      },
+      "c_puct": 1.4,
+      "fpu_reduction": 0.2,
+      "search": {}
+    },
+    "eval": {
+      "simulations": 400,
+      "world_cap": 32,
+      "c_puct": 1.4,
+      "fpu_reduction": 0.2,
+      "search": {}
+    }
+  },
+  "heuristic_guidance": {
+    "name": "rule_v1",
+    "initial_ratio": 0.75,
+    "hold_steps": 15,
+    "steps": 60,
+    "temperature": 0.0
+  },
+  "runtime": {
+    "workers": 64,
+    "eval_every": 200,
+    "eval_games": 80,
+    "save_every": 100,
+    "seed": 202612253
+  }
+}

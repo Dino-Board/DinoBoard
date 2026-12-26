@@ -5,6 +5,7 @@
 #include <stdexcept>
 #include <string>
 
+#include "../../engine/core/rng_salt.h"
 #include "../../engine/core/snapshot_io.h"
 #include "../../engine/core/viz_runtime.h"
 #include "core/swd_core_rules.h"
@@ -14,7 +15,68 @@ namespace board_ai::sevenwondersduel {
 
 namespace {
 
-constexpr int kPackVersion = 0x7D02;
+constexpr int kLegacyPackVersionV2 = 0x7D02;
+constexpr int kLegacyPackVersionV3 = 0x7D03;
+constexpr int kPackVersion = 0x7D04;
+
+constexpr std::uint8_t initial_expansion_mask(SwdMixMode mode) {
+  switch (mode) {
+    case SwdMixMode::kFixedBase:
+      return core::kExpNone;
+    case SwdMixMode::kFixedPantheon:
+      return core::kExpPantheon;
+    case SwdMixMode::kFixedAgora:
+      return core::kExpAgora;
+    case SwdMixMode::kFixedPA:
+    case SwdMixMode::kMixAll:
+      return core::kExpBoth;
+  }
+  return core::kExpBoth;
+}
+
+std::uint8_t expansion_mask_for_seed(SwdMixMode mode, std::uint64_t seed) {
+  if (mode == SwdMixMode::kMixAll) {
+    return static_cast<std::uint8_t>(
+        rng::derive_subseed(seed, "swd.expansion_mask") & 0x3ULL);
+  }
+  return initial_expansion_mask(mode);
+}
+
+bool is_material_enabled_for_mask(std::uint8_t expansion_mask,
+                                  core::MaterialIndex m) {
+  const bool has_pantheon = (expansion_mask & core::kExpPantheon) != 0;
+  const bool has_agora = (expansion_mask & core::kExpAgora) != 0;
+  const auto ref = core::ToMaterialRef(m);
+  if (!ref) return false;
+  switch (ref->kind) {
+    case core::MaterialKind::kWonder:
+      if (ref->id >= 13 && ref->id <= 14) return has_agora;
+      if (ref->id >= 15 && ref->id <= 16) return has_pantheon;
+      return true;
+    case core::MaterialKind::kBuilding: {
+      const int age = core::generated::kBuildings[ref->id - 1].age;
+      if (age <= 3) return true;
+      if (age == 4) return !has_pantheon;
+      if (age == 5) return has_agora;
+      if (age == 6) return has_pantheon;
+      return false;
+    }
+    case core::MaterialKind::kProgress:
+      if (ref->id >= 11 && ref->id <= 12) return has_agora;
+      if (ref->id >= 13 && ref->id <= 15) return has_pantheon;
+      return true;
+    case core::MaterialKind::kDivinity:
+    case core::MaterialKind::kMythology:
+    case core::MaterialKind::kOffering:
+      return has_pantheon;
+    case core::MaterialKind::kConspiracy:
+    case core::MaterialKind::kDecree:
+      return has_agora;
+    case core::MaterialKind::kCount:
+      break;
+  }
+  return false;
+}
 
 class Reader {
  public:
@@ -101,15 +163,22 @@ const viz::VisibilitySchema& SevenWondersDuelState::schema() {
   return s;
 }
 
-SevenWondersDuelState::SevenWondersDuelState() {
+SevenWondersDuelState::SevenWondersDuelState()
+    : SevenWondersDuelState(SwdMixMode::kFixedPA) {}
+
+SevenWondersDuelState::SevenWondersDuelState(SwdMixMode mode)
+    : core(initial_expansion_mask(mode)), mix_mode_(mode) {
   for (auto& row : private_mat) row.fill(kNoPrivateSlot);
 }
 
 void SevenWondersDuelState::reset_with_seed(std::uint64_t seed) {
   IGameState::reset_step_count_base();
-  *this = SevenWondersDuelState();
+  const SwdMixMode saved_mode = mix_mode_;
+  *this = SevenWondersDuelState(saved_mode);
+  IGameState::reset_step_count_base();
+  const std::uint8_t mask = expansion_mask_for_seed(saved_mode, seed);
   std::mt19937_64 rng(seed);
-  core.ResetToInitial();
+  core.ResetToInitial(mask);
   resolve_chance_nodes(core, rng);
   viz::init_viz(*this, schema());
   absorb_core();
@@ -176,9 +245,10 @@ void SevenWondersDuelState::pack_public(std::vector<int>& out) const {
     return;
   }
   out.clear();
-  out.reserve(640);
+  out.reserve(1280);
   const auto& data = core.Data();
   out.push_back(kPackVersion);
+  out.push_back(static_cast<int>(data.expansion_mask));
 
   const auto cur = public_node_frame(data, data.current);
   out.push_back(static_cast<int>(cur.kind));
@@ -245,7 +315,7 @@ void SevenWondersDuelState::pack_public(std::vector<int>& out) const {
       pub_mats.push_back(static_cast<int>(pl.zone));
       pub_mats.push_back(static_cast<int>(pl.position));
       pub_mats.push_back(static_cast<int>(pl.owner));
-      pub_mats.push_back(static_cast<int>(pl.flags & core::kPublicMaterialFlags));
+      pub_mats.push_back(static_cast<int>(pl.flags & core::kAllMaterialFlags));
     } else {
       const auto grp = material_group_key(m);
       AnonSlot slot;
@@ -378,9 +448,22 @@ void SevenWondersDuelState::fill_unseen_materials(
 void SevenWondersDuelState::unpack_public(const std::vector<int>& in) {
   Reader r(in);
   const int ver = r.next();
-  if (ver != kPackVersion) throw std::runtime_error("swd: packed public version mismatch");
+  const bool is_legacy_ver =
+      (ver == kLegacyPackVersionV2 || ver == kLegacyPackVersionV3);
+  if (ver != kPackVersion && !is_legacy_ver) {
+    throw std::runtime_error("swd: packed public version mismatch");
+  }
 
   core::DuelStateData data;
+  if (ver == kPackVersion) {
+    const int mask = r.next();
+    if (mask < 0 || mask > static_cast<int>(core::kExpBoth)) {
+      throw std::runtime_error("swd: invalid expansion_mask in packed public state");
+    }
+    data.expansion_mask = static_cast<std::uint8_t>(mask);
+  } else {
+    data.expansion_mask = core::kExpBoth;
+  }
   for (std::size_t sc = 0; sc < core::kSetupChanceScopeCount; ++sc) {
     data.chance_invocation_counters[sc] = 1;
   }
@@ -441,8 +524,16 @@ void SevenWondersDuelState::unpack_public(const std::vector<int>& in) {
     data.visible_history[1].push_back(ev);
   }
 
-  // Reset materials to default kBox, known_to=0
-  for (auto& pl : data.materials) pl = core::MaterialPlacement{};
+  // Initialize enabled materials to kBox (known_to=0) and disabled materials to kExcluded (known_to=kKnownToBoth).
+  std::map<MaterialGroupKey, int> disabled_not_in_pub;
+  for (core::MaterialIndex m = 0; m < kMaterialCount; ++m) {
+    if (is_material_enabled_for_mask(data.expansion_mask, m)) {
+      data.materials[m] = core::MaterialPlacement{};
+    } else {
+      data.materials[m] = {core::Zone::kExcluded, 0, -1, core::kKnownToBoth, 0};
+      ++disabled_not_in_pub[material_group_key(m)];
+    }
+  }
 
   const int pub_count = r.next();
   for (int i = 0; i < pub_count; ++i) {
@@ -453,13 +544,23 @@ void SevenWondersDuelState::unpack_public(const std::vector<int>& in) {
     pl.owner = static_cast<std::int8_t>(r.next());
     pl.flags = static_cast<core::MaterialFlags>(r.next());
     pl.known_to = core::kKnownToBoth;
-    data.materials[m] = pl;
+    if (m >= kMaterialCount) {
+      throw std::runtime_error("swd: invalid material index in packed public state");
+    }
+    if (!is_material_enabled_for_mask(data.expansion_mask, m)) {
+      data.materials[m] = {core::Zone::kExcluded, 0, -1, core::kKnownToBoth, 0};
+      auto it = disabled_not_in_pub.find(material_group_key(m));
+      if (it != disabled_not_in_pub.end() && it->second > 0) --it->second;
+    } else {
+      data.materials[m] = pl;
+    }
   }
 
   const int anon_count = r.next();
-  cached_anon_slots.resize(static_cast<std::size_t>(anon_count));
+  cached_anon_slots.clear();
+  cached_anon_slots.reserve(static_cast<std::size_t>(anon_count));
   for (int i = 0; i < anon_count; ++i) {
-    auto& s = cached_anon_slots[static_cast<std::size_t>(i)];
+    AnonSlot s;
     s.kind = static_cast<std::uint8_t>(r.next());
     s.subtype = static_cast<std::int8_t>(r.next());
     s.zone = static_cast<std::uint8_t>(r.next());
@@ -467,13 +568,30 @@ void SevenWondersDuelState::unpack_public(const std::vector<int>& in) {
     s.owner = static_cast<std::int8_t>(r.next());
     s.public_flags = static_cast<std::uint16_t>(r.next());
     s.known_to = static_cast<std::uint8_t>(r.next());
+    if (is_legacy_ver &&
+        s.zone == static_cast<std::uint8_t>(core::Zone::kBox) &&
+        s.known_to == core::kKnownToNone) {
+      MaterialGroupKey key{static_cast<core::MaterialKind>(s.kind),
+                           static_cast<int>(s.subtype)};
+      auto it = disabled_not_in_pub.find(key);
+      if (it != disabled_not_in_pub.end() && it->second > 0) {
+        --it->second;
+        continue;
+      }
+    }
+    cached_anon_slots.push_back(s);
   }
   r.finish();
 
   fill_unseen_materials(data, cached_anon_slots, -1, private_mat, nullptr);
   core = core::DuelState(std::move(data), /*validate=*/false);
-  cached_public_vec = in;
-  public_dirty_ = false;
+  if (is_legacy_ver) {
+    cached_public_vec.clear();
+    public_dirty_ = true;
+  } else {
+    cached_public_vec = in;
+    public_dirty_ = false;
+  }
   core_stale_ = true;
   snapshot_stale_ = true;
 }

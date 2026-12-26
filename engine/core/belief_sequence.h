@@ -53,14 +53,17 @@ class Cursor {
   bool done() const { return segment_ >= layout_.segments; }
   void write_prefix(float* out) const;  // prefix_dim(layout) floats
   // layout.classes floats: log-probability of each class coming next under a
-  // uniform deal, -inf for one that cannot.
+  // uniform deal, -inf for one that cannot. The second overload restricts the
+  // count to elements in `group` according to `class_groups`.
   void write_log_prior(float* out) const;
+  void write_log_prior(float* out, const std::vector<int>& class_groups, int group) const;
   void choose(int cls);  // must be possible next
   // [segments][elements], each ascending.
   const std::vector<std::vector<int>>& hands() const { return hands_; }
 
  private:
   void skip_filled_segments();
+  void write_log_prior_masked(float* out, const std::vector<int>* class_groups, int group) const;
 
   BeliefSequenceLayout layout_;
   std::vector<int> sizes_;
@@ -81,7 +84,8 @@ struct TrainingRows {
   std::vector<int> target;       // [rows]
 };
 void append_training_rows(const BeliefSequenceLayout& layout, const std::vector<int>& pool,
-                          const std::vector<std::vector<int>>& hands, TrainingRows* out);
+                          const std::vector<std::vector<int>>& hands, TrainingRows* out,
+                          const std::vector<int>& class_groups = {});
 
 // `n` assignments sampled from prior x net at kBeliefTemperature: result[i][s]
 // is segment s of sample i, ascending. `features` are the position features

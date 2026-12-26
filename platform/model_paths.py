@@ -21,7 +21,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from training.game_ids import base_game_id  # noqa: E402,F401  (re-exported)
 
-_PLAYERS_RE = re.compile(r"_\d+p$")
+_PLAYERS_RE = re.compile(r"_\d+p(?:_2v2)?$")
 
 
 def variant_model_name(game_id: str) -> str:

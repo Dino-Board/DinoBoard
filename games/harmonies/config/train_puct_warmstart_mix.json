@@ -1,0 +1,136 @@
+{
+  "network": {
+    "type": "token_transformer",
+    "d_model": 288,
+    "num_layers": 8,
+    "num_heads": 6,
+    "ffn_dim": 672,
+    "attention": "fused",
+    "relative_position_radius": 6,
+    "anchor_embedding": false,
+    "value_pool": "type_pool"
+  },
+  "training": {
+    "algorithm": "alphazero",
+    "optimizer": {
+      "type": "muon",
+      "momentum": 0.95,
+      "ns_steps": 5
+    },
+    "steps": 100,
+    "episodes_per_step": 256,
+    "batch_size": 4096,
+    "target_replay_ratio": 0.8,
+    "replay_buffer_size": 393216,
+    "learning_rate": 0.00022,
+    "lr_schedule": {
+      "type": "constant"
+    },
+    "grad_clip_norm": 1.0,
+    "weight_decay": 0.0001,
+    "alphazero_amp": "bf16",
+    "alphazero_microbatch_size": 1024,
+    "compact_replay": {
+      "features_dtype": "float16"
+    },
+    "symmetry_augmentation": true,
+    "playout_cap": {
+      "full_simulations": 256,
+      "fast_simulations": 64,
+      "full_search_prob": 0.25
+    },
+    "opening_exploration": {
+      "episode_ratio": 0.2,
+      "min_plies": 4,
+      "max_plies": 16,
+      "temperature": 1.25,
+      "uniform_mix": 0.15
+    },
+    "midgame_start": {
+      "episode_ratio": 0.15,
+      "min_plies": 20,
+      "max_plies": 64,
+      "temperature": 0.75,
+      "fork_min_choices": 3,
+      "fork_max_choices": 8
+    },
+    "score_head": {
+      "loss_weight": 0.5,
+      "scale": 30.0
+    },
+    "ema": {
+      "decay": 0.99
+    },
+    "opponent_pool_enabled": true,
+    "opponent_pool_self_ratio": 0.8,
+    "opponent_pool_size": 24,
+    "opponent_pool_target_score": 0.55,
+    "inference_precision": "fp16",
+    "checkpoint_every": 25,
+    "eval_game": "harmonies_b_v2",
+    "eval_heuristic": "tok_b_v1_bench",
+    "eval_benchmarks": [
+      "heuristic_free"
+    ],
+    "mcts_selfplay_overrides": {
+      "simulations": 256,
+      "world_cap": 32,
+      "c_puct": 1.4,
+      "fpu_reduction": 0.2,
+      "temperature": 1.0,
+      "temperature_schedule": {
+        "enabled": true,
+        "initial": 0.9,
+        "final": 0.15,
+        "halflife_plies": 18
+      },
+      "dirichlet_alpha": 0.0,
+      "dirichlet_total_alpha": 10.83,
+      "dirichlet_shaped": true,
+      "dirichlet_epsilon": 0.25,
+      "root_policy_temperature": {
+        "initial": 1.25,
+        "final": 1.1,
+        "halflife_plies": 18
+      },
+      "search": {}
+    },
+    "mcts_eval_overrides": {
+      "simulations": 3000,
+      "c_puct": 1.4,
+      "fpu_reduction": 0.2,
+      "world_cap": 64,
+      "temperature": 0.0,
+      "opponent_selection": "puct",
+      "search": {}
+    },
+    "selfplay_concurrency": {
+      "enabled": true,
+      "leaf_batch_size": 16,
+      "eval_leaf_batch_size": 16,
+      "opponent_pool_max_distinct": 4,
+      "evaluator": {
+        "batch_size": 2048,
+        "batch_timeout_us": 60,
+        "max_queue_size": 65536,
+        "intra_op_num_threads": 1,
+        "num_inference_threads": 8,
+        "providers": []
+      }
+    }
+  },
+  "heuristic_guidance": {
+    "name": "greedy_mcts_teacher",
+    "initial_ratio": 0.4,
+    "hold_steps": 50,
+    "steps": 100,
+    "temperature": 0.15
+  },
+  "runtime": {
+    "workers": 256,
+    "eval_every": 100,
+    "eval_games": 200,
+    "save_every": 100,
+    "seed": 202612240
+  }
+}

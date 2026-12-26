@@ -133,6 +133,10 @@ class OpponentPool:
     def candidates(self, pool_paths: list[tuple[str, str]], step: int) -> list[tuple[str, str]]:
         """Checkpoints inside the window (capped to `max_size` most recent),
         enrolling new ones at the top score."""
+        pool_paths = [pb for pb in pool_paths if _STEP_RE.search(Path(pb[0]).name) is not None]
+        if not pool_paths:
+            self.scores = {}
+            return []
         present = {Path(pv).name for pv, _ in pool_paths}
         self.scores = {n: q for n, q in self.scores.items() if n in present}
         top = max(self.scores.values(), default=0.0)

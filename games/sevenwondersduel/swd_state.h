@@ -68,7 +68,7 @@ struct AnonSlot {
 // Pack/unpack a private_mat[p][m] slot value.
 // Bit layout (all non-zero when present):
 //   bit 0: present (1)
-//   bits 1..4: zone (0..10)
+//   bits 1..4: zone (0..11; Zone::kExcluded == 11 is always public kKnownToBoth)
 //   bits 5..6: owner + 1 (0..2)
 //   bits 7..12: flags (6 bits, including kLocked)
 //   bits 13..28: position + 32768 (16 bits)
@@ -92,9 +92,23 @@ inline core::MaterialPlacement unpack_private_placement(std::int32_t packed, std
   return pl;
 }
 
+enum class SwdMixMode : std::uint8_t {
+  kFixedPA = 0,        // expansion_mask = 0x03 (legacy default)
+  kFixedBase = 1,      // expansion_mask = 0x00
+  kFixedPantheon = 2,  // expansion_mask = 0x01
+  kFixedAgora = 3,     // expansion_mask = 0x02
+  kMixAll = 4,         // uniform 4-way mix from reset_with_seed(seed)
+};
+
 class SevenWondersDuelState final : public CloneableState<SevenWondersDuelState> {
  public:
   SevenWondersDuelState();
+  explicit SevenWondersDuelState(SwdMixMode mode);
+
+  SwdMixMode mix_mode() const { return mix_mode_; }
+  std::uint8_t expansion_mask() const { return core.Data().expansion_mask; }
+  bool has_pantheon() const { return core.Data().has_pantheon(); }
+  bool has_agora() const { return core.Data().has_agora(); }
 
   static const viz::VisibilitySchema& schema();
   const viz::VisibilitySchema& schema_ref() const override { return schema(); }
@@ -144,6 +158,7 @@ class SevenWondersDuelState final : public CloneableState<SevenWondersDuelState>
   mutable bool snapshot_stale_ = false;
   bool masked_ = false;
   int masked_perspective_ = -1;
+  SwdMixMode mix_mode_ = SwdMixMode::kFixedPA;
 };
 
 }  // namespace board_ai::sevenwondersduel

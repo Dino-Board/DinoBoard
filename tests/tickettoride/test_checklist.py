@@ -52,7 +52,7 @@ def test_01_registry_metadata_and_configs() -> None:
     assert meta["action_space"] == 158
     assert meta["feature_dim"] == 0
     assert meta["has_belief_extractor"] is True
-    assert meta["belief_feature_dim"] == 768
+    assert meta["belief_feature_dim"] == 4608
     assert meta["belief_logit_count"] == 30
     assert meta["belief_sequence_layout"]["classes"] == 30
     assert meta["belief_sequence_layout"]["segments"] == 1
@@ -63,13 +63,13 @@ def test_01_registry_metadata_and_configs() -> None:
     assert tl["token_positions"] is False
     assert tl["graph_sparse_mask"] is False
     assert tl["global_token_types"] == 0
-    assert tl["token_dim"] == 48
+    assert tl["token_dim"] == 64
     assert tl["num_token_types"] == 6
     assert tl["num_entity_ids"] == 169
     assert tl["num_pointer_heads"] == 10
     assert tl["num_anchor_ids"] == 100
-    assert tl["relation_key_column"] == 44
-    assert tl["relation_link_column"] == 45
+    assert tl["relation_key_column"] == 60
+    assert tl["relation_link_column"] == 61
     assert tl["relation_link_count"] == 3
     assert tl["relation_max_id"] == 45
 
@@ -147,8 +147,8 @@ def test_03_token_encoder_anchors_and_relation_bias() -> None:
                 assert (anc + 1) in anchors, f"Missing anchor {anc + 1} for legal action {a}"
 
             if ply < 5:
-                rel_keys = np.round(toks[:, 44]).astype(np.int32)
-                rel_links = np.round(toks[:, 45:48]).astype(np.int32)
+                rel_keys = np.round(toks[:, 60]).astype(np.int32)
+                rel_links = np.round(toks[:, 61:64]).astype(np.int32)
                 tok_types = np.round(toks[:, 3]).astype(np.int32)
                 for i in range(n_tok):
                     tt = tok_types[i]
@@ -188,7 +188,7 @@ def test_03_token_encoder_anchors_and_relation_bias() -> None:
 
 def test_03b_p1_unrealized_vp_blocking_and_belief_features() -> None:
     """Verify stand-pat & projected VP margins, KeepMask 1..7 subset scores, my/opp longest-path
-    deltas, symmetric double-track path/blocking features, and upgraded 768-dim belief channels."""
+    deltas, symmetric double-track path/blocking features, and 96x48=4608-dim token belief channels."""
     seen_stand_pat = False
     seen_union_trains = False
     seen_keep_mask_scores = False
@@ -196,14 +196,14 @@ def test_03b_p1_unrealized_vp_blocking_and_belief_features() -> None:
     seen_opp_longest_delta = False
     seen_block_score = False
     seen_opp_player_sym = False
-    active_belief = np.zeros(768, dtype=bool)
+    active_belief = np.zeros(4608, dtype=bool)
 
     for seed in range(501, 509):
         sess = eng.GameSession(GAME_ID, seed=seed, model_path="", use_filter=False)
         while not sess.is_terminal:
             cur = sess.current_player
-            toks = np.asarray(sess._encode(cur)["features"], dtype=np.float32).reshape(-1, 48)
-            g = toks[toks[:, 3] == 0][0, 4:44]
+            toks = np.asarray(sess._encode(cur)["features"], dtype=np.float32).reshape(-1, 64)
+            g = toks[toks[:, 3] == 0][0, 4:60]
             if abs(g[25]) > 0.0 and abs(g[30]) > 0.0:
                 seen_stand_pat = True
             if g[31] > 0.0:
@@ -211,11 +211,11 @@ def test_03b_p1_unrealized_vp_blocking_and_belief_features() -> None:
             if np.any(np.abs(g[33:40]) > 0.0):
                 seen_keep_mask_scores = True
 
-            players = toks[toks[:, 3] == 1][:, 4:44]
+            players = toks[toks[:, 3] == 1][:, 4:60]
             if np.any(players[1, 13:18] > 0.0):
                 seen_opp_player_sym = True
 
-            routes = toks[toks[:, 3] == 5][:, 4:44]
+            routes = toks[toks[:, 3] == 5][:, 4:60]
             if np.any(routes[:, 35] > 0.0):
                 seen_my_longest_delta = True
             if np.any(routes[:, 11] > 0.0):
@@ -231,7 +231,7 @@ def test_03b_p1_unrealized_vp_blocking_and_belief_features() -> None:
                     assert abs(routes[r_id, 37] - routes[twin_id, 37]) < 1e-6
 
             bf = np.asarray(sess.belief_features(cur), dtype=np.float32)
-            assert bf.shape == (768,) and np.all(np.isfinite(bf))
+            assert bf.shape == (4608,) and np.all(np.isfinite(bf))
             active_belief |= (bf != 0.0)
             sess.apply_action(sess.get_heuristic_action("rule_v1", 0.1)["action"])
 
@@ -242,11 +242,17 @@ def test_03b_p1_unrealized_vp_blocking_and_belief_features() -> None:
     assert seen_my_longest_delta, "my exact longest-path delta never active"
     assert seen_opp_longest_delta, "opp exact longest-path denial delta never active"
     assert seen_block_score, "opponent blocking detour value never active"
-    assert int(active_belief.sum()) >= 620, f"too few active belief dims: {int(active_belief.sum())}/768"
-    assert int(active_belief[672:].sum()) >= 60, (
-        f"reversed opponent history chain dims inactive: {int(active_belief[672:].sum())}/96"
+    tok_act = active_belief.reshape(96, 48)
+    assert int(tok_act[:30].sum()) >= 900, f"ticket tokens too sparse: {int(tok_act[:30].sum())}"
+    assert int(tok_act[30].sum()) >= 30, f"global token too sparse: {int(tok_act[30].sum())}"
+    assert int(tok_act[31:40].sum()) >= 150, f"color tokens too sparse: {int(tok_act[31:40].sum())}"
+    assert int(tok_act[40:76].sum()) >= 450, f"city tokens too sparse: {int(tok_act[40:76].sum())}"
+    assert int(tok_act[76:80].sum()) >= 50, f"milestone tokens too sparse: {int(tok_act[76:80].sum())}"
+    assert int(tok_act[80:96].sum()) >= 200, (
+        f"recent opponent event tokens inactive: {int(tok_act[80:96].sum())}/768"
     )
-    print(f"\n[TTR Belief audit] active belief dims: {int(active_belief.sum())}/768")
+    assert int(active_belief.sum()) >= 1800, f"too few active belief dims: {int(active_belief.sum())}/4608"
+    print(f"\n[TTR Belief audit] active belief dims: {int(active_belief.sum())}/4608")
 
 
 def test_04_rule_v1_beats_random_and_scores_healthily() -> None:
@@ -442,18 +448,19 @@ def test_08_fifo_buried_tickets_and_blind_hand_card_counting() -> None:
     assert st_after["players"][0]["buried_above"][rejected_t0] == 24
     assert rejected_t0 not in st_after["players"][0]["tickets"]
 
-    # Belief features for seat 0 must mark `rejected_t0` unavailable for opponent (slot 6 in 8-feat block).
+    # Belief features for seat 0 must mark `rejected_t0` unavailable (slot 8) & buried (slot 10) in 96x48 tokens.
     bf0 = np.asarray(sess.belief_features(0), dtype=np.float32)
-    t_block = bf0[378 : 378 + 240].reshape(30, 8)
-    assert t_block[rejected_t0, 6] == 1.0, "Buried rejected ticket was not marked unavailable for opp!"
+    t_block = bf0[: 30 * 48].reshape(30, 48)
+    assert t_block[rejected_t0, 8] == 1.0, "Buried rejected ticket was not marked unavailable for opp!"
+    assert t_block[rejected_t0, 10] == 1.0, "Buried rejected ticket was not marked buried for opp!"
 
     # Blind-draw hoarding: have current player draw 2 blind cards -> opponent sees 6 blind cards, 0 face-up.
     fp = sess.current_player
     sess.apply_action(9)  # blind draw 1
     sess.apply_action(9)  # blind draw 2
     obs = 1 - fp
-    toks = np.asarray(sess._encode(obs)["features"], dtype=np.float32).reshape(-1, 48)
-    routes = toks[toks[:, 3] == 5][:, 4:44]
+    toks = np.asarray(sess._encode(obs)["features"], dtype=np.float32).reshape(-1, 64)
+    routes = toks[toks[:, 3] == 5][:, 4:60]
     assert np.all(routes[:, 39] > 0.0), "Blind-drawn opponent hand still produced 0.0 color threat!"
 
 

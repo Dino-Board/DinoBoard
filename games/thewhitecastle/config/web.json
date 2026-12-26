@@ -1,0 +1,27 @@
+{
+  "web_expert": {
+    "simulations": 100,
+    "world_cap": 32,
+    "c_puct": 1.4,
+    "fpu_reduction": 0.2,
+    "temperature": 0.0,
+    "opponent_selection": "puct",
+    "tail_solve_enabled": false,
+    "search": {}
+  },
+  "web_casual": {
+    "simulations": 100,
+    "world_cap": 16,
+    "c_puct": 1.4,
+    "fpu_reduction": 0.2,
+    "temperature": 0.15,
+    "opponent_selection": "prior",
+    "tail_solve_enabled": false,
+    "search": {}
+  },
+  "analysis": {
+    "simulations": 100,
+    "world_cap": 32,
+    "search": {}
+  }
+}

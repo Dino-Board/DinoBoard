@@ -33,7 +33,7 @@
   - **常见坑**：只在 `rel_links` 填了 ID 而忘记在目标 token 上写对应的 `rel_key`，会静默生成 **0 条边**。
   - **规范**：己方与对手的区域/编组 ID 严格互斥（如 `own_reg: 13..36`、`opp_reg: 37..60`），并写单测断言有效对边数 `> 0`、隔离对边数 `== 0`。
 - **2D 空间几何、规范化与棋盘无关泛化**：
-  - 在 `train.json` 中启用 `token_positions = true` 并令 `relative_position_radius` 覆盖棋盘直径（如六角盘取 `6`）。
+  - 在 C++ `TokenLayout` 中启用 `token_positions = true`，并在 `train.json` 的 `network` 中配置 `relative_position_radius` 覆盖棋盘直径（如六角盘取 `6`；注意 `train.json` 的 `network` 不接受 `token_positions` 字段）。
   - 对多版图/随机版图游戏，棋盘格设 `anchor_embedding = false`、`entity_id = 0`，迫使网络学拓扑和局部特征而非死记固定格号。
   - 格子特征保持**各向同性**（2D 相对位置已足够时勿塞方向性邻居 one-hot），以便 Step 5 无缝开启 D4/D6 对称增强。
   - 在 `IGameState` 中直接规范化顺序无关状态（如骰子按 `a <= b` 排序），源头消除平凡对称。
@@ -99,12 +99,12 @@
 
 | 防过拟合 / 稳定性模块 | 推荐配置 | 防什么过拟合 / 怎么起作用 |
 |---|---|---|
-| **单次 On-Policy 消费 + 纯终局 `z`** | `episodes_per_step: 2048`, `epochs: 1`（短训可用 `2`）, `leaf_batch_size: 1` | 每步全量新鲜样本、不跨步复刷，根治回放池 Value 记忆化与自举漂移 |
-| **熵正则 `alpha` + 信任域 `beta`** | `alpha: 0.03`；中短训 `beta: 0.3, lr: 3e-4`；超长训大模型 `beta: 1.5, lr: 1e-4 → 5e-6 cosine` | 锁死稳态策略熵（`ent ≈ 1.2–1.5`）并控制单步 KL 步幅，防策略过早塌缩成单一套路 |
-| **CPO 多 Follower 耦合探索** | `num_followers: 3`, `kl_to_leader: 0.5`, `leader_episode_ratio: 0.4`, `matchup_mode: "mixed"`, `follower_self_ratio: 0.5`, `off_policy_weight: 0.5`, `is_clip: 2.0`, `diversity_coef: 0.05` | 在 Leader KL 邻域内维持多条差异化策略持续试错，避免单策略自弈盲区；`is_clip` + `kl_to_leader` 保住高有效样本率（`ess ≈ 0.80–0.998`），推理导出仅留 Leader 零成本 |
-| **开局探索 + 中盘分叉起点** | `opening_exploration`（`ratio=0.25, T=1.25, uniform_mix=0.15`）+ `midgame_start`（`ratio=0.15, fork 3..8`） | 专治无搜索自弈“开局路径锁死”；`training/klent.py` 自动过滤前缀步不进梯度，后续回报完全无偏，纯增状态分布覆盖面 |
+| **单次 On-Policy 消费 + 纯终局 `z`** | `episodes_per_step: 2048`（长局可按 `mb~20–30` 取 `192~768`）, `epochs: 1`, `minibatch_size: 4096`, `leaf_batch_size: 1` | 每步全量新鲜样本、不跨步复刷，根治回放池 Value 记忆化与自举漂移 |
+| **熵正则 `alpha` + 信任域 `beta`** | 统一以 `SKILL.md` 四档网络默认表为唯一基准（`alpha: 0.04→0.02` 余弦退火，`8M/12M/16M` 锁 `beta: 0.6~0.85` 并按档压低 `lr`） | 锁死稳态策略熵并控单步 KL，防止中大网高 `beta`+偏高 `lr` 致主干 Policy 梯度被 Value/Q 淹没 |
+| **CPO 多 Follower 耦合探索** | `num_followers: 3`, `kl_to_leader: 0.08`（`~2×alpha_start`）, `ess_target: 0.87~0.88`, `kl_to_leader_lr: 0.02`, `leader_episode_ratio: 0.34`, `matchup_mode: "vs_leader"`, `off_policy_weight: 0.75`, `follower_alpha_scales: [0.5, 1.35, 2.2]`, `diversity_coef: 0.02` | 在 Leader KL 邻域内维持多条非对称温度策略持续试错，对偶自适应维持 `ess ≈ 0.87`，推理导出仅留 Leader 零成本 |
+| **开局探索 + 中盘分叉起点** | `opening_exploration`（`ratio=0.20, T=1.25, uniform_mix=0.15`）+ `midgame_start`（`ratio=0.15, fork 3..8`） | 专治无搜索自弈“开局路径锁死”；`training/klent.py` 自动过滤前缀步不进梯度，后续回报完全无偏，纯增状态分布覆盖面 |
 | **历史对手池 `opponent_pool`** | `enabled: true`, `self_ratio: 0.8`, `size: 20~24`, `target_score: 0.55`, `max_distinct: 4`，配环境变量 **`DINO_EVAL_CACHE_MAX = opponent_pool_max_distinct + 2`**（如 `6` 或默认 `8`） | 防止循环遗忘；注意 `SharedEvaluatorCache` 每个缓存会话独立持有 ORT `BFCArena`（`T >= 100` + 2D `RelationBias` + `batch >= 1024` 单会话常驻 `~1.5–2.0 GiB`），严禁设 `DINO_EVAL_CACHE_MAX=128` 以免对手池累积 10+ 快照后撑爆 24GB 显存 |
-| **辅助分差头 + EMA 平滑** | `score_head`（`loss_weight: 0.5`, 初始 `s_loss ≈ 0.1`）+ `ema`（`decay: 0.99`） | 用高密度终局分差信号稳住主干表征（零推理开销），用 EMA 平滑自弈/评测权重波动 |
+| **辅助分差头 + EMA 平滑** | `score_head`（`loss_weight: 0.5`, `scale` 宁大勿小对齐真实终局分差使 `s_loss ≈ 0.07–0.13`）+ `ema`（按 `SKILL.md` 四档表：`0.99 / 0.995 / 0.995 / 0.997`，按每个 minibatch 更新） | 用高密度终局分差信号稳住主干表征（零推理开销），滤除单步内高频梯度抖动同时保持采样网络紧跟 On-Policy 自弈 |
 | **权重衰减 + 梯度裁剪** | `weight_decay: 2e-4`, `grad_clip_norm: 1.0`, `zero_init_q: true` | 抑制长训权重膨胀与初始 Q 头噪声冲击 |
 | **对称样本增强（已原生支持）** | `training.symmetry_augmentation: true`（棋盘无关编码器 D4/D6 同步变换 `(state, legal_mask, action_id)`，不改终局 `z`） | 现已原生接入 `KlentTrainer`（普通 KLENT 与 CPO-KLENT 均支持静态表 `SymmetryAugmenter` 与样本相关 `SampleSymmetryAugmenter`），零额外内存倍增棋盘覆盖面 |
 

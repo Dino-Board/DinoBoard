@@ -42,6 +42,9 @@ AnyMap serialize_forestshuffle(const IGameState& state) {
   out["deck_size"] = std::any(static_cast<int>(d.deck_size));
   out["winter_revealed"] = std::any(static_cast<int>(d.winter_revealed));
   out["clearing_count"] = std::any(static_cast<int>(d.clearing_count));
+  out["expansion_mask"] = std::any(static_cast<int>(d.expansion_mask()));
+  out["has_alpine"] = std::any(d.has_alpine != 0);
+  out["has_woodland"] = std::any(d.has_woodland != 0);
   out["pending_card_kind"] = std::any(static_cast<int>(d.pending_card_kind));
   out["pending_side"] = std::any(static_cast<int>(d.pending_side));
   out["pending_pay_left"] = std::any(static_cast<int>(d.pending_pay_left));
@@ -134,11 +137,11 @@ AnyMap describe_forestshuffle(ActionId action) {
   return m;
 }
 
-board_ai::GameBundle make_forestshuffle(const std::string& game_id, std::uint64_t seed,
-                                        bool use_v1_encoder = false) {
+board_ai::GameBundle make_forestshuffle(const std::string& game_id, ForestShuffleMixMode mode,
+                                        std::uint64_t seed, bool use_v1_encoder = false) {
   board_ai::GameBundle b;
   b.game_id = game_id;
-  auto s = std::make_unique<ForestShuffleState>();
+  auto s = std::make_unique<ForestShuffleState>(mode);
   s->reset_with_seed(seed);
   b.state = std::move(s);
   b.rules = std::make_unique<ForestShuffleRules>();
@@ -156,15 +159,17 @@ board_ai::GameBundle make_forestshuffle(const std::string& game_id, std::uint64_
   b.heuristics.register_named("rule_v1", std::make_unique<ForestShuffleRuleHeuristic>("rule_v1"));
   b.heuristics.register_named("random", std::make_unique<board_ai::heuristic::RandomHeuristic>("random"));
   {
-    const auto hc_v1 = board_ai::heuristic::load_mcts_pv_heuristic_config(
-        "forestshuffle", "v1_teacher_mcts", /*require_model_path=*/true);
-    if (std::ifstream(hc_v1.model_path).good()) {
-      static const ForestShuffleEncoderV1 v1_encoder;
-      b.heuristics.register_named(
-          "v1_teacher_mcts",
-          board_ai::heuristic::MctsPVHeuristic::make_from_onnx(
-              "v1_teacher_mcts", hc_v1.model_path, &v1_encoder, b.value_model.get(),
-              hc_v1.simulations, hc_v1.c_puct, hc_v1.world_cap, hc_v1.leaf_batch_size));
+    static const ForestShuffleEncoderV1 v1_encoder;
+    for (const char* hname : {"v1_teacher_mcts", "v1_bench"}) {
+      const auto hc = board_ai::heuristic::load_mcts_pv_heuristic_config(
+          "forestshuffle", hname, /*require_model_path=*/false);
+      if (!hc.model_path.empty() && std::ifstream(hc.model_path).good()) {
+        b.heuristics.register_named(
+            hname,
+            board_ai::heuristic::MctsPVHeuristic::make_from_onnx(
+                hname, hc.model_path, &v1_encoder, b.value_model.get(),
+                hc.simulations, hc.c_puct, hc.world_cap, hc.leaf_batch_size));
+      }
     }
   }
 
@@ -210,6 +215,9 @@ board_ai::GameBundle make_forestshuffle(const std::string& game_id, std::uint64_
         {"avg_trees", 0.5 * static_cast<double>(d.tree_count[0] + d.tree_count[1])},
         {"avg_cave", 0.5 * static_cast<double>(d.cave_count[0] + d.cave_count[1])},
         {"winters", static_cast<double>(d.winter_revealed)},
+        {"expansion_mask", static_cast<double>(d.expansion_mask())},
+        {"has_alpine", d.has_alpine != 0 ? 1.0 : 0.0},
+        {"has_woodland", d.has_woodland != 0 ? 1.0 : 0.0},
     };
   };
 
@@ -217,12 +225,66 @@ board_ai::GameBundle make_forestshuffle(const std::string& game_id, std::uint64_
 }
 
 board_ai::GameRegistrar g_forestshuffle_registrar(
-    "forestshuffle",
-    [](std::uint64_t seed) { return make_forestshuffle("forestshuffle", seed, /*use_v1_encoder=*/false); });
+    "forestshuffle", [](std::uint64_t seed) {
+      return make_forestshuffle("forestshuffle", ForestShuffleMixMode::kFixedBoth, seed,
+                                /*use_v1_encoder=*/false);
+    });
+board_ai::GameRegistrar g_forestshuffle_both_registrar(
+    "forestshuffle_both", [](std::uint64_t seed) {
+      return make_forestshuffle("forestshuffle_both", ForestShuffleMixMode::kFixedBoth, seed,
+                                /*use_v1_encoder=*/false);
+    });
+board_ai::GameRegistrar g_forestshuffle_base_registrar(
+    "forestshuffle_base", [](std::uint64_t seed) {
+      return make_forestshuffle("forestshuffle_base", ForestShuffleMixMode::kFixedBase, seed,
+                                /*use_v1_encoder=*/false);
+    });
+board_ai::GameRegistrar g_forestshuffle_alpine_registrar(
+    "forestshuffle_alpine", [](std::uint64_t seed) {
+      return make_forestshuffle("forestshuffle_alpine", ForestShuffleMixMode::kFixedAlpine, seed,
+                                /*use_v1_encoder=*/false);
+    });
+board_ai::GameRegistrar g_forestshuffle_woodland_registrar(
+    "forestshuffle_woodland", [](std::uint64_t seed) {
+      return make_forestshuffle("forestshuffle_woodland", ForestShuffleMixMode::kFixedWoodland,
+                                seed, /*use_v1_encoder=*/false);
+    });
+board_ai::GameRegistrar g_forestshuffle_mix_registrar(
+    "forestshuffle_mix", [](std::uint64_t seed) {
+      return make_forestshuffle("forestshuffle_mix", ForestShuffleMixMode::kMixAll, seed,
+                                /*use_v1_encoder=*/false);
+    });
 
 board_ai::GameRegistrar g_forestshuffle_v1_registrar(
-    "forestshuffle_v1",
-    [](std::uint64_t seed) { return make_forestshuffle("forestshuffle_v1", seed, /*use_v1_encoder=*/true); });
+    "forestshuffle_v1", [](std::uint64_t seed) {
+      return make_forestshuffle("forestshuffle_v1", ForestShuffleMixMode::kFixedBoth, seed,
+                                /*use_v1_encoder=*/true);
+    });
+board_ai::GameRegistrar g_forestshuffle_v1_both_registrar(
+    "forestshuffle_v1_both", [](std::uint64_t seed) {
+      return make_forestshuffle("forestshuffle_v1_both", ForestShuffleMixMode::kFixedBoth, seed,
+                                /*use_v1_encoder=*/true);
+    });
+board_ai::GameRegistrar g_forestshuffle_v1_base_registrar(
+    "forestshuffle_v1_base", [](std::uint64_t seed) {
+      return make_forestshuffle("forestshuffle_v1_base", ForestShuffleMixMode::kFixedBase, seed,
+                                /*use_v1_encoder=*/true);
+    });
+board_ai::GameRegistrar g_forestshuffle_v1_alpine_registrar(
+    "forestshuffle_v1_alpine", [](std::uint64_t seed) {
+      return make_forestshuffle("forestshuffle_v1_alpine", ForestShuffleMixMode::kFixedAlpine, seed,
+                                /*use_v1_encoder=*/true);
+    });
+board_ai::GameRegistrar g_forestshuffle_v1_woodland_registrar(
+    "forestshuffle_v1_woodland", [](std::uint64_t seed) {
+      return make_forestshuffle("forestshuffle_v1_woodland", ForestShuffleMixMode::kFixedWoodland,
+                                seed, /*use_v1_encoder=*/true);
+    });
+board_ai::GameRegistrar g_forestshuffle_v1_mix_registrar(
+    "forestshuffle_v1_mix", [](std::uint64_t seed) {
+      return make_forestshuffle("forestshuffle_v1_mix", ForestShuffleMixMode::kMixAll, seed,
+                                /*use_v1_encoder=*/true);
+    });
 
 }  // namespace
 

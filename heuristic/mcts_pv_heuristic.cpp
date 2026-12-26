@@ -174,6 +174,7 @@ HeuristicResult MctsPVHeuristic::pick(IGameState& masked_state,
   out.simulations = stats.simulations_done;
   out.actions = stats.root_actions;
   out.action_visits = stats.root_action_visits;
+  out.action_q_values = std::move(stats.root_completed_q);
   out.scores.reserve(stats.root_action_visits.size());
   for (int v : stats.root_action_visits) {
     out.scores.push_back(static_cast<double>(v));

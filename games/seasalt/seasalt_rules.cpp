@@ -12,8 +12,17 @@ namespace {
 
 inline std::size_t at(int i) { return static_cast<std::size_t>(i); }
 
+inline void dec_peeked(SeaSaltData& d, int viewer, int arch) {
+  d.peeked_opp_hand[at(viewer)][at(arch)] = static_cast<std::int8_t>(
+      std::max<int>(0, static_cast<int>(d.peeked_opp_hand[at(viewer)][at(arch)]) - 1));
+}
+
 bool can_play_duo(const SeaSaltData& d, int p, int duo_id) {
   const auto& duo = all_duos()[at(duo_id)];
+  if (d.extra_salt == 0 &&
+      (is_extra_salt_arch(duo.arch1) || is_extra_salt_arch(duo.arch2))) {
+    return false;
+  }
   if (duo.requires_water_rodeo && !player_has_event(d, p, kEventWaterRodeo)) return false;
   const int c1 = d.hand_counts[at(p)][at(duo.arch1)];
   if (duo.arch1 == duo.arch2) return c1 >= 2;
@@ -32,6 +41,7 @@ int trophy_recipient(const std::array<int, kNumPlayers>& scores, int event_id) {
 
 void reveal_hand_to_all(SeaSaltState& st, int p) {
   st.data.revealed[at(p)] = 1;
+  st.data.peeked_opp_hand[at(1 - p)] = st.data.hand_counts[at(p)];
   for (int a = 0; a < kNumArchetypes; ++a) {
     viz::reveal_slot(st, "hand_counts", {p, a});
   }
@@ -86,25 +96,48 @@ void finish_round(SeaSaltState& st, Announcement ann, std::mt19937_64* rng) {
     return;
   }
 
-  const int pts0 = compute_card_points(d, 0);
-  const int pts1 = compute_card_points(d, 1);
-  const int cb0 = compute_color_bonus(d, 0);
-  const int cb1 = compute_color_bonus(d, 1);
+  const auto bd0 = compute_score_breakdown(d, 0);
+  const auto bd1 = compute_score_breakdown(d, 1);
+  const int pts0 = bd0.total;
+  const int pts1 = bd1.total;
+  const int cb0 = bd0.color_bonus;
+  const int cb1 = bd1.color_bonus;
 
+  std::array<bool, kNumPlayers> full_pts{false, false};
   if (ann == kAnnEmpty) {
     d.last_round_scores = {0, 0};
   } else if (ann == kAnnStop) {
     d.last_round_scores = {pts0, pts1};
+    full_pts = {true, true};
   } else {
     const int c = d.caller;
     const int c_pts = (c == 0) ? pts0 : pts1;
     const bool bet_won = c_pts >= std::max(pts0, pts1);
     d.last_round_scores[0] = (c == 0) ? (bet_won ? pts0 + cb0 : cb0) : (bet_won ? cb0 : pts0);
     d.last_round_scores[1] = (c == 1) ? (bet_won ? pts1 + cb1 : cb1) : (bet_won ? cb1 : pts1);
+    full_pts[0] = (c == 0) ? bet_won : !bet_won;
+    full_pts[1] = (c == 1) ? bet_won : !bet_won;
   }
 
-  d.scores[0] += d.last_round_scores[0];
-  d.scores[1] += d.last_round_scores[1];
+  const std::array<SeaSaltScoreBreakdown, kNumPlayers> bds = {bd0, bd1};
+  for (int p = 0; p < kNumPlayers; ++p) {
+    const int old_score = d.scores[at(p)];
+    d.scores[at(p)] += d.last_round_scores[at(p)];
+    const int delta = d.scores[at(p)] - old_score;
+    if (delta == 0) continue;
+    if (full_pts[at(p)]) {
+      const auto& bd = bds[at(p)];
+      d.cum_score_breakdown[at(p)][0] += bd.pairs;
+      d.cum_score_breakdown[at(p)][1] += bd.collection;
+      d.cum_score_breakdown[at(p)][2] += bd.seahorse;
+      d.cum_score_breakdown[at(p)][3] += bd.multiplier;
+      d.cum_score_breakdown[at(p)][4] += bd.mermaid;
+      const int card_sum = bd.pairs + bd.collection + bd.seahorse + bd.multiplier + bd.mermaid;
+      d.cum_score_breakdown[at(p)][5] += delta - card_sum;
+    } else {
+      d.cum_score_breakdown[at(p)][5] += delta;
+    }
+  }
 
   if (d.scores[0] >= kTargetScore || d.scores[1] >= kTargetScore) {
     reveal_hand_to_all(st, 0);
@@ -120,25 +153,32 @@ void finish_round(SeaSaltState& st, Announcement ann, std::mt19937_64* rng) {
     return;
   }
 
-  for (int p = 0; p < kNumPlayers; ++p) {
-    const int pev = d.player_event[at(p)];
-    if (pev > 0 && trophy_recipient(d.scores, pev) != p) {
-      d.event_discard_mask |= (1 << (pev - 1));
-      d.player_event[at(p)] = 0;
-    }
-  }
-
-  const int owner = trophy_recipient(d.scores, d.table_event);
-  if (owner < 0) {
-    if (d.table_event > 0) d.event_discard_mask |= (1 << (d.table_event - 1));
-  } else if (d.player_event[at(owner)] > 0) {
-    reveal_hand_to_all(st, 0);
-    reveal_hand_to_all(st, 1);
-    d.phase = kPhaseKeepEvent;
-    d.current_player = owner;
-    return;
+  if (d.extra_pepper == 0) {
+    d.table_event = 0;
+    d.player_event = {0, 0};
+    d.event_deck_size = 0;
+    d.event_discard_mask = 0;
   } else {
-    d.player_event[at(owner)] = d.table_event;
+    for (int p = 0; p < kNumPlayers; ++p) {
+      const int pev = d.player_event[at(p)];
+      if (pev > 0 && trophy_recipient(d.scores, pev) != p) {
+        d.event_discard_mask |= (1 << (pev - 1));
+        d.player_event[at(p)] = 0;
+      }
+    }
+
+    const int owner = trophy_recipient(d.scores, d.table_event);
+    if (owner < 0) {
+      if (d.table_event > 0) d.event_discard_mask |= (1 << (d.table_event - 1));
+    } else if (d.player_event[at(owner)] > 0) {
+      reveal_hand_to_all(st, 0);
+      reveal_hand_to_all(st, 1);
+      d.phase = kPhaseKeepEvent;
+      d.current_player = owner;
+      return;
+    } else {
+      d.player_event[at(owner)] = d.table_event;
+    }
   }
 
   const int next_starter = ((d.caller >= 0 ? d.caller : d.turn_player) + 1) % kNumPlayers;
@@ -196,6 +236,20 @@ void resolve_end_action(SeaSaltState& st, EndAction end_act, std::mt19937_64* rn
   finish_round(st, kAnnEmpty, rng);
 }
 
+bool maybe_trigger_bga_post_draw_angelfish(SeaSaltState& st) {
+  auto& d = st.data;
+  const int me = d.turn_player;
+  if (d.bga_rules != 0 && player_has_event(d, me, kEventAngelfish) &&
+      d.discard_size[0] > 0 && d.discard_size[1] > 0 &&
+      kArchetypes[at(d.discard_top[0])].color == kArchetypes[at(d.discard_top[1])].color) {
+    d.phase = kPhaseAngelfish;
+    d.current_player = me;
+    d.pending_end_action = kEndBgaResumePlay;
+    return true;
+  }
+  return false;
+}
+
 void trigger_end_step(SeaSaltState& st, EndAction end_act, std::mt19937_64* rng) {
   auto& d = st.data;
   d.pending_effect = kEffNone;
@@ -205,7 +259,8 @@ void trigger_end_step(SeaSaltState& st, EndAction end_act, std::mt19937_64* rng)
   d.pending_end_action = end_act;
 
   const int tp = d.turn_player;
-  if (player_has_event(d, tp, kEventAngelfish) && d.discard_size[0] > 0 && d.discard_size[1] > 0 &&
+  if (d.bga_rules == 0 && player_has_event(d, tp, kEventAngelfish) &&
+      d.discard_size[0] > 0 && d.discard_size[1] > 0 &&
       kArchetypes[at(d.discard_top[0])].color == kArchetypes[at(d.discard_top[1])].color) {
     d.phase = kPhaseAngelfish;
     d.current_player = tp;
@@ -251,7 +306,7 @@ std::vector<ActionId> SeaSaltRules::legal_actions(const IGameState& state) const
           any_duo = true;
         }
       }
-      if (any_duo) {
+      if (d.extra_salt != 0 && any_duo) {
         for (int sf = 0; sf < kNumStarfishArchs; ++sf) {
           if (d.hand_counts[at(me)][at(kFirstStarfishArch + sf)] > 0) {
             out.push_back(kActStartTrioBase + sf);
@@ -279,8 +334,10 @@ std::vector<ActionId> SeaSaltRules::legal_actions(const IGameState& state) const
       return out;
     }
     case kPhaseTrioDuo: {
-      for (int i = 0; i < kNumDuos; ++i) {
-        if (can_play_duo(d, me, i)) out.push_back(kActPlayTrioDuoBase + i);
+      if (d.extra_salt != 0) {
+        for (int i = 0; i < kNumDuos; ++i) {
+          if (can_play_duo(d, me, i)) out.push_back(kActPlayTrioDuoBase + i);
+        }
       }
       return out;
     }
@@ -321,8 +378,10 @@ std::vector<ActionId> SeaSaltRules::legal_actions(const IGameState& state) const
       return out;
     }
     case kPhaseAngelfish: {
-      if (d.discard_size[0] > 0) out.push_back(kActAngelfishPile0);
-      if (d.discard_size[1] > 0) out.push_back(kActAngelfishPile1);
+      if (d.extra_pepper != 0) {
+        if (d.discard_size[0] > 0) out.push_back(kActAngelfishPile0);
+        if (d.discard_size[1] > 0) out.push_back(kActAngelfishPile1);
+      }
       return out;
     }
     case kPhaseMermaids: {
@@ -330,11 +389,13 @@ std::vector<ActionId> SeaSaltRules::legal_actions(const IGameState& state) const
       return out;
     }
     case kPhaseKeepEvent: {
-      int e1 = d.player_event[at(me)];
-      int e2 = d.table_event;
-      if (e1 > e2) std::swap(e1, e2);
-      if (e1 > 0) out.push_back(kActKeepEventBase + e1 - 1);
-      if (e2 > 0 && e2 != e1) out.push_back(kActKeepEventBase + e2 - 1);
+      if (d.extra_pepper != 0) {
+        int e1 = d.player_event[at(me)];
+        int e2 = d.table_event;
+        if (e1 > e2) std::swap(e1, e2);
+        if (e1 > 0) out.push_back(kActKeepEventBase + e1 - 1);
+        if (e2 > 0 && e2 != e1) out.push_back(kActKeepEventBase + e2 - 1);
+      }
       return out;
     }
   }
@@ -393,7 +454,8 @@ void apply_action_common(SeaSaltState& st, ActionId action, std::mt19937_64* rng
       const int c = pop_discard_top(d, pile);
       ++d.hand_counts[at(me)][at(c)];
       ++d.hand_size[at(me)];
-      d.phase = kPhasePlay;
+      ++d.peeked_opp_hand[at(opp)][at(c)];
+      if (!maybe_trigger_bga_post_draw_angelfish(st)) d.phase = kPhasePlay;
       return;
     }
     case kPhaseKeepDrawn: {
@@ -435,6 +497,7 @@ void apply_action_common(SeaSaltState& st, ActionId action, std::mt19937_64* rng
     case kPhaseDiscardDrawn: {
       const int pile = action - kActDiscardPile0;
       const int disc_arch = d.private_pending_arch[at(me)];
+      const bool from_normal_draw = (d.pending_effect == kEffDraw);
       d.private_pending_arch[at(me)] = -1;
       d.pending_effect = kEffNone;
       if (disc_arch >= 0) push_discard(d, pile, disc_arch);
@@ -444,7 +507,9 @@ void apply_action_common(SeaSaltState& st, ActionId action, std::mt19937_64* rng
         ++d.hand_counts[at(me)][at(bonus)];
         ++d.hand_size[at(me)];
       }
-      d.phase = kPhasePlay;
+      if (!from_normal_draw || !maybe_trigger_bga_post_draw_angelfish(st)) {
+        d.phase = kPhasePlay;
+      }
       return;
     }
     case kPhasePlay: {
@@ -455,6 +520,8 @@ void apply_action_common(SeaSaltState& st, ActionId action, std::mt19937_64* rng
         --d.hand_counts[at(me)][at(duo.arch2)];
         d.hand_size[at(me)] -= 2;
         ++d.played_duo_counts[at(me)][at(duo_id)];
+        dec_peeked(d, opp, duo.arch1);
+        dec_peeked(d, opp, duo.arch2);
 
         int k1 = kArchetypes[at(duo.arch1)].kind;
         int k2 = kArchetypes[at(duo.arch2)].kind;
@@ -487,10 +554,17 @@ void apply_action_common(SeaSaltState& st, ActionId action, std::mt19937_64* rng
         } else if (k1 == kKindCrab && k2 == kKindCrab) {
           const int mask = (d.discard_size[0] > 0 ? 1 : 0) | (d.discard_size[1] > 0 ? 2 : 0);
           if (mask != 0) {
-            d.pending_effect =
-                player_has_event(d, me, kEventHermitCrab) ? kEffHermit : kEffCrab;
-            d.pending_piles_mask = static_cast<std::int8_t>(mask);
-            d.phase = kPhaseCrabPile;
+            const bool hermit = player_has_event(d, me, kEventHermitCrab);
+            d.pending_effect = hermit ? kEffHermit : kEffCrab;
+            if (d.bga_rules != 0 && hermit && mask == 3) {
+              d.pending_pile = 0;
+              d.pending_piles_mask = 2;
+              reveal_buried_to_viewer(st, 0, me);
+              d.phase = kPhaseCrabCard;
+            } else {
+              d.pending_piles_mask = static_cast<std::int8_t>(mask);
+              d.phase = kPhaseCrabPile;
+            }
           }
         } else if (k1 == kKindSwimmer && k2 == kKindShark) {
           if (!is_protected(d, opp) && d.hand_size[at(opp)] > 0 && rng != nullptr) {
@@ -501,6 +575,8 @@ void apply_action_common(SeaSaltState& st, ActionId action, std::mt19937_64* rng
                 --d.hand_size[at(opp)];
                 ++d.hand_counts[at(me)][at(a)];
                 ++d.hand_size[at(me)];
+                dec_peeked(d, me, a);
+                ++d.peeked_opp_hand[at(opp)][at(a)];
                 break;
               }
               pick -= d.hand_counts[at(opp)][at(a)];
@@ -509,6 +585,7 @@ void apply_action_common(SeaSaltState& st, ActionId action, std::mt19937_64* rng
         } else if (k1 == kKindSwimmer && k2 == kKindSwimmer) {
           if (!is_protected(d, opp) && d.hand_size[at(opp)] > 0) {
             reveal_hand_to_viewer(st, opp, me);
+            d.peeked_opp_hand[at(me)] = d.hand_counts[at(opp)];
             d.phase = kPhaseSwapTake;
           }
         } else if (k1 == kKindShark && k2 == kKindShark) {
@@ -530,6 +607,9 @@ void apply_action_common(SeaSaltState& st, ActionId action, std::mt19937_64* rng
         --d.hand_size[at(me)];
         d.shield_arch[at(me)] = static_cast<std::int8_t>(sh_arch);
         d.has_shield[at(me)] = 1;
+        for (int s = kFirstShellArch; s < kFirstShellArch + kNumShellArchs; ++s) {
+          dec_peeked(d, opp, s);
+        }
         return;
       }
       if (action == kActEndTurn) {
@@ -559,6 +639,9 @@ void apply_action_common(SeaSaltState& st, ActionId action, std::mt19937_64* rng
       --d.hand_counts[at(me)][at(duo.arch2)];
       if (sf_arch >= 0) --d.hand_counts[at(me)][at(sf_arch)];
       d.hand_size[at(me)] -= 3;
+      dec_peeked(d, opp, duo.arch1);
+      dec_peeked(d, opp, duo.arch2);
+      if (sf_arch >= 0) dec_peeked(d, opp, sf_arch);
       ++d.played_trio_card_counts[at(me)][at(duo.arch1)];
       ++d.played_trio_card_counts[at(me)][at(duo.arch2)];
       if (sf_arch >= 0) ++d.played_trio_card_counts[at(me)][at(sf_arch)];
@@ -578,7 +661,12 @@ void apply_action_common(SeaSaltState& st, ActionId action, std::mt19937_64* rng
     case kPhaseCrabCard: {
       const int arch = action - kActCrabTakeArchBase;
       const int pile = d.pending_pile;
+      const int old_top = d.discard_top[at(pile)];
       remove_discard_arch(d, pile, arch);
+      const int new_top = d.discard_top[at(pile)];
+      if (old_top >= 0 && new_top != old_top) {
+        ++d.peeked_opp_hand[at(opp)][at(old_top)];
+      }
       reset_buried_viz(st, pile);
       ++d.hand_counts[at(me)][at(arch)];
       ++d.hand_size[at(me)];
@@ -614,6 +702,13 @@ void apply_action_common(SeaSaltState& st, ActionId action, std::mt19937_64* rng
         --d.hand_counts[at(opp)][at(take_arch)];
       }
       ++d.hand_counts[at(opp)][at(give_arch)];
+      d.peeked_opp_hand[at(me)] = d.hand_counts[at(opp)];
+      for (int a = 0; a < kNumArchetypes; ++a) {
+        dec_peeked(d, opp, a);
+      }
+      if (take_arch >= 0) {
+        ++d.peeked_opp_hand[at(opp)][at(take_arch)];
+      }
       if (!d.revealed[at(opp)]) reset_hand_viz(st, opp);
       d.phase = kPhasePlay;
       return;
@@ -631,6 +726,7 @@ void apply_action_common(SeaSaltState& st, ActionId action, std::mt19937_64* rng
       const int c = pop_discard_top(d, pile);
       ++d.hand_counts[at(me)][at(c)];
       ++d.hand_size[at(me)];
+      ++d.peeked_opp_hand[at(opp)][at(c)];
       const bool has_m_now = d.hand_counts[at(me)][at(kMermaidArch)] >= mermaids_to_win(d, me);
       if (!had_m && has_m_now) {
         d.phase = kPhaseMermaids;

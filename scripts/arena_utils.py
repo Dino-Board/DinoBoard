@@ -20,6 +20,162 @@ from typing import Any, Sequence
 
 import numpy as np
 
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from training.selfplay_eval import infer_compatible_encoder_variant  # noqa: E402
+
+
+def _coerce_spec_scalar(val: str) -> Any:
+    low = val.lower()
+    if low == "true":
+        return True
+    if low == "false":
+        return False
+    if low == "none":
+        return None
+    try:
+        return int(val)
+    except ValueError:
+        pass
+    try:
+        return float(val)
+    except ValueError:
+        return val
+
+
+class PlayerSpec:
+    """Parsed `--player` CLI specification for arena benchmarking."""
+
+    def __init__(
+        self,
+        name: str,
+        model_path: str,
+        belief_model_path: str = "",
+        encoder_variant: str = "",
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        self.name = name
+        self.model_path = model_path
+        self.belief_model_path = belief_model_path
+        self.encoder_variant = encoder_variant
+        self.extra: dict[str, Any] = dict(extra) if extra else {}
+
+    def __repr__(self) -> str:
+        return (
+            f"PlayerSpec(name={self.name!r}, model_path={self.model_path!r}, "
+            f"belief_model_path={self.belief_model_path!r}, "
+            f"encoder_variant={self.encoder_variant!r}, extra={self.extra!r})"
+        )
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, PlayerSpec):
+            return NotImplemented
+        return (
+            self.name == other.name
+            and self.model_path == other.model_path
+            and self.belief_model_path == other.belief_model_path
+            and self.encoder_variant == other.encoder_variant
+            and self.extra == other.extra
+        )
+
+    def to_seat_config(self, game: str = "") -> dict[str, Any]:
+        seat: dict[str, Any] = {"model_path": self.model_path, "temperature": 0.0}
+        if self.belief_model_path:
+            seat["belief_model_path"] = self.belief_model_path
+        if self.encoder_variant:
+            seat["encoder_variant"] = self.encoder_variant
+        seat.update(self.extra)
+        return normalize_seat_config(game, seat)
+
+
+def parse_player_spec(
+    spec: str,
+    *,
+    game: str = "",
+    default_name: str = "",
+) -> PlayerSpec:
+    """Parse `--player` spec string into a `PlayerSpec`.
+
+    Accepts either a bare ONNX path (`path/to/model.onnx`) or comma-separated
+    `key=value` tokens (first positional token without `=` is treated as
+    `model_path`). Recognizes `name=`, `model=`/`model_path=`,
+    `belief=`/`belief_model_path=`, `variant=`/`encoder_variant=`, `sims=`/`simulations=`,
+    and forwards any remaining MCTS/search parameters into `extra`.
+    """
+    parts = [p.strip() for p in spec.split(",") if p.strip()]
+    if not parts:
+        raise ValueError("empty player spec")
+
+    name = ""
+    model_path = ""
+    belief_path = ""
+    enc_variant = ""
+    extra: dict[str, Any] = {}
+
+    for idx, tok in enumerate(parts):
+        if "=" not in tok:
+            if idx == 0 and not model_path:
+                model_path = tok
+                continue
+            raise ValueError(f"invalid token {tok!r} in player spec {spec!r} (expected key=value)")
+        k, v = (x.strip() for x in tok.split("=", 1))
+        if k == "name":
+            name = v
+        elif k in ("model", "model_path"):
+            model_path = v
+        elif k in ("belief", "belief_model_path"):
+            belief_path = v
+        elif k in ("variant", "encoder_variant"):
+            if enc_variant and v and enc_variant != v:
+                raise ValueError(
+                    f"conflicting variant/encoder_variant ({enc_variant!r} vs {v!r}) in {spec!r}"
+                )
+            enc_variant = v
+        elif k in ("sims", "simulations"):
+            extra["simulations"] = int(v)
+        elif k == "wcap":
+            extra["world_cap"] = int(v)
+        else:
+            extra[k] = _coerce_spec_scalar(v)
+
+    if not model_path:
+        raise ValueError(f"player spec {spec!r} missing model_path (use model=<path> or leading path)")
+    if not enc_variant and game:
+        enc_variant = infer_compatible_encoder_variant(game, model_path)
+    if not name:
+        name = default_name or Path(model_path).stem
+    return PlayerSpec(
+        name=name,
+        model_path=model_path,
+        belief_model_path=belief_path,
+        encoder_variant=enc_variant,
+        extra=extra,
+    )
+
+
+def normalize_seat_config(game: str, seat: dict[str, Any]) -> dict[str, Any]:
+    """Normalize `variant`/`encoder_variant` and auto-infer legacy V1 encoder compatibility."""
+    out = dict(seat)
+    raw_ev = out.get("encoder_variant")
+    raw_v = out.get("variant")
+    ev = "" if raw_ev is None else str(raw_ev)
+    v = "" if raw_v is None else str(raw_v)
+    if ev and v and ev != v:
+        raise ValueError(
+            f"conflicting seat encoder_variant={ev!r} and variant={v!r}"
+        )
+    out.pop("variant", None)
+    eff_variant = ev or v
+    if not eff_variant and game and out.get("model_path"):
+        eff_variant = infer_compatible_encoder_variant(game, str(out["model_path"]))
+    if eff_variant:
+        out["encoder_variant"] = eff_variant
+    elif "encoder_variant" in out and not ev:
+        out.pop("encoder_variant", None)
+    return out
+
 
 def resolve_max_plies(
     game: str,
@@ -41,16 +197,22 @@ def resolve_max_plies(
         return int(fallback)
 
 
-def load_agents(path: str | Path, names: Sequence[str]) -> dict[str, dict[str, Any]]:
+def load_agents(
+    path: str | Path,
+    names: Sequence[str] | None = None,
+    *,
+    game: str = "",
+) -> dict[str, dict[str, Any]]:
     """Load named agent seat configs from a JSON file, defaulting temperature=0.0."""
     with open(path, encoding="utf-8") as f:
         agents = json.load(f)
-    missing = [n for n in names if n not in agents]
+    sel_names = list(agents.keys()) if names is None else list(names)
+    missing = [n for n in sel_names if n not in agents]
     if missing:
         raise KeyError(f"agents not in {path}: {missing}")
     out: dict[str, dict[str, Any]] = {}
-    for n in names:
-        seat = dict(agents[n])
+    for n in sel_names:
+        seat = normalize_seat_config(game, dict(agents[n]))
         seat.setdefault("temperature", 0.0)
         out[n] = seat
     return out
@@ -74,9 +236,18 @@ def run_arena_tasks(
     """Run a batch of concurrent arena matches via dinoboard_engine."""
     import dinoboard_engine
 
+    norm_tasks: list[dict[str, Any]] = []
+    for t in tasks:
+        if "seat_configs" in t:
+            nt = dict(t)
+            nt["seat_configs"] = [normalize_seat_config(game, sc) for sc in t["seat_configs"]]
+            norm_tasks.append(nt)
+        else:
+            norm_tasks.append(t)
+
     return dinoboard_engine.run_concurrent_arena_batch(
         game,
-        tasks,
+        norm_tasks,
         int(threads),
         int(max_plies),
         int(batch_size),

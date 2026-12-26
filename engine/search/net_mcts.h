@@ -287,6 +287,11 @@ struct NetMctsStats {
   // when the tail solver decided the move. Selfplay compares it with the
   // visit distribution for the search-diversity read-out.
   std::vector<float> root_priors{};
+  // Per-root-action Completed-Q values in [-1, 1] from the acting root player's
+  // perspective, aligned 1-to-1 with `root_actions`: visited edges carry their
+  // backed-up MCTS action value Q(s, a), while unvisited edges carry the
+  // pessimistic FPU baseline clip(V_root - r_fpu * sqrt(sum_{visited} P), -1, 1).
+  std::vector<float> root_completed_q{};
   bool tail_solve_attempted = false;
   bool tail_solve_completed = false;
   bool tail_solved = false;
@@ -345,6 +350,17 @@ ActionId choose_root_action(
     std::uint64_t rng_seed,
     int top_k,
     ActionId fallback_action);
+
+// Populate `stats->root_completed_q` from `root_actions`, `root_action_visits`,
+// `root_edge_values`, and `root_priors` for `root_player`. Unvisited root edges
+// use `fpu_reduction` when positive, otherwise a conservative default (0.20f)
+// so MctsPVHeuristic teachers without explicit fpu_reduction never assign 0.0
+// to unvisited blunder moves in disadvantageous states.
+void populate_root_completed_q(
+    NetMctsStats* stats,
+    int root_player,
+    std::optional<float> fpu_reduction = std::nullopt,
+    std::optional<float> root_raw_value = std::nullopt);
 
 // Mctx's Sequential Halving schedule: entry i is the visit count the root
 // action chosen by simulation i must already have. Public for tests.

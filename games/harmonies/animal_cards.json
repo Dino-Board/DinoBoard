@@ -1526,5 +1526,487 @@
       ],
       "photo": "微信图片_20260608142415_92_1.jpg"
     }
+  ],
+  "pulse_cards": [
+    {
+      "id": 33,
+      "animal": "Piranha",
+      "animal_zh": "食人鱼",
+      "habitat": "blue",
+      "scores": [
+        6,
+        13
+      ],
+      "anchor_index": 0,
+      "pattern": [
+        {
+          "offset": [
+            0,
+            0
+          ],
+          "levels": [
+            "Blue",
+            null,
+            null
+          ]
+        },
+        {
+          "offset": [
+            -1,
+            0
+          ],
+          "levels": [
+            "Brown",
+            "Brown",
+            "Green"
+          ]
+        },
+        {
+          "offset": [
+            -2,
+            1
+          ],
+          "levels": [
+            "Yellow",
+            null,
+            null
+          ]
+        }
+      ]
+    },
+    {
+      "id": 34,
+      "animal": "Axolotl",
+      "animal_zh": "美西螈",
+      "habitat": "blue",
+      "scores": [
+        7,
+        16
+      ],
+      "anchor_index": 0,
+      "pattern": [
+        {
+          "offset": [
+            0,
+            0
+          ],
+          "levels": [
+            "Blue",
+            null,
+            null
+          ]
+        },
+        {
+          "offset": [
+            0,
+            -1
+          ],
+          "levels": [
+            "Brown",
+            "Green",
+            null
+          ]
+        },
+        {
+          "offset": [
+            1,
+            -1
+          ],
+          "levels": [
+            "Gray",
+            "Gray",
+            null
+          ]
+        }
+      ]
+    },
+    {
+      "id": 35,
+      "animal": "Robin",
+      "animal_zh": "知更鸟",
+      "habitat": "red",
+      "scores": [
+        4,
+        10,
+        17
+      ],
+      "anchor_index": 0,
+      "pattern": [
+        {
+          "offset": [
+            0,
+            0
+          ],
+          "levels": [
+            [
+              "Brown",
+              "Gray",
+              "Red"
+            ],
+            "Red",
+            null
+          ]
+        },
+        {
+          "offset": [
+            -1,
+            0
+          ],
+          "levels": [
+            "Green",
+            null,
+            null
+          ]
+        },
+        {
+          "offset": [
+            -1,
+            1
+          ],
+          "levels": [
+            "Gray",
+            null,
+            null
+          ]
+        }
+      ]
+    },
+    {
+      "id": 36,
+      "animal": "Seagull",
+      "animal_zh": "海鸥",
+      "habitat": "red",
+      "scores": [
+        5,
+        11
+      ],
+      "anchor_index": 0,
+      "pattern": [
+        {
+          "offset": [
+            0,
+            0
+          ],
+          "levels": [
+            [
+              "Brown",
+              "Gray",
+              "Red"
+            ],
+            "Red",
+            null
+          ]
+        },
+        {
+          "offset": [
+            -1,
+            0
+          ],
+          "levels": [
+            "Yellow",
+            null,
+            null
+          ]
+        },
+        {
+          "offset": [
+            -2,
+            1
+          ],
+          "levels": [
+            "Blue",
+            null,
+            null
+          ]
+        }
+      ]
+    },
+    {
+      "id": 37,
+      "animal": "Tiger",
+      "animal_zh": "孟加拉虎",
+      "habitat": "green",
+      "scores": [
+        3,
+        10,
+        16
+      ],
+      "anchor_index": 0,
+      "pattern": [
+        {
+          "offset": [
+            0,
+            0
+          ],
+          "levels": [
+            "Green",
+            null,
+            null
+          ]
+        },
+        {
+          "offset": [
+            -1,
+            0
+          ],
+          "levels": [
+            "Gray",
+            null,
+            null
+          ]
+        },
+        {
+          "offset": [
+            -2,
+            1
+          ],
+          "levels": [
+            "Blue",
+            null,
+            null
+          ]
+        }
+      ]
+    },
+    {
+      "id": 38,
+      "animal": "Chameleon",
+      "animal_zh": "变色龙",
+      "habitat": "green",
+      "scores": [
+        4,
+        8,
+        15
+      ],
+      "anchor_index": 0,
+      "pattern": [
+        {
+          "offset": [
+            0,
+            0
+          ],
+          "levels": [
+            "Green",
+            null,
+            null
+          ]
+        },
+        {
+          "offset": [
+            -1,
+            1
+          ],
+          "levels": [
+            "Blue",
+            null,
+            null
+          ]
+        },
+        {
+          "offset": [
+            1,
+            0
+          ],
+          "levels": [
+            "Yellow",
+            null,
+            null
+          ]
+        }
+      ]
+    },
+    {
+      "id": 39,
+      "animal": "Camel",
+      "animal_zh": "骆驼",
+      "habitat": "gray",
+      "scores": [
+        4,
+        9,
+        16
+      ],
+      "anchor_index": 0,
+      "pattern": [
+        {
+          "offset": [
+            0,
+            0
+          ],
+          "levels": [
+            "Gray",
+            null,
+            null
+          ]
+        },
+        {
+          "offset": [
+            -1,
+            1
+          ],
+          "levels": [
+            [
+              "Brown",
+              "Gray",
+              "Red"
+            ],
+            "Red",
+            null
+          ]
+        },
+        {
+          "offset": [
+            1,
+            0
+          ],
+          "levels": [
+            "Yellow",
+            null,
+            null
+          ]
+        }
+      ]
+    },
+    {
+      "id": 40,
+      "animal": "Yak",
+      "animal_zh": "牦牛",
+      "habitat": "gray",
+      "scores": [
+        7,
+        16
+      ],
+      "anchor_index": 0,
+      "pattern": [
+        {
+          "offset": [
+            0,
+            0
+          ],
+          "levels": [
+            "Gray",
+            "Gray",
+            null
+          ]
+        },
+        {
+          "offset": [
+            -1,
+            0
+          ],
+          "levels": [
+            "Blue",
+            null,
+            null
+          ]
+        },
+        {
+          "offset": [
+            1,
+            0
+          ],
+          "levels": [
+            "Yellow",
+            null,
+            null
+          ]
+        }
+      ]
+    },
+    {
+      "id": 41,
+      "animal": "Giant Panda",
+      "animal_zh": "大熊猫",
+      "habitat": "yellow",
+      "scores": [
+        5,
+        13
+      ],
+      "anchor_index": 0,
+      "pattern": [
+        {
+          "offset": [
+            0,
+            0
+          ],
+          "levels": [
+            "Yellow",
+            null,
+            null
+          ]
+        },
+        {
+          "offset": [
+            -1,
+            0
+          ],
+          "levels": [
+            "Brown",
+            "Brown",
+            "Green"
+          ]
+        },
+        {
+          "offset": [
+            -1,
+            1
+          ],
+          "levels": [
+            "Gray",
+            null,
+            null
+          ]
+        }
+      ]
+    },
+    {
+      "id": 42,
+      "animal": "Beetle",
+      "animal_zh": "金龟子",
+      "habitat": "yellow",
+      "scores": [
+        5,
+        12
+      ],
+      "anchor_index": 0,
+      "pattern": [
+        {
+          "offset": [
+            0,
+            0
+          ],
+          "levels": [
+            "Yellow",
+            null,
+            null
+          ]
+        },
+        {
+          "offset": [
+            -1,
+            0
+          ],
+          "levels": [
+            [
+              "Brown",
+              "Gray",
+              "Red"
+            ],
+            "Red",
+            null
+          ]
+        },
+        {
+          "offset": [
+            1,
+            0
+          ],
+          "levels": [
+            "Gray",
+            null,
+            null
+          ]
+        }
+      ]
+    }
   ]
 }

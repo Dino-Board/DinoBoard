@@ -1155,14 +1155,15 @@ int estimate_marginal_vp(const ForestShuffleData& d, int p, int sp, int sym, Slo
   return after_diff - before_diff;
 }
 
-float hypergeom_winter_end_prob(int deck_size, int winter_revealed, int num_draws) noexcept {
+float hypergeom_winter_end_prob(int deck_size, int winter_revealed, int num_draws,
+                                int winter1_deck_idx) noexcept {
   const int rem_w = kNumWinterCards - winter_revealed;
   if (rem_w <= 0 || deck_size <= 0 || num_draws < rem_w) return 0.0f;
   if (winter_revealed == 0) {
-    const int top_safe = std::max(0, deck_size - (kWinter1DeckIdx + 1));
+    const int top_safe = std::max(0, deck_size - (winter1_deck_idx + 1));
     const int k_bot = num_draws - top_safe - 1;
     if (k_bot < 2) return 0.0f;
-    const int n_bot = std::min(kWinter1DeckIdx, std::max(2, deck_size - 1));
+    const int n_bot = std::min(winter1_deck_idx, std::max(2, deck_size - 1));
     if (k_bot >= n_bot) return 1.0f;
     return static_cast<float>(k_bot * (k_bot - 1)) / static_cast<float>(n_bot * (n_bot - 1));
   }
@@ -1343,9 +1344,15 @@ float actual_dweller_on_board_vp(const ForestShuffleData& d, int p,
       static constexpr float kBflyPts[8] = {0.0f, 0.0f, 3.0f, 6.0f, 12.0f, 20.0f, 35.0f, 55.0f};
       const int my_c = self_s.species_counts[at(sp)];
       if (my_c <= 0) return 0.0f;
-      int d_layer = 0;
-      for (int b : kBflySp) if (self_s.species_counts[at(b)] >= my_c) d_layer++;
-      return (d_layer > 0) ? (kBflyPts[d_layer] / static_cast<float>(d_layer)) : 0.0f;
+      float total_sp_vp = 0.0f;
+      for (int layer = 1; layer <= my_c; ++layer) {
+        int d_layer = 0;
+        for (int b : kBflySp) {
+          if (self_s.species_counts[at(b)] >= layer) d_layer++;
+        }
+        if (d_layer > 0) total_sp_vp += kBflyPts[d_layer] / static_cast<float>(d_layer);
+      }
+      return total_sp_vp / static_cast<float>(my_c);
     }
     case kSpVioletCarpenterBee: {
       if (!real_tree || tsp < 0 || tsp >= kNumRealTrees) return 0.0f;

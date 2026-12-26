@@ -6,8 +6,13 @@ register({
     'harm.title': '自然和弦',
     'harm.variant_a': 'A面 · 河流',
     'harm.variant_b': 'B面 · 岛屿',
+    'harm.variant_mix': '混合 · A/B + 律动',
+    'harm.variant_pulse_b': 'B面 · 岛屿 + 律动',
+    'harm.variant_pulse_a': 'A面 · 河流 + 律动',
     'harm.board_side_a': 'A面 · 河流版（23格）',
     'harm.board_side_b': 'B面 · 岛屿版（25格）',
+    'harm.pulse_tag': ' ＋ 律动扩展（42卡·可镜像）',
+    'harm.mirror_badge': '⇄镜像',
     'harm.intro': '从中央 5 个槽位选一个，把全部 token 取走。点击你的棋盘放置 token（按颜色一次一个）。可以拿动物卡，并在地形完成时放置动物方块。放地形、拿卡、放动物可穿插进行。',
     'harm.player_0': '玩家 0',
     'harm.player_1': '玩家 1',
@@ -37,14 +42,19 @@ register({
     'harm.act_place_cube': '在格子 {hex} 放置动物方块（卡 #{cid}）',
     'harm.act_end_turn': '结束回合',
     'harm.cubes_remaining': '剩 {n}',
-    'harm.card_names': ['', '蜜蜂', '青蛙', '北极狐', '魔鬼鱼', '瓢虫', '狐狸', '野猪', '翠鸟', '火烈鸟', '鹦鹉', '蝙蝠', '壁虎', '鳄鱼', '狼', '兔子', '熊', '羊驼', '乌鸦', '鹰', '水獭', '老鼠', '猴子', '黑豹', '刺猬', '猫鼬', '三文鱼', '浣熊', '鸭子', '企鹅', '孔雀', '考拉', '松鼠'],
+    'harm.card_names': ['', '蜜蜂', '青蛙', '北极狐', '魔鬼鱼', '瓢虫', '狐狸', '野猪', '翠鸟', '火烈鸟', '鹦鹉', '蝙蝠', '壁虎', '鳄鱼', '狼', '兔子', '熊', '羊驼', '乌鸦', '鹰', '水獭', '老鼠', '猴子', '黑豹', '刺猬', '猫鼬', '三文鱼', '浣熊', '鸭子', '企鹅', '孔雀', '考拉', '松鼠', '食人鱼', '美西螈', '知更鸟', '海鸥', '孟加拉虎', '变色龙', '骆驼', '牦牛', '大熊猫', '金龟子'],
   },
   en: {
     'harm.title': 'Harmonies',
     'harm.variant_a': 'Side A · River',
     'harm.variant_b': 'Side B · Islands',
+    'harm.variant_mix': 'Mix · Side A/B + Pulse',
+    'harm.variant_pulse_b': 'Side B · Islands + Pulse',
+    'harm.variant_pulse_a': 'Side A · River + Pulse',
     'harm.board_side_a': 'Side A · River (23 hexes)',
     'harm.board_side_b': 'Side B · Islands (25 hexes)',
+    'harm.pulse_tag': ' + Pulse (42 cards · mirror)',
+    'harm.mirror_badge': '⇄Mirror',
     'harm.intro': 'Pick a central slot to take all its tokens, then place them on your board. You can also take an animal card and later place an animal cube when terrain matches.',
     'harm.player_0': 'Player 0',
     'harm.player_1': 'Player 1',
@@ -74,15 +84,16 @@ register({
     'harm.act_place_cube': 'Place animal cube at hex {hex} (card #{cid})',
     'harm.act_end_turn': 'End turn',
     'harm.cubes_remaining': '{n} left',
-    'harm.card_names': ['', 'Bee', 'Frog', 'Arctic Fox', 'Stingray', 'Ladybug', 'Fox', 'Boar', 'Kingfisher', 'Flamingo', 'Parrot', 'Bat', 'Gecko', 'Crocodile', 'Wolf', 'Rabbit', 'Marmot', 'Llama', 'Crow', 'Eagle', 'Otter', 'Mouse', 'Owl', 'Panther', 'Hedgehog', 'Meerkat', 'Salmon', 'Raccoon', 'Duck', 'Penguin', 'Peacock', 'Koala', 'Squirrel'],
+    'harm.card_names': ['', 'Bee', 'Frog', 'Arctic Fox', 'Stingray', 'Ladybug', 'Fox', 'Boar', 'Kingfisher', 'Flamingo', 'Parrot', 'Bat', 'Gecko', 'Crocodile', 'Wolf', 'Rabbit', 'Marmot', 'Llama', 'Crow', 'Eagle', 'Otter', 'Mouse', 'Owl', 'Panther', 'Hedgehog', 'Meerkat', 'Salmon', 'Raccoon', 'Duck', 'Penguin', 'Peacock', 'Koala', 'Squirrel', 'Piranha', 'Axolotl', 'Robin', 'Seagull', 'Tiger', 'Chameleon', 'Camel', 'Yak', 'Giant Panda', 'Beetle'],
   },
 });
 
-const N_COLORS = 6, N_CARDS = 32;
+const N_COLORS = 6, N_CARDS = 32, N_PULSE_CARDS = 10;
 
 // Board geometry and action layout come with every state (`board_columns`,
 // `action_layout`): hex ids per column, left to right, odd columns half a hex
-// lower; the place-cube / end-turn ids depend on the board side's hex count.
+// lower; the place-cube / end-turn ids depend on the board side's hex count
+// (or the unified 1248-action `harmonies_mix` prefix-compatible layout).
 // Initial values: side B (7 columns 4-3-4-3-4-3-4), the board "harmonies" plays.
 let LAYOUT = { select_slot: 0, take_card: 5, place_token: 37, place_cube: 187, end_turn: 987 };
 let COL_HEXES = [[0, 1, 2, 3], [4, 5, 6], [7, 8, 9, 10], [11, 12, 13], [14, 15, 16, 17], [18, 19, 20], [21, 22, 23, 24]];
@@ -90,6 +101,13 @@ let COL_HEXES = [[0, 1, 2, 3], [4, 5, 6], [7, 8, 9, 10], [11, 12, 13], [14, 15, 
 function adoptBoard(st) {
   if (st && st.action_layout) LAYOUT = st.action_layout;
   if (st && st.board_columns) COL_HEXES = st.board_columns;
+}
+
+function encodeTakeCardAction(cid) {
+  if (cid > N_CARDS && LAYOUT.take_pulse_card != null) {
+    return LAYOUT.take_pulse_card + (cid - N_CARDS - 1);
+  }
+  return LAYOUT.take_card + (cid - 1);
 }
 
 function classifyAction(a) {
@@ -103,7 +121,18 @@ function classifyAction(a) {
     const r = a - LAYOUT.place_cube;
     return { kind: 'place_cube', hex: Math.floor(r / N_CARDS), cid: (r % N_CARDS) + 1 };
   }
-  return { kind: 'end_turn' };
+  if (a === LAYOUT.end_turn) return { kind: 'end_turn' };
+  if (LAYOUT.take_pulse_card != null && LAYOUT.place_pulse_cube != null) {
+    if (a >= LAYOUT.take_pulse_card && a < LAYOUT.place_pulse_cube) {
+      return { kind: 'take', cid: N_CARDS + 1 + (a - LAYOUT.take_pulse_card) };
+    }
+    const maxAct = LAYOUT.action_space ?? (LAYOUT.place_pulse_cube + 25 * N_PULSE_CARDS);
+    if (a >= LAYOUT.place_pulse_cube && a < maxAct) {
+      const r = a - LAYOUT.place_pulse_cube;
+      return { kind: 'place_cube', hex: Math.floor(r / N_PULSE_CARDS), cid: N_CARDS + 1 + (r % N_PULSE_CARDS) };
+    }
+  }
+  return { kind: 'unknown' };
 }
 
 function formatMove(info, actionId) {
@@ -175,6 +204,17 @@ const CARD_DATA = [
   [[5, 10, 17], [[0, 0, 3, 6], [1, 0, 1], [-1, 1, 1]], 0],
   [[3, 6, 10, 15], [[0, 0, 3, 4], [1, 0, 4]], 0],
   [[4, 9, 15], [[0, 0, 3, 6], [-1, 0, 3, 3, 4]], 0],
+  // Harmonies: Pulse expansion cards (33..42): [scores, pieces, anchorIndex, isPulse, isChiral]
+  [[6, 13], [[0, 0, 1], [-1, 0, 3, 3, 4], [-2, 1, 5]], 0, true, true],
+  [[7, 16], [[0, 0, 1], [0, -1, 3, 4], [1, -1, 2, 2]], 0, true, true],
+  [[4, 10, 17], [[0, 0, 3, 6], [-1, 0, 4], [-1, 1, 2]], 0, true, true],
+  [[5, 11], [[0, 0, 3, 6], [-1, 0, 5], [-2, 1, 1]], 0, true, true],
+  [[3, 10, 16], [[0, 0, 4], [-1, 0, 2], [-2, 1, 1]], 0, true, true],
+  [[4, 8, 15], [[0, 0, 4], [-1, 1, 1], [1, 0, 5]], 0, true, true],
+  [[4, 9, 16], [[0, 0, 2], [-1, 1, 3, 6], [1, 0, 5]], 0, true, true],
+  [[7, 16], [[0, 0, 2, 2], [-1, 0, 1], [1, 0, 5]], 0, true, false],
+  [[5, 13], [[0, 0, 5], [-1, 0, 3, 3, 4], [-1, 1, 2]], 0, true, true],
+  [[5, 12], [[0, 0, 5], [-1, 0, 3, 6], [1, 0, 2]], 0, true, false],
 ];
 
 // Render the interior of a card: name, checkbox scores, hex mini-map.
@@ -183,12 +223,20 @@ function renderCardContent(cid, cubesPlaced) {
   const frag = document.createDocumentFragment();
   const data = CARD_DATA[cid];
   if (!data) return frag;
-  const [scores, pieces, anchorIndex] = data;
+  const [scores, pieces, anchorIndex, isPulse, isChiral] = data;
 
-  // Name
+  // Name (+ mirror badge on Pulse cards)
   const nm = document.createElement('div');
   nm.className = 'harm-card-name';
   nm.textContent = cardName(cid);
+  if (isPulse) {
+    const badge = document.createElement('span');
+    badge.className = 'harm-mirror-badge';
+    badge.style.cssText = 'margin-left:3px;padding:0 3px;border-radius:3px;font-size:10px;font-weight:600;background:#ede9fe;color:#6d28d9;vertical-align:middle;';
+    badge.textContent = isChiral ? t('harm.mirror_badge') : '✦';
+    badge.title = t('harm.mirror_badge');
+    nm.appendChild(badge);
+  }
   frag.appendChild(nm);
 
   // Score checkboxes: 3 per row, max 2 rows
@@ -486,7 +534,7 @@ function renderMarket(state, legalIndex, canPlay, ctx) {
     } else {
       if (canPlay && legalIndex.takeCards.has(cid)) {
         card.classList.add('legal');
-        card.dataset.action = String(LAYOUT.take_card + cid - 1);
+        card.dataset.action = String(encodeTakeCardAction(cid));
       }
       card.appendChild(renderCardContent(cid, -1));
     }
@@ -576,7 +624,8 @@ function renderBoard(container, gameState, ctx) {
   // Status banner.
   const status = document.createElement('div');
   status.className = 'harm-banner';
-  const sideLabel = st.board_side === 'A' ? t('harm.board_side_a') : t('harm.board_side_b');
+  const sideLabel = (st.board_side === 'A' ? t('harm.board_side_a') : t('harm.board_side_b'))
+    + (st.pulse_enabled ? t('harm.pulse_tag') : '');
   let statusText = '';
   if (gameState.is_terminal) {
     const w = gameState.winner;
@@ -746,6 +795,9 @@ createApp({
   variants: [
     { id: 'harmonies_a_tok', label: t('harm.variant_a') },
     { id: 'harmonies_tok', label: t('harm.variant_b') },
+    { id: 'harmonies_mix', label: t('harm.variant_mix') },
+    { id: 'harmonies_pulse', label: t('harm.variant_pulse_b') },
+    { id: 'harmonies_a_pulse', label: t('harm.variant_pulse_a') },
   ],
   defaultVariant: 'harmonies_tok',
   renderBoard,

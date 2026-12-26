@@ -10,9 +10,11 @@ constexpr int kTargetScore = 40;
 constexpr int kMaxPlies = 400;
 
 constexpr int kNumCards = 66;
+constexpr int kNumBaseCards = 58;       // 0..57
 constexpr int kNumColors = 11;
 constexpr int kNumCardKinds = 19;
 constexpr int kNumArchetypes = 54;
+constexpr int kNumBaseArchetypes = 46;  // 0..45; Extra Salt archs are 46..53
 constexpr int kNumEvents = 12;
 constexpr int kNumDuos = 101;
 
@@ -151,6 +153,19 @@ extern const std::array<CardArchetypeInfo, kNumArchetypes> kArchetypes;
 extern const std::array<std::int8_t, kNumCards> kCardIdToArch;  // HQ id 0..65 -> arch 0..53
 extern const std::array<const char*, kNumColors> kColorNames;
 extern const std::array<EventInfo, kNumEvents + 1> kEvents;     // 1-indexed 1..12
+
+inline bool is_extra_salt_arch(int arch) { return arch >= kNumBaseArchetypes; }
+inline bool is_extra_salt_card(int cid) { return cid >= kNumBaseCards; }
+inline int active_num_cards(bool extra_salt) { return extra_salt ? kNumCards : kNumBaseCards; }
+inline int active_arch_copies(int arch, bool extra_salt) {
+  if (arch < 0 || arch >= kNumArchetypes) return 0;
+  if (!extra_salt && arch >= kNumBaseArchetypes) return 0;
+  return kArchetypes[static_cast<std::size_t>(arch)].copies;
+}
+inline bool is_extra_salt_kind(int kind) {
+  return kind == kKindJellyfish || kind == kKindLobster || kind == kKindCastCrabs ||
+         kind == kKindStarfish || kind == kKindSeahorse;
+}
 
 const std::array<DuoInfo, kNumDuos>& all_duos();
 int find_duo_id(int arch1, int arch2);

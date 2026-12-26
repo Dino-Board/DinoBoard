@@ -70,7 +70,8 @@ float actual_dweller_on_board_vp(const ForestShuffleData& d, int p,
                                  int tr_i, int sp, int sym) noexcept;
 int count_passive_engine_draws(const PlayerSummary& self_s, int sp, SlotPos slot, int sym,
                                bool on_real_tree = true) noexcept;
-float hypergeom_winter_end_prob(int deck_size, int winter_revealed, int num_draws) noexcept;
+float hypergeom_winter_end_prob(int deck_size, int winter_revealed, int num_draws,
+                                int winter1_deck_idx = kWinter1DeckIdx) noexcept;
 float compute_budget_feasible_hand_vp(const ForestShuffleData& d, int p,
                                       const PlayerSummary& self_s, const PlayerSummary& other_s) noexcept;
 int species_synergy_target_tag(int sp) noexcept;

@@ -10,6 +10,9 @@
 #include "../../heuristic/heuristic_config.h"
 #include "../../heuristic/mcts_pv_heuristic.h"
 #include "../../heuristic/random_heuristic.h"
+#include "harmonies_mix_encoder.h"
+#include "harmonies_mix_rules.h"
+#include "harmonies_mix_state.h"
 #include "harmonies_net_adapter.h"
 #include "harmonies_rules.h"
 #include "harmonies_state.h"
@@ -325,6 +328,108 @@ board_ai::GameRegistrar reg_harmonies_a_tok("harmonies_a_tok", [](std::uint64_t 
 });
 board_ai::GameRegistrar reg_harmonies_tok_v2("harmonies_tok_v2", [](std::uint64_t seed) {
   return make_harmonies<2, kSideB>("harmonies_tok_v2", seed, EncoderKind::kTokensV2);
+});
+
+board_ai::GameBundle make_harmonies_mix_2p(const std::string& game_id, std::uint64_t seed,
+                                           board_ai::harmonies::MixMode mode) {
+  using namespace board_ai::harmonies;
+  board_ai::GameBundle b;
+  b.game_id = game_id;
+  auto s = std::make_unique<HarmoniesMixState<2>>(mode);
+  s->reset_with_seed(seed);
+  b.state = std::move(s);
+  b.rules = std::make_unique<HarmoniesMixRules<2>>();
+  b.value_model = std::make_unique<board_ai::DefaultStateValueModel>();
+  b.encoder = std::make_unique<HarmoniesMixTokenEncoder<2>>();
+  b.state_serializer = [](const IGameState& state) {
+    static const std::string layout = HarmoniesMixTokenEncoder<2>::layout_json();
+    AnyMap m = serialize_harmonies_mix<2>(state);
+    m["encoder_layout"] = std::any(layout);
+    return m;
+  };
+  b.belief_tracker = std::make_unique<HarmoniesMixBeliefTracker<2>>();
+  b.install_event_protocol(
+      extract_harmonies_mix_events,
+      []() -> const board_ai::viz::VisibilitySchema& {
+        return HarmoniesMixState<2>::schema();
+      });
+  b.public_state_applier = apply_harmonies_mix_public_state<2>;
+  b.action_descriptor = describe_harmonies_mix;
+
+  b.heuristics.register_named(
+      "rule", std::make_unique<board_ai::heuristic::RandomHeuristic>("rule"));
+  b.heuristics.register_named(
+      "greedy", std::make_unique<HarmoniesMixGreedyHeuristic<2>>("greedy"));
+
+  auto pv_eval = std::make_unique<HarmoniesMixGreedyPVEvaluator<2>>();
+  pv_eval->set_rules(b.rules.get());
+  auto* pv_eval_ptr = pv_eval.get();
+  b.heuristic_pv_evaluators.push_back(std::move(pv_eval));
+
+  for (const char* hname : {"greedy_mcts", "greedy_mcts_train", "greedy_mcts_teacher"}) {
+    const auto hc = board_ai::heuristic::load_mcts_pv_heuristic_config(
+        "harmonies", hname, /*require_model_path=*/false);
+    b.heuristics.register_named(
+        hname,
+        board_ai::heuristic::MctsPVHeuristic::make_from_evaluator(
+            hname, pv_eval_ptr, b.value_model.get(),
+            hc.simulations, hc.c_puct, hc.world_cap, hc.leaf_batch_size));
+  }
+
+  if (mode == MixMode::kFixedSideB_Base || mode == MixMode::kMixAll) {
+    static const HarmoniesMixToLegacySideBV1Encoder legacy_b_v1_encoder;
+    const auto hc_bench = board_ai::heuristic::load_mcts_pv_heuristic_config(
+        "harmonies", "tok_b_v1_bench", /*require_model_path=*/true);
+    if (std::ifstream(hc_bench.model_path).good()) {
+      b.heuristics.register_named(
+          "tok_b_v1_bench",
+          board_ai::heuristic::MctsPVHeuristic::make_from_onnx(
+              "tok_b_v1_bench", hc_bench.model_path, &legacy_b_v1_encoder,
+              b.value_model.get(), hc_bench.simulations, hc_bench.c_puct,
+              hc_bench.world_cap, hc_bench.leaf_batch_size));
+    }
+  }
+
+  b.final_score_extractor = [](const IGameState& state) -> std::vector<float> {
+    const auto& st = board_ai::checked_cast<HarmoniesMixState<2>>(state);
+    return {
+        static_cast<float>(st.animal_scores[0] + st.landscape_scores[0]),
+        static_cast<float>(st.animal_scores[1] + st.landscape_scores[1]),
+    };
+  };
+  b.score_breakdown_categories = 6;
+  b.final_score_breakdown_extractor = [](const IGameState& state) -> std::vector<float> {
+    const auto& st = board_ai::checked_cast<HarmoniesMixState<2>>(state);
+    std::vector<float> out;
+    out.reserve(12);
+    for (int p = 0; p < 2; ++p) {
+      const auto bd = HarmoniesMixRules<2>::landscape_breakdown(
+          st.board_side, st.tower_type[p]);
+      for (int v : {bd.trees, bd.mountains, bd.fields, bd.buildings, bd.water, st.animal_scores[p]}) {
+        out.push_back(static_cast<float>(v));
+      }
+    }
+    return out;
+  };
+  return b;
+}
+
+using board_ai::harmonies::MixMode;
+
+board_ai::GameRegistrar reg_harmonies_mix("harmonies_mix", [](std::uint64_t seed) {
+  return make_harmonies_mix_2p("harmonies_mix", seed, MixMode::kMixAll);
+});
+board_ai::GameRegistrar reg_harmonies_b_v2("harmonies_b_v2", [](std::uint64_t seed) {
+  return make_harmonies_mix_2p("harmonies_b_v2", seed, MixMode::kFixedSideB_Base);
+});
+board_ai::GameRegistrar reg_harmonies_a_v2("harmonies_a_v2", [](std::uint64_t seed) {
+  return make_harmonies_mix_2p("harmonies_a_v2", seed, MixMode::kFixedSideA_Base);
+});
+board_ai::GameRegistrar reg_harmonies_pulse("harmonies_pulse", [](std::uint64_t seed) {
+  return make_harmonies_mix_2p("harmonies_pulse", seed, MixMode::kFixedSideB_Pulse);
+});
+board_ai::GameRegistrar reg_harmonies_a_pulse("harmonies_a_pulse", [](std::uint64_t seed) {
+  return make_harmonies_mix_2p("harmonies_a_pulse", seed, MixMode::kFixedSideA_Pulse);
 });
 
 }  // namespace

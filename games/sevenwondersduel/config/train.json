@@ -1,10 +1,10 @@
 {
   "network": {
     "type": "token_transformer",
-    "d_model": 192,
-    "num_layers": 6,
+    "d_model": 288,
+    "num_layers": 8,
     "num_heads": 6,
-    "ffn_dim": 384,
+    "ffn_dim": 672,
     "attention": "fused",
     "value_pool": "type_pool",
     "relative_position_radius": 6,
@@ -14,7 +14,7 @@
     "steps": 6000,
     "episodes_per_step": 32,
     "batch_size": 512,
-    "learning_rate": 0.00025,
+    "learning_rate": 0.00018,
     "lr_schedule": {
       "type": "cosine",
       "lr_min": 1e-05,
@@ -27,8 +27,7 @@
     },
     "grad_clip_norm": 1.0,
     "weight_decay": 0.0001,
-    "train_batches_per_step": 2,
-    "replay_buffer_size": 200000,
+    "replay_buffer_size": 393216,
     "compact_replay": {
       "features_dtype": "float16"
     },
@@ -82,7 +81,10 @@
         "num_inference_threads": 2,
         "providers": []
       }
-    }
+    },
+    "target_replay_ratio": 0.85,
+    "belief_target_replay_ratio": 0.8,
+    "opponent_pool_target_score": 0.55
   },
   "mcts": {
     "selfplay": {
@@ -104,12 +106,16 @@
         "final": 0.1,
         "halflife_plies": 24
       },
-      "c_puct": 1.4
+      "c_puct": 1.4,
+      "fpu_reduction": 0.2,
+      "search": {}
     },
     "eval": {
       "simulations": 192,
       "world_cap": 32,
-      "c_puct": 1.4
+      "c_puct": 1.4,
+      "fpu_reduction": 0.2,
+      "search": {}
     }
   },
   "heuristic_guidance": {

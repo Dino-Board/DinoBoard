@@ -55,7 +55,11 @@ UnseenPool collect_unseen_pool(const ForestShuffleData& d, int persp) {
     }
   }
 
+  const bool has_alpine = (d.has_alpine != 0);
+  const bool has_woodland = (d.has_woodland != 0);
+
   for (int c = 0; c < kNumCards; ++c) {
+    if (!is_card_active_in_mode(c, has_alpine, has_woodland)) continue;
     if (d.hand_known_public[at(opp)][at(c)] == 1 && accounted[at(c)] == 0) {
       accounted[at(c)] = 1;
       u.known_opp_cards.push_back(c);
@@ -63,6 +67,7 @@ UnseenPool collect_unseen_pool(const ForestShuffleData& d, int persp) {
   }
 
   for (int c = 0; c < kNumCards; ++c) {
+    if (!is_card_active_in_mode(c, has_alpine, has_woodland)) continue;
     if (accounted[at(c)] == 1 || is_winter_card(c)) continue;
     u.pool_non_winter.push_back(c);
     u.in_pool[at(c)] = true;
@@ -307,15 +312,23 @@ ForestShuffleBeliefSummary ForestShuffleBeliefTracker::summarize(const ForestShu
     if (k >= 0) s.opp_kind_expected[at(k)] += 1.0f;
   }
 
+  RootSampleStamp cur_stamp;
+  cur_stamp.valid = true;
+  cur_stamp.ply = d.ply;
+  cur_stamp.turn_number = d.turn_number;
+  cur_stamp.phase = d.phase;
+  cur_stamp.current_player = d.current_player;
+  cur_stamp.deck_size = d.deck_size;
+  cur_stamp.winter_revealed = d.winter_revealed;
+  cur_stamp.clearing_count = d.clearing_count;
+  cur_stamp.expansion_mask = d.expansion_mask();
+  for (int p = 0; p < kNumPlayers; ++p) {
+    cur_stamp.hand_count[at(p)] = d.hand_count[at(p)];
+    cur_stamp.tree_count[at(p)] = d.tree_count[at(p)];
+    cur_stamp.cave_count[at(p)] = d.cave_count[at(p)];
+  }
   const bool stamp_match =
-      samples_ && !samples_->empty() && samples_observer_ == perspective && samples_stamp_.valid &&
-      samples_stamp_.ply == d.ply && samples_stamp_.turn_number == d.turn_number &&
-      samples_stamp_.phase == d.phase && samples_stamp_.current_player == d.current_player &&
-      samples_stamp_.deck_size == d.deck_size && samples_stamp_.winter_revealed == d.winter_revealed &&
-      samples_stamp_.clearing_count == d.clearing_count &&
-      samples_stamp_.hand_count[0] == d.hand_count[0] && samples_stamp_.hand_count[1] == d.hand_count[1] &&
-      samples_stamp_.tree_count[0] == d.tree_count[0] && samples_stamp_.tree_count[1] == d.tree_count[1] &&
-      samples_stamp_.cave_count[0] == d.cave_count[0] && samples_stamp_.cave_count[1] == d.cave_count[1];
+      samples_ && !samples_->empty() && samples_observer_ == perspective && (samples_stamp_ == cur_stamp);
 
   const int rem_winters = std::max(0, kNumWinterCards - d.winter_revealed);
   const int non_winter_in_deck = std::max(0, d.deck_size - rem_winters);
@@ -453,11 +466,12 @@ ForestShuffleBeliefSummary ForestShuffleBeliefTracker::summarize(const ForestShu
     }
   }
 
+  const int w1_idx = d.winter1_deck_idx();
   if (d.deck_size <= 0) {
     s.prob_next_winter = 0.0f;
-  } else if (d.deck_size - 1 == kWinter1DeckIdx && d.winter_revealed == 0) {
+  } else if (d.deck_size - 1 == w1_idx && d.winter_revealed == 0) {
     s.prob_next_winter = 1.0f;
-  } else if (d.deck_size - 1 > kWinter1DeckIdx) {
+  } else if (d.deck_size - 1 > w1_idx) {
     s.prob_next_winter = 0.0f;
   } else {
     const int rem_winters = std::max(0, kNumWinterCards - d.winter_revealed);
@@ -511,6 +525,7 @@ void ForestShuffleBeliefTracker::prepare_for_root(const IGameState& root_state, 
   samples_stamp_.deck_size = d.deck_size;
   samples_stamp_.winter_revealed = d.winter_revealed;
   samples_stamp_.clearing_count = d.clearing_count;
+  samples_stamp_.expansion_mask = d.expansion_mask();
   for (int p = 0; p < kNumPlayers; ++p) {
     samples_stamp_.hand_count[at(p)] = d.hand_count[at(p)];
     samples_stamp_.tree_count[at(p)] = d.tree_count[at(p)];
@@ -602,7 +617,7 @@ void ForestShuffleBeliefTracker::randomize_unseen(IGameState& state, int observe
     if (c >= 0) d.cave_secret[at(opp)][at(c)] = 1;
   }
 
-  // 4. Rebuild deck respecting exact BGA 2P Dual-Expansion winter placement
+  // 4. Rebuild deck respecting exact BGA 2P mode-aware winter placement
   std::vector<int> deck_non_winter;
   deck_non_winter.reserve(static_cast<std::size_t>(need_deck_non_winter));
   for (int i = 0; i < need_deck_non_winter; ++i) {
@@ -613,23 +628,24 @@ void ForestShuffleBeliefTracker::randomize_unseen(IGameState& state, int observe
   d.deck.fill(-1);
   if (d.deck_size > 0) {
     const int ds = d.deck_size;
+    const int w1_idx = d.winter1_deck_idx();
     std::vector<int> winters;
     for (int i = 0; i < rem_winters; ++i) winters.push_back(kWinterCardFirst + i);
 
-    if (ds > kWinter1DeckIdx && rem_winters == 3) {
+    if (ds > w1_idx && rem_winters == 3) {
       std::vector<int> bottom;
-      bottom.reserve(static_cast<std::size_t>(kWinter1DeckIdx));
-      const int bot_nw = std::min<int>(kWinter1DeckIdx - 2, static_cast<int>(deck_non_winter.size()));
+      bottom.reserve(static_cast<std::size_t>(w1_idx));
+      const int bot_nw = std::min<int>(w1_idx - 2, static_cast<int>(deck_non_winter.size()));
       for (int i = 0; i < bot_nw; ++i) bottom.push_back(deck_non_winter[at(i)]);
       bottom.push_back(kWinterCardFirst);
       bottom.push_back(kWinterCardFirst + 1);
       std::shuffle(bottom.begin(), bottom.end(), rng);
 
-      for (int i = 0; i < static_cast<int>(bottom.size()) && i < kWinter1DeckIdx; ++i) {
+      for (int i = 0; i < static_cast<int>(bottom.size()) && i < w1_idx; ++i) {
         d.deck[at(i)] = static_cast<std::int16_t>(bottom[at(i)]);
       }
-      d.deck[at(kWinter1DeckIdx)] = static_cast<std::int16_t>(kWinterCardFirst + 2);
-      int pos = kWinter1DeckIdx + 1;
+      d.deck[at(w1_idx)] = static_cast<std::int16_t>(kWinterCardFirst + 2);
+      int pos = w1_idx + 1;
       for (int i = bot_nw; i < static_cast<int>(deck_non_winter.size()) && pos < ds; ++i) {
         d.deck[at(pos++)] = static_cast<std::int16_t>(deck_non_winter[at(i)]);
       }

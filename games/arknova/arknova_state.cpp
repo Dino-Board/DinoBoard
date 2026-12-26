@@ -55,8 +55,15 @@ void pack_frame(std::vector<int>& out, const Frame& f, bool scrub_private) {
   out.push_back(f.player);
   int n_off = -1, list_off = -1;
   if (scrub_private) private_list_offsets(f.kind, &n_off, &list_off);
+  int scrub_end = -1;
+  if (list_off >= 0) {
+    const int span = (f.kind == FrameKind::ab_pick)
+                         ? kPrivateCards
+                         : std::max<int>(kPrivateCards, n_off >= 0 ? f.d[n_off] : 0);
+    scrub_end = std::min<int>(kFrameData, list_off + span);
+  }
   for (int k = 0; k < kFrameData; ++k) {
-    bool hidden = list_off >= 0 && k >= list_off && k < list_off + kPrivateCards && f.d[k] != kNull;
+    bool hidden = scrub_end >= 0 && k >= list_off && k < scrub_end && f.d[k] != kNull;
     out.push_back(hidden ? kNull : f.d[k]);
   }
 }
@@ -75,14 +82,16 @@ Frame unpack_frame(Reader& r) {
 
 // ---- private frames --------------------------------------------------------------------
 
-bool is_private_frame(FrameKind k) { return k == FrameKind::ab_pick || k == FrameKind::ab_resist; }
+bool is_private_frame(FrameKind k) {
+  return k == FrameKind::ab_pick || k == FrameKind::ab_resist || k == FrameKind::ab_scuba;
+}
 
 void private_list_offsets(FrameKind k, int* n_off, int* list_off) {
   *n_off = *list_off = -1;
   if (k == FrameKind::ab_pick) {
     *n_off = fd::pick_n;
     *list_off = fd::pick_cards;
-  } else if (k == FrameKind::ab_resist) {
+  } else if (k == FrameKind::ab_resist || k == FrameKind::ab_scuba) {
     *n_off = fd::cards_n;
     *list_off = fd::cards_list;
   }
@@ -206,12 +215,19 @@ State& ArknovaState::synced_core() const {
       pl.draft_seen[i] = valid_draft_card(draft_seen[p][i]) ? static_cast<std::int8_t>(draft_seen[p][i]) : -1;
     }
     std::vector<int> frames = private_frames_of(core, p);
+    std::size_t overflow_at = frames.size() * static_cast<std::size_t>(kPrivateCards);
     for (std::size_t k = 0; k < frames.size(); ++k) {
       Frame& f = core.stack[frames[k]];
       int n_off, list_off;
       private_list_offsets(f.kind, &n_off, &list_off);
       for (int j = 0; j < f.d[n_off]; ++j) {
-        f.d[list_off + j] = valid_card(private_cards[p][k][j]) ? private_cards[p][k][j] : kNull;
+        std::int16_t val = kEmptySlot;
+        if (j < kPrivateCards) {
+          val = private_cards[p][k][j];
+        } else if (overflow_at < static_cast<std::size_t>(kPrivateFrames * kPrivateCards)) {
+          val = (&private_cards[p][0][0])[overflow_at++];
+        }
+        f.d[list_off + j] = valid_card(val) ? val : kNull;
       }
     }
   }
@@ -268,12 +284,21 @@ void ArknovaState::absorb_core() {
     draft_seen[p][4] = kEmptySlot;
     fill_slots(&private_cards[p][0][0], kPrivateFrames * kPrivateCards, kEmptySlot);
     std::vector<int> frames = private_frames_of(s, p);
+    std::size_t overflow_at = frames.size() * static_cast<std::size_t>(kPrivateCards);
     for (std::size_t k = 0; k < frames.size(); ++k) {
       const Frame& f = s.stack[frames[k]];
       int n_off, list_off;
       private_list_offsets(f.kind, &n_off, &list_off);
-      if (f.d[n_off] > kPrivateCards) throw std::runtime_error("arknova: too many private frame cards");
-      for (int j = 0; j < f.d[n_off]; ++j) private_cards[p][k][j] = f.d[list_off + j];
+      for (int j = 0; j < f.d[n_off]; ++j) {
+        if (j < kPrivateCards) {
+          private_cards[p][k][j] = f.d[list_off + j];
+        } else {
+          if (overflow_at >= static_cast<std::size_t>(kPrivateFrames * kPrivateCards)) {
+            throw std::runtime_error("arknova: too many private frame cards");
+          }
+          (&private_cards[p][0][0])[overflow_at++] = f.d[list_off + j];
+        }
+      }
     }
   }
   std::fill(discard_slots, discard_slots + kCardSlots, kEmptySlot);
@@ -386,13 +411,16 @@ void ArknovaState::pack_public(std::vector<int>& out) const {
   out.push_back(s.stack_n);
   for (int i = 0; i < s.stack_n; ++i) pack_frame(out, s.stack[i], true);
   out.push_back(static_cast<int>(prefix.size()));
+  const bool top_glide = s.stack_n > 0 && s.top().kind == FrameKind::ab_glide;
   for (ActionId a : prefix) {
     const bool draft_atom = a >= atom::kDraftCard && a < atom::kDraftCard + kDraftCards;
-    out.push_back(draft_atom ? atom::kHiddenHandCard : a);
+    const bool hidden_disc = !top_glide && a >= atom::kHandDiscard && a < atom::kHandDiscard + kCardSlots;
+    out.push_back((draft_atom || hidden_disc) ? atom::kHiddenHandCard : a);
   }
 }
 
 void ArknovaState::unpack_public(const std::vector<int>& in) {
+  const std::vector<ActionId> old_prefix = prefix;
   Reader r(in);
   if (r.next() != kPackVersion) throw std::runtime_error("arknova: packed public state has the wrong version");
   core = State{};
@@ -561,6 +589,13 @@ void ArknovaState::unpack_public(const std::vector<int>& in) {
   if (!prefix.empty() && prefix[0] == atom::kHiddenHandCard && valid_draft_card(draft_seen[mover][4])) {
     prefix[0] = atom::kDraftCard + draft_seen[mover][4];
   }
+  for (std::size_t i = 0; i < prefix.size() && i < old_prefix.size(); ++i) {
+    if (prefix[i] == atom::kHiddenHandCard && old_prefix[i] >= atom::kHandDiscard &&
+        old_prefix[i] < atom::kHandDiscard + kCardSlots) {
+      const int c = old_prefix[i] - atom::kHandDiscard;
+      if (valid_card(c) && hand[mover][c] == 1) prefix[i] = old_prefix[i];
+    }
+  }
   core_stale_ = true;
 }
 
@@ -600,12 +635,20 @@ int any_to_int(const std::any& v) {
   throw std::invalid_argument("arknova: slot value is not an int");
 }
 
+void unmask_prefix_tail(const ArknovaState& st, std::vector<int>& buf) {
+  const std::size_t n = st.prefix.size();
+  if (n > 0 && buf.size() >= n) {
+    std::copy(st.prefix.begin(), st.prefix.end(), buf.end() - static_cast<std::ptrdiff_t>(n));
+  }
+}
+
 }  // namespace
 
 StateHash64 ArknovaState::state_hash() const {
   Hasher h;
   std::vector<int>& buf = pack_buffer();
   pack_public(buf);
+  unmask_prefix_tail(*this, buf);
   for (int v : buf) h.add(static_cast<std::uint32_t>(v));
   h.combine_bytes(hand, sizeof hand);
   h.combine_bytes(final_cards, sizeof final_cards);
@@ -645,6 +688,7 @@ void ArknovaState::hash_field_bulk(Hasher& h, viz::FieldId fid,
     if (v.data[p_off]) {
       std::vector<int>& buf = pack_buffer();
       pack_public(buf);
+      if (perspective == current_player()) unmask_prefix_tail(*this, buf);
       h.add_pod_array(buf.data(), buf.size());
     } else {
       h.combine(kHiddenHashSentinel);
@@ -775,8 +819,10 @@ void ArknovaState::mask_all_hidden_slots(const viz::VisibilitySchema& sch, int p
     }
   }
   if (current_player() != perspective) {
+    const bool top_glide = core.stack_n > 0 && core.top().kind == FrameKind::ab_glide;
     for (ActionId& a : prefix) {
       if (a >= atom::kDraftCard && a < atom::kDraftCard + kDraftCards) a = atom::kHiddenHandCard;
+      if (!top_glide && a >= atom::kHandDiscard && a < atom::kHandDiscard + kCardSlots) a = atom::kHiddenHandCard;
     }
   }
   std::fill(core.deck.begin(), core.deck.end(), kNoCard);

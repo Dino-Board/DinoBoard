@@ -11,9 +11,23 @@ constexpr int kNumPlayableCards = 230;  // non-winter cards
 constexpr int kNumWinterCards = 3;
 constexpr int kWinterCardFirst = 66;
 constexpr int kWinterCardLast = 68;
-constexpr int kRemovedAtSetup = 90;     // BGA CARD_TO_REMOVE[2 expansions][2 players] = 90
-constexpr int kDeckInitSize = 143;      // (230 - 90) + 3 = 143; bottom 46 + 2 winter = 48, 3rd winter at idx 48, top 94
-constexpr int kWinter1DeckIdx = 48;     // 0-based index from bottom where 1st winter card sits
+constexpr int kRemovedAtSetup = 90;     // BGA CARD_TO_REMOVE[2 expansions][2 players] = 90 (max capacity)
+constexpr int kDeckInitSize = 143;      // (230 - 90) + 3 = 143 max capacity; bottom 46 + 2 winter = 48, 3rd winter at idx 48, top 94
+constexpr int kWinter1DeckIdx = 48;     // Dual/single-exp 0-based index from bottom where 1st winter card sits (44 in Base)
+
+// Expansion bitmask flags & runtime mix mode.
+constexpr std::uint8_t kExpNone = 0x00;
+constexpr std::uint8_t kExpAlpine = 0x01;
+constexpr std::uint8_t kExpWoodland = 0x02;
+constexpr std::uint8_t kExpBoth = 0x03;
+
+enum class ForestShuffleMixMode : std::uint8_t {
+  kFixedBoth = 0,
+  kFixedBase = 1,
+  kFixedAlpine = 2,
+  kFixedWoodland = 3,
+  kMixAll = 4,
+};
 constexpr int kStartHandSize = 6;
 constexpr int kHandLimit = 10;
 constexpr int kClearingLimit = 10;
@@ -242,6 +256,87 @@ extern const std::array<PhysicalCardSpec, kNumCards> kPhysicalCards;
 inline bool is_winter_card(int cid) {
   return cid >= kWinterCardFirst && cid <= kWinterCardLast;
 }
+
+constexpr bool is_alpine_card(int cid) noexcept {
+  return cid >= 161 && cid <= 196;
+}
+
+constexpr bool is_woodland_card(int cid) noexcept {
+  return cid >= 197 && cid <= 232;
+}
+
+constexpr bool is_card_active_in_mode(int cid, bool has_alpine, bool has_woodland) noexcept {
+  if (cid < 0 || cid >= kNumCards) return false;
+  if (is_alpine_card(cid)) return has_alpine;
+  if (is_woodland_card(cid)) return has_woodland;
+  return true;
+}
+
+constexpr bool is_alpine_kind(int kind) noexcept {
+  return kind == 8 || kind == 9 || (kind >= 102 && kind <= 123);
+}
+
+constexpr bool is_woodland_kind(int kind) noexcept {
+  return kind >= 124 && kind <= 159;
+}
+
+constexpr bool is_kind_active_in_mode(int kind, bool has_alpine, bool has_woodland) noexcept {
+  if (kind < 0 || kind >= kNumCardKinds) return false;
+  if (is_alpine_kind(kind)) return has_alpine;
+  if (is_woodland_kind(kind)) return has_woodland;
+  return true;
+}
+
+// Exact BGA / official 2P deck setup math across all 4 expansion modes.
+constexpr int playable_pool_for_mode(bool has_alpine, bool has_woodland) noexcept {
+  return 158 + (has_alpine ? 36 : 0) + (has_woodland ? 36 : 0);
+}
+
+constexpr int removed_at_setup_for_mode(bool has_alpine, bool has_woodland) noexcept {
+  return (!has_alpine && !has_woodland) ? 30 : ((has_alpine && has_woodland) ? 90 : 55);
+}
+
+constexpr int remaining_non_winter_for_mode(bool has_alpine, bool has_woodland) noexcept {
+  return playable_pool_for_mode(has_alpine, has_woodland) -
+         removed_at_setup_for_mode(has_alpine, has_woodland);
+}
+
+constexpr int bottom_non_winter_for_mode(bool has_alpine, bool has_woodland) noexcept {
+  return remaining_non_winter_for_mode(has_alpine, has_woodland) / 3;
+}
+
+constexpr int winter1_deck_idx_for_mode(bool has_alpine, bool has_woodland) noexcept {
+  return bottom_non_winter_for_mode(has_alpine, has_woodland) + 2;
+}
+
+constexpr int deck_init_size_for_mode(bool has_alpine, bool has_woodland) noexcept {
+  return remaining_non_winter_for_mode(has_alpine, has_woodland) + kNumWinterCards;
+}
+
+static_assert(playable_pool_for_mode(false, false) == 158);
+static_assert(playable_pool_for_mode(true, false) == 194);
+static_assert(playable_pool_for_mode(false, true) == 194);
+static_assert(playable_pool_for_mode(true, true) == kNumPlayableCards);
+static_assert(removed_at_setup_for_mode(false, false) == 30);
+static_assert(removed_at_setup_for_mode(true, false) == 55);
+static_assert(removed_at_setup_for_mode(false, true) == 55);
+static_assert(removed_at_setup_for_mode(true, true) == kRemovedAtSetup);
+static_assert(remaining_non_winter_for_mode(false, false) == 128);
+static_assert(remaining_non_winter_for_mode(true, false) == 139);
+static_assert(remaining_non_winter_for_mode(false, true) == 139);
+static_assert(remaining_non_winter_for_mode(true, true) == 140);
+static_assert(bottom_non_winter_for_mode(false, false) == 42);
+static_assert(bottom_non_winter_for_mode(true, false) == 46);
+static_assert(bottom_non_winter_for_mode(false, true) == 46);
+static_assert(bottom_non_winter_for_mode(true, true) == 46);
+static_assert(winter1_deck_idx_for_mode(false, false) == 44);
+static_assert(winter1_deck_idx_for_mode(true, false) == 48);
+static_assert(winter1_deck_idx_for_mode(false, true) == 48);
+static_assert(winter1_deck_idx_for_mode(true, true) == kWinter1DeckIdx);
+static_assert(deck_init_size_for_mode(false, false) == 131);
+static_assert(deck_init_size_for_mode(true, false) == 142);
+static_assert(deck_init_size_for_mode(false, true) == 142);
+static_assert(deck_init_size_for_mode(true, true) == kDeckInitSize);
 
 inline bool is_shrub_species(int sp) {
   return sp == kSpBlackthorn || sp == kSpCommonHazel || sp == kSpSambucus;

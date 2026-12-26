@@ -1,20 +1,22 @@
 """Generate games/harmonies/harmonies_card_data.h and harmonies_board_data.h.
 
 harmonies_card_data.h (from animal_cards.json):
-- kTransforms[6]: six 60-degree axial rotation matrices applied to (q,r).
-- kCards[32]: per-card data with `pattern_size`, `anchor_index`, `scores`,
-  `pieces[8]` where each piece has `(dq, dr, tower_mask, is_anchor)`.
+- kTransforms[12]: D6 point symmetries of the hex lattice — six 60-degree axial
+  rotations (0..5) followed by six reflected rotations (6..11).
+- kCards[42]: 32 base cards (id=1..32) + 10 Pulse cards (id=33..42), with
+  `pattern_size`, `anchor_index`, `num_cubes`, `is_pulse`, `is_chiral`,
+  `scores`, and `pieces[8]` where each piece has `(dq, dr, tower_mask, is_anchor)`.
 - `tower_mask` (uint16): bit i set iff tower_type=i satisfies `levels`.
 
 harmonies_board_data.h (from BOARD_SIDES below), one BoardData<side> per
 personal-board side:
 - hex ids column-major, axial (q, r) per hex, neighbours per direction,
-  an axial -> hex lookup padded so rotated pattern probes never leave it;
-- the board's symmetry group: every hex-lattice rotation / reflection (plus
-  translation) mapping the board onto itself, as hex permutation, direction
-  permutation and axial affine map. A reflection is only emitted after
-  checking that every animal pattern is achiral (its mirror image is one of
-  the 6 rotations the rules allow), so the whole group preserves the rules.
+  an axial -> hex lookup padded so rotated/reflected pattern probes never leave it;
+- the board's 4-element Klein-4 symmetry group ({rot0, rot180, mirror+rot60,
+  mirror+rot240}): every hex-lattice rotation / reflection (plus translation)
+  mapping the board onto itself. Under D6 pattern matching (rotations +
+  reflections), board reflections are 100% rules-preserving for both achiral
+  and chiral cards.
 
 Run from repo root:  python3 games/harmonies/scripts/gen_card_data.py
 """
@@ -175,11 +177,10 @@ def board_symmetries(axial, patterns):
                 break
         if found is None:
             continue
-        if mirrored:
-            chiral = [i + 1 for i, pat in enumerate(patterns) if not pattern_is_achiral(pat)]
-            assert not chiral, (
-                f"cards {chiral} are chiral: the board reflection {(a, b, c, d)} would not preserve "
-                f"pattern matching (which only tries rotations)")
+        # Under official Harmonies D6 pattern matching (kTransforms[12]: 6 pure
+        # rotations + 6 reflected rotations), reflecting the board conjugates a
+        # D6 placement by a reflection in D6, keeping D6 invariant even for
+        # chiral Pulse cards.
         hex_map = [index[(q + found[0], r + found[1])] for q, r in img]
         dir_map = [DIRS.index((a * dq + b * dr, c * dq + d * dr)) for dq, dr in DIRS]
         name = ("mirror+" if mirrored else "") + f"rot{60 * k}"
@@ -281,10 +282,19 @@ def emit_board_header(patterns):
 
 def main():
     data = json.loads(JSON.read_text())
-    cards = data["cards"]
-    assert len(cards) == 32, f"expected 32 cards, got {len(cards)}"
+    base_cards = data["cards"]
+    pulse_cards = data.get("pulse_cards", [])
+    assert len(base_cards) == 32, f"expected 32 base cards, got {len(base_cards)}"
+    assert len(pulse_cards) == 10, f"expected 10 pulse cards, got {len(pulse_cards)}"
+    all_cards = list(base_cards) + list(pulse_cards)
+    for idx, c in enumerate(all_cards, start=1):
+        assert c["id"] == idx, f"expected card id={idx}, got {c['id']}"
     # The json legend: position 4 = S = (0, 1), the engine's direction 3.
     assert data["_position_to_offset"]["4"] == list(DIRS[3])
+
+    patterns = card_patterns(all_cards)
+    base_chiral = [i + 1 for i in range(len(base_cards)) if not pattern_is_achiral(patterns[i])]
+    assert not base_chiral, f"all 32 base cards must be achiral, got chiral {base_chiral}"
 
     # Emit header.
     lines = []
@@ -297,7 +307,11 @@ def main():
     lines.append("namespace board_ai::harmonies {")
     lines.append("")
     lines.append("constexpr int kMaxPiecesPerCard = 8;")
-    lines.append("constexpr int kNumCards = 32;")
+    lines.append("constexpr int kNumBaseCards = 32;")
+    lines.append("constexpr int kNumPulseCards = 10;")
+    lines.append("constexpr int kNumAllCards = 42;")
+    lines.append("constexpr int kNumCards = kNumBaseCards;  // backward-compat alias for legacy 32-card templates")
+    lines.append("constexpr int kNumTransforms = 12;")
     lines.append("constexpr int kMaxScoresPerCard = 6;")
     lines.append("")
     lines.append("struct CardPiece {")
@@ -311,37 +325,39 @@ def main():
     lines.append("  std::uint8_t pattern_size;")
     lines.append("  std::uint8_t anchor_index;")
     lines.append("  std::uint8_t num_cubes;       // == len(scores)")
+    lines.append("  bool is_pulse;")
+    lines.append("  bool is_chiral;")
     lines.append("  std::int16_t scores[kMaxScoresPerCard];  // score at each cube placement; scores[num_cubes-1] = on completion")
     lines.append("  CardPiece pieces[kMaxPiecesPerCard];")
     lines.append("};")
     lines.append("")
 
-    lines.append("// 6 rotations (60-deg increments). Each row: (a, b, c, d) acting as")
-    lines.append("//   (q', r') = (a*q + b*r, c*q + d*r)")
-    lines.append("constexpr std::int8_t kTransforms[6][4] = {")
-    cur_q = (1, 0)
-    cur_r = (0, 1)
-    rows = []
-    for _ in range(6):
-        rows.append((cur_q[0], cur_r[0], cur_q[1], cur_r[1]))
-        cur_q = rot(*cur_q)
-        cur_r = rot(*cur_r)
-    for a, b, c, d in rows:
-        lines.append(f"    {{{a}, {b}, {c}, {d}}},")
+    lines.append("// D6 hex symmetries: 6 pure rotations (0..5) + 6 reflected rotations (6..11).")
+    lines.append("// Each row: (a, b, c, d) acting as (q', r') = (a*q + b*r, c*q + d*r).")
+    lines.append("constexpr std::int8_t kTransforms[kNumTransforms][4] = {")
+    for (a, b, c, d), mirrored, k in lattice_maps():
+        tag = ("mirror+" if mirrored else "") + f"rot{60 * k}"
+        lines.append(f"    {{{a}, {b}, {c}, {d}}},  // {tag}")
     lines.append("};")
     lines.append("")
 
     # Card pieces.
-    lines.append("constexpr CardData kCards[kNumCards] = {")
-    for c in cards:
+    lines.append("constexpr CardData kCards[kNumAllCards] = {")
+    for idx, c in enumerate(all_cards):
         pieces = c["pattern"]
         assert len(pieces) <= 8
         anchor_index = c["anchor_index"]
         scores = c["scores"]
         assert len(scores) <= 6
         scores_padded = list(scores) + [0] * (6 - len(scores))
-        lines.append(f"    // id={c['id']} {c['animal']} ({c['habitat']})")
-        lines.append(f"    {{ {len(pieces)}, {anchor_index}, {len(scores)},")
+        is_pulse = idx >= len(base_cards)
+        is_chiral = not pattern_is_achiral(patterns[idx])
+        tag_extra = " [Pulse" + (", chiral]" if is_chiral else ", achiral]") if is_pulse else ""
+        lines.append(f"    // id={c['id']} {c['animal']} ({c['habitat']}){tag_extra}")
+        lines.append(
+            f"    {{ {len(pieces)}, {anchor_index}, {len(scores)}, "
+            f"{'true' if is_pulse else 'false'}, {'true' if is_chiral else 'false'},"
+        )
         lines.append(f"      {{ {', '.join(str(s) for s in scores_padded)} }},")
         lines.append("      {")
         for i, p in enumerate(pieces):
@@ -360,8 +376,8 @@ def main():
     lines.append("")
 
     OUT.write_text("\n".join(lines))
-    print(f"wrote {OUT} ({len(lines)} lines, {len(cards)} cards)")
-    emit_board_header(card_patterns(cards))
+    print(f"wrote {OUT} ({len(lines)} lines, {len(all_cards)} cards)")
+    emit_board_header(patterns)
 
 
 if __name__ == "__main__":

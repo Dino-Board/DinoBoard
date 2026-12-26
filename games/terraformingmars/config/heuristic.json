@@ -1,0 +1,29 @@
+{
+  "named": {
+    "rule_v1": {
+      "type": "rule"
+    },
+    "beam_3x8": {
+      "type": "rule"
+    },
+    "mc_beam": {
+      "type": "rule"
+    },
+    "mc_beam_5s": {
+      "type": "rule"
+    },
+    "random": {
+      "type": "rule"
+    }
+  },
+  "selectors": {
+    "eval_vs_heuristic": {
+      "name": "beam_3x8",
+      "temperature": 0.0
+    },
+    "web": {
+      "name": "rule_v1",
+      "temperature": 0.0
+    }
+  }
+}

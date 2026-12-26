@@ -434,8 +434,19 @@ void map_pack_turn_options(State& s, std::vector<Option>& out) {
       hand_boost_open(s, p)) {
     for (CardIdx c : pl.hand_cards()) out.push_back(opt(Head::hand_boost, c));
   }
-  if (top.kind == FrameKind::turn && rule_is(pl, MapRule::kCaves)) {
-    for (int i = 0; i < pl.n_stored; ++i) out.push_back(opt(Head::unstore, i));
+  if (rule_is(pl, MapRule::kCaves) && pl.n_stored > 0 && harbor_allowed_frame(top.kind)) {
+    bool blocked = false;
+    for (int i = 0; i < s.stack_n; ++i) {
+      const FrameKind k = s.stack[i].kind;
+      if (k == FrameKind::break_ || k == FrameKind::setup_keep || k == FrameKind::setup_draft ||
+          k == FrameKind::discard_final || k == FrameKind::final_scoring) {
+        blocked = true;
+        break;
+      }
+    }
+    if (!blocked) {
+      for (int i = 0; i < pl.n_stored; ++i) out.push_back(opt(Head::unstore, i));
+    }
   }
 }
 

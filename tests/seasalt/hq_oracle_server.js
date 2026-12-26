@@ -316,6 +316,8 @@ function buildSnapshot(meta = {}) {
   const winner = !S.isFinish ? -1 : S.winners.length === 1 ? S.winners[0] : -1;
   return {
     inSubAtom: sub !== null,
+    extraSalt: S.rule.extraSalt ? 1 : 0,
+    extraPepper: S.rule.extraPepper ? 1 : 0,
     isFinish: S.isFinish,
     winner,
     waitFor: S.isFinish ? S.turn : S.waitFor,
@@ -354,7 +356,8 @@ rl.on("line", (line) => {
   } else if (msg.cmd === "init") {
     rngState = msg.seed >>> 0;
     sub = null;
-    S = hq.GL(2, hq.jr(3));
+    const rule = (msg.rule !== undefined ? msg.rule : 3) & 3;
+    S = hq.GL(2, hq.jr(rule));
     const firstP = msg.firstPlayer || 0;
     if (firstP !== 0) {
       S.turn = firstP;
@@ -365,7 +368,7 @@ rl.on("line", (line) => {
       cardToArch[S.discards[1][0]],
       ...S.deck.map((c) => cardToArch[c]),
     ];
-    const fullEventDeck = [S.tableEvent, ...S.eventDeck];
+    const fullEventDeck = S.tableEvent > 0 ? [S.tableEvent, ...S.eventDeck] : [];
     process.stdout.write(
       JSON.stringify({ setupDeck: fullDeckArchs, setupEvents: fullEventDeck, snap: buildSnapshot() }) + "\n"
     );

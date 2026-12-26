@@ -1,0 +1,10 @@
+{
+  "simulations": 400,
+  "world_cap": 64,
+  "c_puct": 1.4,
+  "fpu_reduction": 0.2,
+  "temperature": 0.0,
+  "opponent_selection": "puct",
+  "tail_solve_enabled": false,
+  "search": {}
+}
