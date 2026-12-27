@@ -672,22 +672,22 @@ void SevenWondersDuelV2TokenEncoder::encode_features(
   std::array<int, 2> unrealized_aux_vp{};
   const MaterialIndex w_off =
       static_cast<MaterialIndex>(kMaterialOffsets[static_cast<std::size_t>(MaterialKind::kWonder)]);
+  std::array<bool, 2> has_theology_p{
+      is_owned_by(d, mat_idx(MaterialKind::kProgress, 9), 0),
+      is_owned_by(d, mat_idx(MaterialKind::kProgress, 9), 1)};
+  std::array<bool, 2> p_unbuilt_wonder{};
+  std::array<bool, 2> p_built_wonder{};
   for (int p = 0; p < 2; ++p) {
-    std::vector<int> unbuilt_vps;
     for (MaterialIndex m = w_off; m < w_off + 16; ++m) {
       const auto& pl = d.materials[m];
       if (pl.zone != Zone::kPlayerArea || pl.owner != p) continue;
       if ((pl.flags & static_cast<MaterialFlags>(MaterialFlag::kConstructed)) != 0) {
         ++built_wonders_p[static_cast<std::size_t>(p)];
+        p_built_wonder[static_cast<std::size_t>(p)] = true;
       } else {
         ++unbuilt_wonders_p[static_cast<std::size_t>(p)];
-        unbuilt_vps.push_back(kWonders[m - w_off].item.victory_points);
+        p_unbuilt_wonder[static_cast<std::size_t>(p)] = true;
       }
-    }
-    std::sort(unbuilt_vps.rbegin(), unbuilt_vps.rend());
-    const int w_cap = std::min<int>(rem_wonder_slots, static_cast<int>(unbuilt_vps.size()));
-    for (int i = 0; i < w_cap; ++i) {
-      unrealized_wonder_vp[static_cast<std::size_t>(p)] += unbuilt_vps[static_cast<std::size_t>(i)];
     }
     for (int gid = 67; gid <= 73; ++gid) {
       if (is_owned_by(d, b_off + (gid - 1), p)) ++built_guilds_p[static_cast<std::size_t>(p)];
@@ -695,46 +695,388 @@ void SevenWondersDuelV2TokenEncoder::encode_features(
     for (int gid = 87; gid <= 91; ++gid) {
       if (is_owned_by(d, b_off + (gid - 1), p)) ++built_gt_p[static_cast<std::size_t>(p)];
     }
-    if (has_pantheon) {
-      const int built_gt = built_gt_p[static_cast<std::size_t>(p)];
-      const int cur_gt_vp = built_gt >= 3 ? 21 : built_gt == 2 ? 12 : built_gt == 1 ? 5 : 0;
-      const int pot_gt = std::min(3, std::max(built_gt, player_myth_count[static_cast<std::size_t>(p)]));
-      const int pot_gt_vp = pot_gt >= 3 ? 21 : pot_gt == 2 ? 12 : pot_gt == 1 ? 5 : 0;
-      unrealized_grand_temple_vp[static_cast<std::size_t>(p)] = std::max(0, pot_gt_vp - cur_gt_vp);
-      if (is_owned_by(d, mat_idx(MaterialKind::kProgress, 13), p)) {
-        unrealized_aux_vp[static_cast<std::size_t>(p)] += std::min(6, board_myth_or_off_left);
+  }
+
+  std::array<bool, 2> p_has_blue{};
+  std::array<bool, 2> p_has_yellow{};
+  std::array<bool, 2> p_has_green{};
+  std::array<bool, 2> p_has_brown_grey{};
+  bool has_row1_non_senator = false;
+  if (has_agora) {
+    for (int bi = 0; bi < 91; ++bi) {
+      const auto& bpl = d.materials[b_off + static_cast<MaterialIndex>(bi)];
+      if (bpl.zone == Zone::kPlayerArea && (bpl.owner == 0 || bpl.owner == 1) &&
+          ((bpl.flags & static_cast<MaterialFlags>(MaterialFlag::kConstructed)) != 0)) {
+        const BuildingType bt = kBuildings[bi].type;
+        if (bt == BuildingType::kBlue) p_has_blue[bpl.owner] = true;
+        else if (bt == BuildingType::kYellow) p_has_yellow[bpl.owner] = true;
+        else if (bt == BuildingType::kGreen) p_has_green[bpl.owner] = true;
+        else if (bt == BuildingType::kBrown || bt == BuildingType::kGrey) p_has_brown_grey[bpl.owner] = true;
+      }
+    }
+    for (MaterialIndex bm : board_cards) {
+      const auto [r, c] = card_rc[bm];
+      if (r == 1 && is_visible_to(d.materials[bm], me) && kBuildings[bm - b_off].type != BuildingType::kSenator) {
+        has_row1_non_senator = true;
+        break;
       }
     }
   }
 
-  // Base Guild (67..73) unrealized VP: future growth on owned Guilds + reachable unowned Age III Guild EV!
+  auto consp_has_valid_target = [&](int cid, int act_p) -> bool {
+    const int tgt_p = 1 - act_p;
+    if (cid == 1) return (built_wonders_total < 7) && p_unbuilt_wonder[tgt_p];
+    if (cid == 2) return d.players[tgt_p].coins > 0;
+    if (cid == 3) return p_has_blue[tgt_p];
+    if (cid == 4) return p_has_yellow[tgt_p];
+    if (cid == 7) return has_row1_non_senator;
+    if (cid == 11) return !avail_vec.empty();
+    if (cid == 13) return p_has_brown_grey[tgt_p];
+    if (cid == 14) return (p_has_blue[0] && p_has_blue[1]) || (p_has_green[0] && p_has_green[1]);
+    if (cid == 16) return p_built_wonder[tgt_p];
+    return true;
+  };
+
+  // =========================================================================
+  // 0. Unified Order-Independent Shared Budget Planner (Layer 2 & Layer 3)
+  // =========================================================================
+  enum class CandKind : int {
+    kWonder = 0,
+    kDraftCard = 1,
+    kPantheonSlot = 2,
+    kConspiracy = 3,
+  };
+  struct CandItem {
+    int player = 0;
+    CandKind kind = CandKind::kWonder;
+    int mat_or_slot_id = 0;
+    int coin_cost = 0;
+    bool uses_offering = false;
+    int needs_picks = 0;
+    int needs_stall_turn = 0;
+    bool requires_extra_future_turn = false;
+    bool gives_extra_turn = false;
+    bool is_prepared = false;
+    float raw_score = 0.0f;
+    float vp_equiv = 0.0f;
+  };
+
+  std::array<int, 2> rem_coins{spendable_coins(d, 0), spendable_coins(d, 1)};
+  std::array<int, 2> rem_off_disc = player_offering_discount;
+  int rem_global_wonders = rem_wonder_slots;
+  const int cur_age_num = display_age;
+  std::array<int, 2> rem_picks{};
+  std::array<bool, 2> can_act{};
+  std::array<int, 2> rem_stall_turns{};
+  for (int p = 0; p < 2; ++p) {
+    int cur_age_picks = 0;
+    if (!board_cards.empty()) {
+      const int n_cards = static_cast<int>(board_cards.size());
+      cur_age_picks = (d.current.actor == p) ? ((n_cards + 1) / 2) : (n_cards / 2);
+    }
+    if (cur_age_num == 1) rem_picks[static_cast<std::size_t>(p)] = cur_age_picks + 20;
+    else if (cur_age_num == 2) rem_picks[static_cast<std::size_t>(p)] = cur_age_picks + 10;
+    else rem_picks[static_cast<std::size_t>(p)] = cur_age_picks;
+
+    can_act[static_cast<std::size_t>(p)] =
+        (rem_picks[static_cast<std::size_t>(p)] > 0) || (!board_cards.empty() && d.current.actor == p);
+    rem_stall_turns[static_cast<std::size_t>(p)] = !can_act[static_cast<std::size_t>(p)]
+        ? 0
+        : (cur_age_num >= 3 ? rem_picks[static_cast<std::size_t>(p)] : 6);
+  }
+
+  std::array<bool, sevenwondersduel::kMaterialCount> wonder_in_plan{};
+  std::array<float, sevenwondersduel::kMaterialCount> wonder_vp_equiv{};
+  std::array<std::array<bool, sevenwondersduel::kMaterialCount>, 2> draft_in_plan{};
+  std::array<std::array<float, sevenwondersduel::kMaterialCount>, 2> draft_est_vp{};
+  std::array<std::array<bool, 6>, 2> slot_in_plan{};
+  std::array<std::array<float, 6>, 2> div_vp_equiv{};
+  std::array<bool, 16> consp_in_plan{};
+  std::array<float, 16> consp_vp_equiv{};
+  std::array<int, 2> planned_god_stalls{};
+  std::array<int, 2> planned_prepared_consp_stalls{};
+  std::array<int, 2> planned_wonders_p{};
+  std::array<int, 2> planned_gt_p{};
+  std::array<int, 2> planned_guild_vp_p{};
+  std::array<int, 2> planned_consp_vp_p{};
+  std::array<int, 2> planned_wonder_vp_p{};
+
+  std::vector<CandItem> cands;
+  cands.reserve(64);
+
+  // 1) Unbuilt Wonders (visible to me)
+  if (rem_global_wonders > 0) {
+    for (MaterialIndex m = w_off; m < w_off + 16; ++m) {
+      const auto& pl = d.materials[m];
+      if (pl.zone != Zone::kPlayerArea || (pl.owner != 0 && pl.owner != 1)) continue;
+      if ((pl.flags & static_cast<MaterialFlags>(MaterialFlag::kConstructed)) != 0) continue;
+      if (!is_visible_to(pl, me)) continue;
+      const int p = pl.owner;
+      const auto& wd = kWonders[m - w_off];
+      const int wo_cost = rules::MinimumPayment(d, p, m).coin_cost;
+      const float vp_eq = static_cast<float>(wd.item.victory_points) +
+                          static_cast<float>(wd.item.military) * 1.5f +
+                          static_cast<float>(wd.item.coins) / 3.0f +
+                          static_cast<float>(wd.opponent_coin_loss) / 3.0f +
+                          (wd.discard_opponent_building != BuildingType::kNone ? 2.5f : 0.0f) +
+                          (wd.progress_token_from_box ? 3.5f : 0.0f) +
+                          ((wd.extra_turn || has_theology_p[static_cast<std::size_t>(p)]) ? 3.0f : 0.0f);
+      wonder_vp_equiv[m] = vp_eq;
+      CandItem ci{};
+      ci.player = p;
+      ci.kind = CandKind::kWonder;
+      ci.mat_or_slot_id = static_cast<int>(m);
+      ci.coin_cost = wo_cost;
+      ci.needs_picks = 1;
+      ci.gives_extra_turn = (wd.extra_turn || has_theology_p[static_cast<std::size_t>(p)]);
+      ci.vp_equiv = vp_eq;
+      ci.raw_score = vp_eq - 0.35f * static_cast<float>(wo_cost);
+      cands.push_back(ci);
+    }
+  }
+
+  // 2) Exposed visible pyramid cards
+  for (MaterialIndex m : board_cards) {
+    if (!is_exposed[m]) continue;
+    const auto& pl = d.materials[m];
+    if (!is_visible_to(pl, me)) continue;
+    const auto ref = ToMaterialRef(m);
+    if (!ref || ref->kind != MaterialKind::kBuilding) continue;
+    const auto& bd = kBuildings[ref->id - 1];
+    int res_units = 0;
+    for (int r = 1; r <= 5; ++r) res_units += bd.resources.values[static_cast<std::size_t>(r)];
+    if (bd.item.resource_choice_mask != 0) ++res_units;
+
+    for (int p = 0; p < 2; ++p) {
+      const int coin_cost = rules::MinimumPayment(d, p, m).coin_cost;
+      const GuildEval ge_p = (bd.age == 4) ? evaluate_base_guild(d, ref->id, p, built_wonders_p) : GuildEval{};
+      const int dyn_c =
+          bd.item.coins + bd.coins_per_wonder * built_wonders_p[static_cast<std::size_t>(p)] +
+          (bd.coins_per_building_type != BuildingType::kNone
+               ? bd.coins_per_building_amount * rules::BuiltBuildingCount(d, p, bd.coins_per_building_type)
+               : 0) +
+          ge_p.imm_coins;
+      int live_bonus = 0;
+      if (bd.age == 4) {
+        live_bonus = ge_p.live_vp;
+      } else if (bd.age == 6) {
+        const int pgt = built_gt_p[static_cast<std::size_t>(p)];
+        live_bonus = (pgt >= 2) ? 9 : ((pgt == 1) ? 7 : 5);
+      }
+      const float est_p = static_cast<float>(bd.item.victory_points) +
+                          static_cast<float>(bd.item.military) * 1.5f +
+                          static_cast<float>(dyn_c) / 3.0f +
+                          static_cast<float>(res_units) * 2.0f +
+                          static_cast<float>(live_bonus);
+      draft_est_vp[static_cast<std::size_t>(p)][m] = est_p;
+
+      CandItem ci{};
+      ci.player = p;
+      ci.kind = CandKind::kDraftCard;
+      ci.mat_or_slot_id = static_cast<int>(m);
+      ci.coin_cost = coin_cost;
+      ci.needs_picks = 1;
+      ci.vp_equiv = est_p;
+      ci.raw_score = est_p - 0.35f * static_cast<float>(coin_cost);
+      cands.push_back(ci);
+    }
+  }
+
+  // 3) Occupied Pantheon slots
+  if (has_pantheon) {
+    for (int s = 0; s < 6; ++s) {
+      const int space = s + 1;
+      for (MaterialIndex m = div_off; m < div_off + 16; ++m) {
+        const auto& pl = d.materials[m];
+        if (pl.zone == Zone::kPantheon && pl.position == space) {
+          const bool known_to_me = is_visible_to(pl, me);
+          const auto& dd = kDivinities[m - div_off];
+          const int mult = (known_to_me && dd.type == 6) ? 2 : 1;
+          const float vp_eq = known_to_me
+              ? (static_cast<float>(dd.item.victory_points) +
+                 static_cast<float>(dd.item.military) * 1.5f +
+                 static_cast<float>(dd.item.coins) / 3.0f +
+                 (dd.item.scientific_symbol == 2 ? 3.5f : 0.0f) +
+                 (dd.type == 6 ? 4.0f : 1.0f))
+              : 5.0f;
+          for (int p = 0; p < 2; ++p) {
+            div_vp_equiv[static_cast<std::size_t>(p)][static_cast<std::size_t>(s)] = vp_eq;
+            const int pre_off = std::max(
+                0, pantheon_base_cost(d, space, p) * mult -
+                       (is_constructed_wonder(d, mat_idx(MaterialKind::kWonder, 15), p) ? 2 : 0));
+            const int est_net = std::max(0, pre_off - player_offering_discount[static_cast<std::size_t>(p)]);
+            CandItem ci{};
+            ci.player = p;
+            ci.kind = CandKind::kPantheonSlot;
+            ci.mat_or_slot_id = s;
+            ci.coin_cost = pre_off;
+            ci.uses_offering = true;
+            ci.needs_stall_turn = 1;
+            ci.vp_equiv = vp_eq;
+            ci.raw_score = vp_eq - 0.35f * static_cast<float>(est_net);
+            cands.push_back(ci);
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  // 4) Visible untriggered Conspiracies in Zone::kPlayerArea
+  if (has_agora) {
+    for (MaterialIndex m = co_off; m < co_off + 16; ++m) {
+      const auto& pl = d.materials[m];
+      if (pl.zone != Zone::kPlayerArea || (pl.owner != 0 && pl.owner != 1)) continue;
+      if ((pl.flags & static_cast<MaterialFlags>(MaterialFlag::kTriggered)) != 0) continue;
+      if (!is_visible_to(pl, me)) continue;
+      const int p = pl.owner;
+      const int tgt_p = 1 - p;
+      const int cid = static_cast<int>(m - co_off) + 1;
+      if (!consp_has_valid_target(cid, p)) continue;
+
+      float vp_eq = 4.0f;
+      if (cid == 1) vp_eq = 5.0f;
+      else if (cid == 2) vp_eq = static_cast<float>((static_cast<int>(d.players[tgt_p].coins) + 1) / 2) / 3.0f;
+      else if (cid == 6) vp_eq = 3.0f;
+      else if (cid == 12) {
+        const int gain = 12 - static_cast<int>(d.senate_reserve[p]);
+        const int loss = std::min<int>(d.players[tgt_p].coins, 12 - static_cast<int>(d.senate_reserve[tgt_p]));
+        vp_eq = static_cast<float>(gain + loss) / 3.0f;
+      } else if (cid == 16) vp_eq = 6.0f;
+      else if (cid == 3 || cid == 4 || cid == 10 || cid == 11) vp_eq = 3.5f;
+
+      if (vp_eq <= 0.0f) continue;
+      consp_vp_equiv[static_cast<std::size_t>(cid - 1)] = vp_eq;
+      const bool prepared = (pl.flags & static_cast<MaterialFlags>(MaterialFlag::kPrepared)) != 0;
+      CandItem ci{};
+      ci.player = p;
+      ci.kind = CandKind::kConspiracy;
+      ci.mat_or_slot_id = static_cast<int>(m);
+      ci.coin_cost = 0;
+      ci.needs_picks = prepared ? 0 : 1;
+      ci.needs_stall_turn = 1;
+      ci.requires_extra_future_turn = !prepared;
+      ci.is_prepared = prepared;
+      ci.vp_equiv = vp_eq;
+      ci.raw_score = vp_eq;
+      cands.push_back(ci);
+    }
+  }
+
+  std::sort(cands.begin(), cands.end(), [&](const CandItem& a, const CandItem& b) {
+    if (std::abs(a.raw_score - b.raw_score) > 1e-6f) return a.raw_score > b.raw_score;
+    if (a.coin_cost != b.coin_cost) return a.coin_cost < b.coin_cost;
+    if (static_cast<int>(a.kind) != static_cast<int>(b.kind)) {
+      return static_cast<int>(a.kind) < static_cast<int>(b.kind);
+    }
+    if (a.mat_or_slot_id != b.mat_or_slot_id) return a.mat_or_slot_id < b.mat_or_slot_id;
+    const int ta = (a.player == d.current.actor) ? 0 : 1;
+    const int tb = (b.player == d.current.actor) ? 0 : 1;
+    return ta < tb;
+  });
+
+  std::array<bool, sevenwondersduel::kMaterialCount> card_taken{};
+  std::array<bool, 6> slot_taken{};
+  std::array<int, 2> planned_extra_turns{};
+  for (const auto& c : cands) {
+    const std::size_t pu = static_cast<std::size_t>(c.player);
+    if (rem_picks[pu] < c.needs_picks) continue;
+    if (rem_stall_turns[pu] < c.needs_stall_turn) continue;
+    if (c.requires_extra_future_turn && cur_age_num >= 3) {
+      if ((rem_picks[pu] - c.needs_picks) < 1 && planned_extra_turns[pu] <= 0) continue;
+    }
+
+    int cash_needed = c.coin_cost;
+    int off_used = 0;
+    if (c.uses_offering) {
+      off_used = std::min(rem_off_disc[pu], c.coin_cost);
+      cash_needed = c.coin_cost - off_used;
+    }
+    if (rem_coins[pu] < cash_needed) continue;
+
+    if (c.kind == CandKind::kWonder) {
+      if (rem_global_wonders < 1) continue;
+      --rem_global_wonders;
+      wonder_in_plan[static_cast<std::size_t>(c.mat_or_slot_id)] = true;
+      ++planned_wonders_p[pu];
+      planned_wonder_vp_p[pu] +=
+          kWonders[static_cast<std::size_t>(c.mat_or_slot_id) - w_off].item.victory_points;
+      if (c.gives_extra_turn) {
+        ++planned_extra_turns[pu];
+        if (static_cast<int>(board_cards.size()) >= 2 || cur_age_num < 3) {
+          ++rem_stall_turns[pu];
+        }
+      }
+    } else if (c.kind == CandKind::kDraftCard) {
+      const MaterialIndex bm = static_cast<MaterialIndex>(c.mat_or_slot_id);
+      if (card_taken[bm]) continue;
+      card_taken[bm] = true;
+      draft_in_plan[pu][bm] = true;
+      const auto ref = ToMaterialRef(bm);
+      if (ref && ref->kind == MaterialKind::kBuilding) {
+        const auto& bd = kBuildings[ref->id - 1];
+        if (bd.age == 6) ++planned_gt_p[pu];
+        else if (bd.age == 4) {
+          planned_guild_vp_p[pu] += evaluate_base_guild(d, ref->id, c.player, built_wonders_p).live_vp;
+        }
+      }
+    } else if (c.kind == CandKind::kPantheonSlot) {
+      if (slot_taken[static_cast<std::size_t>(c.mat_or_slot_id)]) continue;
+      slot_taken[static_cast<std::size_t>(c.mat_or_slot_id)] = true;
+      slot_in_plan[pu][static_cast<std::size_t>(c.mat_or_slot_id)] = true;
+      ++planned_god_stalls[pu];
+    } else if (c.kind == CandKind::kConspiracy) {
+      const int cid_idx = c.mat_or_slot_id - static_cast<int>(co_off);
+      if (consp_in_plan[static_cast<std::size_t>(cid_idx)]) continue;
+      consp_in_plan[static_cast<std::size_t>(cid_idx)] = true;
+      planned_consp_vp_p[pu] += static_cast<int>(std::lround(c.vp_equiv));
+      if (c.is_prepared) ++planned_prepared_consp_stalls[pu];
+    }
+
+    rem_coins[pu] -= cash_needed;
+    rem_off_disc[pu] -= off_used;
+    rem_picks[pu] -= c.needs_picks;
+    rem_stall_turns[pu] -= c.needs_stall_turn;
+  }
+
+  for (int p = 0; p < 2; ++p) {
+    const std::size_t pu = static_cast<std::size_t>(p);
+    unrealized_wonder_vp[pu] = planned_wonder_vp_p[pu];
+    if (has_pantheon) {
+      const int built_gt = built_gt_p[pu];
+      const int cur_gt_vp = built_gt >= 3 ? 21 : built_gt == 2 ? 12 : built_gt == 1 ? 5 : 0;
+      const int pot_gt = std::min(3, built_gt + planned_gt_p[pu]);
+      const int pot_gt_vp = pot_gt >= 3 ? 21 : pot_gt == 2 ? 12 : pot_gt == 1 ? 5 : 0;
+      unrealized_grand_temple_vp[pu] = std::max(0, pot_gt_vp - cur_gt_vp);
+      if (is_owned_by(d, mat_idx(MaterialKind::kProgress, 13), p)) {
+        unrealized_aux_vp[pu] += std::min(6, board_myth_or_off_left);
+      }
+    }
+    unrealized_aux_vp[pu] += planned_consp_vp_p[pu];
+  }
+
+  // Base Guild (67..73) unrealized VP: future growth on owned Guilds + planned unowned Age III Guild live_vp!
   if (!has_pantheon) {
     const int proj_max_w = std::min(4, std::max(
-        built_wonders_p[0] + std::min(rem_wonder_slots, unbuilt_wonders_p[0]),
-        built_wonders_p[1] + std::min(rem_wonder_slots, unbuilt_wonders_p[1])));
+        built_wonders_p[0] + planned_wonders_p[0],
+        built_wonders_p[1] + planned_wonders_p[1]));
     const int rem_color_growth = (display_age < 3) ? (3 - display_age) : (static_cast<int>(board_cards.size()) / 8);
     for (int p = 0; p < 2; ++p) {
       int owned_growth = 0;
-      int best_unowned = 0;
       for (std::int16_t gid = 67; gid <= 73; ++gid) {
         const MaterialIndex gm = b_off + (gid - 1);
         const auto& gpl = d.materials[gm];
         if (gpl.zone == Zone::kExcluded) continue;
-        const GuildEval ge = evaluate_base_guild(d, gid, p, built_wonders_p);
         if (is_owned_by(d, gm, p)) {
           if (gid == 69) {
             owned_growth += 2 * std::max(0, proj_max_w - std::max(built_wonders_p[0], built_wonders_p[1]));
           } else if (gid != 72) {
             owned_growth += rem_color_growth;
           }
-        } else if (gpl.zone != Zone::kDiscard && gpl.zone != Zone::kPlayerArea &&
-                   gpl.zone != Zone::kWonderFoundation && gpl.zone != Zone::kConspiracyFoundation) {
-          const int ev = ge.live_vp + ge.imm_coins / 3;
-          const int eff_ev = (gpl.zone == Zone::kDraftPool && is_visible_to(gpl, me)) ? ev : (ev * 3) / 7;
-          if (eff_ev > best_unowned) best_unowned = eff_ev;
         }
       }
-      unrealized_guild_vp[static_cast<std::size_t>(p)] = owned_growth + best_unowned;
+      unrealized_guild_vp[static_cast<std::size_t>(p)] =
+          owned_growth + planned_guild_vp_p[static_cast<std::size_t>(p)];
     }
   }
 
@@ -781,37 +1123,9 @@ void SevenWondersDuelV2TokenEncoder::encode_features(
   const int conflict_sign = (me == d.tracks.game_start_player) ? 1 : -1;
   const int persp_conflict = conflict_sign * static_cast<int>(d.tracks.conflict_position);
 
-  std::array<int, 2> stalls{};
-  if (has_agora) {
-    for (int c = 0; c < 16; ++c) {
-      const auto& pl = d.materials[co_off + c];
-      if (pl.zone == Zone::kPlayerArea && (pl.owner == 0 || pl.owner == 1) &&
-          (pl.flags & static_cast<MaterialFlags>(MaterialFlag::kPrepared)) != 0 &&
-          (pl.flags & static_cast<MaterialFlags>(MaterialFlag::kTriggered)) == 0) {
-        ++stalls[static_cast<std::size_t>(pl.owner)];
-      }
-    }
-  }
-  if (has_pantheon) {
-    for (int s = 0; s < 6; ++s) {
-      const int space = s + 1;
-      for (MaterialIndex m = div_off; m < div_off + 16; ++m) {
-        const auto& pl = d.materials[m];
-        if (pl.zone == Zone::kPantheon && pl.position == space) {
-          const int dt = kDivinities[m - div_off].type;
-          for (int p = 0; p < 2; ++p) {
-            const int mult = (is_visible_to(pl, p) && dt == 6) ? 2 : 1;
-            const int eff = std::max(
-                0, pantheon_base_cost(d, space, p) * mult -
-                       (is_constructed_wonder(d, mat_idx(MaterialKind::kWonder, 15), p) ? 2 : 0) -
-                       player_offering_discount[static_cast<std::size_t>(p)]);
-            if (spendable_coins(d, p) >= eff) ++stalls[static_cast<std::size_t>(p)];
-          }
-          break;
-        }
-      }
-    }
-  }
+  std::array<int, 2> stalls{
+      planned_god_stalls[0] + planned_prepared_consp_stalls[0],
+      planned_god_stalls[1] + planned_prepared_consp_stalls[1]};
   const int stalls_me = stalls[static_cast<std::size_t>(me)];
   const int stalls_opp = stalls[static_cast<std::size_t>(opp)];
 
@@ -1045,9 +1359,6 @@ void SevenWondersDuelV2TokenEncoder::encode_features(
   std::array<bool, 2> has_economy_p{
       is_owned_by(d, mat_idx(MaterialKind::kProgress, 3), 0),
       is_owned_by(d, mat_idx(MaterialKind::kProgress, 3), 1)};
-  std::array<bool, 2> has_theology_p{
-      is_owned_by(d, mat_idx(MaterialKind::kProgress, 9), 0),
-      is_owned_by(d, mat_idx(MaterialKind::kProgress, 9), 1)};
   for (int rel_p = 0; rel_p < 2; ++rel_p) {
     const int p = (rel_p == 0) ? me : opp;
     const auto& res = (rel_p == 0) ? me_res : opp_res;
@@ -1420,6 +1731,8 @@ void SevenWondersDuelV2TokenEncoder::encode_features(
         t[kF + 34] = (me_slot_shortfall == 0) ? 1.0f : 0.0f;
         t[kF + 35] = (opp_slot_shortfall == 0) ? 1.0f : 0.0f;
       }
+      t[kF + 36] = slot_in_plan[static_cast<std::size_t>(me)][static_cast<std::size_t>(s)] ? 1.0f : 0.0f;
+      t[kF + 37] = slot_in_plan[static_cast<std::size_t>(opp)][static_cast<std::size_t>(s)] ? 1.0f : 0.0f;
       set_rel(t, (div_type >= 1 && div_type <= 5) ? (kRelDivTypeBase + (div_type - 1)) : 0);
     }
   }
@@ -1563,9 +1876,20 @@ void SevenWondersDuelV2TokenEncoder::encode_features(
       };
       const float est_me = est_value_for(me);
       const float est_opp = est_value_for(opp);
-      t[kF + 87] = clamp01(est_me / 15.0f);
-      t[kF + 88] = clamp01(est_opp / 15.0f);
-      t[kF + 89] = clamp01((est_me + est_opp) / 25.0f);
+      if (on_board) {
+        const bool in_plan_me = draft_in_plan[static_cast<std::size_t>(me)][m];
+        const bool in_plan_opp = draft_in_plan[static_cast<std::size_t>(opp)][m];
+        t[kF + 87] = in_plan_me ? clamp01(est_me / 15.0f) : 0.0f;
+        t[kF + 88] = in_plan_opp ? clamp01(est_opp / 15.0f) : 0.0f;
+        const float planned_sum = (in_plan_me ? est_me : 0.0f) + (in_plan_opp ? est_opp : 0.0f);
+        t[kF + 89] = (in_plan_me || in_plan_opp) ? clamp01(planned_sum / 25.0f) : 0.0f;
+        t[kF + 92] = in_plan_me ? 1.0f : 0.0f;
+        t[kF + 93] = in_plan_opp ? 1.0f : 0.0f;
+      } else {
+        t[kF + 87] = clamp01(est_me / 15.0f);
+        t[kF + 88] = clamp01(est_opp / 15.0f);
+        t[kF + 89] = clamp01((est_me + est_opp) / 25.0f);
+      }
       const int sym = bd.item.scientific_symbol;
       t[kF + 90] = (sym >= 1 && sym <= 7 && sci_sym_counts_p[static_cast<std::size_t>(me)][static_cast<std::size_t>(sym)] <= 1)
                        ? 1.0f
@@ -1584,18 +1908,22 @@ void SevenWondersDuelV2TokenEncoder::encode_features(
       const int op_gt = built_gt_p[static_cast<std::size_t>(opp)];
       const int my_marg = (my_gt >= 2) ? 9 : ((my_gt == 1) ? 7 : 5);
       const int op_marg = (op_gt >= 2) ? 9 : ((op_gt == 1) ? 7 : 5);
-      t[kF + 71] = static_cast<float>(my_marg) / 15.0f;
+      const bool in_plan_me = !on_board || draft_in_plan[static_cast<std::size_t>(me)][m];
+      const bool in_plan_opp = !on_board || draft_in_plan[static_cast<std::size_t>(opp)][m];
+      t[kF + 71] = in_plan_me ? (static_cast<float>(my_marg) / 15.0f) : 0.0f;
       t[kF + 72] = static_cast<float>(my_gt) / 3.0f;
       t[kF + 73] = static_cast<float>(op_gt) / 3.0f;
       t[kF + 74] = (my_gt >= op_gt) ? 1.0f : 0.0f;
-      t[kF + 75] = static_cast<float>(op_marg) / 15.0f;
+      t[kF + 75] = in_plan_opp ? (static_cast<float>(op_marg) / 15.0f) : 0.0f;
     } else if (bd.age == 4) {
+      const bool in_plan_me = !on_board || draft_in_plan[static_cast<std::size_t>(me)][m];
+      const bool in_plan_opp = !on_board || draft_in_plan[static_cast<std::size_t>(opp)][m];
       t[kF + 70] = static_cast<float>(ge.imm_coins) / 10.0f;
-      t[kF + 71] = static_cast<float>(ge.live_vp) / 15.0f;
+      t[kF + 71] = in_plan_me ? (static_cast<float>(ge.live_vp) / 15.0f) : 0.0f;
       t[kF + 72] = static_cast<float>(ge.my_units) / 10.0f;
       t[kF + 73] = static_cast<float>(ge.opp_units) / 10.0f;
       t[kF + 74] = (ge.my_units >= ge.opp_units) ? 1.0f : 0.0f;
-      t[kF + 75] = static_cast<float>(ge.live_vp) / 15.0f;
+      t[kF + 75] = in_plan_opp ? (static_cast<float>(ge.live_vp) / 15.0f) : 0.0f;
     }
 
     // Relations (including full Base Guild 67..73, Grand Temple 87..91, and 4 rel_links)
@@ -1778,6 +2106,8 @@ void SevenWondersDuelV2TokenEncoder::encode_features(
     t[kF + 21] = (wd.item.resource_choice_mask & 0x0E) ? 1.0f : 0.0f;
     t[kF + 22] = (wd.item.resource_choice_mask & 0x30) ? 1.0f : 0.0f;
     t[kF + 23] = (!constructed && built_wonders_total >= 7) ? 1.0f : 0.0f;
+    t[kF + 30] = wonder_in_plan[m] ? 1.0f : 0.0f;
+    t[kF + 31] = wonder_in_plan[m] ? clamp01(wonder_vp_equiv[m] / 15.0f) : 0.0f;
     int l0 = 0, l1 = 0;
     top_two_cost_resource_rels(wd.item.cost, l0, l1);
     const int w_rel = kRelGuildTargetBase + 2;  // 110: Builders Guild (#69) & Wonder source link
@@ -1860,6 +2190,12 @@ void SevenWondersDuelV2TokenEncoder::encode_features(
         t[kF + 14] = (op_cost <= spendable_coins(d, opp) + player_offering_discount[static_cast<std::size_t>(opp)]) ? 1.0f : 0.0f;
         t[kF + 23] = static_cast<float>(std::max(0, my_cost - player_offering_discount[static_cast<std::size_t>(me)])) / 16.0f;
         t[kF + 24] = static_cast<float>(std::max(0, op_cost - player_offering_discount[static_cast<std::size_t>(opp)])) / 16.0f;
+        const int s = pl.position - 1;
+        t[kF + 27] = slot_in_plan[static_cast<std::size_t>(me)][static_cast<std::size_t>(s)] ? 1.0f : 0.0f;
+        t[kF + 28] = slot_in_plan[static_cast<std::size_t>(opp)][static_cast<std::size_t>(s)] ? 1.0f : 0.0f;
+        t[kF + 29] = slot_in_plan[static_cast<std::size_t>(me)][static_cast<std::size_t>(s)]
+                         ? clamp01(div_vp_equiv[static_cast<std::size_t>(me)][static_cast<std::size_t>(s)] / 12.0f)
+                         : 0.0f;
       }
       t[kF + 15] = static_cast<float>(dd.item.victory_points) / 10.0f;
       t[kF + 16] = static_cast<float>(dd.item.military) / 3.0f;
@@ -1902,36 +2238,6 @@ void SevenWondersDuelV2TokenEncoder::encode_features(
   // 10. kTokConspiracy (ONLY when has_agora, skipping Zone::kExcluded)
   // =========================================================================
   if (has_agora) {
-    bool p_unbuilt_wonder[2] = {false, false};
-    bool p_built_wonder[2] = {false, false};
-    for (MaterialIndex wm = w_off; wm < w_off + 16; ++wm) {
-      const auto& wpl = d.materials[wm];
-      if (wpl.zone == Zone::kPlayerArea && (wpl.owner == 0 || wpl.owner == 1)) {
-        if ((wpl.flags & static_cast<MaterialFlags>(MaterialFlag::kConstructed)) != 0) p_built_wonder[wpl.owner] = true;
-        else p_unbuilt_wonder[wpl.owner] = true;
-      }
-    }
-    bool p_has_blue[2] = {false, false}, p_has_yellow[2] = {false, false};
-    bool p_has_green[2] = {false, false}, p_has_brown_grey[2] = {false, false};
-    for (int bi = 0; bi < 91; ++bi) {
-      const auto& bpl = d.materials[b_off + static_cast<MaterialIndex>(bi)];
-      if (bpl.zone == Zone::kPlayerArea && (bpl.owner == 0 || bpl.owner == 1) &&
-          ((bpl.flags & static_cast<MaterialFlags>(MaterialFlag::kConstructed)) != 0)) {
-        const BuildingType bt = kBuildings[bi].type;
-        if (bt == BuildingType::kBlue) p_has_blue[bpl.owner] = true;
-        else if (bt == BuildingType::kYellow) p_has_yellow[bpl.owner] = true;
-        else if (bt == BuildingType::kGreen) p_has_green[bpl.owner] = true;
-        else if (bt == BuildingType::kBrown || bt == BuildingType::kGrey) p_has_brown_grey[bpl.owner] = true;
-      }
-    }
-    bool has_row1_non_senator = false;
-    for (MaterialIndex bm : board_cards) {
-      const auto [r, c] = card_rc[bm];
-      if (r == 1 && is_visible_to(d.materials[bm], me) && kBuildings[bm - b_off].type != BuildingType::kSenator) {
-        has_row1_non_senator = true;
-        break;
-      }
-    }
     for (MaterialIndex m = co_off; m < co_off + 16; ++m) {
       const auto& pl = d.materials[m];
       if (pl.zone == Zone::kExcluded || pl.zone == Zone::kBox || pl.zone == Zone::kDiscard) continue;
@@ -1958,33 +2264,29 @@ void SevenWondersDuelV2TokenEncoder::encode_features(
         const int cid = static_cast<int>(m - co_off) + 1;
         const int act_p = (pl.owner == opp) ? opp : me;
         const int tgt_p = 1 - act_p;
-        bool valid_tgt = true;
-        if (cid == 1) valid_tgt = (built_wonders_total < 7) && p_unbuilt_wonder[tgt_p];
-        else if (cid == 2) valid_tgt = (d.players[tgt_p].coins > 0);
-        else if (cid == 3) valid_tgt = p_has_blue[tgt_p];
-        else if (cid == 4) valid_tgt = p_has_yellow[tgt_p];
-        else if (cid == 7) valid_tgt = has_row1_non_senator;
-        else if (cid == 11) valid_tgt = !avail_vec.empty();
-        else if (cid == 13) valid_tgt = p_has_brown_grey[tgt_p];
-        else if (cid == 14) valid_tgt = (p_has_blue[0] && p_has_blue[1]) || (p_has_green[0] && p_has_green[1]);
-        else if (cid == 16) valid_tgt = p_built_wonder[tgt_p];
+        const bool valid_tgt = consp_has_valid_target(cid, act_p);
+        const bool in_plan = (pl.zone == Zone::kPlayerArea) && consp_in_plan[static_cast<std::size_t>(cid - 1)];
         t[kF + 25] = valid_tgt ? 1.0f : 0.0f;
-        if (cid == 2) {
-          t[kF + 26] = static_cast<float>((static_cast<int>(d.players[tgt_p].coins) + 1) / 2) / 15.0f;
-        } else if (cid == 12) {
-          const int gain = 12 - static_cast<int>(d.senate_reserve[act_p]);
-          const int loss = std::min<int>(d.players[tgt_p].coins,
-                                         12 - static_cast<int>(d.senate_reserve[tgt_p]));
-          t[kF + 26] = static_cast<float>(gain + loss) / 15.0f;
+        if (in_plan) {
+          if (cid == 2) {
+            t[kF + 26] = static_cast<float>((static_cast<int>(d.players[tgt_p].coins) + 1) / 2) / 15.0f;
+          } else if (cid == 12) {
+            const int gain = 12 - static_cast<int>(d.senate_reserve[act_p]);
+            const int loss = std::min<int>(d.players[tgt_p].coins,
+                                           12 - static_cast<int>(d.senate_reserve[tgt_p]));
+            t[kF + 26] = static_cast<float>(gain + loss) / 15.0f;
+          }
         }
         t[kF + 27] = (cid == 6) ? 1.0f : 0.0f;
         t[kF + 28] = ((cid >= 1 && cid <= 4) || cid == 9 || cid == 11 || cid == 14 || cid == 15) ? 1.0f : 0.0f;
+        t[kF + 31] = in_plan ? 1.0f : 0.0f;
+        t[kF + 32] = in_plan ? clamp01(consp_vp_equiv[static_cast<std::size_t>(cid - 1)] / 12.0f) : 0.0f;
       }
       if (in_deck && vis) {
         t[kF + 23] = 1.0f;
         t[kF + 24] = clamp01(static_cast<float>(pl.position) / static_cast<float>(max_consp_deck_pos));
       }
-      if (pl.zone == Zone::kPlayerArea || pl.zone == Zone::kSelection) {
+      if (pl.zone == Zone::kSelection) {
         t[kF + 29] = clamp01(static_cast<float>(pl.position) / 6.0f);
       }
       if (vis) {

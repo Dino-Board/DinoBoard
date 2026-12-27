@@ -14,7 +14,7 @@
     "steps": 6000,
     "episodes_per_step": 32,
     "batch_size": 512,
-    "learning_rate": 0.00018,
+    "learning_rate": 0.00016,
     "lr_schedule": {
       "type": "cosine",
       "lr_min": 1e-05,
@@ -26,7 +26,7 @@
       "ns_steps": 5
     },
     "grad_clip_norm": 1.0,
-    "weight_decay": 0.0001,
+    "weight_decay": 0.00012,
     "replay_buffer_size": 393216,
     "compact_replay": {
       "features_dtype": "float16"
@@ -60,7 +60,7 @@
       "scale": 25.0
     },
     "ema": {
-      "decay": 0.99
+      "decay": 0.995
     },
     "opponent_pool_enabled": true,
     "opponent_pool_self_ratio": 0.75,

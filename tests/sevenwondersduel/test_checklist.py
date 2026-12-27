@@ -38,23 +38,23 @@ def test_01_metadata_and_configs() -> None:
     assert tl["variable_tokens"] is True
     assert tl["token_positions"] is True
     assert tl["graph_sparse_mask"] is False
-    assert tl["token_dim"] == 104
+    assert tl["token_dim"] == 112
     assert tl["token_dim"] % 8 == 0
     assert tl["num_token_types"] == 11
     assert tl["num_entity_ids"] == 184
     assert tl["num_pointer_heads"] == 4
     assert tl["num_anchor_ids"] == 198
-    assert tl["relation_key_column"] == 99
-    assert tl["relation_link_column"] == 100
+    assert tl["relation_key_column"] == 107
+    assert tl["relation_link_column"] == 108
     assert tl["relation_link_count"] == 4
     assert tl["relation_max_id"] == 140
 
     for v in ("sevenwondersduel_mix", "sevenwondersduel_pantheon", "sevenwondersduel_agora", "sevenwondersduel_pa"):
         vm = eng.game_metadata(v)
-        assert vm["token_layout"]["token_dim"] == 104
+        assert vm["token_layout"]["token_dim"] == 112
         assert vm["belief_feature_dim"] == 2240 and vm["belief_logit_count"] == 31
     bm = eng.game_metadata("sevenwondersduel_base")
-    assert bm["token_layout"]["token_dim"] == 104 and bm["has_belief_extractor"] is False
+    assert bm["token_layout"]["token_dim"] == 112 and bm["has_belief_extractor"] is False
 
     for name in ("train.json", "train_klent.json"):
         cfg = json.loads((ROOT / f"games/{GAME_ID}/config/{name}").read_text())

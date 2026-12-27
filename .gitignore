@@ -35,6 +35,7 @@ compile_commands.json
 *.dll
 *.lib
 *.a
+a.out
 # Bundled ONNX Runtime libs (see third_party section below) must be committed.
 !third_party/onnxruntime-linux-x64-*/lib/*.so
 !third_party/onnxruntime-win-x64-*/lib/*.dll

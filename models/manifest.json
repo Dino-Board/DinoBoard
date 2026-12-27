@@ -558,11 +558,11 @@
       "path": "games/sevenwondersduel/model/sevenwondersduel_2p.onnx",
       "role": "online",
       "fp16": true,
-      "size_bytes": 34311383,
-      "sha256": "cc94a17b8e87fe30048fb106b2b590ed6949caf08ceb5717b141426340e3356f",
+      "size_bytes": 34412791,
+      "sha256": "3f932ae2ef23591d49973f5b6a70ce567f1d28359c9ec4214946f18f61888d66",
       "release_tag": "models-v1",
-      "asset_name": "sevenwondersduel__cc94a17b8e87__sevenwondersduel_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/sevenwondersduel__cc94a17b8e87__sevenwondersduel_2p.onnx"
+      "asset_name": "sevenwondersduel__3f932ae2ef23__sevenwondersduel_2p.onnx",
+      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/sevenwondersduel__3f932ae2ef23__sevenwondersduel_2p.onnx"
     },
     {
       "game": "sevenwondersduel",

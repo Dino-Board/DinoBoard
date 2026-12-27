@@ -1120,6 +1120,36 @@ bool SeaSaltBeliefTracker::try_sample_world(SeaSaltState& st, int observer, bool
     }
   }
 
+  // 1b. Reserve known buried discard cards BEFORE sampling shield / opp hand /
+  // drawn slots so hidden hand/shield sampling cannot consume cards that are
+  // deterministically known to sit buried in a discard pile.
+  std::array<std::vector<int>, 2> buried_slots_pre;
+  std::array<std::vector<int>, 2> unknown_indices_pre;
+  for (int pile = 0; pile < 2; ++pile) {
+    const int sz = d.discard_size[at(pile)];
+    if (buried_vis[at(pile)] || sz < 2) continue;
+    const int need_b = sz - 1;
+    buried_slots_pre[at(pile)].assign(at(need_b), -1);
+    d.discard_buried_counts[at(pile)].fill(0);
+    const auto& stack = mem_.pile_stack[at(pile)];
+    const bool have_stack = (static_cast<int>(stack.size()) == sz);
+    if (have_stack) {
+      for (int idx = 0; idx < need_b; ++idx) {
+        const int ka = stack[at(idx)];
+        if (ka >= 0 && ka < kNumArchetypes) {
+          if (pool[at(ka)] <= 0) return false;
+          buried_slots_pre[at(pile)][at(idx)] = ka;
+          --pool[at(ka)];
+          ++d.discard_buried_counts[at(pile)][at(ka)];
+        } else {
+          unknown_indices_pre[at(pile)].push_back(idx);
+        }
+      }
+    } else {
+      for (int idx = 0; idx < need_b; ++idx) unknown_indices_pre[at(pile)].push_back(idx);
+    }
+  }
+
   // 2. Sample opp face-down Coral Reef shield if present.
   if (d.has_shield[at(opp)]) {
     std::vector<int> shells;
@@ -1264,10 +1294,10 @@ bool SeaSaltBeliefTracker::try_sample_world(SeaSaltState& st, int observer, bool
     }
     const int need_b = sz - 1;
     std::vector<int> buried_slots(at(need_b), -1);
-    const auto& stack = mem_.pile_stack[at(pile)];
-    const bool have_stack = (static_cast<int>(stack.size()) == sz);
 
     if (buried_vis[at(pile)]) {
+      const auto& stack = mem_.pile_stack[at(pile)];
+      const bool have_stack = (static_cast<int>(stack.size()) == sz);
       std::array<int, kNumArchetypes> rem_b{};
       int total_b = 0;
       for (int a = 0; a < kNumArchetypes; ++a) {
@@ -1296,23 +1326,8 @@ bool SeaSaltBeliefTracker::try_sample_world(SeaSaltState& st, int observer, bool
         }
       }
     } else {
-      d.discard_buried_counts[at(pile)].fill(0);
-      std::vector<int> unknown_indices;
-      if (have_stack) {
-        for (int idx = 0; idx < need_b; ++idx) {
-          const int ka = stack[at(idx)];
-          if (ka >= 0 && ka < kNumArchetypes) {
-            if (pool[at(ka)] <= 0) return false;
-            buried_slots[at(idx)] = ka;
-            --pool[at(ka)];
-            ++d.discard_buried_counts[at(pile)][at(ka)];
-          } else {
-            unknown_indices.push_back(idx);
-          }
-        }
-      } else {
-        for (int idx = 0; idx < need_b; ++idx) unknown_indices.push_back(idx);
-      }
+      buried_slots = std::move(buried_slots_pre[at(pile)]);
+      const auto& unknown_indices = unknown_indices_pre[at(pile)];
 
       if (!unknown_indices.empty()) {
         std::vector<int> crab_cands;

@@ -191,6 +191,105 @@ def muon_parameter_names(net: torch.nn.Module) -> list[str]:
 _MuonGroupKey = tuple[torch.device, torch.dtype, int, int, bool]
 
 
+class _CompatMuon(torch.optim.Optimizer):
+    """PyTorch < 2.9 drop-in compatibility class matching `torch.optim.Muon`
+    (identical defaults, param_groups, state_dict, and Newton-Schulz step)."""
+
+    def __init__(
+        self,
+        params,
+        lr: float = 1e-3,
+        weight_decay: float = 0.1,
+        momentum: float = 0.95,
+        nesterov: bool = True,
+        ns_coefficients: tuple[float, float, float] = (3.4445, -4.7750, 2.0315),
+        eps: float = 1e-7,
+        ns_steps: int = 5,
+        adjust_lr_fn: str | None = None,
+    ) -> None:
+        if not 0.0 <= float(lr):
+            raise ValueError(f"Learning rate should be >= 0 but is: {lr}")
+        if not 0.0 <= float(momentum):
+            raise ValueError(f"momentum should be >= 0 but is: {momentum}")
+        if not 0.0 <= float(weight_decay):
+            raise ValueError(f"weight decay should be >= 0 but is: {weight_decay}")
+        if adjust_lr_fn is not None and adjust_lr_fn not in (
+            "original",
+            "match_rms_adamw",
+            "spectral_unclamped",
+        ):
+            raise ValueError(f"Adjust learning rate function {adjust_lr_fn} is not supported")
+        defaults = {
+            "lr": lr,
+            "weight_decay": weight_decay,
+            "momentum": momentum,
+            "nesterov": nesterov,
+            "ns_coefficients": ns_coefficients,
+            "eps": eps,
+            "ns_steps": ns_steps,
+            "adjust_lr_fn": adjust_lr_fn,
+        }
+        super().__init__(params, defaults)
+        for group in self.param_groups:
+            for p in group["params"]:
+                if p.ndim != 2:
+                    raise ValueError(
+                        f"Muon only supports 2D parameters whereas we found a parameter with size: {p.size()}"
+                    )
+
+    @torch.no_grad()
+    def step(self, closure=None):
+        loss = None
+        if closure is not None:
+            with torch.enable_grad():
+                loss = closure()
+        for group in self.param_groups:
+            lr = float(group["lr"])
+            wd = float(group["weight_decay"])
+            momentum = float(group["momentum"])
+            nesterov = bool(group["nesterov"])
+            a, b, c = group["ns_coefficients"]
+            eps = float(group["eps"])
+            ns_steps = int(group["ns_steps"])
+            adjust_lr_fn = group["adjust_lr_fn"]
+            for p in group["params"]:
+                if p.grad is None:
+                    continue
+                grad = p.grad
+                st = self.state[p]
+                if "momentum_buffer" not in st:
+                    st["momentum_buffer"] = torch.zeros_like(grad, memory_format=torch.preserve_format)
+                buf = st["momentum_buffer"]
+                buf.lerp_(grad, 1.0 - momentum)
+                u = grad.lerp(buf, momentum) if nesterov else buf
+                ortho = u.to(dtype=torch.bfloat16, copy=True)
+                if grad.size(0) > grad.size(1):
+                    ortho = ortho.T
+                ortho.div_(ortho.norm().clamp(min=eps))
+                for _ in range(ns_steps):
+                    gram = ortho @ ortho.T
+                    gram_u = torch.addmm(gram, gram, gram, beta=b, alpha=c)
+                    ortho = torch.addmm(ortho, gram_u, ortho, beta=a)
+                if grad.size(0) > grad.size(1):
+                    ortho = ortho.T
+                rows, cols = p.shape[:2]
+                if adjust_lr_fn is None or adjust_lr_fn == "original":
+                    adj_lr = lr * math.sqrt(max(1.0, rows / cols))
+                elif adjust_lr_fn == "match_rms_adamw":
+                    adj_lr = lr * 0.2 * math.sqrt(max(rows, cols))
+                elif adjust_lr_fn == "spectral_unclamped":
+                    adj_lr = lr * math.sqrt(rows / cols)
+                else:
+                    adj_lr = lr
+                p.mul_(1.0 - lr * wd)
+                p.add_(ortho.to(p.dtype), alpha=-adj_lr)
+        return loss
+
+
+if not hasattr(torch.optim, "Muon"):
+    torch.optim.Muon = _CompatMuon  # type: ignore[attr-defined]
+
+
 class MuonAdamW:
     """torch.optim.Muon on muon_parameter_names(net), SelectiveAdamW on everything
     else (the PV net's remaining parameters as group "pv", each auxiliary head as

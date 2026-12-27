@@ -29,7 +29,7 @@ $$\frac{\alpha_L}{\alpha_L + \beta} \ln \pi^*_L(a \mid s) = \frac{Q^*(s, a)}{\al
 
 ### 1.2 核心推论：`alpha` 定渐近上限，`beta` 控收敛稳定域
 - **`alpha`（稳态温度 / QRE 熵地板）**：唯一决定收敛后的量化响应均衡（Quantal Response Equilibrium）锐度。$\alpha_L$ 偏大则次优动作永久占据不可消去的概率质量；$\alpha_L$ 过小则早期易坍缩。
-- **`beta`（信任域阻尼 / 步长倒数）**：在不动点中**精确抵消为零**，完全不改变最终策略上限！但在两人零和博弈动力学中，Last-Iterate 单调收敛判据要求 $\alpha_L(\alpha_L + 2\beta) > \|R\|_2^2 / 4$：这意味着当我们需要压小 $\alpha_L$ 以追求更高渐近棋力时，只需**成比例调大 $\beta$（如 `0.3 → 1.0~1.5`）**即可维持单步策略 `kl` 在 `0.0012 ~ 0.0020` 的低方差稳定域内。
+- **`beta`（信任域阻尼 / 步长倒数）**：在不动点中**精确抵消为零**，完全不改变最终策略上限！但在两人零和博弈动力学中，Last-Iterate 单调收敛判据要求 $\alpha_L(\alpha_L + 2\beta) > \|R\|_2^2 / 4$：这意味着当我们需要压小 $\alpha_L$ 以追求更高渐近棋力时，只需**适度调大 $\beta$（如 `0.3 → 0.6~1.2`）**即可维持单步策略 `kl` 在低方差稳定域内。**但有限步训练中 `beta` 不可盲目拉高**：过高 `beta`（如 `>=1.5`）会把 `TARGET_KL` 压至 `~1e-4`，使共享主干上的 `policy_loss` 梯度被高方差 MC `q/v/score` 梯度淹没百倍；在 $N \ge 12\text{M}$ 大网络与 Muon 下更须严控 **`beta ∈ [0.6, 1.0]`**、按 $1/\sqrt{N}$ 压低 `lr` 并匹配 `score_head.scale`，确保单步满足 **`POST_KL = D_KL(π_imp || π_new) < TARGET_KL`**（防反向过冲与正熵漂移）。
 
 ---
 
@@ -51,7 +51,7 @@ DinoBoard 全程采用纯终局胜负回报 $z \in [-1, +1]$（胜 $+1$、负 $-
 
 ### 2.3 CPO 降熵红利与 Gumbel 内节点（`depth >= 1`）有界 $\sigma(\hat{Q})$ 锁死定理
 - **为何 CPO 允许更低 Leader `alpha`**：单策略 KLENT 中 $\pi_L$ 既要冲胜率又要自己维持高熵探索，压低 $\alpha_L$ 极易陷入局部套路锁死；CPO-KLENT 中高温 Follower（$s_i = 1.35, 2.2$）持续替 Leader 试探高熵变招，并通过 Off-Policy Retrace 更新 $Q_L$，使 Leader 可安全地将 `alpha` 比单策略基线压低 **~30%**。
-- **指数玻尔兹曼先验 vs MCTS 多项式访问先验**：传统 AlphaZero / PUCT 网络蒸馏的是搜索访问计数 $N(s,a) \propto P(s,a) / (1 + \Delta Q)$（对价值差呈**多项式缓降**，外加根节点噪声/温度），先验分布较平缓；而 CPO-KLENT 的不动点 $\pi^*_L(a\mid s) \propto \exp(Q^*(s,a)/\alpha_L)$ 是**指数锐化**（$\alpha_L = 0.02 \implies \text{Logit}(a) \approx 50\, Q^*(s,a)$）！且训练日志里的 `ent0` 混入了开局/中盘探索前缀与高熵残局均值，标准中盘的真实先验比日志 `ent0` 还要尖锐约 `30%`。
+- **指数玻尔兹曼先验 vs MCTS 多项式访问先验**：传统 AlphaZero / PUCT 网络蒸馏的是搜索访问计数 $N(s,a) \propto P(s,a) / (1 + \Delta Q)$（对价值差呈**多项式缓降**，外加根节点噪声/温度），先验分布较平缓；而 CPO-KLENT 的不动点 $\pi^*_L(a\mid s) \propto \exp(Q^*(s,a)/\alpha_L)$ 是**指数锐化**（$\alpha_L = 0.02 \implies \text{Logit}(a) \approx 50\, Q^*(s,a)$）！同时需警惕日志 `ent0` 的**双向掩蔽**：标准单步游戏中 `ent0` 因混入开局/中盘探索前缀与高熵残局均值而偏高，中盘真实先验还要再尖约 `30%`；反之在含大量窄分支辅助子步（仅 1–3 个合法动作的确认/选支付/弃牌）的游戏中，`ent0` 会被子阶段显著拉低，掩盖中盘主行动阶段仍处于 `H(mid) > 2.0` 的未收敛态。
 - **Gumbel 内节点（`depth >= 1`）有界 $\sigma(\hat{Q})$ 锁死定理（`engine/search/net_mcts.cpp`: `gumbel_sigma_q`, `gumbel_interior_edge`）**：
   1. **根节点幻觉与内节点确定性策略改进**：裸 Gumbel 的 `top-m` Sequential Halving **仅在根节点（`depth = 0`）** 对原始 Logit 加噪声强行分摊访问；在**所有内节点（`depth >= 1`）**，`gumbel_interior_edge` 确定性追踪改进策略 $\pi' = \operatorname{softmax}(\log \pi_0 + \sigma(\hat{Q}))$，每次选取 $\arg\max_a \big[\pi'(a) - N(a)/(1 + \sum_b N(b))\big]$。
   2. **$(1+N_1)$ 精确抵消与渐近有界抬升证明**：当内节点仅主分支 $a_1$ 被访问 $N_1$ 次（$\sum N = N_1$，其余未访问分支取混合价值 $v_{\text{mix}} = \frac{V_{\text{raw}} + N_1 q(a_1)}{1 + N_1}$）时，未访问分支相对 $a_1$ 的价值差 $v_{\text{mix}} - q(a_1) = \frac{V_{\text{raw}} - q(a_1)}{1 + N_1}$ 以 $1/(1+N_1)$ 衰减，与 $\sigma(\hat{Q}) = c_{\text{scale}}(c_{\text{visit}} + N_{\max})\frac{\hat{Q}+1}{2}$ 的线性放大因子 $(c_{\text{visit}} + N_1)$ **精确抵消**：

@@ -31,7 +31,7 @@
       "end_step": 21500
     },
     "grad_clip_norm": 1.0,
-    "weight_decay": 0.0001,
+    "weight_decay": 0.00012,
     "alphazero_amp": "bf16",
     "alphazero_microbatch_size": 1024,
     "compact_replay": {
@@ -61,7 +61,7 @@
       "scale": 25.0
     },
     "ema": {
-      "decay": 0.99
+      "decay": 0.995
     },
     "opponent_pool_enabled": true,
     "opponent_pool_self_ratio": 0.8,

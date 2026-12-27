@@ -1119,10 +1119,18 @@ VPBreakdown TMState::compute_vp_breakdown(int player) const noexcept {
         scores[at(q)] = compute_award_score(a, q);
         if (scores[at(q)] > max_score) max_score = scores[at(q)];
       }
+#ifndef TM_DIFF_HOOK
+      // Live BGA (PGameXBody.php::scoreAward: `if ($res == 0) break;`) awards 0 VP
+      // when an award score is <= 0, whereas TS OSS awards 5 VP on 0-0 ties.
+      if (max_score <= 0) continue;
+#endif
       const int my_score = scores[at(player)];
       if (my_score == max_score) {
         bd.awards += 5;
       } else if (n > 2) {
+#ifndef TM_DIFF_HOOK
+        if (my_score <= 0) continue;
+#endif
         int ahead = 0;
         for (int q = 0; q < n; ++q) {
           if (scores[at(q)] > my_score) ++ahead;

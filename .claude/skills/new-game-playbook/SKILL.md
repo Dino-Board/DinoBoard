@@ -16,7 +16,7 @@ description: DinoBoard 新游戏开发与 V2 迭代端到端手册 — 官方规
 - [ ] Step 4：轻量教师引导（冻结 V1 / 开源强 AI / 策略规则启发式）— 极小预算，尽早切回纯自弈
 - [ ] Step 5：训练与防过拟合（分两节）— **5.1 无搜索训练路线（主推 `CPO-KLENT`）**：On-Policy 纯终局 z + `alpha/beta` 熵与信任域 + `cpo` 多 Follower + `opening_exploration`/`midgame_start` + `opponent_pool` + `score_head`/`ema`；**5.2 搜索训练路线（备选 `AlphaZero`）**：MCTS + 回放池 `reuse < 1.0` + 对称增强 + 全套 KataGo 防过拟合
 - [ ] Step 6：硬件吞吐调优（FP16 CUDA Graphs 2 的幂 `batch_size`，标定 `workers` / `leaf_batch_size` / 线程数）
-- [ ] Step 7：评测与大预算上线搜索调优（`scripts/search_arena.py`）— **训练期定期评测**一律用零调参 **`PUCT (c_puct=1.4)`**（每 12h 测 200 局，占总训练时间 ~1%）；**发版冲上限**按 RTX 4070 Ti SUPER FP16 `3.0s/步` 深树 A-B-B-A 标定 → **`1.0s` 预算档**裸 `gumbel` 单变量扫 `c → m → w` → **`3.0s` 等墙钟 `puct=1.4` 硬性守门终审**（换互斥种子；**唯有击败/战平满配同 `w_3s*` 的 `puct=1.4` 才可上 `gumbel`，否则由升级版 `puct=1.4` 守门上线！**）
+- [ ] Step 7：评测与大预算上线搜索调优（`scripts/search_arena.py`）— **训练期定期评测**一律用零调参 **`PUCT (c_puct=1.4)`**（每 ~2 `4090 * 天`、即 `4 * 4090` 下每 12h 测 200 局，占总训练算力 ~1%）；**发版冲上限**按 RTX 4070 Ti SUPER FP16 `3.0s/步` 深树 A-B-B-A 标定 → **`1.0s` 预算档**裸 `gumbel` 单变量扫 `c → m → w` → **`3.0s` 等墙钟 `puct=1.4` 硬性守门终审**（换互斥种子；**唯有击败/战平满配同 `w_3s*` 的 `puct=1.4` 才可上 `gumbel`，否则由升级版 `puct=1.4` 守门上线！**）
 ```
 
 ## 每步核心准则
@@ -37,7 +37,7 @@ description: DinoBoard 新游戏开发与 V2 迭代端到端手册 — 官方规
    - **5.2 搜索训练路线（备选：`AlphaZero`，强制纯 `PUCT` 训练，严禁 `Gumbel` 训练！）**：
      - **MCTS 训练搜索铁律（严禁 `selfplay_search: gumbel`）**：凡走 MCTS 带搜索训练（含冷启动热身、完整 AlphaZero 训练及 CPO-KLENT 后的搜索微调），**一律强制使用默认 `PUCT`（严禁配置 `selfplay_search.algorithm: "gumbel"` 或 `"turn_gumbel"`！）**。Gumbel 蒸馏目标 $\log \pi_t + \sigma(\hat{Q})$ 无有限熵不动点、硬禁了 `root_policy_temperature` 与 `dirichlet_shaped`，且中高 sim 下压小 `c_scale` 会同步锁死内节点，长训必引发慢性先验过尖与战术盲区（如 `azul_tok` 历史事故）；Gumbel **仅限**训练完成后的线上推理候选（且须过 `PUCT=1.4` 守门）。
      - **核心防过拟合视角**：靠回放池多步采样，首要防**小窗口重复刷旧样本导致 Value 记忆化**——直接在 `training` 中配置 **`"target_replay_ratio": 0.8`（严格 `< 1.0`；短程搜索微调可设 `1.2~1.6`）** 由框架按当步真实入池样本自动缩放批次数（避免 `playout_cap` 快搜过滤导致手动 `train_batches_per_step` 膨胀 4 倍，同时信念网自动按全步独立锁准回放比）、`replay_buffer >= 100` 步（`float16` compact）、`symmetry_augmentation: true`（棋盘无关编码器白拿 8–12× D4/D6 样本），配齐 KataGo-PUCT 套件（`c_puct: 1.4`、`fpu_reduction: 0.2`、`dirichlet_shaped: true`、`root_policy_temperature: 1.25 -> 1.1`、`playout_cap`、`score_head`、`score_breakdown_head`、`ema`、指数 `temperature_schedule`、`opening_exploration`、`midgame_start`、`opponent_pool`）。
-     - *衔接提示*：短跑 AlphaZero 引导热启动后，可直接 `--init-from <warmstart>/checkpoint.pt` 切入主推的 `CPO-KLENT`（`initial_ratio: 0.0`，开 `alpha_schedule` 余弦退火至 `0.015`）；`CPO-KLENT` 退火结束后亦可直接对原运行目录原生 `--resume` 切回 `"algorithm": "alphazero"`（`MuonAdamW` 自动卸载 `klent_q_head`/`cpo_heads` 并保留主干动量，配 `mcts_selfplay_overrides.simulations: 800`、`target_replay_ratio: 0.85`（详见下文「三段式管线用法」）与 `lr_schedule.start_step`）做 ~1 天 `PUCT-800` 搜索微调；`ppo` 仅作次要对照（降 `lr: 1e-4` 且不支持 `ema`）。
+     - *衔接提示*：短跑 AlphaZero 引导热启动后，可直接 `--init-from <warmstart>/checkpoint.pt` 切入主推的 `CPO-KLENT`（`initial_ratio: 0.0`，开 `alpha_schedule` 余弦退火至 `0.015`）；`CPO-KLENT` 退火结束后亦可直接对原运行目录原生 `--resume` 切回 `"algorithm": "alphazero"`（`MuonAdamW` 自动卸载 `klent_q_head`/`cpo_heads` 并保留主干动量，配 `mcts_selfplay_overrides.simulations: 800`、`target_replay_ratio: 0.85`（详见下文「三段式管线用法」）与 `lr_schedule.start_step`）做 ~4 `4090 * 天`（`4 * 4090` 下 ~1 天，按 `KLENT : 微调 = 5 : 1` 算力配比）`PUCT-800` 搜索微调；`ppo` 仅作次要对照（降 `lr: 1e-4` 且不支持 `ema`）。
 6. **硬件吞吐调优（只动数学等价旋钮，严禁调算法超参刷假 `wall_smp/s`）**：
    - **合法的真工程吞吐旋钮（数学严格等价，必调）**：对照 `training/performance.md`，依据瓶颈切分训练/自弈卡拓扑（KLENT 训练重用 `3+1`、MCTS 自弈重用 `4卡串行` 或 `1+3`）、开启 `async_selfplay: true`、`on_policy_amp: "bf16"`、仅改显存切分不改梯度步长的 `on_policy_microbatch_size`、开启 `DINO_PREFER_FP16=1` 并把 `evaluator.batch_size` 严格取 **2 的整次幂**（配 `batch_timeout_us` / `num_inference_threads`）、调优 `runtime.workers` / `leaf_batch_size` / CPU `OMP_NUM_THREADS` 及 `DINO_EVAL_CACHE_MAX = opponent_pool_max_distinct + 2`，将 GPU 利用率压满至 `~95–100%`。
    - **Muon `minibatch_size` 双边红线与 `lr` 比例缩放（SNR 相变律）**：在 Muon（Newton-Schulz 正交归一化固定步长 $\Delta W \propto \text{lr}$）下，**`epochs` 必须保持 `1`**（最多 `2`），**既严禁把 `minibatch_size` 拉大到 `8192/16384`**（仅 `mb=6` 更新饥饿），**也严禁在中后期大模型中盲目缩至 `1024` 而不下调 `lr`**（小批采样噪声 $\sim 1/\sqrt{M}$ 被 NS 归一化放大为正熵漂移 `d_ent_ema > 0` 与策略崩塌）。实测黄金甜点为 **`epochs = 1, minibatch_size = 4096`**（`~86k` 样本下 `mb ~ 20–30`，单步最快且 `d_ent_ema < 0` 稳步下降）；若 `--resume` 将 `minibatch_size` 缩小 $k\times$，**必须按 `~1/sqrt(k)` 至 `1/k` 同步下调 `lr`** 将单步 `ACTUAL_KL` 锁在 `~1e-3..2e-3`。此外，大网络严禁同时配高 `beta (>=1.5)` + 偏高 `lr` + 偏小 `score_head.scale`，以免主干 Policy 梯度被 Value/Q 淹没导致 `POST_KL > TARGET_KL` 反向过冲；多子步游戏需额外盯中盘主阶段真实 `H(mid)`，防低分支子步拉低全局 `ent0` 掩蔽未收敛态（详参 `dinoboard-cpo-klent-tuning` §2 注记 4）。
@@ -59,20 +59,20 @@ description: DinoBoard 新游戏开发与 V2 迭代端到端手册 — 官方规
          2. **若 `gumbel_3s_tuned` 输给满配 `puct_3s_14`**：**严禁盲目切 Gumbel 上线！** 必须由 **`PUCT (c_puct=1.4)` 守门胜出作为默认线上 profile**，同时把 Step 1–2 挖出的**跨算法通用收益**（如有限 `world_cap = w_3s*` 跨回合树复用、`lb_puct*`、`tail_solve_enabled`）完整移植给线上 `PUCT`，并将调好的最优 Gumbel 存入 `gumbel_tuned_ref` 备查。
        - **落盘与桥接核查**：将最终胜出的默认 profile 与备选 profile（含 GPU/CPU `leaf_batch_size`、`sims_per_sec`、`simulations_3s`、`world_cap`、`search` 与残局求解器策略）写入该游戏独立的 **`games/<game>/config/online_search.json`**（同时更新 `mcts.json` 基线，**保持内置网页端 `web.json` 为 `simulations: 100` 纯单叶 `PUCT` `search: {}` 不动**），并同步线上服务（`bga-dinoboard` / `DinoBoard-service`），**同步核查线上 bridge 的 `MAX_LEAF_BATCH` 上限、`leaf_batch_size` / `world_cap` / `tail_solve_enabled` / `gumbel_batch_slices` / `search={...}` 嵌套透传与 Gumbel `time_limit_ms=0` 约束，并通过 `/health` + 真引擎 `/infer` 冒烟确认参数生效而非报错或静默回退**。
    - **MCTS 训练禁令（严禁 Gumbel 训练）**：凡用户要求跑 MCTS 训练、AlphaZero 热启动或搜索微调，**默认且唯一合法的自弈搜索就是 `PUCT`（严禁配置 `selfplay_search.algorithm = "gumbel" / "turn_gumbel"`）**。
-   - *每游戏权重与线上最优搜索参数单一信源*：所有游戏权重统一发布至 `games/<game>/model/{<variant>_2p.onnx, fp16/<variant>_2p.onnx, ...}`（确保 `mtime(fp16) >= mtime(fp32)`、无 `.bak` 残留、CUDA FP16 冒烟通过）；**每个游戏必须在 `games/<game>/config/online_search.json` 中独立记录线上 `3.0s` 最优搜索参数**，而内置网页端 `games/<game>/config/web.json` 固定保持 `100` 次模拟纯 `PUCT`（由 `tests/framework/test_online_search_config.py` 门禁守护）。
+   - *每游戏权重与线上最优搜索参数单一信源（Git 解耦至 GitHub Releases）*：所有 `.onnx` 二进制权重均已通过 `.gitignore` 从 Git 追踪解耦，严禁强行 `git add -f *.onnx` 入库！新模型或基准模型落盘至 `games/<game>/model/<variant>_2p.onnx` 后，统一执行 **`python scripts/sync_models.py --publish games/<game>/model/<variant>_2p.onnx [--role online|benchmark]`** 自动上传至 GitHub Release `models-v1`、原地生成并保证 `mtime(fp16) >= mtime(fp32)` 的 `fp16/<variant>_2p.onnx`、更新 `models/manifest.json`，仅将更新后的 `models/manifest.json` 提交入 Git；新克隆或云服务器按需拉取模型执行 `python scripts/sync_models.py [--game <game>]`（国内机可配 `GITHUB_MIRROR=https://ghfast.top`）。**每个游戏必须在 `games/<game>/config/online_search.json` 中独立记录线上 `3.0s` 最优搜索参数**，而内置网页端 `games/<game>/config/web.json` 固定保持 `100` 次模拟纯 `PUCT`（由 `tests/framework/test_online_search_config.py` 门禁守护）。
 
 ## 默认训练配置（档位表，新游戏/V2 开训前先按此选档）
 
-**总流程**：（可选）轻量引导/PUCT 热启动 → `CPO-KLENT` 主训练 → 原生 `--resume` 切 `alphazero` 做 `PUCT-800` 搜索微调。**`CPO-KLENT : PUCT 微调` 墙钟时间比例固定 `5 : 1`**。
+**总流程**：（可选）轻量引导/PUCT 热启动 → `CPO-KLENT` 主训练 → 原生 `--resume` 切 `alphazero` 做 `PUCT-800` 搜索微调。**`CPO-KLENT : PUCT 微调` 算力预算（同机器墙钟时间）比例固定 `5 : 1`**。
 
-**训练时间 4 档**（总天数 = KLENT + 微调；`steps` 按实测吞吐由墙钟 deadline 反推，不要拍脑袋写死）：
+**训练算力预算 4 档**（单位：**`4090 * 天`**，即单卡 RTX 4090 等效天数；默认按 `4 * 4090` 标定，总预算 = KLENT + 微调，`N` 张 4090 机器的实际墙钟天数 = `预算 / N`；`steps` 按当前机器实测吞吐由换算后的墙钟 deadline 反推，不要拍脑袋写死）：
 
-| 档 | 总时长 | CPO-KLENT | PUCT-800 微调 |
-|---|---|---|---|
-| T1 | 3 天 | 2.5 天 | 0.5 天 |
-| T2 | 6 天 | 5 天 | 1 天 |
-| T3 | 9 天 | 7.5 天 | 1.5 天 |
-| T4 | 12 天 | 10 天 | 2 天 |
+| 档 | 总预算（`4090 * 天`） | CPO-KLENT（`4090 * 天`） | PUCT-800 微调（`4090 * 天`） | 参考：`4 * 4090` 墙钟 |
+|---|---|---|---|---|
+| T1 | 12 `4090 * 天` | 10 `4090 * 天` | 2 `4090 * 天` | 3 天（2.5 + 0.5 天） |
+| T2 | 24 `4090 * 天` | 20 `4090 * 天` | 4 `4090 * 天` | 6 天（5 + 1 天） |
+| T3 | 36 `4090 * 天` | 30 `4090 * 天` | 6 `4090 * 天` | 9 天（7.5 + 1.5 天） |
+| T4 | 48 `4090 * 天` | 40 `4090 * 天` | 8 `4090 * 天` | 12 天（10 + 2 天） |
 
 **网络规格 4 档**（`token_transformer` + Muon；参数量 ≈ `L × (4d² + 2·d·ffn)` + 嵌入/头）：
 
@@ -83,10 +83,10 @@ description: DinoBoard 新游戏开发与 V2 迭代端到端手册 — 官方规
 | L | ~12M | 384 / 9 / 6 / 960 | `1.0e-4 ~ 1.2e-4`（不超 `1.4e-4`） | `0.60 ~ 0.80` | `0.995` | `1.2e-4` | `splendor_tok_v2` |
 | XL | ~16M | 384 / 8~12 / 6 / 960 | `1.0e-4 ~ 1.2e-4`（默认 `1.1e-4`） | `0.60 ~ 0.80` | `0.997` | `1.5e-4` | `arknova_mw` |
 
-- **网络档与时间档不必严格一一对应**：按游戏复杂度/动作空间/对局长度选网络，按预算选时间（如 8M 跑 6 天、12M/16M 跑 12 天都合理）；但**小时间档配大网络**要警惕欠训练，**大时间档配小网络**要警惕后期平台期。
+- **网络档与算力预算档不必严格一一对应**：按游戏复杂度/动作空间/对局长度选网络，按算力选预算档（如 8M 跑 24 `4090 * 天`、12M/16M 跑 48 `4090 * 天` 都合理）；但**小预算档配大网络**要警惕欠训练，**大预算档配小网络**要警惕后期平台期。
 - **大网络 + Muon 经验基线与防主干梯度淹没**：参数越大，峰值 `lr` 越低、`ema.decay` 越大，且 **`8M/12M/16M` 严禁高 `beta (>=1.5)` + 偏高 `lr` + 偏小 `score_head.scale` 组合**（实测 `splendor_tok_v2` 12.3M 与带对称增强的 `harmonies_mix` 8M 在 `beta=1.5` 下，`policy_loss` 主干梯度均被 `q_loss/v_loss` 淹没 `100×+` 锁死平台；须把 `beta` 控在 `0.6~0.85`、`minibatch_size=4096, epochs=1`、`score_head.scale` 宁大勿小对齐真实终局分差；多子步游戏按动作数分桶单盯高分支主行动阶段 `H(mid)` 与 `Top-1`）。**注意 EMA 半衰期单位是 `optimizer.step()`（每个 minibatch 更新一次）**：`ln2 / (1 − decay)` 次梯度更新（每轮 ~21 个 minibatch 时：`0.99≈69` 次更新/约 `3.3` 轮自弈、`0.995≈138` 次/约 `6.6` 轮、`0.997≈231` 次/约 `11` 轮；因 `ema_net` 直接导出用于下一轮 On-Policy 自弈采样，严禁配 `0.9995+` 造成自弈策略严重滞后离线）。
 - **lr 曲线**：KLENT 段余弦退火至 `lr_min ≈ 1e-5`（**不要退得过低**）；微调段 `learning_rate` **等于 KLENT 结束时的实际 lr**（不得跳升/回升），再退火到 `lr_min ≈ 2.5e-6 ~ 3e-6`，`lr_schedule.start_step = KLENT 末步 + 1`。
-- **KLENT 段默认**：`alpha 0.04 → 0.02` 余弦退火（`kl_to_leader` 初值取约 `2×alpha_start`，如 `0.08`，由 `ess_target` 自适应调节），`epochs=1, minibatch_size=4096`，`score_head` + `ema`，`opponent_pool`，周期评测用 `PUCT (c_puct=1.4)` 大搜索量（`S_bench 2000–4000`，`w≈64`）约每 12h 200 局。
+- **KLENT 段默认**：`alpha 0.04 → 0.02` 余弦退火（`kl_to_leader` 初值取约 `2×alpha_start`，如 `0.08`，由 `ess_target` 自适应调节），`epochs=1, minibatch_size=4096`，`score_head` + `ema`，`opponent_pool`，周期评测用 `PUCT (c_puct=1.4)` 大搜索量（`S_bench 2000–4000`，`w≈64`）约每 2 `4090 * 天`（`4 * 4090` 下每 12h）200 局。
 - **引导默认**：轻量启发式 `hold_steps ≈ 50, steps ≈ 100`（置于 Stage 0 `alphazero` PUCT 热启动）；有可用旧版网络时优先用旧网络做 `PUCT`（严禁 Gumbel）热启动，引导时长可适当拉长。
 - **微调段默认**：`PUCT-800`（严禁 Gumbel），`target_replay_ratio ≈ 0.85`（`< 1.0`）、`replay_buffer ≥ 100` 步样本、随机/隐藏信息游戏必须设 `world_cap`、`dirichlet_alpha=0` + `dirichlet_total_alpha≈10`、`ema` 沿用该档值。
 - **信念网络（若需要）**：信念网编码（视角掩码后的公开实体 + 对手近若干回合行动历史等）通常与主网络输入不同，**默认不共享主干、采用独立 `AdamW` 训练**；**规模建议与主网络同档或相近**（主网 12M/16M → 信念网约 12M/16M），共用主网学习率调度与 `weight_decay`（当前框架信念网无独立 EMA），单独设 `belief_target_replay_ratio ≈ 0.8`。

@@ -11,7 +11,7 @@ namespace board_ai::sevenwondersduel {
 // V2 Strategy-driven variable-length Token Transformer + 2D Pyramid RelativePositionBias
 // + RelationBias encoder for 7 Wonders Duel 4-Mode Mix (Base, Pantheon, Agora, Pantheon+Agora).
 //
-// Token layout (token_dim = 104, 8-aligned for FP16 Tensor Cores):
+// Token layout (token_dim = 112, 8-aligned for FP16 Tensor Cores):
 //   Header [0..6]:
 //     [0] = 1.0f (valid)
 //     [1] = entity_id  (0=none/anonymous, 1..183=material index + 1)
@@ -21,12 +21,12 @@ namespace board_ai::sevenwondersduel {
 //     [4] = has_pos    (1.0f for draft pyramid cards, 0.0f otherwise)
 //     [5] = pos_x      (column 1..13 for draft cards)
 //     [6] = pos_y      (row 1..7 for draft cards)
-//   Domain features [7..98]: 92 strategy features ([0..76] preserved + [77..91] V2.1 extensions)
-//   Relations [99..103]:
-//     [99]      = rel_key (0=none, 1..91=BuildingId, 92..97=Chamber 0..5,
-//                          98..102=PantheonType 1..5, 103..107=Resource 0..4,
-//                          108..115=GuildTarget 0..7, 116..140=DraftSlot 0..24)
-//     [100..103] = 4 rel_links
+//   Domain features [7..106]: 100 strategy features ([0..91] + [92..99] Layer 2/3 budget channels)
+//   Relations [107..111]:
+//     [107]      = rel_key (0=none, 1..91=BuildingId, 92..97=Chamber 0..5,
+//                           98..102=PantheonType 1..5, 103..107=Resource 0..4,
+//                           108..115=GuildTarget 0..7, 116..140=DraftSlot 0..24)
+//     [108..111] = 4 rel_links
 //
 // Disabled expansion hygiene:
 //   - Omits all Zone::kExcluded materials.
@@ -50,12 +50,12 @@ class SevenWondersDuelV2TokenEncoder final : public IFeatureEncoder {
   };
 
   static constexpr int kHeaderDim = 7;
-  static constexpr int kFeatureDim = 92;
-  static constexpr int kRelKeyCol = kHeaderDim + kFeatureDim;    // 99
-  static constexpr int kRelLinkCol = kRelKeyCol + 1;             // 100
+  static constexpr int kFeatureDim = 100;
+  static constexpr int kRelKeyCol = kHeaderDim + kFeatureDim;    // 107
+  static constexpr int kRelLinkCol = kRelKeyCol + 1;             // 108
   static constexpr int kRelLinkCount = 4;
   static constexpr int kRelMaxId = 140;
-  static constexpr int kTokenDim = kRelLinkCol + kRelLinkCount;  // 104 (8-aligned)
+  static constexpr int kTokenDim = kRelLinkCol + kRelLinkCount;  // 112 (8-aligned)
 
   static constexpr int kNumEntityIds = 1 + kMaterialCount;       // 184
   static constexpr int kNumPointerHeads = 4;

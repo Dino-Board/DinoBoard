@@ -250,6 +250,7 @@ int award_expected_vp(const TMState& st, int award_id, int player) noexcept {
     scores[at(q)] = st.compute_award_score(award_id, q);
     if (scores[at(q)] > max_s) max_s = scores[at(q)];
   }
+  if (max_s <= 0 || scores[at(player)] <= 0) return 0;
   if (scores[at(player)] == max_s) return 5;
   if (n > 2) {
     int ahead = 0;
