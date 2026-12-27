@@ -131,6 +131,7 @@ def available_games():
                 continue
             if find_model_path(actual):
                 supported_ai_players.append(n)
+        has_web = has_web and bool(supported_ai_players) and bool(cfg.get("web_enabled", True))
         games.append({
             "game_id": gid,
             "display_name": cfg.get("display_name", gid),

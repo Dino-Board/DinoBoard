@@ -44,6 +44,47 @@ MODEL_DIR = ROOT / "games" / "splendor" / "model"
 PV_ONNX = MODEL_DIR / "splendor_tok_v2_4p_2v2.onnx"
 BELIEF_ONNX = MODEL_DIR / "splendor_belief_tok_v2_4p_2v2.onnx"
 
+
+@pytest.fixture(scope="module", autouse=True)
+def _ensure_splendor_4p_2v2_onnx():
+    import torch
+    global PV_ONNX, BELIEF_ONNX
+    if PV_ONNX.is_file() and BELIEF_ONNX.is_file():
+        return
+    tmp_dir = Path("/tmp/dinoboard_test_models/splendor_4p_2v2")
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    pv_tmp = tmp_dir / "pv_4p_2v2.onnx"
+    bel_tmp = tmp_dir / "belief_4p_2v2.onnx"
+    if not (pv_tmp.is_file() and bel_tmp.is_file()):
+        meta = engine.game_metadata("splendor_tok_v2_4p_2v2")
+        train_cfg = json.loads((CFG_DIR / "train_cpo_klent_4p_2v2.json").read_text(encoding="utf-8"))
+        bcfg, _ = find_belief_config("splendor_tok_v2_4p_2v2")
+        net_cfg = {**train_cfg["network"], "d_model": 64, "num_layers": 2, "num_heads": 4, "ffn_dim": 128}
+        b_small = {**bcfg, "d_model": 64, "num_layers": 2, "num_heads": 4, "ffn_dim": 128}
+        rng_state = torch.random.get_rng_state()
+        try:
+            torch.manual_seed(20260422)
+            pv_net = create_model_from_config(
+                net_cfg,
+                input_dim=meta["feature_dim"],
+                policy_dim=meta["action_space"],
+                num_players=meta["num_players"],
+                token_layout=meta["token_layout"],
+            ).eval()
+            b_net = create_belief_model_from_config(
+                b_small,
+                input_dim=meta["belief_feature_dim"],
+                output_dim=meta["belief_logit_count"],
+                sequence_layout=meta["belief_sequence_layout"],
+            ).eval()
+            export_onnx(pv_net, pv_tmp, meta["feature_dim"])
+            export_belief_onnx(b_net, bel_tmp, meta["belief_feature_dim"])
+        finally:
+            torch.random.set_rng_state(rng_state)
+    PV_ONNX = pv_tmp
+    BELIEF_ONNX = bel_tmp
+
+
 RESERVE_DECK_OFF = 24
 TAKE_THREE_OFF = 30
 PASS_ACTION = 154

@@ -322,10 +322,10 @@ def test_three_layer_per_card_facts_and_order_invariance():
         assert np.allclose(t1, t_swap, atol=1e-7)
 
 
-def test_type_pool_budgeted_realizability_ablation():
+def test_type_pool_budgeted_realizability_ablation(tmp_path: Path):
     import onnxruntime as ort
     import torch
-    from training.model import create_model_from_config
+    from training.model import create_model_from_config, export_onnx
     from training.pipeline import pad_token_rows
 
     base_st = eng.GameSession("brasslancashire", 1).get_state_dict()
@@ -479,6 +479,9 @@ def test_type_pool_budgeted_realizability_ablation():
             assert torch.allclose(v_z1, v_z2, atol=1e-5)
 
     onnx_path = REPO_ROOT / "games" / "brasslancashire" / "model" / "brasslancashire_2p.onnx"
+    if not onnx_path.is_file():
+        onnx_path = tmp_path / "brasslancashire_2p.onnx"
+        export_onnx(net, onnx_path, meta["feature_dim"])
     sess_ort = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
     ort_out = sess_ort.run(None, {"features": x_batch.numpy()})
     assert all(np.all(np.isfinite(arr)) for arr in ort_out)

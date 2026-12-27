@@ -7,8 +7,10 @@
     "default": {
       "status": "timed_puct_baseline",
       "variant": "tickettoride",
-      "model": "games/tickettoride/model/tickettoride_2p.onnx",
-      "belief_model": "games/tickettoride/model/tickettoride_belief_2p.onnx",
+      "model": null,
+      "belief_model": null,
+      "model_path": "games/tickettoride/model/tickettoride_2p.onnx",
+      "belief_model_path": "games/tickettoride/model/tickettoride_belief_2p.onnx",
       "budget_mode": "wall_clock_ms",
       "time_limit_ms": 3000,
       "simulation_ceiling": 1000000,

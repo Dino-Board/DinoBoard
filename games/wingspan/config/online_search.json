@@ -7,8 +7,10 @@
     "default": {
       "status": "calibrated_3s_gumbel",
       "variant": "wingspan",
-      "model": "games/wingspan/model/wingspan_2p.onnx",
-      "belief_model": "games/wingspan/model/wingspan_belief_2p.onnx",
+      "model": null,
+      "belief_model": null,
+      "model_path": "games/wingspan/model/wingspan_2p.onnx",
+      "belief_model_path": "games/wingspan/model/wingspan_belief_2p.onnx",
       "budget_mode": "fixed_simulations",
       "simulations_3s": 54000,
       "time_limit_ms": 0,

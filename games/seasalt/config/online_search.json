@@ -7,8 +7,10 @@
     "default": {
       "status": "tuned_3s_gumbel",
       "variant": "seasalt",
-      "model": "games/seasalt/model/seasalt_2p.onnx",
-      "belief_model": "games/seasalt/model/seasalt_belief_2p.onnx",
+      "model": null,
+      "belief_model": null,
+      "model_path": "games/seasalt/model/seasalt_2p.onnx",
+      "belief_model_path": "games/seasalt/model/seasalt_belief_2p.onnx",
       "budget_mode": "fixed_simulations",
       "simulations_3s": 32000,
       "time_limit_ms": 0,

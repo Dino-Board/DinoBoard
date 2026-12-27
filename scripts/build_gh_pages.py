@@ -92,6 +92,30 @@ def load_web_games() -> list[dict]:
             continue
         if not (PROJECT_ROOT / "games" / gid / "web" / "index.html").exists():
             continue
+        cfg_path = PROJECT_ROOT / "games" / gid / "config" / "game.json"
+        if not cfg_path.exists():
+            continue
+        cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+        if not cfg.get("web_enabled", True):
+            continue
+        web_variants = cfg.get("web_variants", {})
+        pl = cfg["players"]
+        variants_cfg = cfg.get("variants", {})
+        has_model = False
+        for n in range(pl["min"], pl["max"] + 1):
+            wv = web_variants.get(str(n))
+            cand = f"{gid}_{n}p"
+            if wv is not None:
+                actual = wv
+            elif cand in variants_cfg:
+                actual = cand
+            else:
+                actual = gid
+            if find_model_path(actual):
+                has_model = True
+                break
+        if not has_model:
+            continue
         out.append(entry)
     return out
 

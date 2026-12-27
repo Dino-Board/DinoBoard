@@ -19,6 +19,7 @@ from training.model import (
     AuxHead,
     create_belief_model_from_config,
     create_model_from_config,
+    export_belief_onnx,
     export_onnx,
 )
 from training.pipeline import pad_token_rows, rows_to_tensor, score_margin_targets
@@ -214,7 +215,15 @@ def test_cpo_klent_and_autoregressive_belief_dry_run(tmp_path: Path) -> None:
     opt = torch.optim.AdamW(params, lr=1e-4)
 
     # Harvest 4 quick real episodes (1 leader mirror + 3 follower vs leader, capped at 10 plies each).
-    shipped_onnx = str(ROOT / "games/arnak/model/arnak_2p.onnx")
+    pv_shipped_path = ROOT / "games/arnak/model/arnak_2p.onnx"
+    if pv_shipped_path.is_file():
+        shipped_onnx = str(pv_shipped_path)
+    else:
+        pv_tmp = tmp_path / "arnak_pv_dryrun.onnx"
+        net.eval()
+        export_onnx(net, pv_tmp, 0)
+        net.train()
+        shipped_onnx = str(pv_tmp)
     episodes = []
     specs = [(-1, None, False), (0, 0, True), (1, 1, True), (2, 0, True)]
     for idx, (agent_id, latest_seat, opp_leader) in enumerate(specs):
@@ -270,11 +279,21 @@ def test_cpo_klent_and_autoregressive_belief_dry_run(tmp_path: Path) -> None:
     )
     b_opt = torch.optim.AdamW(b_net.parameters(), lr=1e-3)
 
+    bel_shipped_path = ROOT / "games/arnak/model/arnak_belief_2p.onnx"
+    if bel_shipped_path.is_file():
+        bel_onnx = str(bel_shipped_path)
+    else:
+        b_tmp = tmp_path / "arnak_belief_dryrun.onnx"
+        b_net.eval()
+        export_belief_onnx(b_net, b_tmp, meta["belief_feature_dim"])
+        b_net.train()
+        bel_onnx = str(b_tmp)
+
     ep_b = eng.run_selfplay_episode(
         game_id=GAME_ID,
         seed=2026,
-        model_path=str(ROOT / "games/arnak/model/arnak_2p.onnx"),
-        belief_model_path=str(ROOT / "games/arnak/model/arnak_belief_2p.onnx"),
+        model_path=shipped_onnx,
+        belief_model_path=bel_onnx,
         simulations=4,
         world_cap=2,
         temperature=1.0,

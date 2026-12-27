@@ -26,22 +26,47 @@ from training.belief_train import _train_belief_step_sequence
 from training.model import create_belief_model_from_config
 
 
+_TMP_COUP_DIR = Path("/tmp/dinoboard_test_models/coup")
 PV_PATH = {
-    "coup":     "games/coup/model/coup_2p.onnx",
-    "coup_3p":  "games/coup/model/coup_3p.onnx",
-    "coup_4p":  "games/coup/model/coup_4p.onnx",
+    "coup":     str(_TMP_COUP_DIR / "coup_2p.onnx"),
+    "coup_3p":  str(_TMP_COUP_DIR / "coup_3p.onnx"),
+    "coup_4p":  str(_TMP_COUP_DIR / "coup_4p.onnx"),
 }
 BELIEF_PATH = {
-    "coup":     "games/coup/model/coup_belief_2p.onnx",
-    "coup_3p":  "games/coup/model/coup_belief_3p.onnx",
-    "coup_4p":  "games/coup/model/coup_belief_4p.onnx",
+    "coup":     str(_TMP_COUP_DIR / "coup_belief_2p.onnx"),
+    "coup_3p":  str(_TMP_COUP_DIR / "coup_belief_3p.onnx"),
+    "coup_4p":  str(_TMP_COUP_DIR / "coup_belief_4p.onnx"),
 }
 
 
 def _ensure_models_exist():
-    for p in (*PV_PATH.values(), *BELIEF_PATH.values()):
-        if not Path(p).exists():
-            pytest.skip(f"missing shipped placeholder model: {p}")
+    if all(Path(p).is_file() for p in (*PV_PATH.values(), *BELIEF_PATH.values())):
+        return
+    import shutil
+    from conftest import get_test_model
+    from training.model import export_belief_onnx
+
+    _TMP_COUP_DIR.mkdir(parents=True, exist_ok=True)
+    belief_cfg = json.loads((Path(__file__).resolve().parents[2] / "games/coup/config/belief.json").read_text())
+    rng_state = torch.random.get_rng_state()
+    try:
+        for idx, gid in enumerate(("coup", "coup_3p", "coup_4p")):
+            pv_dst = Path(PV_PATH[gid])
+            if not pv_dst.is_file():
+                shutil.copyfile(get_test_model(gid), pv_dst)
+            bel_dst = Path(BELIEF_PATH[gid])
+            if not bel_dst.is_file():
+                torch.manual_seed(2026 + idx)
+                meta = dinoboard_engine.game_metadata(gid)
+                bnet = create_belief_model_from_config(
+                    belief_cfg,
+                    input_dim=meta["belief_feature_dim"],
+                    output_dim=meta["belief_logit_count"],
+                    sequence_layout=meta["belief_sequence_layout"],
+                ).eval()
+                export_belief_onnx(bnet, bel_dst, meta["belief_feature_dim"])
+    finally:
+        torch.random.set_rng_state(rng_state)
 
 
 class TestMetadata:
@@ -83,6 +108,7 @@ class TestEvaluatorLoad:
 
     def test_session_without_belief_model_still_works(self):
         """Empty belief_model_path = uniform-fallback: MCTS still runs."""
+        _ensure_models_exist()
         gs = dinoboard_engine.GameSession(
             "coup", seed=42,
             model_path=PV_PATH["coup"],
@@ -93,6 +119,7 @@ class TestEvaluatorLoad:
 
     def test_bogus_belief_path_raises(self):
         """No silent degradation — bad path must throw."""
+        _ensure_models_exist()
         with pytest.raises(Exception):
             dinoboard_engine.GameSession(
                 "coup", seed=42,

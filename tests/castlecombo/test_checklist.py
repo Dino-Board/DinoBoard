@@ -313,7 +313,7 @@ def test_04_padlock_windows_abc_round9_and_scoring_invariants() -> None:
             assert pd["tableau_count"] == 9 and sum(pd["score_breakdown"]) == pd["final_vp"]
 
 
-def test_05_configs_muon_onnx_fp32_fp16_and_mcts_search() -> None:
+def test_05_configs_muon_onnx_fp32_fp16_and_mcts_search(tmp_path: Path) -> None:
     meta = eng.game_metadata("castlecombo")
     sess0 = eng.GameSession("castlecombo", seed=1, model_path="", use_filter=False)
     x = torch.from_numpy(np.asarray(sess0._encode(0)["features"], dtype=np.float32).reshape(1, -1))
@@ -336,14 +336,22 @@ def test_05_configs_muon_onnx_fp32_fp16_and_mcts_search() -> None:
         opt.step()
 
     model_dir = ROOT / "games/castlecombo/model"
+    if model_dir.exists():
+        assert list(model_dir.rglob("*.bak")) == []
     fp32_path = model_dir / "castlecombo_2p.onnx"
     fp16_path = model_dir / "fp16/castlecombo_2p.onnx"
-    assert fp32_path.is_file() and fp16_path.is_file()
-    assert fp16_path.stat().st_mtime >= fp32_path.stat().st_mtime
-    assert list(model_dir.rglob("*.bak")) == []
+    if fp32_path.is_file():
+        assert fp16_path.is_file()
+        assert fp16_path.stat().st_mtime >= fp32_path.stat().st_mtime
+        mpaths = (fp32_path, fp16_path)
+    else:
+        fp32_path = tmp_path / "castlecombo_2p.onnx"
+        model.eval()
+        export_onnx(model, fp32_path, 0)
+        mpaths = (fp32_path,)
 
     for gid in VARIANTS:
-        for mpath in (fp32_path, fp16_path):
+        for mpath in mpaths:
             gs = eng.GameSession(gid, seed=88, model_path=str(mpath), use_filter=False)
             before = gs.get_state_dict()
             res_puct = gs.get_ai_action(simulations=16, temperature=0.0, world_cap=4)

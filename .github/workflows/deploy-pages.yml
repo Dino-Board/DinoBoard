@@ -31,6 +31,10 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Pull Pretrained ONNX Models from GitHub Release
+        run: |
+          python3 scripts/sync_models.py --online-only --no-fp16
+
       - name: Build WASM + Static GitHub Pages bundle
         run: |
           python3 scripts/build_gh_pages.py --base-path "/${{ github.event.repository.name }}" --out dist_pages -j 4

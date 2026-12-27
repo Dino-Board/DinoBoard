@@ -26,39 +26,6 @@
       "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/6nimmit__e298e65242f9__6nimmit_belief_2p.onnx"
     },
     {
-      "game": "arknova",
-      "path": "games/arknova/model/arknova_2p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 14087470,
-      "sha256": "494c17af86ed53a47954048c69bd1a9f4f845035ba1164bbf58a8715d32fec5a",
-      "release_tag": "models-v1",
-      "asset_name": "arknova__494c17af86ed__arknova_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/arknova__494c17af86ed__arknova_2p.onnx"
-    },
-    {
-      "game": "arnak",
-      "path": "games/arnak/model/arnak_2p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 33165109,
-      "sha256": "9a24115b2936e858aca5dd96dd37193293ae7b430a1f6d4bb61f962f1823bfca",
-      "release_tag": "models-v1",
-      "asset_name": "arnak__9a24115b2936__arnak_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/arnak__9a24115b2936__arnak_2p.onnx"
-    },
-    {
-      "game": "arnak",
-      "path": "games/arnak/model/arnak_belief_2p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 4647302,
-      "sha256": "6f508161f86acae352f817f482e449243277f3bee0213af0a69eeab6b1f97c2e",
-      "release_tag": "models-v1",
-      "asset_name": "arnak__6f508161f86a__arnak_belief_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/arnak__6f508161f86a__arnak_belief_2p.onnx"
-    },
-    {
       "game": "azul",
       "path": "games/azul/model/azul_2p.onnx",
       "role": "online",
@@ -68,28 +35,6 @@
       "release_tag": "models-v1",
       "asset_name": "azul__2f6f0760740d__azul_2p.onnx",
       "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/azul__2f6f0760740d__azul_2p.onnx"
-    },
-    {
-      "game": "azul",
-      "path": "games/azul/model/azul_3p.onnx",
-      "role": "online",
-      "fp16": false,
-      "size_bytes": 756042,
-      "sha256": "f2102a55514e659e1949f2ecf931bb9994f15b373d680cd96475b3c463eb17ef",
-      "release_tag": "models-v1",
-      "asset_name": "azul__f2102a55514e__azul_3p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/azul__f2102a55514e__azul_3p.onnx"
-    },
-    {
-      "game": "azul",
-      "path": "games/azul/model/azul_4p.onnx",
-      "role": "online",
-      "fp16": false,
-      "size_bytes": 892478,
-      "sha256": "11ca12ee2706b4c7cf6ad85c87c1c8c0090fab10564d1ac64ef7feda54513dcb",
-      "release_tag": "models-v1",
-      "asset_name": "azul__11ca12ee2706__azul_4p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/azul__11ca12ee2706__azul_4p.onnx"
     },
     {
       "game": "azul",
@@ -123,72 +68,6 @@
       "release_tag": "models-v1",
       "asset_name": "brass__8102340b3d73__brass_belief_2p.onnx",
       "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/brass__8102340b3d73__brass_belief_2p.onnx"
-    },
-    {
-      "game": "brasslancashire",
-      "path": "games/brasslancashire/model/brasslancashire_2p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 18541605,
-      "sha256": "87654323774cfe8003b462338a28d6f054327491fe4cbb666dbb6ee168963727",
-      "release_tag": "models-v1",
-      "asset_name": "brasslancashire__87654323774c__brasslancashire_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/brasslancashire__87654323774c__brasslancashire_2p.onnx"
-    },
-    {
-      "game": "brasslancashire",
-      "path": "games/brasslancashire/model/brasslancashire_3p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 18542633,
-      "sha256": "0e4c71d847d76328e77922d4e074dd6da550f383e3f219576affa68ab2efc385",
-      "release_tag": "models-v1",
-      "asset_name": "brasslancashire__0e4c71d847d7__brasslancashire_3p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/brasslancashire__0e4c71d847d7__brasslancashire_3p.onnx"
-    },
-    {
-      "game": "brasslancashire",
-      "path": "games/brasslancashire/model/brasslancashire_4p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 18543661,
-      "sha256": "9e95fe18a46bb98cc529cd7129344b49e600a8889f885c898c53ce860b26bab1",
-      "release_tag": "models-v1",
-      "asset_name": "brasslancashire__9e95fe18a46b__brasslancashire_4p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/brasslancashire__9e95fe18a46b__brasslancashire_4p.onnx"
-    },
-    {
-      "game": "brasslancashire",
-      "path": "games/brasslancashire/model/brasslancashire_belief_2p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 1868774,
-      "sha256": "7a998182d5c798096c9fb44115fe54c39a0098c7b399be4ec1e6049e54c4c7ae",
-      "release_tag": "models-v1",
-      "asset_name": "brasslancashire__7a998182d5c7__brasslancashire_belief_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/brasslancashire__7a998182d5c7__brasslancashire_belief_2p.onnx"
-    },
-    {
-      "game": "brasslancashire",
-      "path": "games/brasslancashire/model/brasslancashire_belief_3p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 1935334,
-      "sha256": "b92f00a269d6933e418a6a260917def0a8a3815d64fade9afd64cb773ee71fc3",
-      "release_tag": "models-v1",
-      "asset_name": "brasslancashire__b92f00a269d6__brasslancashire_belief_3p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/brasslancashire__b92f00a269d6__brasslancashire_belief_3p.onnx"
-    },
-    {
-      "game": "brasslancashire",
-      "path": "games/brasslancashire/model/brasslancashire_belief_4p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 2001894,
-      "sha256": "071d9bfcf67f6efaecff6e9f92fe6664ca1274a41a1fd2ee11c7873a6c5b310f",
-      "release_tag": "models-v1",
-      "asset_name": "brasslancashire__071d9bfcf67f__brasslancashire_belief_4p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/brasslancashire__071d9bfcf67f__brasslancashire_belief_4p.onnx"
     },
     {
       "game": "burgundy",
@@ -236,17 +115,6 @@
     },
     {
       "game": "castlecombo",
-      "path": "games/castlecombo/model/castlecombo_2p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 10649165,
-      "sha256": "552b2a18169a9a56f5ca5167fb1b924f9cdce5844fa3be28eb39022181f5aa85",
-      "release_tag": "models-v1",
-      "asset_name": "castlecombo__552b2a18169a__castlecombo_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/castlecombo__552b2a18169a__castlecombo_2p.onnx"
-    },
-    {
-      "game": "castlecombo",
       "path": "games/castlecombo/model/castlecombo_step02500_bench.onnx",
       "role": "benchmark",
       "fp16": true,
@@ -255,72 +123,6 @@
       "release_tag": "models-v1",
       "asset_name": "castlecombo__826c8bedf6b3__castlecombo_step02500_bench.onnx",
       "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/castlecombo__826c8bedf6b3__castlecombo_step02500_bench.onnx"
-    },
-    {
-      "game": "coup",
-      "path": "games/coup/model/coup_2p.onnx",
-      "role": "online",
-      "fp16": false,
-      "size_bytes": 7349187,
-      "sha256": "88b069ffdd3750793c51ea78d98956d3a55323357bdcc1e37f3b3f3f53a003b8",
-      "release_tag": "models-v1",
-      "asset_name": "coup__88b069ffdd37__coup_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/coup__88b069ffdd37__coup_2p.onnx"
-    },
-    {
-      "game": "coup",
-      "path": "games/coup/model/coup_3p.onnx",
-      "role": "online",
-      "fp16": false,
-      "size_bytes": 7349959,
-      "sha256": "98fc1ed65427978bcfad09ccb10fb22e42fce5015c51f350dd1fdf9d08ee82e4",
-      "release_tag": "models-v1",
-      "asset_name": "coup__98fc1ed65427__coup_3p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/coup__98fc1ed65427__coup_3p.onnx"
-    },
-    {
-      "game": "coup",
-      "path": "games/coup/model/coup_4p.onnx",
-      "role": "online",
-      "fp16": false,
-      "size_bytes": 7350731,
-      "sha256": "3742b41d906bd753f8182c4174d07383722999caa89b96966209f1b5ec57d5dc",
-      "release_tag": "models-v1",
-      "asset_name": "coup__3742b41d906b__coup_4p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/coup__3742b41d906b__coup_4p.onnx"
-    },
-    {
-      "game": "coup",
-      "path": "games/coup/model/coup_belief_2p.onnx",
-      "role": "online",
-      "fp16": false,
-      "size_bytes": 1948169,
-      "sha256": "21badc43c24792f837f71ff0c65a39e8a6687f1d12effe06f1545c5f55902a1c",
-      "release_tag": "models-v1",
-      "asset_name": "coup__21badc43c247__coup_belief_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/coup__21badc43c247__coup_belief_2p.onnx"
-    },
-    {
-      "game": "coup",
-      "path": "games/coup/model/coup_belief_3p.onnx",
-      "role": "online",
-      "fp16": false,
-      "size_bytes": 2054665,
-      "sha256": "c656a070f4ba5553b1fd2dbbd69bb5b4757c0cf9f10e5416afd69a3131242f0f",
-      "release_tag": "models-v1",
-      "asset_name": "coup__c656a070f4ba__coup_belief_3p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/coup__c656a070f4ba__coup_belief_3p.onnx"
-    },
-    {
-      "game": "coup",
-      "path": "games/coup/model/coup_belief_4p.onnx",
-      "role": "online",
-      "fp16": false,
-      "size_bytes": 2161162,
-      "sha256": "266def8991e218bd47a59682a1cda92b818b3326f2419b746c7bb1f6156f507e",
-      "release_tag": "models-v1",
-      "asset_name": "coup__266def8991e2__coup_belief_4p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/coup__266def8991e2__coup_belief_4p.onnx"
     },
     {
       "game": "forestshuffle",
@@ -532,50 +334,6 @@
       "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/quoridor__b1a45c2ad1c7__quoridor_2p.onnx"
     },
     {
-      "game": "seasalt",
-      "path": "games/seasalt/model/seasalt_2p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 10121871,
-      "sha256": "7a93a2511971162d5319f47f7f288b53c9b92dedefa0d8b01c9a88059b69b82a",
-      "release_tag": "models-v1",
-      "asset_name": "seasalt__7a93a2511971__seasalt_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/seasalt__7a93a2511971__seasalt_2p.onnx"
-    },
-    {
-      "game": "seasalt",
-      "path": "games/seasalt/model/seasalt_belief_2p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 2318043,
-      "sha256": "34048812ede5f0b0f340cb8b2b3140a2bd6ec99fa9126fe83cdac4b187f5e3d9",
-      "release_tag": "models-v1",
-      "asset_name": "seasalt__34048812ede5__seasalt_belief_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/seasalt__34048812ede5__seasalt_belief_2p.onnx"
-    },
-    {
-      "game": "sevenwondersduel",
-      "path": "games/sevenwondersduel/model/sevenwondersduel_2p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 34412791,
-      "sha256": "3f932ae2ef23591d49973f5b6a70ce567f1d28359c9ec4214946f18f61888d66",
-      "release_tag": "models-v1",
-      "asset_name": "sevenwondersduel__3f932ae2ef23__sevenwondersduel_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/sevenwondersduel__3f932ae2ef23__sevenwondersduel_2p.onnx"
-    },
-    {
-      "game": "sevenwondersduel",
-      "path": "games/sevenwondersduel/model/sevenwondersduel_belief_2p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 2107367,
-      "sha256": "2440614c675a5b3cef5cabe7d3507d6742123009076e8f4941972c9a65788bd9",
-      "release_tag": "models-v1",
-      "asset_name": "sevenwondersduel__2440614c675a__sevenwondersduel_belief_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/sevenwondersduel__2440614c675a__sevenwondersduel_belief_2p.onnx"
-    },
-    {
       "game": "splendor",
       "path": "games/splendor/model/splendor_2p.onnx",
       "role": "online",
@@ -585,39 +343,6 @@
       "release_tag": "models-v1",
       "asset_name": "splendor__53e2835ffc09__splendor_2p.onnx",
       "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/splendor__53e2835ffc09__splendor_2p.onnx"
-    },
-    {
-      "game": "splendor",
-      "path": "games/splendor/model/splendor_3p.onnx",
-      "role": "online",
-      "fp16": false,
-      "size_bytes": 705187,
-      "sha256": "732c60a3305e773de1f1b6c7531ac73fa492c625255427c37bfb8afc42a4f813",
-      "release_tag": "models-v1",
-      "asset_name": "splendor__732c60a3305e__splendor_3p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/splendor__732c60a3305e__splendor_3p.onnx"
-    },
-    {
-      "game": "splendor",
-      "path": "games/splendor/model/splendor_4p.onnx",
-      "role": "online",
-      "fp16": false,
-      "size_bytes": 768683,
-      "sha256": "cfe24fb13369dd88e13ad8f5a5716a6c6082f12fb29ed0ba295f0a882482d2cc",
-      "release_tag": "models-v1",
-      "asset_name": "splendor__cfe24fb13369__splendor_4p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/splendor__cfe24fb13369__splendor_4p.onnx"
-    },
-    {
-      "game": "splendor",
-      "path": "games/splendor/model/splendor_belief_tok_v2_4p_2v2.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 8422827,
-      "sha256": "56f432cd54e253459d5e83fdbdff73e16f81f6b37b613c364f61eb9e2562927a",
-      "release_tag": "models-v1",
-      "asset_name": "splendor__56f432cd54e2__splendor_belief_tok_v2_4p_2v2.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/splendor__56f432cd54e2__splendor_belief_tok_v2_4p_2v2.onnx"
     },
     {
       "game": "splendor",
@@ -653,39 +378,6 @@
       "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/splendor__945cbee3f1d1__splendor_tok_v1_on_v2_2p.onnx"
     },
     {
-      "game": "splendor",
-      "path": "games/splendor/model/splendor_tok_v2_4p_2v2.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 49146690,
-      "sha256": "afd9bf7f645ccf1198f59bf70ff28b199de316c75b8318c49570dac52314f952",
-      "release_tag": "models-v1",
-      "asset_name": "splendor__afd9bf7f645c__splendor_tok_v2_4p_2v2.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/splendor__afd9bf7f645c__splendor_tok_v2_4p_2v2.onnx"
-    },
-    {
-      "game": "tickettoride",
-      "path": "games/tickettoride/model/tickettoride_2p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 17887647,
-      "sha256": "f43c29d1e1f268f75a3f86518d69df76114e7602746ff8071be14cbab647958d",
-      "release_tag": "models-v1",
-      "asset_name": "tickettoride__f43c29d1e1f2__tickettoride_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/tickettoride__f43c29d1e1f2__tickettoride_2p.onnx"
-    },
-    {
-      "game": "tickettoride",
-      "path": "games/tickettoride/model/tickettoride_belief_2p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 3404984,
-      "sha256": "3251224a102c094669c8ee3f9b477d2b684a6b46e8a88be5da63f834e4cf7d7c",
-      "release_tag": "models-v1",
-      "asset_name": "tickettoride__3251224a102c__tickettoride_belief_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/tickettoride__3251224a102c__tickettoride_belief_2p.onnx"
-    },
-    {
       "game": "tictactoe",
       "path": "games/tictactoe/model/tictactoe_2p.onnx",
       "role": "online",
@@ -695,28 +387,6 @@
       "release_tag": "models-v1",
       "asset_name": "tictactoe__ec471bb2f400__tictactoe_2p.onnx",
       "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/tictactoe__ec471bb2f400__tictactoe_2p.onnx"
-    },
-    {
-      "game": "wingspan",
-      "path": "games/wingspan/model/wingspan_2p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 12512202,
-      "sha256": "bb83e727f5db68a0e449c9842c7f6238d88a0958dec7063422eff9d377400d99",
-      "release_tag": "models-v1",
-      "asset_name": "wingspan__bb83e727f5db__wingspan_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/wingspan__bb83e727f5db__wingspan_2p.onnx"
-    },
-    {
-      "game": "wingspan",
-      "path": "games/wingspan/model/wingspan_belief_2p.onnx",
-      "role": "online",
-      "fp16": true,
-      "size_bytes": 2241512,
-      "sha256": "5227a28e6380933b947be50872298db5789d5807da80721d89f584f432a8b8c6",
-      "release_tag": "models-v1",
-      "asset_name": "wingspan__5227a28e6380__wingspan_belief_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/wingspan__5227a28e6380__wingspan_belief_2p.onnx"
     }
   ]
 }

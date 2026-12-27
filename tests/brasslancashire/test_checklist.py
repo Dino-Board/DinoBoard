@@ -123,7 +123,8 @@ class TestSelfplayOnnxAndArena:
 
     @pytest.mark.parametrize("variant,n_players,onnx_name", PLAYER_VARIANTS)
     def test_selfplay_with_shipped_onnx(self, variant: str, n_players: int, onnx_name: str):
-        model_path = str(MODEL_DIR / onnx_name)
+        shipped = MODEL_DIR / onnx_name
+        model_path = str(shipped) if shipped.is_file() else get_test_model(variant)
         ep = eng.run_selfplay_episode(
             game_id=variant, seed=42, model_path=model_path,
             simulations=8, world_cap=4, max_game_plies=60,
@@ -155,7 +156,8 @@ class TestSelfplayOnnxAndArena:
 
     @pytest.mark.parametrize("variant,n_players,onnx_name", PLAYER_VARIANTS)
     def test_ai_action_and_arena(self, variant: str, n_players: int, onnx_name: str):
-        model_path = str(MODEL_DIR / onnx_name)
+        shipped = MODEL_DIR / onnx_name
+        model_path = str(shipped) if shipped.is_file() else get_test_model(variant)
         gs = eng.GameSession(variant, seed=7, model_path=model_path)
         before = gs.get_state_dict()
         gs.apply_ai_action(simulations=8, temperature=0.0)

@@ -212,35 +212,29 @@ async function init() {
     card.appendChild(info);
     grid.appendChild(card);
   }
+
+  const tbody = document.getElementById('ai-table-body');
+  tbody.innerHTML = '';
+  for (const game of data.games) {
+    const tr = document.createElement('tr');
+    const tdName = document.createElement('td');
+    const nameEn = game.display_name_en;
+    tdName.textContent = (lang === 'en' && nameEn) ? nameEn : (game.display_name || nameEn || game.game_id);
+    tr.appendChild(tdName);
+    const p = game.players;
+    const supported = game.supported_ai_players || [];
+    for (const n of [2, 3, 4]) {
+      const td = document.createElement('td');
+      td.textContent = (n < p.min || n > p.max) ? '—' : (supported.includes(n) ? '✓' : '✗');
+      tr.appendChild(td);
+    }
+    tbody.appendChild(tr);
+  }
 }
 init();
 
 document.getElementById('th-game').textContent = t('home.table_game');
 document.getElementById('ai-table-note').textContent = t('home.table_note');
-
-const AI_DATA = [
-  ['TicTacToe',   '✓', '—', '—'],
-  ['Quoridor',    '✓', '—', '—'],
-  ['Azul',        '✓', '✓', '✓'],
-  ['Splendor',    '✓', '✓', '✓'],
-  ['Love Letter', '✓', '✓', '✓'],
-  ['Coup',        '✓', '✓', '✓'],
-  ['6 nimmt!',    '✓', '✗', '✗'],
-  ["Liar's Dice", '✓', '✓', '✓'],
-  ['Harmonies',   '✓', '✗', '✗'],
-  ['Jaipur',      '✓', '—', '—'],
-  ['Carcassonne', '✓', '—', '—'],
-  ['Maskmen',     '—', '✓', '✗'],
-  ['Burgundy',    '✓', '—', '—'],
-  ['7 Wonders Duel', '✓', '—', '—'],
-  ['Ticket to Ride', '✓', '—', '—'],
-];
-const tbody = document.getElementById('ai-table-body');
-for (const [name, c2, c3, c4] of AI_DATA) {
-  const tr = document.createElement('tr');
-  tr.innerHTML = `<td>${name}</td><td>${c2}</td><td>${c3}</td><td>${c4}</td>`;
-  tbody.appendChild(tr);
-}
 </script>
 </body>
 </html>
