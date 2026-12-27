@@ -12,6 +12,78 @@ namespace {
 // destruction races the driver's own shutdown.
 constexpr int kMaxSessionLeafBatch = 2048;
 
+float read_terminal_margin_weight() {
+  const char* raw = std::getenv("DINO_TERMINAL_MARGIN_WEIGHT");
+  if (!raw || raw[0] == '\0') return 0.0f;
+  char* end = nullptr;
+  const float w = std::strtof(raw, &end);
+  if (end == raw || !std::isfinite(w) || w <= 0.0f) return 0.0f;
+  return std::min(w, 0.10f);
+}
+
+class TerminalMarginTiebreakValueModel final : public IStateValueModel {
+ public:
+  TerminalMarginTiebreakValueModel(const IStateValueModel* inner,
+                                   FinalScoreExtractor score_extractor,
+                                   float weight)
+      : inner_(inner),
+        score_extractor_(std::move(score_extractor)),
+        weight_(weight) {}
+
+  // Keep raw +-1.0f for tail_solver (`v >= 1.0f` proven-win threshold).
+  float terminal_value_for_player(const IGameState& state,
+                                  int player) const override {
+    return inner_->terminal_value_for_player(state, player);
+  }
+
+  std::vector<float> terminal_values(const IGameState& state) const override {
+    std::vector<float> v = inner_->terminal_values(state);
+    const std::size_t n = v.size();
+    if (weight_ <= 0.0f || !score_extractor_ || n < 2 || !state.is_terminal()) {
+      return v;
+    }
+    const std::vector<float> scores = score_extractor_(state);
+    if (scores.size() != n) return v;
+
+    double mean_s = 0.0;
+    double max_abs_s = 0.0;
+    for (float s : scores) {
+      if (!std::isfinite(s)) return v;
+      mean_s += static_cast<double>(s);
+      max_abs_s = std::max(max_abs_s, std::abs(static_cast<double>(s)));
+    }
+    mean_s /= static_cast<double>(n);
+
+    const double scale = std::max(15.0, 0.25 * max_abs_s);
+    const double pair_factor =
+        static_cast<double>(n) / static_cast<double>(n - 1);
+
+    std::vector<double> bonus(n, 0.0);
+    double mean_bonus = 0.0;
+    for (std::size_t p = 0; p < n; ++p) {
+      const double diff =
+          (static_cast<double>(scores[p]) - mean_s) * pair_factor;
+      bonus[p] = std::tanh(diff / scale);
+      mean_bonus += bonus[p];
+    }
+    mean_bonus /= static_cast<double>(n);
+
+    const double w = static_cast<double>(weight_);
+    for (std::size_t p = 0; p < n; ++p) {
+      const double centered = bonus[p] - mean_bonus;
+      const double blended =
+          (1.0 - w) * static_cast<double>(v[p]) + w * centered;
+      v[p] = static_cast<float>(std::clamp(blended, -1.0, 1.0));
+    }
+    return v;
+  }
+
+ private:
+  const IStateValueModel* inner_;
+  FinalScoreExtractor score_extractor_;
+  float weight_ = 0.0f;
+};
+
 struct SharedSessionEvaluator {
   std::unique_ptr<GameBundle> bundle;
   std::unique_ptr<infer::BatchedPolicyValueEvaluator> evaluator;
@@ -67,6 +139,13 @@ class GameSessionWrapper {
     py::gil_scoped_release release;
     bundle_ = std::make_unique<GameBundle>(
         GameRegistry::instance().create_game(game_id, seed));
+    const float margin_w = read_terminal_margin_weight();
+    if (margin_w > 0.0f && bundle_->value_model &&
+        bundle_->final_score_extractor &&
+        game_id.rfind("6nimmit", 0) != 0) {
+      margin_value_model_ = std::make_unique<TerminalMarginTiebreakValueModel>(
+          bundle_->value_model.get(), bundle_->final_score_extractor, margin_w);
+    }
     if (!belief_model_path.empty()) {
       bundle_->belief_model_path = belief_model_path;
     }
@@ -931,7 +1010,7 @@ class GameSessionWrapper {
     search::NetMctsStats stats{};
     const std::uint64_t mcts_seed = board_ai::rng::derive_subseed(
         seed_, "session.mcts", static_cast<std::uint64_t>(ply_count_));
-    mcts.search_root(*search_state, rules, *bundle_->value_model,
+    mcts.search_root(*search_state, rules, search_value_model_(),
                       *eval_ptr, &stats, mcts_seed);
 
     // Deterministic action_seed: any non-deterministic component (e.g.
@@ -1140,7 +1219,7 @@ class GameSessionWrapper {
       search::NetMctsStats stats{};
       const std::uint64_t mcts_seed = board_ai::rng::derive_subseed(
           seed_, "session.mcts.debug", static_cast<std::uint64_t>(ply_count_));
-      mcts.search_root(*search_state, rules, *bundle_->value_model,
+      mcts.search_root(*search_state, rules, search_value_model_(),
                         *eval_ptr, &stats, mcts_seed);
     }
 
@@ -1223,7 +1302,7 @@ class GameSessionWrapper {
       // get_ai_action's switch to the counts recorded here.
       const std::uint64_t mcts_seed = board_ai::rng::derive_subseed(
           seed_, "session.mcts", static_cast<std::uint64_t>(ply_count_));
-      mcts.search_root(*search_state, rules, *bundle_->value_model,
+      mcts.search_root(*search_state, rules, search_value_model_(),
                         *eval_ptr, &stats, mcts_seed);
     }
 
@@ -1342,6 +1421,11 @@ class GameSessionWrapper {
   // initial-observation protocol (unless external_obs_mode_ flips on
   // first — see comments at init_ai_views_). get_ai_action routes MCTS
   // through these so searches never read hidden fields from bundle_->state.
+  const IStateValueModel& search_value_model_() const {
+    return margin_value_model_ ? *margin_value_model_ : *bundle_->value_model;
+  }
+
+  std::unique_ptr<IStateValueModel> margin_value_model_;
   std::vector<std::unique_ptr<IGameState>> ai_views_;
   std::vector<std::unique_ptr<IBeliefTracker>> ai_trackers_;
   std::vector<std::unique_ptr<IFeatureEncoder>> ai_encoders_;

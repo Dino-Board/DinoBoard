@@ -52,6 +52,9 @@ struct Edge {
   bool has_turn_q = false;
   int first_child = -1;
   bool det_same_player = false;
+  int terminal_visits = 0;
+  int terminal_win_visits = 0;
+  int terminal_loss_visits = 0;
 };
 
 struct Node {
@@ -1384,7 +1387,8 @@ static ActionId run_tree_search(
   std::vector<double> turn_max_q_buf;
   auto backup = [&](const std::vector<int>& path_nodes,
                     const std::vector<int>& path_edges,
-                    const std::vector<float>& leaf_values) {
+                    const std::vector<float>& leaf_values,
+                    bool is_terminal_leaf = false) {
     for (int i = static_cast<int>(path_nodes.size()) - 1; i >= 0; --i) {
       const int node_idx = path_nodes[static_cast<size_t>(i)];
       Node& n = nodes[node_idx];
@@ -1446,6 +1450,14 @@ static ActionId run_tree_search(
         Edge& parent_edge = nodes[parent_idx].edges[parent_edge_idx];
         parent_edge.visit_count += 1;
         parent_edge.value_sum += pv;
+        if (is_terminal_leaf) {
+          parent_edge.terminal_visits += 1;
+          if (pv >= 0.85f) {
+            parent_edge.terminal_win_visits += 1;
+          } else if (pv <= -0.85f) {
+            parent_edge.terminal_loss_visits += 1;
+          }
+        }
         if (use_turn_max) {
           if (parent_edge.det_same_player && n.has_turn_value) {
             parent_edge.turn_q = n.turn_value;
@@ -2135,12 +2147,13 @@ static ActionId run_tree_search(
     // pathology (e.g. Coup mutual block-deadlock) that the player will
     // need to learn to break, not an evaluator failure — silently
     // throwing here masks the diagnostic. See KNOWN_ISSUES.
-    if (leaf_values.empty()) {
+    const bool hit_exact_terminal = !leaf_values.empty();
+    if (!hit_exact_terminal) {
       leaf_values.assign(static_cast<size_t>(np), 0.0f);
       ++depth_out_hits;
     }
     validate_leaf_values(leaf_values, np, "leaf evaluation");
-    backup(path_nodes, path_edges, leaf_values);
+    backup(path_nodes, path_edges, leaf_values, hit_exact_terminal);
     if (gumbel_round_ends(sim)) flush_pending(/*sync_drain=*/true);
   }  // simulation loop
   flush_pending(/*sync_drain=*/true);
@@ -2218,6 +2231,71 @@ static ActionId run_tree_search(
         best_score = sc;
         best_vc_tie = e.visit_count;
         best_edge = static_cast<int>(i);
+      }
+    }
+  }
+
+  // Exact terminal-margin tiebreak (only changes best_edge when terminal leaf
+  // values carry distinct score-margin perturbations via strictly greater Q;
+  // exact no-op when terminal values are flat +-1.0):
+  // - Among 100%-terminal-win root moves, pick highest backed-up margin Q.
+  // - When every visited root move is a 100%-terminal-loss, pick least-negative Q.
+  if (best_visit >= 8 && !root_node.edges.empty()) {
+    const int min_tv = std::max(
+        8, std::min(best_visit / 2, std::max(cfg_.world_cap, best_visit / 64)));
+    auto edge_q = [&](const Edge& e) -> double {
+      return turn_aware
+          ? resolve_live_edge_q(nodes, e, use_dag_share, use_turn_max)
+          : (static_cast<double>(e.value_sum) / static_cast<double>(e.visit_count));
+    };
+    const Edge& cur = root_node.edges[static_cast<size_t>(best_edge)];
+    if (cur.visit_count > 0 &&
+        cur.terminal_visits == cur.visit_count &&
+        cur.terminal_win_visits == cur.visit_count) {
+      double best_q = edge_q(cur);
+      for (size_t i = 0; i < root_node.edges.size(); ++i) {
+        const Edge& e = root_node.edges[i];
+        if (e.visit_count < min_tv) continue;
+        if (e.terminal_visits != e.visit_count ||
+            e.terminal_win_visits != e.visit_count) {
+          continue;
+        }
+        const double qi = edge_q(e);
+        if (qi > best_q + 1e-6) {
+          best_q = qi;
+          best_edge = static_cast<int>(i);
+          custom_root_select = true;
+        }
+      }
+    } else {
+      bool all_visited_terminal_losses = true;
+      bool any_visited = false;
+      bool any_meets_min_tv = false;
+      for (const Edge& e : root_node.edges) {
+        if (e.visit_count <= 0) continue;
+        any_visited = true;
+        if (e.visit_count >= min_tv) any_meets_min_tv = true;
+        if (e.terminal_visits != e.visit_count ||
+            e.terminal_loss_visits != e.visit_count) {
+          all_visited_terminal_losses = false;
+          break;
+        }
+      }
+      if (any_visited && all_visited_terminal_losses && cur.visit_count > 0) {
+        const int req_v = any_meets_min_tv ? min_tv : 1;
+        double best_q = (cur.visit_count >= req_v)
+            ? edge_q(cur)
+            : -std::numeric_limits<double>::infinity();
+        for (size_t i = 0; i < root_node.edges.size(); ++i) {
+          const Edge& e = root_node.edges[i];
+          if (e.visit_count < req_v) continue;
+          const double qi = edge_q(e);
+          if (qi > best_q + 1e-6) {
+            best_q = qi;
+            best_edge = static_cast<int>(i);
+            custom_root_select = true;
+          }
+        }
       }
     }
   }
