@@ -67,7 +67,11 @@
     "opponent_pool_size": 20,
     "inference_precision": "fp16",
     "eval_benchmarks": [
-      "heuristic_free"
+      {
+        "name": "step1348_bench",
+        "model": "games/sevenwondersduel/model/sevenwondersduel_step01348_bench.onnx",
+        "belief": "games/sevenwondersduel/model/sevenwondersduel_belief_step01348_bench.onnx"
+      }
     ],
     "selfplay_concurrency": {
       "enabled": true,

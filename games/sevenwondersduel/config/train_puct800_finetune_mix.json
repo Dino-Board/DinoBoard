@@ -71,7 +71,11 @@
     "checkpoint_every": 25,
     "eval_heuristic": "rule_v1",
     "eval_benchmarks": [
-      "heuristic_free"
+      {
+        "name": "step1348_bench",
+        "model": "games/sevenwondersduel/model/sevenwondersduel_step01348_bench.onnx",
+        "belief": "games/sevenwondersduel/model/sevenwondersduel_belief_step01348_bench.onnx"
+      }
     ],
     "mcts_selfplay_overrides": {
       "simulations": 800,
