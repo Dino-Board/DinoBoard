@@ -218,13 +218,7 @@ class Mapper {
       auto it = std::find(s_.base_project_deck.begin(), s_.base_project_deck.end(), c);
       if (it != s_.base_project_deck.end()) j = static_cast<int>(it - s_.base_project_deck.begin());
     } else if (f_.kind == FrameKind::ab_search_pet) {
-      std::vector<CardIdx> pets;
-      for (CardIdx d : s_.discard) {
-        if (d >= 0 && d < num_cards() && is_animal(d) && card(d).tags[kIcon_pet] > 0 &&
-            std::find(pets.begin(), pets.end(), d) == pets.end()) {
-          pets.push_back(d);
-        }
-      }
+      const std::vector<CardIdx> pets = mw::search_pet_candidates(s_);
       auto it = std::find(pets.begin(), pets.end(), static_cast<CardIdx>(c));
       if (it != pets.end()) j = static_cast<int>(it - pets.begin());
     } else {

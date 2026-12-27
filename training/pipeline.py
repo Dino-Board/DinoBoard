@@ -2547,8 +2547,8 @@ def run_training_loop(
                     continue
                 avg = sum(vs) / len(vs)
                 # Rate-like keys (averages already in [0,1]) need more precision
-                # than count-like keys; the convention is `_rate` suffix.
-                fmt = ".3f" if k.endswith("_rate") else ".1f"
+                # than count-like keys; match `_rate` suffix and `win_`/`has_` flags.
+                fmt = ".3f" if (k.endswith("_rate") or k.startswith(("win_", "has_"))) else ".1f"
                 log_parts.append(f"{k}={avg:{fmt}}")
             log_parts.append(
                 f"time={elapsed:.1f}s (selfplay={selfplay_elapsed:.1f}s, "

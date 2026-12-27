@@ -482,13 +482,8 @@ void expedition_apply(State& s, int fi, const Option& o, Chance& ch) {
 // ---- 9. Horse Whisperer (S275, ab_search_pet) -------------------------------------------
 
 void search_pet_options(State& s, int, std::vector<Option>& out) {
-  std::vector<CardIdx> seen;
-  for (CardIdx c : s.discard) {
-    if (c >= 0 && c < num_cards() && is_animal(c) && card(c).tags[kIcon_pet] > 0 &&
-        std::find(seen.begin(), seen.end(), c) == seen.end()) {
-      seen.push_back(c);
-      out.push_back(opt(Head::take, c));
-    }
+  for (CardIdx c : search_pet_candidates(s)) {
+    out.push_back(opt(Head::take, c));
   }
   if (out.empty()) out.push_back(opt_skip());
 }
@@ -498,11 +493,12 @@ void search_pet_apply(State& s, int fi, const Option& o, Chance&) {
   pop(s, fi);
   if (o.head != Head::take) return;
   if (s.discard_vis.size() < s.discard.size()) s.discard_vis.resize(s.discard.size(), kDiscardVisPublic);
-  auto it = std::find(s.discard.begin(), s.discard.end(), o.a[0]);
-  if (it != s.discard.end()) {
-    const auto idx = it - s.discard.begin();
-    s.discard.erase(it);
-    s.discard_vis.erase(s.discard_vis.begin() + idx);
+  for (std::size_t i = 0; i < s.discard.size(); ++i) {
+    if (s.discard[i] == o.a[0] && s.discard_vis[i] == kDiscardVisPublic) {
+      s.discard.erase(s.discard.begin() + static_cast<std::ptrdiff_t>(i));
+      s.discard_vis.erase(s.discard_vis.begin() + static_cast<std::ptrdiff_t>(i));
+      break;
+    }
   }
   to_hand(s, p, o.a[0], true);
 }
@@ -1170,6 +1166,20 @@ void push_expedition(State& s, int p, Chance& /*ch*/) {
     if (!has_human && s.deck.empty() && s.discard.empty()) return;
   }
   push(s, FrameKind::ab_expedition, p);
+}
+
+std::vector<CardIdx> search_pet_candidates(const State& s) {
+  std::vector<CardIdx> pets;
+  for (std::size_t i = 0; i < s.discard.size(); ++i) {
+    if (i < s.discard_vis.size() && s.discard_vis[i] != kDiscardVisPublic) continue;
+    const CardIdx c = s.discard[i];
+    if (c >= 0 && c < num_cards() && is_animal(c) && card(c).tags[kIcon_pet] > 0) {
+      pets.push_back(c);
+    }
+  }
+  std::sort(pets.begin(), pets.end());
+  pets.erase(std::unique(pets.begin(), pets.end()), pets.end());
+  return pets;
 }
 
 void push_search_pet(State& s, int p) {

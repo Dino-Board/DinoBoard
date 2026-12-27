@@ -416,6 +416,7 @@ void move_to_slot_one(Player& pl, int action) {
 void turn_apply(State& s, int fi, const Option& o, Chance&) {
   int p = frame(s, fi).player;
   pop(s, fi);
+  ++s.main_turns;
   Player& pl = s.players[p];
   int action = o.a[0];
   bool xtoken = o.head == Head::xtoken;
@@ -713,6 +714,7 @@ void break_auto(State& s, int fi, Chance& ch) {
   Frame& f = frame(s, fi);
   int phase = f.d[fd::phase];
   if (phase == 0) {
+    ++s.breaks;
     if (g_feed) feed_note(f.player, "break_begins");
     f.d[fd::phase] = 1;
     for (int q = kPlayers - 1; q >= 0; --q) {

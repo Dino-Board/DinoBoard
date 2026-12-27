@@ -1,4 +1,5 @@
 #include <any>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -227,6 +228,20 @@ board_ai::GameBundle make_arknova(const std::string& game_id, std::uint64_t seed
   b.heuristics.register_named("mc_beam_5s", std::make_unique<ArknovaMonteCarloHeuristic>(
                                                 "mc_beam_5s", MonteCarloConfig{{3, 8, 10, 8}, 8, 64, 2, 0.5, 5.0}));
   b.heuristics.register_named("random", std::make_unique<board_ai::heuristic::RandomHeuristic>("random"));
+  b.episode_stats_extractor = [](const IGameState& final_state, const IGameState& initial_state,
+                                 const std::vector<board_ai::SelfplaySampleView>& /*samples*/)
+      -> std::map<std::string, double> {
+    const State& init_core = board_ai::checked_cast<ArknovaState>(initial_state).core;
+    const bool from_game_start =
+        init_core.stack_n > 0 &&
+        (init_core.top().kind == FrameKind::setup_keep || init_core.top().kind == FrameKind::setup_draft);
+    if (!from_game_start && init_core.main_turns == 0) return {};
+    const State& core = board_ai::checked_cast<ArknovaState>(final_state).core;
+    return {
+        {"breaks", static_cast<double>(core.breaks)},
+        {"turns", static_cast<double>(core.main_turns) / static_cast<double>(kPlayers)},
+    };
+  };
   b.final_score_extractor = [](const IGameState& state) -> std::vector<float> {
     const State& core = board_ai::checked_cast<ArknovaState>(state).synced_core();
     return {static_cast<float>(core.scores[0]), static_cast<float>(core.scores[1])};

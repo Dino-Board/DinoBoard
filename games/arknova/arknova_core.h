@@ -289,6 +289,8 @@ struct State {
   std::int8_t final_turns = -1;
   bool over = false;
   std::int16_t scores[kPlayers] = {};
+  std::int16_t main_turns = 0;  // cumulative player main turns (turn_apply); telemetry only
+  std::int16_t breaks = 0;      // cumulative Breaks triggered (break_auto phase 0); telemetry only
   std::int8_t turn_depth = 0;  // 0 = no turn in progress (state.turn == {})
   TurnCtx turns[kMaxTurnDepth];
   std::int8_t stack_n = 0;

@@ -1050,3 +1050,112 @@ def test_mw_scuba_dive_x_counts_sea_and_reptile_icons():
     # via the ab_scuba choice, the rest are discarded.
     assert n_deck0 - len(after["deck"]) == expected
     assert in_frame + discarded <= expected, (in_frame, discarded, scuba)
+
+
+def test_search_pet_hidden_discard_and_order_invariance():
+    """ab_search_pet must expose only kDiscardVisPublic pets in canonical sorted CardIdx order.
+
+    Regression for Stage 0 Step 65 ISMCTS crash (`factored action: no option starts with the chosen
+    prefix`): opponent face-down discard slots (`discard_vis != 3`) could hold or be determinized
+    with unseen Pet animals in `sample_world`, and unsorted `discard` permutations previously
+    changed `list:j` atom assignments across worlds sharing `state_hash_for_perspective`.
+    """
+    import numpy as np
+    from arknova_reference import atom_index, card_index, decode
+    from conftest import get_test_model
+
+    model = get_test_model(GAME)
+    idx = card_index()
+    atoms = atom_index()
+    tbl = {str(c["id"]): c for c in cards() if c.get("id") is not None}
+
+    host = engine.ExternalHost(GAME, 23, "map0")
+    base = json.loads(host.state_json())
+    for q in (0, 1):
+        base["players"][q]["slots"] = ["build", "cards", "sponsors", "association", "animals"]
+        if len(base["players"][q]["final_cards"]) > 2:
+            base["final_deck"].extend(base["players"][q]["final_cards"][2:])
+            base["players"][q]["final_cards"] = base["players"][q]["final_cards"][:2]
+
+    pool = list(base["deck"]) + list(base["discard"])
+    pool_pets = sorted(
+        [cid for cid in pool if tbl[cid]["type"] == "animal" and tbl[cid]["tags"]["pet"] > 0],
+        key=lambda cid: idx[cid],
+    )
+    assert len(pool_pets) >= 6
+    pet0, pet1, pet2 = pool_pets[0], pool_pets[1], pool_pets[2]
+    deck_pets = pool_pets[3:]
+    pet_set = set(pool_pets)
+    pool_non_pets = [cid for cid in pool if cid not in pet_set]
+
+    # Conserve the exact regular card pool: small deck + large opponent face-down discard so
+    # belief world sampling places unseen Pet animals into hidden discard slots (vis=2) every sim.
+    base["deck"] = list(deck_pets) + pool_non_pets[:4]
+    hidden_rest = pool_non_pets[4:]
+    base["current"] = 0
+    base["stack"] = [
+        {"kind": "turn", "player": 0, "data": {}},
+        {"kind": "ab_search_pet", "player": 0, "data": {}},
+    ]
+
+    entries_a = [(pet2, 3), (pet1, 2), *[(c, 2) for c in hidden_rest], (pet0, 3)]
+    entries_b = [*[(c, 2) for c in reversed(hidden_rest)], (pet0, 3), (pet1, 2), (pet2, 3)]
+
+    st_a = json.loads(json.dumps(base))
+    st_a["discard"] = [c for c, _ in entries_a]
+    st_a["discard_vis"] = [v for _, v in entries_a]
+
+    st_b = json.loads(json.dumps(base))
+    st_b["discard"] = [c for c, _ in entries_b]
+    st_b["discard_vis"] = [v for _, v in entries_b]
+
+    gs_a = engine.GameSession(GAME, seed=31, model_path=model)
+    gs_b = engine.GameSession(GAME, seed=31, model_path=model)
+    gs_a.load_external_state(json.dumps(st_a))
+    gs_b.load_external_state(json.dumps(st_b))
+
+    view_a = engine.GameSession(GAME, seed=31, model_path=model)
+    view_b = engine.GameSession(GAME, seed=31, model_path=model)
+    view_a.apply_initial_observation(0, gs_a.extract_initial_observation(0))
+    view_b.apply_initial_observation(0, gs_b.extract_initial_observation(0))
+
+    exp_opts = {
+        json.dumps(["take", pet0], separators=(",", ":")): [atoms["list:0"]],
+        json.dumps(["take", pet2], separators=(",", ":")): [atoms["list:1"]],
+    }
+    assert dict(gs_a.external_options()) == exp_opts
+    assert dict(gs_b.external_options()) == exp_opts
+
+    exp_legal = [atoms["list:0"], atoms["list:1"]]
+    assert gs_a.get_legal_actions() == exp_legal
+    assert gs_b.get_legal_actions() == exp_legal
+    assert view_a.get_legal_actions() == exp_legal
+    assert view_b.get_legal_actions() == exp_legal
+
+    feat_a = gs_a._encode(0)["features"]
+    feat_b = gs_b._encode(0)["features"]
+    vfeat_a = view_a._encode(0)["features"]
+    vfeat_b = view_b._encode(0)["features"]
+    assert np.array_equal(feat_a, feat_b)
+    assert np.array_equal(vfeat_a, vfeat_b)
+
+    toks = decode(vfeat_a)
+    pub_toks = [t for t in toks if t.type == "card" and t["public_list"] > 0.5]
+    assert [t.card() for t in pub_toks] == [idx[pet0], idx[pet2]]
+    dec_tok = next(t for t in toks if t.type == "decision")
+    assert dec_tok["list_len"] == pytest.approx(0.2)
+
+    kw = dict(simulations=64, world_cap=16, temperature=0.0, opponent_selection="prior")
+    res_va = view_a.get_ai_action(**kw)
+    res_vb = view_b.get_ai_action(**kw)
+    assert res_va["action"] in exp_legal
+    assert res_va["stats"]["root_actions"] == exp_legal
+    assert res_va["stats"]["root_actions"] == res_vb["stats"]["root_actions"]
+
+    # Applying list:1 takes pet2 from its public slot while keeping opponent face-down slots intact.
+    gs_a.apply_action(atoms["list:1"])
+    after = _core(gs_a)
+    assert pet2 in after["players"][0]["public_hand"]
+    assert len(after["discard"]) == len(entries_a) - 1
+    assert after["discard_vis"] == [v for _, v in entries_a[1:]]
+    assert after["discard"][0] is None and after["discard"][-1] == pet0

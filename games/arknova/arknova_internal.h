@@ -132,6 +132,7 @@ void push_scuba_dive(State& s, int p, int count, Chance& ch);
 void push_symbiosis(State& s, int p, CardIdx self_card);
 void push_expedition(State& s, int p, Chance& ch);
 void push_search_pet(State& s, int p);
+std::vector<CardIdx> search_pet_candidates(const State& s);
 void push_increase_size(State& s, int p);
 void push_reconstruction(State& s, int p);
 void resolve_plan_play_bonus(State& s, int p, CardIdx project, Chance& ch);

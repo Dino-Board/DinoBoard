@@ -634,7 +634,14 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal, mo
     elif kind == "ab_project":
         exp.update(list_len=len(core["base_project_deck"]) / 10, only_one="only" in data)
     elif kind == "ab_search_pet":
-        pets = {c for c in core["discard"] if c is not None and table[idx[c]]["type"] == "animal" and table[idx[c]]["tags"]["pet"] > 0}
+        dvis = core.get("discard_vis")
+        pets = {
+            c for i, c in enumerate(core["discard"])
+            if c is not None
+            and (dvis is None or i >= len(dvis) or dvis[i] == 3)
+            and table[idx[c]]["type"] == "animal"
+            and table[idx[c]]["tags"]["pet"] > 0
+        }
         exp.update(list_len=len(pets) / 10)
     elif kind == "discard_hand":
         hand = len(own[mover]["hand"])
@@ -1041,13 +1048,14 @@ def check_state(ck: Checker, toks, me, core, own, state_dict, tracker, legal, mo
     elif kind == "ab_project":
         assert sorted(ids(public)) == sorted(idx[c] for c in core["base_project_deck"])
     elif kind == "ab_search_pet":
-        pets = []
-        for c in core["discard"]:
-            if c is None:
-                continue
-            ci = idx[c]
-            if table[ci]["type"] == "animal" and table[ci]["tags"]["pet"] > 0 and ci not in pets:
-                pets.append(ci)
+        dvis = core.get("discard_vis")
+        pets = sorted({
+            idx[c] for i, c in enumerate(core["discard"])
+            if c is not None
+            and (dvis is None or i >= len(dvis) or dvis[i] == 3)
+            and table[idx[c]]["type"] == "animal"
+            and table[idx[c]]["tags"]["pet"] > 0
+        })
         assert ids(public) == pets
     else:
         assert not public

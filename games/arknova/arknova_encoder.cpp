@@ -533,13 +533,7 @@ class Writer {
         f[df::only_one] = t.d[fd::project_only] != kNull ? 1.0f : 0.0f;
         break;
       case FrameKind::ab_search_pet: {
-        std::vector<CardIdx> pets;
-        for (CardIdx c : s_.discard) {
-          if (c >= 0 && c < num_cards() && is_animal(c) && card(c).tags[kIcon_pet] > 0 &&
-              std::find(pets.begin(), pets.end(), c) == pets.end()) {
-            pets.push_back(c);
-          }
-        }
+        const std::vector<CardIdx> pets = mw::search_pet_candidates(s_);
         f[df::list_len] = static_cast<float>(pets.size()) / 10.0f;
         break;
       }
@@ -2791,12 +2785,8 @@ void ArknovaTokenEncoder::encode_features(const IGameState& masked_state, int pe
     } else if (f.kind == FrameKind::ab_project) {
       list.assign(s.base_project_deck.begin(), s.base_project_deck.end());
     } else if (f.kind == FrameKind::ab_search_pet) {
-      for (CardIdx c : s.discard) {
-        if (c >= 0 && c < num_cards() && is_animal(c) && card(c).tags[kIcon_pet] > 0 &&
-            std::find(list.begin(), list.end(), c) == list.end()) {
-          list.push_back(c);
-        }
-      }
+      const std::vector<CardIdx> pets = mw::search_pet_candidates(s);
+      list.assign(pets.begin(), pets.end());
     }
     // A Hunter reveal is a frame list, so it has at most kPublicSlots cards; the base project
     // pile only shrinks from the base project cards left after setup.

@@ -102,7 +102,10 @@
     "checkpoint_every": 25,
     "eval_heuristic": "rule_v1",
     "eval_benchmarks": [
-      "heuristic_free"
+      {
+        "name": "step2500_bench",
+        "model": "games/castlecombo/model/castlecombo_step02500_bench.onnx"
+      }
     ],
     "mcts_eval_overrides": {
       "simulations": 2500,

@@ -70,7 +70,10 @@
     "inference_precision": "fp16",
     "eval_heuristic": "rule_v1",
     "eval_benchmarks": [
-      "heuristic_free"
+      {
+        "name": "step2500_bench",
+        "model": "games/castlecombo/model/castlecombo_step02500_bench.onnx"
+      }
     ],
     "selfplay_concurrency": {
       "enabled": true,
