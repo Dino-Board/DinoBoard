@@ -1,6 +1,6 @@
 {
   "game_id": "harmonies",
-  "display_name": "自然和弦",
+  "display_name": "\u81ea\u7136\u548c\u5f26",
   "display_name_en": "Harmonies",
   "players": {
     "min": 2,
@@ -8,7 +8,7 @@
   },
   "max_game_plies": 320,
   "web_variants": {
-    "2": "harmonies_tok"
+    "2": "harmonies_b_v2"
   },
   "variants": {
     "harmonies": {
@@ -51,9 +51,9 @@
       "action_space": 912,
       "num_players": 4
     },
-    "harmonies_tok": {
+    "harmonies_b_v2": {
       "feature_dim": 0,
-      "action_space": 988,
+      "action_space": 1248,
       "num_players": 2
     },
     "harmonies_a_tok": {
@@ -67,11 +67,6 @@
       "num_players": 2
     },
     "harmonies_mix": {
-      "feature_dim": 0,
-      "action_space": 1248,
-      "num_players": 2
-    },
-    "harmonies_b_v2": {
       "feature_dim": 0,
       "action_space": 1248,
       "num_players": 2
@@ -90,6 +85,10 @@
       "feature_dim": 0,
       "action_space": 1248,
       "num_players": 2
+    },
+    "harmonies_tok": {
+      "players": 2,
+      "label": "2P Side B (V1 Tok)"
     }
   }
 }

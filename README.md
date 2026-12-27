@@ -64,12 +64,12 @@ algorithm walkthrough.
 | Brass: Birmingham | random + hidden info | ✓ | — | — | — |
 | The Castles of Burgundy (2019 & 1st Ed.) | random (dice + bag draw) | ✓ | — | — | ✓ |
 | Forest Shuffle (Base / Alpine + Woodland Edge) | random + hidden info | ✓ | — | — | — |
-| 7 Wonders Duel (Base / Pantheon + Agora) | random + hidden info | ✗ | — | — | (gated) |
+| 7 Wonders Duel (Base / Pantheon + Agora) | random + hidden info | ✓ | — | — | ✓ |
 | Ticket to Ride | random + hidden info | ✗ | — | — | (gated) |
 | Sea Salt & Paper (Base / Salt + Pepper) | random + hidden info | ✗ | — | — | — |
 | Wingspan (BGA Competitive / Full 180) | random + hidden info | ✗ | — | — | — |
 | Brass: Lancashire | random + hidden info | ✗ | ✗ | ✗ | — |
-| Castle Combo (Base + Out of the Woods) | random + hidden info | ✗ | — | — | — |
+| Castle Combo (Base + Out of the Woods) | random + hidden info | ✓ | — | — | — |
 | Terraforming Mars | random + hidden info | ✗ | — | — | — |
 | Lost Ruins of Arnak (Bird / Snake Temple) | random + hidden info | ✗ | — | — | — |
 | The White Castle | random + hidden info | ✗ | ✗ | ✗ | — |

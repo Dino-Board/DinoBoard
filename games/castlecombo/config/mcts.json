@@ -1,6 +1,6 @@
 {
-  "simulations": 800,
-  "world_cap": 32,
+  "simulations": 17700,
+  "world_cap": 128,
   "c_puct": 1.4,
   "fpu_reduction": 0.2,
   "temperature": 0.0,

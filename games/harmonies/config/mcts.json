@@ -1,5 +1,5 @@
 {
-  "simulations": 64500,
+  "simulations": 43500,
   "world_cap": 128,
   "c_puct": 1.4,
   "temperature": 0.0,

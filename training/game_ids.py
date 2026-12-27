@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 
 _VARIANT_RE = re.compile(
-    r"(_v\d+(?:_fix)?)?(_bga|_mw|_1st|_2019|_mix|_base|_pantheon|_agora|_pa|_alpine|_woodland|_both|_bird|_snake|_[a-z])?(_[rv]?tok)?(_v\d+(?:_fix)?)?(_\d+p)?(_2v2)?$"
+    r"(_v\d+(?:_fix)?)?(_bga|_mw|_1st|_2019|_mix|_base|_pantheon|_agora|_pa|_alpine|_woodland|_both|_bird|_snake|_a_pulse|_pulse|_[a-z])?(_[rv]?tok)?(_v\d+(?:_fix)?)?(_\d+p)?(_2v2)?$"
 )
 
 

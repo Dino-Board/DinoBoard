@@ -52,6 +52,13 @@ def find_model_path(game_id: str) -> str:
     if alt.exists():
         return str(alt)
 
+    if base == "harmonies" and _PLAYERS_RE.sub("", game_id) in (
+        "harmonies_a_v2", "harmonies_b_v2", "harmonies_a_pulse", "harmonies_pulse", "harmonies_mix"
+    ):
+        mix = _PROJECT_ROOT / "games" / "harmonies" / "model" / "harmonies_mix_2p.onnx"
+        if mix.exists():
+            return str(mix)
+
     return ""
 
 
