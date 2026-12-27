@@ -51,27 +51,27 @@ algorithm walkthrough.
 | TicTacToe | perfect info | ✓ | — | — | ✓ |
 | Quoridor | perfect info | ✓ | — | — | ✓ |
 | Azul | random | ✓ | ✗ | ✗ | ✓ |
-| Splendor (incl. 4p 2v2) | random + light hidden info | ✓ | ✓ | ✓ | ✓ |
+| Splendor (incl. 4p 2v2) | random + light hidden info | ✓ | ✗ | ✗ | ✓ |
 | Love Letter | random + hidden info | ✓ | ✓ | ✓ | ✓ |
-| Coup | bluff | ✓ | ✓ | ✓ | ✓ |
+| Coup | bluff | ✗ | ✗ | ✗ | (gated) |
 | 6 nimmt! | simultaneous + hidden info | ✓ | ✗ | ✗ | ✓ |
 | Liar's Dice | bluff | ✓ | ✓ | ✓ | ✓ |
 | Harmonies (Side A/B & Pulse) | random | ✓ | ✗ | ✗ | ✓ |
 | Jaipur | random + hidden info | ✓ | — | — | ✓ |
 | Carcassonne | random + hidden info | ✓ | — | — | ✓ |
 | Maskmen | hidden info | — | ✓ | ✗ | ✓ |
-| Ark Nova (Base + Marine Worlds) | random + hidden info | ✓ | — | — | — |
+| Ark Nova (Base + Marine Worlds) | random + hidden info | ✗ | — | — | — |
 | Brass: Birmingham | random + hidden info | ✓ | — | — | — |
 | The Castles of Burgundy (2019 & 1st Ed.) | random (dice + bag draw) | ✓ | — | — | ✓ |
 | Forest Shuffle (Base / Alpine + Woodland Edge) | random + hidden info | ✓ | — | — | — |
-| 7 Wonders Duel (Base / Pantheon + Agora) | random + hidden info | ✓ | — | — | ✓ |
-| Ticket to Ride | random + hidden info | ✓ | — | — | ✓ |
-| Sea Salt & Paper (Base / Salt + Pepper) | random + hidden info | ✓ | — | — | — |
-| Wingspan (BGA Competitive / Full 180) | random + hidden info | ✓ | — | — | — |
-| Brass: Lancashire | random + hidden info | ✓ | ✓ | ✓ | — |
-| Castle Combo (Base + Out of the Woods) | random + hidden info | ✓ | — | — | — |
+| 7 Wonders Duel (Base / Pantheon + Agora) | random + hidden info | ✗ | — | — | (gated) |
+| Ticket to Ride | random + hidden info | ✗ | — | — | (gated) |
+| Sea Salt & Paper (Base / Salt + Pepper) | random + hidden info | ✗ | — | — | — |
+| Wingspan (BGA Competitive / Full 180) | random + hidden info | ✗ | — | — | — |
+| Brass: Lancashire | random + hidden info | ✗ | ✗ | ✗ | — |
+| Castle Combo (Base + Out of the Woods) | random + hidden info | ✗ | — | — | — |
 | Terraforming Mars | random + hidden info | ✗ | — | — | — |
-| Lost Ruins of Arnak (Bird / Snake Temple) | random + hidden info | ✓ | — | — | — |
+| Lost Ruins of Arnak (Bird / Snake Temple) | random + hidden info | ✗ | — | — | — |
 | The White Castle | random + hidden info | ✗ | ✗ | ✗ | — |
 
 > Cell legend: ✓ = trained network available (or built-in Web UI), ✗ = supported variant (C++ rules engine & encoder ready) without a trained network yet, — = not supported / no built-in Web UI.
@@ -94,6 +94,34 @@ algorithm walkthrough.
 ```bash
 python3 -m pip install -e .
 python3 -c "import dinoboard_engine; print(dinoboard_engine.available_games())"
+```
+
+### Pretrained Model Weights
+
+Pretrained `.onnx` model weights are decoupled from Git history so clones stay small and fast.
+All trained FP32 weights are hosted on **GitHub Releases** ([`models-v1`](https://github.com/Dino-Board/DinoBoard/releases/tag/models-v1)) and indexed with exact SHA256 checksums and URLs in [`models/manifest.json`](models/manifest.json).
+
+Use `scripts/sync_models.py` to pull weights into `games/<game>/model/` (and automatically generate local GPU `fp16/*.onnx` caches):
+
+```bash
+# 1. Pull all pretrained models + auto-generate GPU fp16/*.onnx caches:
+python3 scripts/sync_models.py
+
+# 2. Pull online-play models only (skip teacher/benchmark models; add --no-fp16 on CPU-only machines):
+python3 scripts/sync_models.py --online-only --no-fp16
+
+# 3. Pull specific game(s) only (e.g., on a single-game training server):
+python3 scripts/sync_models.py --game burgundy,splendor
+
+# 4. Optional download mirror for mainland China servers:
+GITHUB_MIRROR=https://ghfast.top python3 scripts/sync_models.py --game burgundy
+
+# 5. Verify local checksums against models/manifest.json or refresh local fp16/ caches offline:
+python3 scripts/sync_models.py --verify
+python3 scripts/sync_models.py --fp16-only
+
+# 6. Maintainers — publish newly trained FP32 ONNX weight(s) to Release & update models/manifest.json:
+python3 scripts/sync_models.py --publish games/<game>/model/<variant>_2p.onnx
 ```
 
 ### Test
@@ -127,6 +155,7 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 nohup python3 -m training.cli --game "$GAME"
 ### Web play
 
 ```bash
+python3 scripts/sync_models.py --online-only --no-fp16   # pull trained web models first
 cd platform && python -m uvicorn app:app --host 0.0.0.0 --port 8000
 open http://localhost:8000
 ```

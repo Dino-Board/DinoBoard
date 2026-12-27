@@ -32,27 +32,27 @@
 | 井字棋 | 完全信息 | ✓ | — | — | ✓ |
 | 步步为营 | 完全信息 | ✓ | — | — | ✓ |
 | 花砖物语 | 随机 | ✓ | ✗ | ✗ | ✓ |
-| 璀璨宝石（含 4p 2v2） | 随机 + 轻量隐藏信息 | ✓ | ✓ | ✓ | ✓ |
+| 璀璨宝石（含 4p 2v2） | 随机 + 轻量隐藏信息 | ✓ | ✗ | ✗ | ✓ |
 | 情书 | 随机 + 隐藏信息 | ✓ | ✓ | ✓ | ✓ |
-| 政变 | 诈唬 | ✓ | ✓ | ✓ | ✓ |
+| 政变 | 诈唬 | ✗ | ✗ | ✗ | 暂关 |
 | 牛头王 | 同时行动 + 隐藏信息 | ✓ | ✗ | ✗ | ✓ |
 | 大话骰 | 诈唬 | ✓ | ✓ | ✓ | ✓ |
 | 自然和弦（A/B 面与脉动） | 随机 | ✓ | ✗ | ✗ | ✓ |
 | 斋普尔 | 随机 + 隐藏信息 | ✓ | — | — | ✓ |
 | 卡卡颂 | 随机 + 隐藏信息 | ✓ | — | — | ✓ |
 | 面具人 | 隐藏信息 | — | ✓ | ✗ | ✓ |
-| 方舟动物园（基础 + 海洋世界） | 随机 + 隐藏信息 | ✓ | — | — | — |
+| 方舟动物园（基础 + 海洋世界） | 随机 + 隐藏信息 | ✗ | — | — | — |
 | 工业革命：伯明翰 | 随机 + 隐藏信息 | ✓ | — | — | — |
 | 勃艮第城堡（2019 版与 2011 初版） | 随机（骰子 + 摸袋） | ✓ | — | — | ✓ |
 | 森森不息（基础 / 高山 + 林缘） | 随机 + 隐藏信息 | ✓ | — | — | — |
-| 七大奇迹：对决（基础 / 万神殿 + 议会） | 随机 + 隐藏信息 | ✓ | — | — | ✓ |
-| 铁路环游 | 随机 + 隐藏信息 | ✓ | — | — | ✓ |
-| 海盐折纸（基础 / 海盐 + 胡椒） | 随机 + 隐藏信息 | ✓ | — | — | — |
-| 展翅翱翔（BGA 竞技 / 全 180 卡） | 随机 + 隐藏信息 | ✓ | — | — | — |
-| 工业革命：兰开夏 | 随机 + 隐藏信息 | ✓ | ✓ | ✓ | — |
-| 城堡嘉年华（基础 + 走出密林） | 随机 + 隐藏信息 | ✓ | — | — | — |
+| 七大奇迹：对决（基础 / 万神殿 + 议会） | 随机 + 隐藏信息 | ✗ | — | — | 暂关 |
+| 铁路环游 | 随机 + 隐藏信息 | ✗ | — | — | 暂关 |
+| 海盐折纸（基础 / 海盐 + 胡椒） | 随机 + 隐藏信息 | ✗ | — | — | — |
+| 展翅翱翔（BGA 竞技 / 全 180 卡） | 随机 + 隐藏信息 | ✗ | — | — | — |
+| 工业革命：兰开夏 | 随机 + 隐藏信息 | ✗ | ✗ | ✗ | — |
+| 城堡嘉年华（基础 + 走出密林） | 随机 + 隐藏信息 | ✗ | — | — | — |
 | 殖民火星 | 随机 + 隐藏信息 | ✗ | — | — | — |
-| 阿纳克遗迹（鸟神庙 / 蛇神庙） | 随机 + 隐藏信息 | ✓ | — | — | — |
+| 阿纳克遗迹（鸟神庙 / 蛇神庙） | 随机 + 隐藏信息 | ✗ | — | — | — |
 | 姬路城 | 随机 + 隐藏信息 | ✗ | ✗ | ✗ | — |
 
 > 图例：✓ = 已训练网络（或已有内置 Web 前端），✗ = 规则引擎与编码器已就绪但暂无训练网络，— = 不支持该变体 / 无内置 Web 前端。
@@ -72,6 +72,33 @@
 ```bash
 python3 -m pip install -e .
 python3 -c "import dinoboard_engine; print(dinoboard_engine.available_games())"
+```
+
+### 获取预训练模型权重
+
+为保持 Git 仓库轻量高速，所有预训练 `.onnx` 模型权重均已与 Git 历史解耦，统一托管在 **GitHub Releases**（[`models-v1`](https://github.com/Dino-Board/DinoBoard/releases/tag/models-v1)），并由仓库内的 [`models/manifest.json`](models/manifest.json) 记录每个模型的精确路径、SHA256 校验和与下载地址。
+
+克隆仓库后，通过 `scripts/sync_models.py` 按需拉取模型至 `games/<game>/model/`（并自动在本地生成 GPU 推理所需的 `fp16/*.onnx` 缓存）：
+
+```bash
+# 1. 拉取全部预训练模型并自动生成本地 GPU fp16/*.onnx 缓存：
+python3 scripts/sync_models.py
+
+# 2. 仅拉取线上/网页对战模型（跳过教师/评测基准模型；纯 CPU 环境可加 --no-fp16）：
+python3 scripts/sync_models.py --online-only --no-fp16
+
+# 3. 仅拉取指定游戏的模型（适合单游戏云服务器训练/评测）：
+python3 scripts/sync_models.py --game burgundy,splendor
+
+# 4. 国内服务器可通过 GITHUB_MIRROR 指定下载加速镜像前缀：
+GITHUB_MIRROR=https://ghfast.top python3 scripts/sync_models.py --game burgundy
+
+# 5. 校验本地模型 SHA256 完整性，或离线刷新本地 fp16/ 缓存：
+python3 scripts/sync_models.py --verify
+python3 scripts/sync_models.py --fp16-only
+
+# 6. 维护者发版 — 将新训成的 FP32 ONNX 上传至 Release 并更新 models/manifest.json：
+python3 scripts/sync_models.py --publish games/<game>/model/<variant>_2p.onnx
 ```
 
 ### 测试
@@ -103,6 +130,7 @@ OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 nohup python3 -m training.cli --game "$GAME"
 ### Web 对战
 
 ```bash
+python3 scripts/sync_models.py --online-only --no-fp16   # 首次运行先拉取已训成的网页对战模型
 cd platform && python -m uvicorn app:app --host 0.0.0.0 --port 8000
 open http://localhost:8000
 ```
