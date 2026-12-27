@@ -45,10 +45,15 @@ games/*/runs/
 games/*/model/random
 
 # Top-level training run artifacts (checkpoints, train.log, per-step ONNX
-# snapshots). Each run can be hundreds of MB to GB. The deployed
-# best_model.onnx under games/<id>/model/ IS committed so clones are
-# playable out of the box — but the full training history stays local.
+# snapshots). Pretrained model binaries under games/<id>/model/ are hosted on
+# GitHub Releases and pulled via `python scripts/sync_models.py` (with
+# automatic local fp16/*.onnx cache generation) tracked by models/manifest.json.
 runs/
+games/*/model/*.onnx
+games/*/model/fp16/
+docs/experiments/**/*.onnx
+docs/experiments/**/*.pt
+!models/manifest.json
 
 # Random-fallback ONNX cache (stale: the random-model fallback was removed
 # but the cache files linger).
