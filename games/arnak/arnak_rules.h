@@ -149,6 +149,14 @@ void buy_market_card(ArnakStateData& s, int p, int slot, PendingMode mode, int d
                      std::mt19937_64& rng, ArnakExecTrace* trace = nullptr);
 
 // ---- Sites (Dig / Discover / Effects) & Guardians (Overcome / Boons) ---------------------------
+inline int effective_site_tile(const ArnakStateData& s, int site_id) noexcept {
+  if (site_id < 0 || site_id >= kNumBoardSites) return -1;
+  const int tid = s.site_tile[site_id];
+  if (site_id < kNumCampsites) {
+    return (tid >= 0 && tid < kNumCampsites) ? tid : site_id;
+  }
+  return tid;
+}
 bool can_activate_site_effect(const ArnakStateData& s, int p, int tier, int tile_id) noexcept;
 void resolve_site_tile_effect(ArnakStateData& s, int p, int tier, int tile_id,
                               std::mt19937_64& rng, ArnakExecTrace* trace = nullptr);

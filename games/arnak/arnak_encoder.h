@@ -75,7 +75,8 @@ namespace global_feat { enum : int {
   kMoonStaffOneHot = 8, kSubPhaseOneHot = 13, kMainActionDone = 28, kPendingModeGroup = 29,
   kPendingTravelReq = 39, kPendingDiscount = 43, kPendingOptional = 44, kPendingCount = 45,
   kQueuedCount = 46, kDeckCounts = 47, /* item,art,fear,l1,l2,guard,lost_bonus,exile (8) */
-  kFirstPlayerIsMe = 55, kTurnOwnerIsMe = 56, kPassedMe = 57, kPassedOpp = 58, kDim = 59
+  kFirstPlayerIsMe = 55, kTurnOwnerIsMe = 56, kPassedMe = 57, kPassedOpp = 58,
+  kUnrevealedL1Tiles = 59, kUnrevealedL2Tiles = 69, kDim = 75
 }; }  // namespace global_feat
 
 namespace player_feat { enum : int {
@@ -92,7 +93,7 @@ namespace player_feat { enum : int {
   kOccupiedUnovercomeGuardians = 43, kGuardianFearSwingVp = 44, /* +5 vs -1 swing (War Mask aware) */
   kLostTempleRaceDeltaVp = 45, /* 23/21/20/19 race delta */ kReadyFreeActionPotential = 46,
   kUnrealizedPotentialVp = 47, kLiveVpMargin = 48, kPotentialVpMargin = 49, kTiebreakerLead = 50,
-  kDim = 51
+  kNextIdolSlotVpCost = 51, kUnrevealedGuardians = 52, kDim = 67
 }; }  // namespace player_feat
 
 namespace site_feat { enum : int {
@@ -105,7 +106,8 @@ namespace site_feat { enum : int {
   kCanDigNow = 47, kCanDiscoverNow = 48, kCanOvercomeNow = 49,
   kTravelDeficit = 50, kIsPendingTargetOrSource = 51,
   kPlanDigSelected = 52, kPlanDiscoverSelected = 53, kPlanOvercomeSelected = 54,
-  kPlannedYieldVp = 55, kDim = 56
+  kPlannedYieldVp = 55, kOvercomeAvoidsRound5Fear = 56, kDiscoverIsStochastic = 57,
+  kActionEndsTurn = 58, kDim = 59
 }; }  // namespace site_feat
 
 namespace research_feat { enum : int {
@@ -118,7 +120,8 @@ namespace research_feat { enum : int {
   kNextStepFromCurrent = 59, /* me_mag, me_note, opp_mag, opp_note (4) */
   kMeMagCanAdvanceNow = 63, kMeNoteCanAdvanceNow = 64,
   kMeMagResDeficit = 65, kMeNoteResDeficit = 66,
-  kPlanMagSelected = 67, kPlanNoteSelected = 68, kPlannedYieldVp = 69, kDim = 70
+  kPlanMagSelected = 67, kPlanNoteSelected = 68, kPlannedYieldVp = 69,
+  kMeMagImmediateDeltaVp = 70, kMeNoteImmediateDeltaVp = 71, kAdvanceEndsTurn = 72, kDim = 73
 }; }  // namespace research_feat
 
 namespace temple_feat { enum : int {

@@ -13,42 +13,42 @@
       "feature_dim": 0,
       "action_space": 682,
       "num_players": 2,
-      "belief_feature_dim": 928,
+      "belief_feature_dim": 11904,
       "belief_logit_count": 233
     },
     "forestshuffle_both": {
       "feature_dim": 0,
       "action_space": 682,
       "num_players": 2,
-      "belief_feature_dim": 928,
+      "belief_feature_dim": 11904,
       "belief_logit_count": 233
     },
     "forestshuffle_base": {
       "feature_dim": 0,
       "action_space": 682,
       "num_players": 2,
-      "belief_feature_dim": 928,
+      "belief_feature_dim": 11904,
       "belief_logit_count": 233
     },
     "forestshuffle_alpine": {
       "feature_dim": 0,
       "action_space": 682,
       "num_players": 2,
-      "belief_feature_dim": 928,
+      "belief_feature_dim": 11904,
       "belief_logit_count": 233
     },
     "forestshuffle_woodland": {
       "feature_dim": 0,
       "action_space": 682,
       "num_players": 2,
-      "belief_feature_dim": 928,
+      "belief_feature_dim": 11904,
       "belief_logit_count": 233
     },
     "forestshuffle_mix": {
       "feature_dim": 0,
       "action_space": 682,
       "num_players": 2,
-      "belief_feature_dim": 928,
+      "belief_feature_dim": 11904,
       "belief_logit_count": 233
     },
     "forestshuffle_v1": {

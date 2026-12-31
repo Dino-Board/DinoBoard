@@ -52,6 +52,7 @@ struct Edge {
   bool has_turn_q = false;
   int first_child = -1;
   bool det_same_player = false;
+  bool det_single_child = true;
   int terminal_visits = 0;
   int terminal_win_visits = 0;
   int terminal_loss_visits = 0;
@@ -534,16 +535,24 @@ static TurnPuctParams parse_turn_puct_params(const SearchAlgorithmSpec& spec) {
 static inline double resolve_live_edge_q(const std::vector<Node>& nodes,
                                          const Edge& e,
                                          bool use_dag_share,
-                                         bool use_turn_max) {
-  if (use_dag_share && e.det_same_player && e.first_child >= 0) {
+                                         bool use_live_q,
+                                         int parent_to_play,
+                                         int np) {
+  if (use_dag_share && e.first_child >= 0) {
     const Node& child = nodes[static_cast<size_t>(e.first_child)];
-    if (child.visit_count > 0) {
-      return (use_turn_max && child.has_turn_value)
-          ? static_cast<double>(child.turn_value)
-          : static_cast<double>(child.value_sum) / child.visit_count;
+    if (e.det_same_player) {
+      if (child.visit_count > 0) {
+        return (use_live_q && child.has_turn_value)
+            ? static_cast<double>(child.turn_value)
+            : static_cast<double>(child.value_sum) / child.visit_count;
+      }
+    } else if (use_live_q && e.det_single_child && np == 2 &&
+               child.to_play != parent_to_play && child.has_turn_value &&
+               child.visit_count > 0) {
+      return -static_cast<double>(child.turn_value);
     }
   }
-  if (use_turn_max && e.has_turn_q) {
+  if (use_live_q && e.has_turn_q) {
     return static_cast<double>(e.turn_q);
   }
   return static_cast<double>(e.value_sum) / e.visit_count;
@@ -559,6 +568,7 @@ static inline double resolve_live_edge_q(const std::vector<Node>& nodes,
 static void gumbel_sigma_q(const std::vector<Node>& nodes,
                            const Node& node, const GumbelParams& g,
                            double value_clip, bool count_inflight,
+                           bool use_mmd_opp, int np,
                            std::vector<float>* out,
                            std::vector<double>* completed_buf) {
   const size_t n = node.edges.size();
@@ -568,13 +578,15 @@ static void gumbel_sigma_q(const std::vector<Node>& nodes,
   double visited_prior = 0.0;
   double weighted_q = 0.0;
   int max_n = 0;
-  const bool use_dag_share = g.turn_dag_share;
+  const bool use_dag_share = g.turn_dag_share || use_mmd_opp;
   const bool use_turn_max = (g.turn_max_tau > 0.0f && g.turn_max_mix > 0.0f);
+  const bool use_live_q = use_turn_max || use_mmd_opp;
   for (size_t i = 0; i < n; ++i) {
     const Edge& e = node.edges[i];
     max_n = std::max(max_n, e.visit_count + (count_inflight ? e.virtual_loss : 0));
     if (e.visit_count > 0) {
-      const double q = resolve_live_edge_q(nodes, e, use_dag_share, use_turn_max);
+      const double q = resolve_live_edge_q(
+          nodes, e, use_dag_share, use_live_q, node.to_play, np);
       (*completed_buf)[i] = q;
       sum_n += e.visit_count;
       visited_prior += e.prior;
@@ -605,9 +617,11 @@ static void gumbel_sigma_q(const std::vector<Node>& nodes,
 static int gumbel_interior_edge(const std::vector<Node>& nodes,
                                 const Node& node, const GumbelParams& g,
                                 double value_clip,
+                                bool use_mmd_opp, int np,
                                 std::vector<float>& scratch,
                                 std::vector<double>& completed_buf) {
-  gumbel_sigma_q(nodes, node, g, value_clip, true, &scratch, &completed_buf);
+  gumbel_sigma_q(nodes, node, g, value_clip, true, use_mmd_opp, np,
+                 &scratch, &completed_buf);
   const size_t n = node.edges.size();
   double max_z = -std::numeric_limits<double>::infinity();
   int total_n = 0;
@@ -760,6 +774,16 @@ NetMcts::NetMcts(NetMctsConfig cfg) : cfg_(cfg) {
   if (cfg_.root_dirichlet_shaped && cfg_.root_dirichlet_total_alpha <= 0.0f) {
     throw std::invalid_argument(
         "NetMctsConfig: root_dirichlet_shaped requires root_dirichlet_total_alpha > 0");
+  }
+  if (!(std::isfinite(cfg_.opponent_mmd_tau) && cfg_.opponent_mmd_tau > 0.0f)) {
+    throw std::invalid_argument(
+        "NetMctsConfig.opponent_mmd_tau must be a finite value > 0, got " +
+        std::to_string(cfg_.opponent_mmd_tau));
+  }
+  if (!(std::isfinite(cfg_.opponent_mmd_shrink) && cfg_.opponent_mmd_shrink >= 0.0f)) {
+    throw std::invalid_argument(
+        "NetMctsConfig.opponent_mmd_shrink must be a finite value >= 0, got " +
+        std::to_string(cfg_.opponent_mmd_shrink));
   }
   const ISearchAlgorithm& algo = get_search_algorithm(cfg_.search_spec.algorithm);
   algo.validate(cfg_, cfg_.search_spec);
@@ -1285,12 +1309,15 @@ static ActionId run_tree_search(
 
   // Gumbel root state: logits of the raw prior, the Gumbel draw per root
   // action, and the Sequential Halving schedule (one entry per simulation).
-  const bool use_dag_share = gumbel ? gumbel_cfg.turn_dag_share : turn_puct_cfg.turn_dag_share;
+  const bool use_mmd_opp = (cfg_.opponent_selection == OpponentSelection::kMmd);
+  const bool use_dag_share =
+      (gumbel ? gumbel_cfg.turn_dag_share : turn_puct_cfg.turn_dag_share) || use_mmd_opp;
   const float eff_turn_max_tau = gumbel ? gumbel_cfg.turn_max_tau : turn_puct_cfg.turn_max_tau;
   const float eff_turn_max_mix = gumbel ? gumbel_cfg.turn_max_mix : turn_puct_cfg.turn_max_mix;
   const float eff_turn_max_shrink = gumbel ? gumbel_cfg.turn_max_shrink : turn_puct_cfg.turn_max_shrink;
   const bool use_turn_max = (eff_turn_max_tau > 0.0f && eff_turn_max_mix > 0.0f);
-  const bool turn_aware = use_dag_share || use_turn_max;
+  const bool use_live_q = use_turn_max || use_mmd_opp;
+  const bool turn_aware = use_dag_share || use_live_q;
   const bool use_crn_worlds = (!gumbel && turn_puct_cfg.turn_crn_worlds);
   const bool use_collision_flush = (gumbel || turn_puct_cfg.turn_collision_flush);
   const bool track_root_welford = (!gumbel && turn_puct_cfg.turn_root_select == "var_lcb");
@@ -1347,7 +1374,7 @@ static ActionId run_tree_search(
   auto gumbel_root_edge = [&](int sim_index) -> int {
     const int target = gumbel_schedule[static_cast<size_t>(sim_index)];
     gumbel_sigma_q(nodes, nodes[0], gumbel_cfg, cfg_.value_clip, true,
-                   &gumbel_scratch, &gumbel_completed_buf);
+                   use_mmd_opp, np, &gumbel_scratch, &gumbel_completed_buf);
     int best = -1;
     double best_score = -std::numeric_limits<double>::infinity();
     for (size_t i = 0; i < nodes[0].edges.size(); ++i) {
@@ -1385,6 +1412,7 @@ static ActionId run_tree_search(
   // without `use_turn_max`, selection reads live `nodes[e.first_child]` mean
   // directly — zero extra backup work and zero stale cross-path Q.
   std::vector<double> turn_max_q_buf;
+  std::vector<double> mmd_lw_buf;
   auto backup = [&](const std::vector<int>& path_nodes,
                     const std::vector<int>& path_edges,
                     const std::vector<float>& leaf_values,
@@ -1397,12 +1425,49 @@ static ActionId run_tree_search(
       n.visit_count += 1;
       n.value_sum += v;
 
+      const float mean_v = n.value_sum / static_cast<float>(n.visit_count);
+      const bool node_use_mmd = use_mmd_opp && (n.to_play != root_player);
       const bool node_use_turn_max =
           use_turn_max &&
           !(cfg_.opponent_selection == OpponentSelection::kFrozenPrior &&
-            n.to_play != root_player);
-      if (node_use_turn_max) {
-        const float mean_v = n.value_sum / static_cast<float>(n.visit_count);
+            n.to_play != root_player) &&
+          !node_use_mmd;
+      if (node_use_mmd) {
+        if (!n.edges.empty()) {
+          const double v_opp = static_cast<double>(mean_v);
+          const double m0 = static_cast<double>(cfg_.opponent_mmd_shrink);
+          const double inv_tau = 1.0 / static_cast<double>(cfg_.opponent_mmd_tau);
+          const size_t ne = n.edges.size();
+          turn_max_q_buf.resize(ne);
+          mmd_lw_buf.resize(ne);
+          double max_lw = -std::numeric_limits<double>::infinity();
+          for (size_t ei = 0; ei < ne; ++ei) {
+            const Edge& e = n.edges[ei];
+            const double ni = static_cast<double>(e.visit_count);
+            const double q_hat = (e.visit_count > 0)
+                ? resolve_live_edge_q(nodes, e, use_dag_share, use_live_q, n.to_play, np)
+                : v_opp;
+            const double denom = ni + m0;
+            const double q_tilde = (denom > 0.0)
+                ? (ni * q_hat + m0 * v_opp) / denom
+                : v_opp;
+            turn_max_q_buf[ei] = q_tilde;
+            const double lw = std::log(std::max(static_cast<double>(e.prior), 1e-12)) +
+                              (q_tilde - v_opp) * inv_tau;
+            mmd_lw_buf[ei] = lw;
+            if (lw > max_lw) max_lw = lw;
+          }
+          double w_sum = 0.0;
+          double wq_sum = 0.0;
+          for (size_t ei = 0; ei < ne; ++ei) {
+            const double w = std::exp(mmd_lw_buf[ei] - max_lw);
+            w_sum += w;
+            wq_sum += w * turn_max_q_buf[ei];
+          }
+          n.turn_value = (w_sum > 0.0) ? static_cast<float>(wq_sum / w_sum) : mean_v;
+          n.has_turn_value = true;
+        }
+      } else if (node_use_turn_max) {
         bool any_visited_edge = false;
         double max_q = -std::numeric_limits<double>::infinity();
         const double m0 = static_cast<double>(eff_turn_max_shrink);
@@ -1412,7 +1477,8 @@ static ActionId run_tree_search(
           const Edge& e = n.edges[ei];
           if (e.visit_count > 0) {
             any_visited_edge = true;
-            double qe = resolve_live_edge_q(nodes, e, use_dag_share, true);
+            double qe = resolve_live_edge_q(
+                nodes, e, use_dag_share, use_live_q, n.to_play, np);
             if (m0 > 0.0) {
               qe = (static_cast<double>(e.visit_count) * qe + m0 * static_cast<double>(mean_v)) /
                    (static_cast<double>(e.visit_count) + m0);
@@ -1440,6 +1506,20 @@ static ActionId run_tree_search(
           n.turn_value = mean_v;
         }
         n.has_turn_value = true;
+      } else if (use_mmd_opp && n.to_play == root_player) {
+        double vc_sum = 0.0;
+        double vq_sum = 0.0;
+        for (const Edge& e : n.edges) {
+          if (e.visit_count <= 0) continue;
+          const double qe = resolve_live_edge_q(
+              nodes, e, use_dag_share, use_live_q, n.to_play, np);
+          vc_sum += static_cast<double>(e.visit_count);
+          vq_sum += static_cast<double>(e.visit_count) * qe;
+        }
+        if (vc_sum > 0.0) {
+          n.turn_value = static_cast<float>(vq_sum / vc_sum);
+          n.has_turn_value = true;
+        }
       }
 
       if (i > 0) {
@@ -1458,8 +1538,9 @@ static ActionId run_tree_search(
             parent_edge.terminal_loss_visits += 1;
           }
         }
-        if (use_turn_max) {
+        if (use_live_q) {
           if (parent_edge.det_same_player && n.has_turn_value) {
+            parent_edge.turn_q_sum += pv;
             parent_edge.turn_q = n.turn_value;
             parent_edge.has_turn_q = true;
           } else {
@@ -1746,7 +1827,7 @@ static ActionId run_tree_search(
       if (n_eff > 0) {
         if (turn_aware && e.visit_count > 0) {
           const float live_q = static_cast<float>(
-              resolve_live_edge_q(nodes, e, use_dag_share, use_turn_max));
+              resolve_live_edge_q(nodes, e, use_dag_share, use_live_q, node.to_play, np));
           q = (live_q * static_cast<float>(e.visit_count) - static_cast<float>(eff_vl)) /
               static_cast<float>(n_eff);
         } else {
@@ -1839,10 +1920,11 @@ static ActionId run_tree_search(
     // root candidates within the same slice while drawing fresh independent
     // samples across slices even when `wk = slot % K` wraps around world_cap.
     std::mt19937_64 prior_rng;
-    if (cfg_.opponent_selection == OpponentSelection::kFrozenPrior) {
+    if (cfg_.opponent_selection == OpponentSelection::kFrozenPrior || use_mmd_opp) {
       prior_rng.seed(board_ai::rng::derive_subseed(
           parent_seed, "mcts.prior", static_cast<std::uint64_t>(slot)));
     }
+    std::vector<double> mmd_weights_buf;
 
     // Clone tracker so descent-time observe_public_event (below, after
     // each do_action_fast) doesn't pollute the world-shared template.
@@ -1959,14 +2041,65 @@ static ActionId run_tree_search(
           cur_idx != 0 &&
           cfg_.opponent_selection == OpponentSelection::kFrozenPrior &&
           nodes[cur_idx].to_play != root_player;
+      const bool use_mmd_select =
+          cur_idx != 0 &&
+          use_mmd_opp &&
+          nodes[cur_idx].to_play != root_player;
       if (use_frozen_prior) {
         best_edge = sample_index_by_prior(nodes[cur_idx].edges, prior_rng);
+      } else if (use_mmd_select) {
+        const Node& on = nodes[cur_idx];
+        const size_t ne = on.edges.size();
+        const double v_opp = (on.visit_count > 0)
+            ? static_cast<double>(on.value_sum) / static_cast<double>(on.visit_count)
+            : 0.0;
+        const double m0 = static_cast<double>(cfg_.opponent_mmd_shrink);
+        const double inv_tau = 1.0 / static_cast<double>(cfg_.opponent_mmd_tau);
+        mmd_weights_buf.resize(ne);
+        double max_log_w = -std::numeric_limits<double>::infinity();
+        for (size_t ei = 0; ei < ne; ++ei) {
+          const Edge& e_i = on.edges[ei];
+          const double ni = static_cast<double>(e_i.visit_count);
+          const double vl = static_cast<double>(e_i.virtual_loss);
+          const double q_hat = (e_i.visit_count > 0)
+              ? resolve_live_edge_q(nodes, e_i, use_dag_share, use_live_q, on.to_play, np)
+              : v_opp;
+          const double denom = ni + vl + m0;
+          const double q_tilde = (denom > 0.0)
+              ? (ni * q_hat - vl * 1.0 + m0 * v_opp) / denom
+              : v_opp;
+          const double lw = std::log(std::max(static_cast<double>(e_i.prior), 1e-12)) +
+                            (q_tilde - v_opp) * inv_tau;
+          mmd_weights_buf[ei] = lw;
+          if (lw > max_log_w) max_log_w = lw;
+        }
+        double sum_w = 0.0;
+        for (size_t ei = 0; ei < ne; ++ei) {
+          const double w = std::exp(mmd_weights_buf[ei] - max_log_w);
+          mmd_weights_buf[ei] = w;
+          sum_w += w;
+        }
+        if (!std::isfinite(sum_w) || sum_w <= 0.0) {
+          best_edge = sample_index_by_prior(on.edges, prior_rng);
+        } else {
+          std::uniform_real_distribution<double> u01(0.0, sum_w);
+          const double r = u01(prior_rng);
+          double acc = 0.0;
+          best_edge = static_cast<int>(ne) - 1;
+          for (size_t ei = 0; ei < ne; ++ei) {
+            acc += mmd_weights_buf[ei];
+            if (r <= acc) {
+              best_edge = static_cast<int>(ei);
+              break;
+            }
+          }
+        }
       } else if (gumbel) {
         best_edge = cur_idx == 0
             ? gumbel_root_edge(sim)
             : gumbel_interior_edge(nodes, nodes[cur_idx], gumbel_cfg,
-                                   cfg_.value_clip, gumbel_scratch,
-                                   gumbel_completed_buf);
+                                   cfg_.value_clip, use_mmd_opp, np,
+                                   gumbel_scratch, gumbel_completed_buf);
       } else if (cur_idx == 0) {
         best_edge = (preselected_root_edge >= 0)
             ? preselected_root_edge
@@ -2096,6 +2229,7 @@ static ActionId run_tree_search(
               (nodes[next_idx].to_play == nodes[cur_idx].to_play);
         } else if (traversed_edge.first_child != next_idx) {
           traversed_edge.det_same_player = false;
+          traversed_edge.det_single_child = false;
         }
       }
       if (in_root_turn) {
@@ -2189,7 +2323,7 @@ static ActionId run_tree_search(
   bool custom_root_select = false;
   if (gumbel) {
     gumbel_sigma_q(nodes, root_node, gumbel_cfg, cfg_.value_clip, false,
-                   &gumbel_scratch, &gumbel_completed_buf);
+                   use_mmd_opp, np, &gumbel_scratch, &gumbel_completed_buf);
     double best_score = -std::numeric_limits<double>::infinity();
     std::vector<double> z(root_node.edges.size());
     for (size_t i = 0; i < root_node.edges.size(); ++i) {
@@ -2215,7 +2349,8 @@ static ActionId run_tree_search(
     for (size_t i = 0; i < root_node.edges.size(); ++i) {
       const Edge& e = root_node.edges[i];
       if (e.visit_count < min_q_visits) continue;
-      const double q_i = resolve_live_edge_q(nodes, e, use_dag_share, use_turn_max);
+      const double q_i = resolve_live_edge_q(
+          nodes, e, use_dag_share, use_live_q, root_node.to_play, np);
       double sc = q_i;
       if (mode == "lcb") {
         sc = q_i - static_cast<double>(turn_puct_cfg.turn_lcb_z) /
@@ -2245,7 +2380,7 @@ static ActionId run_tree_search(
         8, std::min(best_visit / 2, std::max(cfg_.world_cap, best_visit / 64)));
     auto edge_q = [&](const Edge& e) -> double {
       return turn_aware
-          ? resolve_live_edge_q(nodes, e, use_dag_share, use_turn_max)
+          ? resolve_live_edge_q(nodes, e, use_dag_share, use_live_q, root_node.to_play, np)
           : (static_cast<double>(e.value_sum) / static_cast<double>(e.visit_count));
     };
     const Edge& cur = root_node.edges[static_cast<size_t>(best_edge)];
@@ -2329,17 +2464,11 @@ static ActionId run_tree_search(
     float q = 0.0f;
     if (best.visit_count > 0) {
       q = turn_aware
-          ? static_cast<float>(resolve_live_edge_q(nodes, best, use_dag_share, use_turn_max))
+          ? static_cast<float>(resolve_live_edge_q(
+                nodes, best, use_dag_share, use_live_q, root_node.to_play, np))
           : (best.value_sum / static_cast<float>(best.visit_count));
     }
     stats->best_action_value = static_cast<double>(clip_value(q, cfg_.value_clip));
-    stats->root_values.resize(static_cast<size_t>(np));
-    if (best.visit_count > 0) {
-      const auto& rev = root_edge_values[static_cast<size_t>(best_edge)];
-      for (int p = 0; p < np; ++p) {
-        stats->root_values[static_cast<size_t>(p)] = rev[static_cast<size_t>(p)] / best.visit_count;
-      }
-    }
     stats->root_edge_values.resize(root_node.edges.size());
     for (size_t ei = 0; ei < root_node.edges.size(); ++ei) {
       auto& out = stats->root_edge_values[ei];
@@ -2350,7 +2479,20 @@ static ActionId run_tree_search(
         for (int p = 0; p < np; ++p) {
           out[static_cast<size_t>(p)] = rev[static_cast<size_t>(p)] / vc;
         }
+        if (use_mmd_opp && np == 2) {
+          const double live_q = std::clamp(
+              resolve_live_edge_q(nodes, root_node.edges[ei], use_dag_share,
+                                  use_live_q, root_node.to_play, np),
+              -static_cast<double>(cfg_.value_clip),
+              static_cast<double>(cfg_.value_clip));
+          out[static_cast<size_t>(root_player)] = live_q;
+          out[static_cast<size_t>(1 - root_player)] = -live_q;
+        }
       }
+    }
+    stats->root_values.assign(static_cast<size_t>(np), 0.0);
+    if (best.visit_count > 0) {
+      stats->root_values = stats->root_edge_values[static_cast<size_t>(best_edge)];
     }
     const int child_idx = root_node.edges[static_cast<size_t>(best_edge)].child;
     if (child_idx >= 0 && child_idx < static_cast<int>(nodes.size()) &&
@@ -2374,7 +2516,7 @@ static ActionId run_tree_search(
       if (gumbel && !child_uses_frozen_prior) {
         std::vector<float> child_sigma;
         gumbel_sigma_q(nodes, child_node, gumbel_cfg, cfg_.value_clip, false,
-                       &child_sigma, &gumbel_completed_buf);
+                       use_mmd_opp, np, &child_sigma, &gumbel_completed_buf);
         double best_cscore = -std::numeric_limits<double>::infinity();
         bool any_visited = false;
         for (const Edge& ce : child_node.edges) {
@@ -2442,7 +2584,8 @@ class GumbelSearchAlgorithm final : public ISearchAlgorithm {
           "(Sequential Halving schedules it up front); time_limit_ms must be 0");
     }
     if (cfg.opponent_selection != OpponentSelection::kPuct &&
-        cfg.opponent_selection != OpponentSelection::kFrozenPrior) {
+        cfg.opponent_selection != OpponentSelection::kFrozenPrior &&
+        cfg.opponent_selection != OpponentSelection::kMmd) {
       throw std::invalid_argument(
           "NetMctsConfig: invalid opponent_selection for algorithm=gumbel");
     }
@@ -2482,7 +2625,8 @@ class TurnGumbelSearchAlgorithm final : public ISearchAlgorithm {
           "NetMctsConfig: algorithm=turn_gumbel needs a fixed simulation budget; time_limit_ms must be 0");
     }
     if (cfg.opponent_selection != OpponentSelection::kPuct &&
-        cfg.opponent_selection != OpponentSelection::kFrozenPrior) {
+        cfg.opponent_selection != OpponentSelection::kFrozenPrior &&
+        cfg.opponent_selection != OpponentSelection::kMmd) {
       throw std::invalid_argument(
           "NetMctsConfig: invalid opponent_selection for algorithm=turn_gumbel");
     }

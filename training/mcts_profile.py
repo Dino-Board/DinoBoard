@@ -51,7 +51,7 @@ from .search_schema import validate_search_dict as _validate_search_dict
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
-_VALID_OPPONENT_SELECTION = {"puct", "prior"}
+_VALID_OPPONENT_SELECTION = {"puct", "prior", "mmd"}
 
 _TRAIN_PROFILE_NAMES = ("selfplay", "eval")
 _WEB_PROFILE_NAMES = ("web_expert", "web_casual", "analysis")
@@ -442,6 +442,58 @@ def _validate_search_block(name: str, game_id: str, search: Any) -> dict[str, An
     )
 
 
+def _parse_mmd_float(token: str, field: str, full_spec: str, where: str) -> float:
+    if not token or any(ch.isspace() for ch in token) or "_" in token:
+        raise ValueError(
+            f"{where}: opponent_selection {full_spec!r} has invalid {field} {token!r}."
+        )
+    try:
+        val = float(token)
+    except ValueError as exc:
+        raise ValueError(
+            f"{where}: opponent_selection {full_spec!r} has invalid {field} {token!r}."
+        ) from exc
+    if not math.isfinite(val):
+        raise ValueError(
+            f"{where}: opponent_selection {full_spec!r} has non-finite {field} {token!r}."
+        )
+    return val
+
+
+def validate_opponent_selection(value: Any, *, where: str = "opponent_selection") -> str:
+    """Validate `opponent_selection` ('puct', 'prior', 'mmd', 'mmd:<tau>', or 'mmd:<tau>:<shrink>')."""
+    if not isinstance(value, str):
+        raise ValueError(
+            f"{where}: opponent_selection must be a string, got {value!r}."
+        )
+    if value in _VALID_OPPONENT_SELECTION:
+        return value
+    if value.startswith("mmd:"):
+        rest = value[4:]
+        parts = rest.split(":")
+        if len(parts) > 2:
+            raise ValueError(
+                f"{where}: opponent_selection {value!r} has too many ':' segments "
+                f"(expected 'mmd:<tau>' or 'mmd:<tau>:<shrink>')."
+            )
+        tau = _parse_mmd_float(parts[0], "tau", value, where)
+        if not (tau > 0.0):
+            raise ValueError(
+                f"{where}: opponent_selection {value!r} requires tau > 0, got {tau!r}."
+            )
+        if len(parts) == 2:
+            shrink = _parse_mmd_float(parts[1], "shrink", value, where)
+            if not (shrink >= 0.0):
+                raise ValueError(
+                    f"{where}: opponent_selection {value!r} requires shrink >= 0, got {shrink!r}."
+                )
+        return value
+    raise ValueError(
+        f"{where}: opponent_selection must be one of {sorted(_VALID_OPPONENT_SELECTION)} "
+        f"or 'mmd:<tau>' / 'mmd:<tau>:<shrink>', got {value!r}."
+    )
+
+
 def _validate_resolved(name: str, game_id: str, merged: dict[str, Any]) -> None:
     if int(merged["world_cap"]) < 0:
         raise ValueError(
@@ -499,11 +551,10 @@ def _validate_resolved(name: str, game_id: str, merged: dict[str, Any]) -> None:
         raise ValueError(
             f"profile {name!r} for game {game_id!r}: root_policy_temperature.halflife_plies "
             f"must be > 0 when initial != final (and never negative), got {rpt_halflife!r}.")
-    if merged["opponent_selection"] not in _VALID_OPPONENT_SELECTION:
-        raise ValueError(
-            f"profile {name!r} for game {game_id!r}: opponent_selection must be "
-            f"one of {sorted(_VALID_OPPONENT_SELECTION)}, got "
-            f"{merged['opponent_selection']!r}.")
+    validate_opponent_selection(
+        merged["opponent_selection"],
+        where=f"profile {name!r} for game {game_id!r}",
+    )
     if merged["tail_solve_enabled"]:
         meta = dinoboard_engine.game_metadata(game_id)
         if not meta["has_tail_solve_trigger"]:

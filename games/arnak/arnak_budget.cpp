@@ -135,8 +135,11 @@ bool solve_travel(VirtualPool& pool, bool commit, const TravelVec& raw_req, int 
     if (gid < 0 || gid >= kNumGuardians) continue;
     const auto boon = gspecs[static_cast<std::size_t>(gid)].boon;
     TravelVec tv{};
-    if (boon == GuardianBoon::kTravelPlane) tv[3] = 1;
-    else if (boon == GuardianBoon::kTravelBoat) tv[2] = 1;
+    if (boon == GuardianBoon::kTravelPlane ||
+        (pool.s->ocarina_active[pool.p] != 0 &&
+         (boon == GuardianBoon::kTravelBoat || boon == GuardianBoon::kTravelCar))) {
+      tv[3] = 1;
+    } else if (boon == GuardianBoon::kTravelBoat) tv[2] = 1;
     else if (boon == GuardianBoon::kTravelCar) tv[1] = 1;
     else continue;
     cands.push_back({TravelCand::kBoon, i, tv, 0.25f});
@@ -340,7 +343,7 @@ CardPlayMeta eval_card_meta(const ArnakStateData& s, int p, int cid) noexcept {
       break;
     case 17:
     case 65: m.gain[kResTab] = 2; break;
-    case 18: m.gain[kResTab] = 2; m.direct_vp = 0.8f; break;
+    case 18: m.gain[kResTab] = 1; m.direct_vp = 0.8f; break;
     case 19: m.gain[kResComp] = 1; m.direct_vp = 0.8f; break;
     case 20: m.needs_fodder = true; m.gain[kResJew] = 1; break;
     case 22: m.draws = 1; m.gain[kResCoin] = 1; m.gain[kResComp] = 1; m.direct_vp = 0.8f; break;
@@ -389,9 +392,9 @@ CardPlayMeta eval_card_meta(const ArnakStateData& s, int p, int cid) noexcept {
     case 53: m.needs_worker = true; m.feasible = has_unocc_camp; m.direct_vp = 2.0f; break;
     case 54: m.direct_vp = 2.0f; break;
     case 55: m.gain[kResArr] = 1; m.direct_vp = 0.8f; break;
-    case 56: m.gain[kResCoin] = 3; m.direct_vp = 1.5f; break;
-    case 57:
-    case 58: m.direct_vp = 1.5f; break;
+    case 56: m.gain[kResCoin] = 3; m.direct_vp = 1.2f; break;
+    case 57: m.gain[kResCoin] = 1; m.direct_vp = 1.5f; break;
+    case 58: m.gain[kResCoin] = 2; m.direct_vp = 1.5f; break;
     case 59: m.needs_fodder = true; m.direct_vp = 1.8f; break;
     case 60: m.fear_cost = 1; m.gain[kResCoin] = 1; m.gain[kResTab] = 3; break;
     case 61:
@@ -1367,8 +1370,11 @@ ArnakBudgetedRealizability compute_budgeted_realizability(
     const int gid = s.player_guardians[player][i];
     if (gid >= 0 && gid < kNumGuardians) {
       const auto boon = gspecs[static_cast<std::size_t>(gid)].boon;
-      if (boon == GuardianBoon::kTravelPlane) ++out.remaining_virtual_travel[3];
-      else if (boon == GuardianBoon::kTravelBoat) ++out.remaining_virtual_travel[2];
+      if (boon == GuardianBoon::kTravelPlane ||
+          (s.ocarina_active[player] != 0 &&
+           (boon == GuardianBoon::kTravelBoat || boon == GuardianBoon::kTravelCar))) {
+        ++out.remaining_virtual_travel[3];
+      } else if (boon == GuardianBoon::kTravelBoat) ++out.remaining_virtual_travel[2];
       else if (boon == GuardianBoon::kTravelCar) ++out.remaining_virtual_travel[1];
     }
   }

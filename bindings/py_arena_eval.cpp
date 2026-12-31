@@ -92,6 +92,8 @@ py::dict run_arena_match_py(
   std::vector<int> sc_world_cap(n_seats, 0);
   std::vector<double> sc_temperature(n_seats, temperature);
   std::vector<std::string> sc_opponent_selection(n_seats, "puct");
+  std::vector<float> sc_opp_mmd_tau(n_seats, 0.20f);
+  std::vector<float> sc_opp_mmd_shrink(n_seats, 4.0f);
   std::vector<int> sc_tail_solve(n_seats, 0);
   std::vector<int> sc_ts_depth(n_seats, tail_solve_depth_limit);
   std::vector<std::int64_t> sc_ts_budget(n_seats, tail_solve_node_budget);
@@ -123,6 +125,12 @@ py::dict run_arena_match_py(
       if (d.contains("uct2_arrival_visits")) sc_uct2_arrival_visits[i] = require_bool(d["uct2_arrival_visits"], "uct2_arrival_visits");
       if (d.contains("temperature")) sc_temperature[i] = d["temperature"].cast<double>();
       if (d.contains("opponent_selection")) sc_opponent_selection[i] = d["opponent_selection"].cast<std::string>();
+      if (d.contains("opponent_mmd_tau") && !d["opponent_mmd_tau"].is_none()) {
+        sc_opp_mmd_tau[i] = d["opponent_mmd_tau"].cast<float>();
+      }
+      if (d.contains("opponent_mmd_shrink") && !d["opponent_mmd_shrink"].is_none()) {
+        sc_opp_mmd_shrink[i] = d["opponent_mmd_shrink"].cast<float>();
+      }
       if (d.contains("tail_solve_enabled")) sc_tail_solve[i] = d["tail_solve_enabled"].cast<bool>() ? 1 : 0;
       if (d.contains("tail_solve_depth_limit")) sc_ts_depth[i] = d["tail_solve_depth_limit"].cast<int>();
       if (d.contains("tail_solve_node_budget")) sc_ts_budget[i] = d["tail_solve_node_budget"].cast<std::int64_t>();
@@ -151,13 +159,14 @@ py::dict run_arena_match_py(
       sc_safe_mode[i] = safe_mode;
     }
   }
-  py::gil_scoped_release release;
-
   std::vector<search::OpponentSelection> opp_sel_per_player;
   opp_sel_per_player.reserve(n_seats);
-  for (const auto& s : sc_opponent_selection) {
-    opp_sel_per_player.push_back(parse_opponent_selection(s));
+  for (size_t i = 0; i < n_seats; ++i) {
+    opp_sel_per_player.push_back(parse_opponent_selection_spec(
+        sc_opponent_selection[i], &sc_opp_mmd_tau[i], &sc_opp_mmd_shrink[i]));
+    validate_opponent_mmd_params(sc_opp_mmd_tau[i], sc_opp_mmd_shrink[i]);
   }
+  py::gil_scoped_release release;
 
   auto bundle = GameRegistry::instance().create_game(game_id, seed);
   if (!belief_model_path.empty()) bundle.belief_model_path = belief_model_path;
@@ -204,6 +213,8 @@ py::dict run_arena_match_py(
     cfg.uct2_arrival_visits = sc_uct2_arrival_visits[i];
     cfg.temperature = sc_temperature[i];
     cfg.opponent_selection = opp_sel_per_player[i];
+    cfg.opponent_mmd_tau = sc_opp_mmd_tau[i];
+    cfg.opponent_mmd_shrink = sc_opp_mmd_shrink[i];
     cfg.safe_mode = sc_safe_mode[i];
     cfg.top_k = sc_top_k[i];
     cfg.time_limit_ms = sc_search[i].time_limit_ms;
@@ -234,38 +245,40 @@ py::dict run_arena_match_py(
   IBeliefTracker* arena_bt = bundle.belief_tracker.get();
   const size_t n_eval = eval_ptrs.size();
 
-  // Per-seat belief evaluators: dedup by path so seats sharing the same
-  // belief model share one ORT session.
+  // Per-seat belief evaluators & feature extractors: dedup sessions by path,
+  // and route each seat's belief extractor via its encoder_variant bundle so
+  // mixed V1/V2 benchmarks feed each seat's belief ONNX its matching dim.
   std::unordered_map<std::string, std::unique_ptr<infer::OnnxBeliefEvaluator>>
       belief_eval_by_path;
   std::vector<const IBeliefEvaluator*> per_seat_belief_evals(n_seats, nullptr);
+  std::vector<const IBeliefFeatureExtractor*> per_seat_belief_extractors(
+      n_seats, nullptr);
   const IBeliefFeatureExtractor* belief_extractor_ptr = nullptr;
-  if (bundle.belief_feature_extractor) {
-    for (size_t i = 0; i < n_seats; ++i) {
-      const auto& bp = sc_belief_paths[i];
-      if (bp.empty()) continue;
-      auto it = belief_eval_by_path.find(bp);
-      if (it != belief_eval_by_path.end()) {
-        per_seat_belief_evals[i] = it->second.get();
-      } else {
-        auto ev = std::make_unique<infer::OnnxBeliefEvaluator>(bp);
-        if (!ev->is_ready()) {
-          py::gil_scoped_acquire acquire;
-          throw std::runtime_error(
-              "run_arena_match: failed to load belief model '" + bp +
-              "' for seat " + std::to_string(i) + ": " + ev->last_error());
-        }
-        per_seat_belief_evals[i] = ev.get();
-        belief_eval_by_path.emplace(bp, std::move(ev));
+  for (size_t i = 0; i < n_seats; ++i) {
+    const std::string& evar = sc_encoder_variants[i];
+    const IBeliefFeatureExtractor* seat_ext =
+        (evar.empty() || evar == game_id)
+            ? bundle.belief_feature_extractor.get()
+            : extra_encoder_bundles.at(evar).belief_feature_extractor.get();
+    per_seat_belief_extractors[i] = seat_ext;
+    if (!seat_ext) continue;
+    const auto& bp = sc_belief_paths[i];
+    if (bp.empty()) continue;
+    auto it = belief_eval_by_path.find(bp);
+    if (it != belief_eval_by_path.end()) {
+      per_seat_belief_evals[i] = it->second.get();
+    } else {
+      auto ev = std::make_unique<infer::OnnxBeliefEvaluator>(bp);
+      if (!ev->is_ready()) {
+        py::gil_scoped_acquire acquire;
+        throw std::runtime_error(
+            "run_arena_match: failed to load belief model '" + bp +
+            "' for seat " + std::to_string(i) + ": " + ev->last_error());
       }
+      per_seat_belief_evals[i] = ev.get();
+      belief_eval_by_path.emplace(bp, std::move(ev));
     }
-    // Activate belief_extractor if at least one seat has a belief evaluator.
-    for (size_t i = 0; i < n_seats; ++i) {
-      if (per_seat_belief_evals[i]) {
-        belief_extractor_ptr = bundle.belief_feature_extractor.get();
-        break;
-      }
-    }
+    if (!belief_extractor_ptr) belief_extractor_ptr = seat_ext;
   }
 
   auto pp = create_per_seat_bundles(game_id, seed, bundle.state->num_players());
@@ -283,7 +296,8 @@ py::dict run_arena_match_py(
       bundle.public_state_applier,
       bundle.events_only_extractor,
       belief_extractor_ptr,
-      per_seat_belief_evals);
+      per_seat_belief_evals,
+      per_seat_belief_extractors);
 
   py::gil_scoped_acquire acquire;
   py::dict out;
@@ -357,6 +371,9 @@ py::dict run_concurrent_arena_batch_py(
     std::vector<bool> seat_uct2_arrival_visits;
     std::vector<double> seat_temperature;
     std::vector<std::string> seat_opp_selection;
+    std::vector<search::OpponentSelection> seat_opp_selection_parsed;
+    std::vector<float> seat_opp_mmd_tau;
+    std::vector<float> seat_opp_mmd_shrink;
     std::vector<int> seat_tail_solve;
     std::vector<int> seat_ts_depth;
     std::vector<std::int64_t> seat_ts_budget;
@@ -408,6 +425,9 @@ py::dict run_concurrent_arena_batch_py(
     td.seat_uct2_arrival_visits.resize(n_seats, true);
     td.seat_temperature.resize(n_seats, 0.0);
     td.seat_opp_selection.resize(n_seats, "puct");
+    td.seat_opp_selection_parsed.resize(n_seats, search::OpponentSelection::kPuct);
+    td.seat_opp_mmd_tau.resize(n_seats, 0.20f);
+    td.seat_opp_mmd_shrink.resize(n_seats, 4.0f);
     td.seat_tail_solve.resize(n_seats, 0);
     td.seat_ts_depth.resize(n_seats, 5);
     td.seat_ts_budget.resize(n_seats, 10000000LL);
@@ -454,6 +474,18 @@ py::dict run_concurrent_arena_batch_py(
       }
       if (d.contains("temperature")) td.seat_temperature[i] = d["temperature"].cast<double>();
       if (d.contains("opponent_selection")) td.seat_opp_selection[i] = d["opponent_selection"].cast<std::string>();
+      if (d.contains("opponent_mmd_tau") && !d["opponent_mmd_tau"].is_none()) {
+        td.seat_opp_mmd_tau[i] = d["opponent_mmd_tau"].cast<float>();
+      }
+      if (d.contains("opponent_mmd_shrink") && !d["opponent_mmd_shrink"].is_none()) {
+        td.seat_opp_mmd_shrink[i] = d["opponent_mmd_shrink"].cast<float>();
+      }
+      td.seat_opp_selection_parsed[i] = parse_opponent_selection_spec(
+          td.seat_opp_selection[i],
+          &td.seat_opp_mmd_tau[i],
+          &td.seat_opp_mmd_shrink[i]);
+      validate_opponent_mmd_params(
+          td.seat_opp_mmd_tau[i], td.seat_opp_mmd_shrink[i]);
       if (d.contains("tail_solve_enabled")) td.seat_tail_solve[i] = d["tail_solve_enabled"].cast<bool>() ? 1 : 0;
       if (d.contains("tail_solve_depth_limit")) td.seat_ts_depth[i] = d["tail_solve_depth_limit"].cast<int>();
       if (d.contains("tail_solve_node_budget")) td.seat_ts_budget[i] = d["tail_solve_node_budget"].cast<std::int64_t>();
@@ -532,7 +564,11 @@ py::dict run_concurrent_arena_batch_py(
 
   // Belief evaluators: dedup belief_model_path across tasks too.
   std::unordered_map<std::string, std::unique_ptr<infer::BatchedBeliefEvaluator>> belief_evals;
-  if (master.belief_feature_extractor) {
+  bool any_belief_extractor = static_cast<bool>(master.belief_feature_extractor);
+  for (const auto& kv : extra_encoder_bundles) {
+    if (kv.second.belief_feature_extractor) any_belief_extractor = true;
+  }
+  if (any_belief_extractor) {
     try {
       for (const auto& bp : all_belief_paths) {
         if (bp.empty()) continue;
@@ -588,7 +624,9 @@ py::dict run_concurrent_arena_batch_py(
           cfg.fpu_reduction = td.seat_fpu_reduction[i];
           cfg.uct2_arrival_visits = td.seat_uct2_arrival_visits[i];
           cfg.temperature = td.seat_temperature[i];
-          cfg.opponent_selection = parse_opponent_selection(td.seat_opp_selection[i]);
+          cfg.opponent_selection = td.seat_opp_selection_parsed[i];
+          cfg.opponent_mmd_tau = td.seat_opp_mmd_tau[i];
+          cfg.opponent_mmd_shrink = td.seat_opp_mmd_shrink[i];
           cfg.safe_mode = td.seat_safe_mode[i];
           cfg.top_k = td.seat_top_k[i];
           cfg.leaf_batch_size = td.seat_leaf_batch[i];
@@ -605,18 +643,26 @@ py::dict run_concurrent_arena_batch_py(
           player_configs.push_back(cfg);
         }
 
-        // Per-seat belief evaluators routed via the shared belief pool.
+        // Per-seat belief evaluators & feature extractors routed via the shared
+        // belief pool and per-seat encoder_variant bundles.
         std::vector<const IBeliefEvaluator*> per_seat_belief_evals(n_seats, nullptr);
+        std::vector<const IBeliefFeatureExtractor*> per_seat_belief_extractors(
+            n_seats, nullptr);
         const IBeliefFeatureExtractor* belief_extractor_ptr = nullptr;
-        if (bundle.belief_feature_extractor) {
-          for (size_t i = 0; i < n_seats; ++i) {
-            const auto& bp = td.seat_belief_paths[i];
-            if (bp.empty()) continue;
-            auto it = belief_evals.find(bp);
-            if (it != belief_evals.end()) {
-              per_seat_belief_evals[i] = it->second.get();
-              belief_extractor_ptr = bundle.belief_feature_extractor.get();
-            }
+        for (size_t i = 0; i < n_seats; ++i) {
+          const std::string& evar = td.seat_encoder_variants[i];
+          const IBeliefFeatureExtractor* seat_ext =
+              (evar.empty() || evar == game_id)
+                  ? bundle.belief_feature_extractor.get()
+                  : extra_encoder_bundles.at(evar).belief_feature_extractor.get();
+          per_seat_belief_extractors[i] = seat_ext;
+          if (!seat_ext) continue;
+          const auto& bp = td.seat_belief_paths[i];
+          if (bp.empty()) continue;
+          auto it = belief_evals.find(bp);
+          if (it != belief_evals.end()) {
+            per_seat_belief_evals[i] = it->second.get();
+            if (!belief_extractor_ptr) belief_extractor_ptr = seat_ext;
           }
         }
 
@@ -633,7 +679,8 @@ py::dict run_concurrent_arena_batch_py(
             bundle.public_state_applier,
             bundle.events_only_extractor,
             belief_extractor_ptr,
-            per_seat_belief_evals);
+            per_seat_belief_evals,
+            per_seat_belief_extractors);
       } catch (...) {
         errors[idx] = std::current_exception();
       }
@@ -719,8 +766,14 @@ py::dict run_constrained_eval_vs_heuristic_py(
     int top_k,
     int max_game_plies,
     std::optional<float> fpu_reduction,
-    bool uct2_arrival_visits) {
-  const auto opp_sel = parse_opponent_selection(opponent_selection);
+    bool uct2_arrival_visits,
+    float opponent_mmd_tau = 0.20f,
+    float opponent_mmd_shrink = 4.0f) {
+  float mmd_tau = opponent_mmd_tau;
+  float mmd_shrink = opponent_mmd_shrink;
+  const auto opp_sel = parse_opponent_selection_spec(
+      opponent_selection, &mmd_tau, &mmd_shrink);
+  validate_opponent_mmd_params(mmd_tau, mmd_shrink);
   py::gil_scoped_release release;
 
   auto bundle = GameRegistry::instance().create_game(game_id, seed);
@@ -777,6 +830,8 @@ py::dict run_constrained_eval_vs_heuristic_py(
       mcts_cfg.fpu_reduction = fpu_reduction;
       mcts_cfg.uct2_arrival_visits = uct2_arrival_visits;
       mcts_cfg.opponent_selection = opp_sel;
+      mcts_cfg.opponent_mmd_tau = mmd_tau;
+      mcts_cfg.opponent_mmd_shrink = mmd_shrink;
       mcts_cfg.safe_mode = safe_mode;
       mcts_cfg.top_k = top_k;
       if (trackers.active()) mcts_cfg.root_belief_tracker = trackers.get(cp);
@@ -918,7 +973,9 @@ py::dict run_concurrent_eval_vs_heuristic_batch_py(
     int leaf_batch_size,
     std::optional<float> fpu_reduction,
     bool uct2_arrival_visits,
-    const py::dict& search_options) {
+    const py::dict& search_options,
+    float opponent_mmd_tau = 0.20f,
+    float opponent_mmd_shrink = 4.0f) {
   if (tasks.empty()) {
     throw std::invalid_argument(
         "run_concurrent_eval_vs_heuristic_batch: tasks must not be empty");
@@ -945,7 +1002,11 @@ py::dict run_concurrent_eval_vs_heuristic_batch_py(
         "run_concurrent_eval_vs_heuristic_batch: model_path must not be empty");
   }
 
-  const auto opp_sel = parse_opponent_selection(opponent_selection);
+  float mmd_tau = opponent_mmd_tau;
+  float mmd_shrink = opponent_mmd_shrink;
+  const auto opp_sel = parse_opponent_selection_spec(
+      opponent_selection, &mmd_tau, &mmd_shrink);
+  validate_opponent_mmd_params(mmd_tau, mmd_shrink);
 
   // Pre-extract per-task (seed, model_is_player) under the GIL.
   struct TaskData {
@@ -1122,6 +1183,8 @@ py::dict run_concurrent_eval_vs_heuristic_batch_py(
             mcts_cfg.fpu_reduction = fpu_reduction;
             mcts_cfg.uct2_arrival_visits = uct2_arrival_visits;
             mcts_cfg.opponent_selection = opp_sel;
+            mcts_cfg.opponent_mmd_tau = mmd_tau;
+            mcts_cfg.opponent_mmd_shrink = mmd_shrink;
             mcts_cfg.safe_mode = safe_mode;
             mcts_cfg.top_k = top_k;
             mcts_cfg.leaf_batch_size = leaf_batch_size;
@@ -1413,7 +1476,9 @@ void register_arena_eval_bindings(py::module_& m) {
       py::arg("leaf_batch_size") = 1,
       py::arg("fpu_reduction") = py::none(),
       py::arg("uct2_arrival_visits").noconvert() = true,
-      py::arg("search") = py::dict());
+      py::arg("search") = py::dict(),
+      py::arg("opponent_mmd_tau") = 0.20f,
+      py::arg("opponent_mmd_shrink") = 4.0f);
 
   m.def("run_constrained_eval_vs_heuristic", &run_constrained_eval_vs_heuristic_py,
       py::arg("game_id"),
@@ -1437,7 +1502,9 @@ void register_arena_eval_bindings(py::module_& m) {
       py::arg("top_k") = 0,
       py::arg("max_game_plies") = 500,
       py::arg("fpu_reduction") = py::none(),
-      py::arg("uct2_arrival_visits").noconvert() = true);
+      py::arg("uct2_arrival_visits").noconvert() = true,
+      py::arg("opponent_mmd_tau") = 0.20f,
+      py::arg("opponent_mmd_shrink") = 4.0f);
 
   m.def("run_heuristic_episode", &run_heuristic_episode_py,
       py::arg("game_id"),

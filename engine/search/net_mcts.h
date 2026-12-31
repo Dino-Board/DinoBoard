@@ -40,9 +40,13 @@ namespace board_ai::search {
 // are unaffected (and turn_max softmax-max backup is automatically suppressed
 // on frozen-prior opponent nodes since they sample from prior rather than
 // maximizing).
+// kMmd: KL-regularized Mirror Descent / MMD opponent selection (with visit
+// shrinkage toward V_opp). Keeps low-prior noisy traps near prior while
+// swiftly escalating multi-step opponent combos and backing up MMD value.
 enum class OpponentSelection {
   kPuct = 0,
   kFrozenPrior = 1,
+  kMmd = 2,
 };
 
 // Search algorithms are registered behind ISearchAlgorithm (search_algorithm.h)
@@ -238,6 +242,9 @@ struct NetMctsConfig {
 
   // See OpponentSelection comment above. Default kPuct.
   OpponentSelection opponent_selection = OpponentSelection::kPuct;
+  // KL-regularization temperature (> 0) and visit shrinkage (>= 0) for kMmd.
+  float opponent_mmd_tau = 0.20f;
+  float opponent_mmd_shrink = 4.0f;
 
   // Top-k action selection: after MCTS, only the k actions with the most
   // visits participate in the temperature-weighted sample. 0 = no limit

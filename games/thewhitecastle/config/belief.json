@@ -5,13 +5,13 @@
   "num_tokens": 56,
   "token_dim": 40,
   "prefix_card_pool": true,
-  "d_model": 288,
-  "num_layers": 8,
+  "d_model": 192,
+  "num_layers": 4,
   "num_heads": 6,
-  "ffn_dim": 672,
+  "ffn_dim": 448,
   "head": [
-    288,
-    288
+    192,
+    192
   ],
   "activation": "relu",
   "training": {

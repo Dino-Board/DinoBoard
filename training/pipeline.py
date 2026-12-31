@@ -80,12 +80,14 @@ from .model import (
     convert_onnx_fp16,
     create_belief_model_from_config,
     create_model_from_config,
+    export_belief_encoder_onnx,
     export_belief_onnx,
+    export_belief_step_onnx,
     export_onnx,
     padded_token_count,
 )
 from .on_policy_runtime import resolve_amp_mode
-from .opponent_pool import OpponentPool, format_pool_step, parse_pool_config
+from .opponent_pool import OpponentPool, SeatIngestConfig, format_pool_step, parse_pool_config
 from .optimizer import (
     _LEGACY_GROUP_NAMES,
     _OPTIMIZER_KEYS,
@@ -284,7 +286,12 @@ def _forward_az_losses(
         policy_logits = policy_logits.masked_fill(legal_mask == 0, -1e9)
 
     value_loss = torch.nn.functional.mse_loss(value_pred, value_targets)
-    policy_loss = -(policy_targets * torch.nn.functional.log_softmax(policy_logits, dim=-1)).sum(dim=-1).mean()
+    has_policy = policy_targets.sum(dim=-1) > 0.5
+    ce_rows = -(policy_targets * torch.nn.functional.log_softmax(policy_logits, dim=-1)).sum(dim=-1)
+    if has_policy.any():
+        policy_loss = ce_rows[has_policy].mean()
+    else:
+        policy_loss = policy_logits.sum() * 0.0
     loss = policy_loss + value_loss
     score_loss = None
     if score_head is not None:
@@ -397,6 +404,187 @@ def score_margin_targets(final_scores: list[float], player: int, num_players: in
     return rotate_z_values(margins, player, num_players)
 
 
+def resolve_buffer_load_path(resume_from: str | Path, filename: str) -> Path:
+    """Resolve replay/belief buffer path on resume (DINO_BUFFER_DIR first, then resume_from)."""
+    env_dir = os.environ.get("DINO_BUFFER_DIR", "").strip()
+    if env_dir:
+        env_path = Path(env_dir) / filename
+        if env_path.exists():
+            return env_path
+    return Path(resume_from) / filename
+
+
+def resolve_buffer_save_path(output_dir: Path, filename: str, *, mkdir: bool = False) -> Path:
+    """Resolve replay/belief buffer path on graceful stop (auto-mkdir DINO_BUFFER_DIR)."""
+    env_dir = os.environ.get("DINO_BUFFER_DIR", "").strip()
+    base = Path(env_dir) if env_dir else output_dir
+    if mkdir and env_dir:
+        base.mkdir(parents=True, exist_ok=True)
+    return base / filename
+
+
+def ingest_pv_episodes(
+    episodes: list[dict[str, Any]],
+    replay_buffer: deque,
+    *,
+    step: int,
+    num_players: int,
+    feature_dim: int,
+    variable_token_dim: int,
+    action_space: int,
+    compact_dtype: np.dtype | None,
+    has_score_head: bool,
+    score_scale: float,
+    team_2v2: bool,
+    has_breakdown_head: bool,
+    breakdown_categories: int,
+    breakdown_scale: float,
+    has_klent_q_head: bool,
+    seat_ingest: SeatIngestConfig | None = None,
+) -> tuple[int, int, int, list[dict[str, Any]]]:
+    """Ingest `full_search` PV samples into `replay_buffer` with optional specialist seat ingest.
+
+    Returns `(step_samples, spec_pv_samples, spec_vo_samples, trained_samples)`.
+    """
+    ingest_cfg = seat_ingest or SeatIngestConfig()
+    step_samples = 0
+    spec_pv_samples = 0
+    spec_vo_samples = 0
+    trained_samples: list[dict[str, Any]] = []
+
+    for ep in episodes:
+        latest_seat = ep["latest_seat"]  # int for pool, None for mirror
+        if has_score_head and "final_scores" not in ep:
+            raise ValueError(
+                f"step {step}: training.score_head is enabled but a selfplay "
+                f"episode carries no 'final_scores'")
+        if has_breakdown_head and "final_score_breakdown" not in ep:
+            raise ValueError(
+                f"step {step}: training.score_breakdown_head is enabled but a selfplay "
+                f"episode carries no 'final_score_breakdown'")
+        pool_opp_str = str(ep.get("pool_opponent") or "")
+        is_matched_spec_ep = bool(
+            latest_seat is not None
+            and ingest_cfg.mode != "none"
+            and ingest_cfg.patterns
+            and any(pat in pool_opp_str for pat in ingest_cfg.patterns)
+        )
+        for sample in ep["samples"]:
+            player = sample["player"]
+            is_opp_seat = latest_seat is not None and player != latest_seat
+            # Pool-mode: keep only the latest model's seat samples by default;
+            # matched specialist episodes also ingest the opponent seat's
+            # full_search samples according to `seat_ingest.mode`.
+            if is_opp_seat and not is_matched_spec_ep:
+                continue
+            if not sample["full_search"]:
+                continue
+            feats = sample["features"]
+            if not valid_feature_length(len(feats), feature_dim, variable_token_dim):
+                raise ValueError(
+                    f"step {step}: feature length {len(feats)} is not a whole encoding "
+                    f"(feature_dim {feature_dim}, variable token_dim {variable_token_dim})")
+            z_vals = sample["z_values"]
+            z_rotated = rotate_z_values(z_vals, player, num_players)
+            if not is_opp_seat:
+                keep_policy = True
+            elif ingest_cfg.mode == "full_pv":
+                keep_policy = True
+            elif ingest_cfg.mode == "win_policy_all_value":
+                z_opp = float(z_rotated[0])
+                keep_policy = z_opp > ingest_cfg.win_margin
+            else:
+                keep_policy = False
+
+            if compact_dtype is not None:
+                feats = np.asarray(feats, dtype=compact_dtype)
+                policy = (
+                    sparse_policy(
+                        sample["policy_action_ids"],
+                        sample["policy_action_visits"],
+                        action_space,
+                    )
+                    if keep_policy
+                    else sparse_policy([], [], action_space)
+                )
+            else:
+                if not isinstance(feats, np.ndarray):
+                    feats = np.asarray(feats, dtype=np.float32)
+                policy = (
+                    np.asarray(
+                        normalize_policy(
+                            sample["policy_action_ids"],
+                            sample["policy_action_visits"],
+                            action_space,
+                        ),
+                        dtype=np.float32,
+                    )
+                    if keep_policy
+                    else np.zeros(action_space, dtype=np.float32)
+                )
+            mask = sample["legal_mask"]
+            if not isinstance(mask, np.ndarray):
+                mask = np.asarray(mask, dtype=np.uint8)
+            score_target = (
+                score_margin_targets(ep["final_scores"], player, num_players, score_scale, team_2v2=team_2v2)
+                if has_score_head else None)
+            breakdown_target = (
+                score_breakdown_targets(ep["final_score_breakdown"], player, num_players,
+                                        breakdown_categories, breakdown_scale)
+                if has_breakdown_head else None)
+            if has_klent_q_head:
+                q_target = (
+                    sparse_completed_q(
+                        sample["policy_action_ids"],
+                        sample.get("policy_action_q_values", ()),
+                        action_space,
+                    )
+                    if keep_policy
+                    else sparse_completed_q([], (), action_space)
+                )
+                replay_buffer.append((feats, policy, z_rotated, mask, score_target,
+                                      breakdown_target, q_target))
+            else:
+                replay_buffer.append((feats, policy, z_rotated, mask, score_target,
+                                      breakdown_target))
+            step_samples += 1
+            if is_opp_seat:
+                if keep_policy:
+                    spec_pv_samples += 1
+                else:
+                    spec_vo_samples += 1
+            else:
+                trained_samples.append(sample)
+
+    return step_samples, spec_pv_samples, spec_vo_samples, trained_samples
+
+
+def _parse_arnak_ai_benchmark(bench: Any) -> dict[str, Any] | None:
+    """Parse an `eval_benchmarks` entry targeting Arnak-AI, or return None."""
+    if isinstance(bench, dict):
+        if str(bench.get("type") or "").strip().lower() != "arnak_ai":
+            return None
+        level = int(bench.get("level", 0))
+        return {
+            "name": str(bench.get("name") or f"arnak_ai_l{level}"),
+            "level": level,
+            "games": bench.get("games"),
+            "simulations": bench.get("simulations"),
+            "c_puct": bench.get("c_puct"),
+            "world_cap": bench.get("world_cap"),
+            "temple": bench.get("temple"),
+            "workers": int(bench.get("workers", 1)),
+        }
+    if isinstance(bench, str):
+        s = bench.strip().lower()
+        if s == "arnak_ai":
+            return {"name": "arnak_ai_l0", "level": 0, "workers": 1}
+        if s.startswith("arnak_ai_l") and s[10:].isdigit():
+            level = int(s[10:])
+            return {"name": s, "level": level, "workers": 1}
+    return None
+
+
 def run_training_loop(
     game_id: str,
     game_config: dict,
@@ -406,7 +594,7 @@ def run_training_loop(
     episodes_per_step: int = 200,
     eval_every: int = 50,
     eval_games: int = 40,
-    eval_benchmarks: list[str | dict[str, str]] | None = None,
+    eval_benchmarks: list[str | dict[str, Any]] | None = None,
     max_workers: int = 4,
     batch_size: int = 512,
     learning_rate: float = 0.001,
@@ -961,7 +1149,12 @@ def run_training_loop(
             raise ValueError(
                 "heuristic_guidance.until_win_rate needs eval_every > 0: the "
                 "trigger reads the eval win rate.")
-        if guidance_until["benchmark"] not in (eval_benchmarks or []):
+        bench_names = {
+            (b["name"] if isinstance(b, dict) and "name" in b else b)
+            for b in (eval_benchmarks or [])
+            if isinstance(b, str) or (isinstance(b, dict) and "name" in b)
+        }
+        if guidance_until["benchmark"] not in bench_names and guidance_until["benchmark"] not in (eval_benchmarks or []):
             raise ValueError(
                 f"heuristic_guidance.until_win_rate.benchmark "
                 f"{guidance_until['benchmark']!r} is not in eval_benchmarks {eval_benchmarks}.")
@@ -1034,9 +1227,12 @@ def run_training_loop(
         train_cfg, (train_cfg.get("selfplay_concurrency") or {}).get("opponent_pool_max_distinct", 3))
     # Scores of a fresh run start empty even if an older run left the file behind.
     pool_state_path = models_dir / "opponent_pool.json"
+    seat_ingest = pool_cfg.seat_ingest
     opponent_pool = OpponentPool(
         pool_cfg,
-        json.loads(pool_state_path.read_text()) if resume_from and pool_state_path.exists() else None)
+        json.loads(pool_state_path.read_text()) if resume_from and pool_state_path.exists() else None,
+        models_dir=models_dir,
+    )
 
     replay_buffer_size = int(train_cfg.get("replay_buffer_size",
                                             episodes_per_step * 50 * 20))
@@ -1166,7 +1362,7 @@ def run_training_loop(
     az_mb_cap = max(1, int(train_cfg.get("alphazero_microbatch_size", 256)))
 
     if resume_from and ppo_trainer is None and klent_trainer is None:
-        buf_path = Path(resume_from) / REPLAY_BUFFER_FILENAME
+        buf_path = resolve_buffer_load_path(resume_from, REPLAY_BUFFER_FILENAME)
         if resume_buffer:
             replay_buffer.extend(
                 load_replay_buffer(
@@ -1198,6 +1394,7 @@ def run_training_loop(
     import dinoboard_engine as _engine
     meta = _engine.game_metadata(game_id)
     belief_enabled = meta["has_belief_extractor"] and "belief" in train_config
+    opponent_pool.belief_enabled = belief_enabled
     has_guided_mcts_steps = heuristic_guidance_initial > 0 and (
         guidance_until is not None or heuristic_guidance_steps > 0
     )
@@ -1261,6 +1458,20 @@ def run_training_loop(
             fused=_supports_fused_adamw([{"params": belief_params}]),
         )
         belief_exporter = FastOnnxExporter(export_belief_onnx, make_fp16=False)
+        belief_has_split = hasattr(belief_net, "encode_position_flat") and hasattr(belief_net, "step_from_encoded")
+        belief_enc_exporter = (
+            FastOnnxExporter(export_belief_encoder_onnx, make_fp16=False) if belief_has_split else None
+        )
+        belief_step_exporter = (
+            FastOnnxExporter(export_belief_step_onnx, make_fp16=False) if belief_has_split else None
+        )
+
+        def _export_belief_with_sidecars(target_path: Path) -> None:
+            assert belief_exporter is not None
+            belief_exporter.export(belief_net, target_path, belief_in)
+            if belief_enc_exporter is not None and belief_step_exporter is not None:
+                belief_enc_exporter.export(belief_net, Path(str(target_path) + ".enc.onnx"), belief_in)
+                belief_step_exporter.export(belief_net, Path(str(target_path) + ".step.onnx"), belief_in)
         belief_buffer = deque(maxlen=replay_buffer_size)
         belief_expected_step = start_step - 1
         if resume_belief_path is not None:
@@ -1289,7 +1500,7 @@ def run_training_loop(
                     f"(last step={b_ckpt.get('step', '?')}, optimizer state reset)"
                 )
         if resume_from:
-            b_buf_path = Path(resume_from) / BELIEF_BUFFER_FILENAME
+            b_buf_path = resolve_buffer_load_path(resume_from, BELIEF_BUFFER_FILENAME)
             if resume_buffer:
                 belief_buffer.extend(
                     load_belief_buffer(
@@ -1311,7 +1522,7 @@ def run_training_loop(
         # Random-init for fresh runs; restored weights on resume — either way
         # the file reflects belief_net's current state_dict.
         belief_init_path = models_dir / "belief_init.onnx"
-        belief_exporter.export(belief_net, belief_init_path, belief_in)
+        _export_belief_with_sidecars(belief_init_path)
         current_belief_model_path = str(belief_init_path)
         # Per-opp character count K (kCharacterCount in C++).
         # logit_count = (N-1) * K, so K = logit_count // (N-1).
@@ -1940,6 +2151,8 @@ def run_training_loop(
             # `step_samples` counts what actually entered the replay buffer
             # (after pool-mode filtering), not the raw episode-output count.
             step_samples = 0
+            spec_pv_samples = 0
+            spec_vo_samples = 0
             belief_step_samples = 0
             on_policy_step = ppo_step or klent_step
             trained_samples: list[dict[str, Any]] = []  # sample dicts that entered the replay buffer
@@ -1963,74 +2176,24 @@ def run_training_loop(
                         ))
                         belief_step_samples += 1
             if not on_policy_step:
-                for ep in episodes:
-                    latest_seat = ep["latest_seat"]  # int for pool, None for mirror
-                    if score_head is not None and "final_scores" not in ep:
-                        raise ValueError(
-                            f"step {step}: training.score_head is enabled but a selfplay "
-                            f"episode carries no 'final_scores'")
-                    if breakdown_head is not None and "final_score_breakdown" not in ep:
-                        raise ValueError(
-                            f"step {step}: training.score_breakdown_head is enabled but a selfplay "
-                            f"episode carries no 'final_score_breakdown'")
-                    ep_samples = ep["samples"]
-                    for sample in ep_samples:
-                        # Pool-mode: keep only the latest model's seat samples — the
-                        # opp's seat was driven by a frozen historical net and would
-                        # train against itself if we kept it.
-                        if latest_seat is not None and sample["player"] != latest_seat:
-                            continue
-                        if not sample["full_search"]:
-                            continue
-                        feats = sample["features"]
-                        if not valid_feature_length(len(feats), feature_dim, variable_token_dim):
-                            raise ValueError(
-                                f"step {step}: feature length {len(feats)} is not a whole encoding "
-                                f"(feature_dim {feature_dim}, variable token_dim {variable_token_dim})")
-                        if compact_dtype is not None:
-                            feats = np.asarray(feats, dtype=compact_dtype)
-                            policy = sparse_policy(
-                                sample["policy_action_ids"],
-                                sample["policy_action_visits"],
-                                action_space,
-                            )
-                        else:
-                            if not isinstance(feats, np.ndarray):
-                                feats = np.asarray(feats, dtype=np.float32)
-                            policy = np.asarray(
-                                normalize_policy(
-                                    sample["policy_action_ids"],
-                                    sample["policy_action_visits"],
-                                    action_space,
-                                ),
-                                dtype=np.float32,
-                            )
-                        z_vals = sample["z_values"]
-                        player = sample["player"]
-                        z_rotated = rotate_z_values(z_vals, player, num_players)
-                        mask = sample["legal_mask"]
-                        if not isinstance(mask, np.ndarray):
-                            mask = np.asarray(mask, dtype=np.uint8)
-                        score_target = (
-                            score_margin_targets(ep["final_scores"], player, num_players, score_scale, team_2v2=team_2v2)
-                            if score_head is not None else None)
-                        breakdown_target = (
-                            score_breakdown_targets(ep["final_score_breakdown"], player, num_players,
-                                                    breakdown_categories, breakdown_scale)
-                            if breakdown_head is not None else None)
-                        if klent_q_head is not None:
-                            q_target = sparse_completed_q(
-                                sample["policy_action_ids"],
-                                sample.get("policy_action_q_values", ()),
-                                action_space,
-                            )
-                            replay_buffer.append((feats, policy, z_rotated, mask, score_target,
-                                                  breakdown_target, q_target))
-                        else:
-                            replay_buffer.append((feats, policy, z_rotated, mask, score_target,
-                                                  breakdown_target))
-                        step_samples += 1
-                        trained_samples.append(sample)
+                step_samples, spec_pv_samples, spec_vo_samples, trained_samples = ingest_pv_episodes(
+                    episodes,
+                    replay_buffer,
+                    step=step,
+                    num_players=num_players,
+                    feature_dim=feature_dim,
+                    variable_token_dim=variable_token_dim,
+                    action_space=action_space,
+                    compact_dtype=compact_dtype,
+                    has_score_head=score_head is not None,
+                    score_scale=score_scale,
+                    team_2v2=team_2v2,
+                    has_breakdown_head=breakdown_head is not None,
+                    breakdown_categories=breakdown_categories,
+                    breakdown_scale=breakdown_scale,
+                    has_klent_q_head=klent_q_head is not None,
+                    seat_ingest=seat_ingest,
+                )
             # Search diversity of the plies that became training samples: is
             # the policy collapsing onto single moves (prior_ent falling,
             # prior_top1 -> 1) and is search still correcting it (policy_kl)?
@@ -2413,16 +2576,42 @@ def run_training_loop(
                             f"belief loss diverged: {belief_loss_val} — abort to "
                             "prevent training-on-NaN drift (Plan §2.4)"
                         )
-                    assert belief_exporter is not None
-                    belief_exporter.export(belief_net, belief_latest, belief_in)
+                    need_belief_export = (
+                        not belief_latest.exists()
+                        or step <= 2
+                        or step % 5 == 0
+                        or step % save_every == 0
+                        or (eval_every > 0 and step % eval_every == 0)
+                        or step == steps
+                        or bool(stop_signal)
+                    )
+                    if need_belief_export:
+                        assert belief_exporter is not None
+                        _export_belief_with_sidecars(belief_latest)
                     current_belief_model_path = str(belief_latest)
                 elif not belief_latest.exists():
-                    assert belief_exporter is not None
-                    belief_exporter.export(belief_net, belief_latest, belief_in)
+                    need_belief_export = (
+                        not belief_latest.exists()
+                        or step <= 2
+                        or step % 5 == 0
+                        or step % save_every == 0
+                        or (eval_every > 0 and step % eval_every == 0)
+                        or step == steps
+                        or bool(stop_signal)
+                    )
+                    if need_belief_export:
+                        assert belief_exporter is not None
+                        _export_belief_with_sidecars(belief_latest)
                     current_belief_model_path = str(belief_latest)
                 if step % save_every == 0 and belief_latest.exists():
-                    with atomic_write(models_dir / f"belief_step_{step:05d}.onnx") as tmp:
+                    step_b_dst = models_dir / f"belief_step_{step:05d}.onnx"
+                    with atomic_write(step_b_dst) as tmp:
                         shutil.copy2(belief_latest, tmp)
+                    for sfx in (".enc.onnx", ".step.onnx"):
+                        src_sfx = Path(str(belief_latest) + sfx)
+                        if src_sfx.exists():
+                            with atomic_write(Path(str(step_b_dst) + sfx)) as tmp_s:
+                                shutil.copy2(src_sfx, tmp_s)
 
             elapsed = time.perf_counter() - t0
             train_elapsed = time.perf_counter() - t_train_start
@@ -2432,6 +2621,8 @@ def run_training_loop(
                     f", step_samples={step_samples}, batches={train_batches}, "
                     f"reuse={pv_reuse:.2f}"
                 )
+                if seat_ingest.mode != "none" or spec_pv_samples > 0 or spec_vo_samples > 0:
+                    samples_col += f", spec_pv_smp={spec_pv_samples}, spec_vo_smp={spec_vo_samples}"
             log_parts = [
                 f"Step {step}/{steps}: p_loss={avg_policy_loss:.4f}, "
                 f"v_loss={avg_value_loss:.4f}"
@@ -2546,10 +2737,7 @@ def run_training_loop(
                 if k.startswith("_"):
                     continue
                 avg = sum(vs) / len(vs)
-                # Rate-like keys (averages already in [0,1]) need more precision
-                # than count-like keys; match `_rate` suffix and `win_`/`has_` flags.
-                fmt = ".3f" if (k.endswith("_rate") or k.startswith(("win_", "has_"))) else ".1f"
-                log_parts.append(f"{k}={avg:{fmt}}")
+                log_parts.append(f"{k}={avg:.3f}")
             log_parts.append(
                 f"time={elapsed:.1f}s (selfplay={selfplay_elapsed:.1f}s, "
                 f"train={train_elapsed:.1f}s"
@@ -2584,7 +2772,46 @@ def run_training_loop(
                     )
             prev_was_klent_step = bool(klent_step)
 
+            def _save_checkpoints_now() -> None:
+                ckpt_obj = {
+                    "step": step,
+                    "model_state_dict": net.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "guidance_trigger_step": guidance_trigger_step,
+                    "pv_replay_debt": pv_replay_debt,
+                }
+                if score_head is not None:
+                    ckpt_obj["score_head_state_dict"] = score_head.state_dict()
+                if breakdown_head is not None:
+                    ckpt_obj["score_breakdown_head_state_dict"] = breakdown_head.state_dict()
+                if ema_net is not None:
+                    ckpt_obj["ema_state_dict"] = ema_net.state_dict()
+                if ppo_trainer is not None:
+                    ckpt_obj["ppo_state"] = ppo_trainer.state_dict()
+                if klent_trainer is not None:
+                    ckpt_obj["klent_state"] = klent_trainer.state_dict()
+                if klent_q_head is not None:
+                    ckpt_obj["klent_q_head_state_dict"] = klent_q_head.state_dict()
+                if ema_klent_q_head is not None:
+                    ckpt_obj["ema_klent_q_head_state_dict"] = ema_klent_q_head.state_dict()
+                if cpo_heads is not None:
+                    ckpt_obj["cpo_heads_state_dict"] = cpo_heads.state_dict()
+                if ema_cpo_heads is not None:
+                    ckpt_obj["ema_cpo_heads_state_dict"] = ema_cpo_heads.state_dict()
+                with atomic_write(output_dir / "checkpoint.pt") as tmp:
+                    torch.save(ckpt_obj, tmp)
+                if belief_enabled:
+                    b_ckpt_obj = {
+                        "step": step,
+                        "model_state_dict": belief_net.state_dict(),
+                        "optimizer_state_dict": belief_optimizer.state_dict(),
+                        "belief_replay_debt": belief_replay_debt,
+                    }
+                    with atomic_write(output_dir / "belief_checkpoint.pt") as tmp:
+                        torch.save(b_ckpt_obj, tmp)
+
             if eval_every > 0 and step % eval_every == 0:
+                _save_checkpoints_now()
                 if torch.cuda.is_available():
                     torch.cuda.empty_cache()
                 eval_model = current_model_path
@@ -2645,6 +2872,45 @@ def run_training_loop(
                         eval_win_rates[bench] = r["win_rate"]
                         logger.info(
                             f"  eval vs heuristic (free): {format_match_result(r)}")
+                    elif (arnak_spec := _parse_arnak_ai_benchmark(bench)) is not None:
+                        import sys as _sys
+                        _repo_root = str(Path(__file__).resolve().parents[1])
+                        if _repo_root not in _sys.path:
+                            _sys.path.insert(0, _repo_root)
+                        from scripts.benchmark_arnak_ai import run_arnak_ai_benchmark
+
+                        default_temple = (
+                            "bird" if eval_game_id == "arnak_bird"
+                            else ("snake" if eval_game_id == "arnak_snake" else "both")
+                        )
+                        r = run_arnak_ai_benchmark(
+                            model_path=eval_infer,
+                            belief_path=current_belief_model_path,
+                            level=arnak_spec["level"],
+                            games=int(arnak_spec.get("games") or eval_games),
+                            simulations=int(arnak_spec.get("simulations") or eval_profile.simulations),
+                            c_puct=float(
+                                arnak_spec["c_puct"]
+                                if arnak_spec.get("c_puct") is not None
+                                else eval_profile.c_puct
+                            ),
+                            world_cap=int(
+                                arnak_spec["world_cap"]
+                                if arnak_spec.get("world_cap") is not None
+                                else eval_profile.world_cap
+                            ),
+                            temple=str(arnak_spec.get("temple") or default_temple),
+                            seed_base=eval_seed_base + step * 100000 + 70000,
+                            workers=int(arnak_spec.get("workers") or 1),
+                        )
+                        bench_name = arnak_spec["name"]
+                        eval_win_rates[bench_name] = r["win_rate"]
+                        logger.info(
+                            f"  [eval] vs {bench_name}: win_rate={r['win_rate']:.3f} "
+                            f"({r['wins']}W/{r['draws']}D/{r['losses']}L) "
+                            f"vp={r['dinoboard_mean_vp']:.1f} vs {r['arnak_ai_mean_vp']:.1f} "
+                            f"(diff={r['vp_diff_mean']:+.2f}±{r['vp_diff_se']:.2f}, elo={r['elo_diff']:+.0f})"
+                        )
                     else:
                         if isinstance(bench, dict):
                             bench_model = str(bench["model"])
@@ -2751,7 +3017,7 @@ def run_training_loop(
                     current_model_path = str(latest_onnx)
                 if ppo_trainer is None and klent_trainer is None and replay_buffer:
                     save_replay_buffer(
-                        output_dir / REPLAY_BUFFER_FILENAME,
+                        resolve_buffer_save_path(output_dir, REPLAY_BUFFER_FILENAME, mkdir=True),
                         replay_buffer,
                         atomic_write=atomic_write,
                         step=step,
@@ -2768,7 +3034,7 @@ def run_training_loop(
                     )
                 if belief_enabled and belief_buffer:
                     save_belief_buffer(
-                        output_dir / BELIEF_BUFFER_FILENAME,
+                        resolve_buffer_save_path(output_dir, BELIEF_BUFFER_FILENAME, mkdir=True),
                         belief_buffer,
                         atomic_write=atomic_write,
                         step=step,

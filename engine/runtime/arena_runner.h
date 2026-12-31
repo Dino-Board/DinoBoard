@@ -34,6 +34,8 @@ struct ArenaPlayerConfig {
   // See OpponentSelection in net_mcts.h. Per-player so candidate and
   // opponent can be independently configured (A/B testing).
   search::OpponentSelection opponent_selection = search::OpponentSelection::kPuct;
+  float opponent_mmd_tau = 0.20f;
+  float opponent_mmd_shrink = 4.0f;
 
   // See NetMctsConfig::top_k. 0 = no limit; matches Python defaults.
   int top_k = 0;
@@ -116,6 +118,12 @@ ArenaMatchResult run_arena_match(
     // (no belief evaluation). Individual entries may be nullptr (that seat
     // falls back to uniform sampling). When non-empty, MCTS for seat `p`
     // uses per_seat_belief_evaluators[p].
-    std::vector<const IBeliefEvaluator*> per_seat_belief_evaluators = {});
+    std::vector<const IBeliefEvaluator*> per_seat_belief_evaluators = {},
+    // Per-seat belief feature extractors. When non-empty and
+    // per_seat_belief_extractors[p] != nullptr, MCTS for seat `p` uses
+    // per_seat_belief_extractors[p]; otherwise falls back to
+    // `belief_extractor` (so mixed V1/V2 arena benchmarks feed each seat's
+    // belief ONNX with its own variant's extractor).
+    std::vector<const IBeliefFeatureExtractor*> per_seat_belief_extractors = {});
 
 }  // namespace board_ai::runtime

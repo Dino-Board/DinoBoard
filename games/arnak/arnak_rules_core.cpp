@@ -345,7 +345,9 @@ bool activate_subphase_now(ArnakStateData& s, SubPhase phase, PendingMode mode, 
       return true;
     }
     case kResourceUpgrade: {
-      if (!can_pay_any_resource_upgrade(s, p)) return false;
+      const bool can_idol_slot =
+          (s.supply_idols[p] > 0 && s.idol_slots_used[p] < kIdolSlotsPerPlayer);
+      if (!can_pay_any_resource_upgrade(s, p) && !can_idol_slot) return false;
       clear_pending_registers(s);
       s.sub_phase = kResourceUpgrade;
       s.pending_mode = mode;
@@ -460,8 +462,8 @@ void advance_continuation(ArnakStateData& s, std::mt19937_64& rng, ArnakExecTrac
     s.queued_arg[n - 1] = 0;
     s.queued_count = static_cast<std::int8_t>(n - 1);
 
-    const bool opt = !(q_phase == kDiscardCard || q_phase == kSelectResearchBonus ||
-                       q_phase == kBinaryChoice);
+    const bool opt = !((q_phase == kDiscardCard && q_mode != kDiscardForJewel) ||
+                       q_phase == kSelectResearchBonus || q_phase == kBinaryChoice);
     if (activate_subphase_now(s, q_phase, q_mode, q_arg, opt, &rng, trace)) return;
   }
   s.sub_phase = kTurnAction;
@@ -551,14 +553,15 @@ void add_travel_vec(TravelVec& acc, const TravelVec& v) noexcept {
   }
 }
 
-TravelVec guardian_boon_travel(GuardianBoon boon) noexcept {
+TravelVec guardian_boon_travel(const ArnakStateData& s, int p, GuardianBoon boon) noexcept {
+  const bool ocarina = (p >= 0 && p < kNumPlayers && s.ocarina_active[p] != 0);
   switch (boon) {
     case GuardianBoon::kTravelPlane:
       return {0, 0, 0, 1};
     case GuardianBoon::kTravelCar:
-      return {0, 1, 0, 0};
+      return ocarina ? TravelVec{0, 0, 0, 1} : TravelVec{0, 1, 0, 0};
     case GuardianBoon::kTravelBoat:
-      return {0, 0, 1, 0};
+      return ocarina ? TravelVec{0, 0, 0, 1} : TravelVec{0, 0, 1, 0};
     default:
       return {0, 0, 0, 0};
   }
@@ -673,7 +676,7 @@ TravelVec total_available_travel(const ArnakStateData& s, int p, int exclude_car
     const int gid = s.player_guardians[p][i];
     if (gid < 0 || gid >= kNumGuardians || gid == exclude_guardian_id) continue;
     if (s.player_guardian_boon_used[p][i] != 0) continue;
-    add_travel_vec(tot, guardian_boon_travel(g_specs[static_cast<std::size_t>(gid)].boon));
+    add_travel_vec(tot, guardian_boon_travel(s, p, g_specs[static_cast<std::size_t>(gid)].boon));
   }
 
   const int avail_coins =
@@ -706,11 +709,6 @@ void begin_travel_payment(ArnakStateData& s, int p, const TravelVec& req, Pendin
   s.pending_target = static_cast<std::int8_t>(target);
   s.pending_discount = static_cast<std::int8_t>(discount);
   for (int i = 0; i < kNumTravelIcons; ++i) s.pending_travel_req[i] = std::max<std::int8_t>(0, req[i]);
-
-  if (mode == kTravelDigSite && target >= 0 && target < kNumCampsites &&
-      campsite_specs()[static_cast<std::size_t>(target)].pay_card_for_jewel) {
-    s.pending_flags |= 1U;  // Reserve at least 1 card in hand for Campsite 5's Jewel cost.
-  }
 
   if (travel_req_satisfied(s)) {
     if (rng != nullptr) {
@@ -773,7 +771,7 @@ void legal_pay_travel_actions(const ArnakStateData& s, std::vector<ActionId>* ou
   for (int i = 0; i < s.player_guardian_count[p]; ++i) {
     const int gid = s.player_guardians[p][i];
     if (gid < 0 || gid >= kNumGuardians || s.player_guardian_boon_used[p][i] != 0) continue;
-    const TravelVec gv = guardian_boon_travel(g_specs[static_cast<std::size_t>(gid)].boon);
+    const TravelVec gv = guardian_boon_travel(s, p, g_specs[static_cast<std::size_t>(gid)].boon);
     if (!provider_reduces_any_req(req, gv)) continue;
     const TravelVec rest = total_available_travel(s, p, -1, 0, -1, gid);
     const TravelVec next_req = reduce_travel_req_with_provider(req, gv, rest);
@@ -818,7 +816,7 @@ void apply_pay_travel_action(ArnakStateData& s, ActionId action, std::mt19937_64
   } else if (const int gid = decode_guardian_boon(action); gid >= 0) {
     for (int i = 0; i < s.player_guardian_count[p]; ++i) {
       if (s.player_guardians[p][i] == gid && s.player_guardian_boon_used[p][i] == 0) {
-        prov = guardian_boon_travel(guardians()[static_cast<std::size_t>(gid)].boon);
+        prov = guardian_boon_travel(s, p, guardians()[static_cast<std::size_t>(gid)].boon);
         s.player_guardian_boon_used[p][i] = 1;
         break;
       }
@@ -921,12 +919,12 @@ bool can_acquire_market_slot(const ArnakStateData& s, int p, int slot, PendingMo
       break;
     case kMarketFreeArtifact:
     case kMarketArtifactDiscount:
+    case kMarketPrecisionCompass:
+    case kMarketWhip:
       if (!is_art) return false;
       break;
     case kMarketItemDiscount:
     case kMarketFishingRod:
-    case kMarketPrecisionCompass:
-    case kMarketWhip:
       if (is_art) return false;
       break;
     case kMarketAirdrop:
@@ -1027,7 +1025,7 @@ void resolve_site_tile_effect(ArnakStateData& s, int p, int tier, int tile_id,
                                  : (tier == 1 ? l1_site_tiles()[static_cast<std::size_t>(tile_id)]
                                               : l2_site_tiles()[static_cast<std::size_t>(tile_id)]);
   if (spec.pay_card_for_jewel) {
-    enter_or_queue_subphase(s, kDiscardCard, kDiscardForJewel, -1, /*optional_skip=*/false);
+    enter_or_queue_subphase(s, kDiscardCard, kDiscardForJewel, -1, /*optional_skip=*/true);
     return;
   }
   if (spec.or_buy_item_disc1) {
@@ -1077,16 +1075,11 @@ bool can_dig_site(const ArnakStateData& s, int p, int site_id,
   if (s.site_discovered[site_id] == 0 || s.site_occupant[site_id] != -1) return false;
   if (s.free_archaeologists[p] <= 0) return false;
 
-  const bool is_camp5 =
-      (site_id < kNumCampsites &&
-       campsite_specs()[static_cast<std::size_t>(site_id)].pay_card_for_jewel);
-  if (is_camp5 && s.hand_count[p] <= 0) return false;
-
   const TravelVec raw_req =
       board_site_slots()[static_cast<std::size_t>(site_id)].travel_cost[s.temple_id];
   const TravelVec avail = total_available_travel(s, p);
   const TravelVec req = apply_travel_discount(raw_req, avail, travel_disc);
-  return can_pay_travel_after_action(s, p, req, is_camp5, -1, 0, -1, -1);
+  return can_pay_travel_after_action(s, p, req, false, -1, 0, -1, -1);
 }
 
 void start_dig_site(ArnakStateData& s, int p, int site_id, const TravelVec& travel_disc,
@@ -1151,7 +1144,7 @@ void complete_site_travel(ArnakStateData& s, std::mt19937_64& rng, ArnakExecTrac
   const int tier = board_site_slots()[static_cast<std::size_t>(site_id)].tier;
 
   if (mode == kTravelDigSite) {
-    resolve_site_tile_effect(s, p, tier, s.site_tile[site_id], rng, trace);
+    resolve_site_tile_effect(s, p, tier, effective_site_tile(s, site_id), rng, trace);
   } else if (mode == kTravelDiscoverSite) {
     s.site_discovered[site_id] = 1;
     if (s.site_faceup_idol[site_id] >= 0) {
@@ -1164,10 +1157,9 @@ void complete_site_travel(ArnakStateData& s, std::mt19937_64& rng, ArnakExecTrac
       const int raw_b2 = s.site_facedown_idol[site_id];
       s.site_facedown_idol[site_id] = -1;
       s.site_has_facedown_idol[site_id] = 0;
+      ++s.supply_idols[p];
       if (raw_b2 >= 0) {
         mix_chance_token(trace, kChanceRevealFacedownIdol, (site_id << 4) | raw_b2);
-        ++s.supply_idols[p];
-        resolve_idol_bonus(s, p, static_cast<IdolBonus>(raw_b2), rng, trace);
       }
     }
     if (tier == 1 && s.l1_site_deck_count > 0) {
@@ -1628,7 +1620,7 @@ void place_idol_slot(ArnakStateData& s, int p, int effect_idx, std::mt19937_64& 
       ++s.resources[p][static_cast<int>(Resource::kArrowhead)];
       break;
     case 2:
-      ++s.resources[p][static_cast<int>(Resource::kTablet)];
+      s.resources[p][static_cast<int>(Resource::kTablet)] += 2;
       break;
     case 3:
       ++s.resources[p][static_cast<int>(Resource::kCoin)];
@@ -1661,7 +1653,7 @@ bool can_execute_assistant_side(const ArnakStateData& s, int p, int asst_id, boo
   switch (side.effect) {
     case AssistantEffect::kUpgradeResource:
       if (secondary_mode) return false;
-      return is_gold || can_pay_any_resource_upgrade(s, p);
+      return is_gold || !exclude_self_travel || can_pay_any_resource_upgrade(s, p);
     case AssistantEffect::kGainResources:
       return !secondary_mode;
     case AssistantEffect::kBootToArrowhead: {
@@ -1674,7 +1666,7 @@ bool can_execute_assistant_side(const ArnakStateData& s, int p, int asst_id, boo
       return true;  // primary = Arrowhead, secondary = Jewel
     case AssistantEffect::kExileCard:
       if (secondary_mode) return false;
-      return is_gold || has_exilable_card_or_tile(s, p, true, false);
+      return is_gold || !exclude_self_travel || has_exilable_card_or_tile(s, p, true, false);
     case AssistantEffect::kLootOrDraw:
       if (secondary_mode) return false;
       return s.deck_count[p] > 0 || (!is_gold && s.hand_count[p] > 0);
@@ -1682,7 +1674,7 @@ bool can_execute_assistant_side(const ArnakStateData& s, int p, int asst_id, boo
       return !secondary_mode;  // Travel alt is only used in kPayTravel
     case AssistantEffect::kBuyDiscount: {
       const PendingMode m = secondary_mode ? kMarketArtifactDiscount : kMarketItemDiscount;
-      return has_any_acquirable_market_slot(s, p, m, side.buy_discount);
+      return !exclude_self_travel || has_any_acquirable_market_slot(s, p, m, side.buy_discount);
     }
   }
   return false;
@@ -1750,7 +1742,7 @@ void execute_assistant_side_effect(ArnakStateData& s, int p, int asst_id, bool i
       break;
     case AssistantEffect::kBuyDiscount: {
       const PendingMode m = secondary_mode ? kMarketArtifactDiscount : kMarketItemDiscount;
-      enter_or_queue_subphase(s, kSelectMarketCard, m, side.buy_discount, false, trace);
+      enter_or_queue_subphase(s, kSelectMarketCard, m, side.buy_discount, true, trace);
       break;
     }
   }
@@ -2088,7 +2080,12 @@ void legal_resource_upgrade_actions(const ArnakStateData& s, std::vector<ActionI
   if (s.resources[p][static_cast<int>(Resource::kArrowhead)] > 0) {
     out->push_back(encode_binary_choice(1));
   }
-  if (s.pending_optional != 0 || out->empty()) {
+  for (int eff = 0; eff < kNumIdolBoardEffects; ++eff) {
+    if (can_place_idol_slot(s, p, eff)) {
+      out->push_back(encode_place_idol_slot(eff));
+    }
+  }
+  if (s.pending_optional != 0 || !can_pay_any_resource_upgrade(s, p) || out->empty()) {
     out->push_back(kActConfirmOrSkip);
   }
 }
@@ -2096,6 +2093,12 @@ void legal_resource_upgrade_actions(const ArnakStateData& s, std::vector<ActionI
 void apply_resource_upgrade_action(ArnakStateData& s, ActionId action, std::mt19937_64& rng,
                                    ArnakExecTrace* trace) {
   const int p = s.current_player;
+  if (const int eff = decode_place_idol_slot(action); eff >= 0) {
+    if (can_place_idol_slot(s, p, eff)) {
+      place_idol_slot(s, p, eff, rng, trace);
+    }
+    return;
+  }
   const int choice = decode_binary_choice(action);
   if (choice == 0 && s.resources[p][static_cast<int>(Resource::kTablet)] > 0) {
     --s.resources[p][static_cast<int>(Resource::kTablet)];

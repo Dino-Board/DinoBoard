@@ -103,7 +103,14 @@
     "checkpoint_every": 25,
     "eval_heuristic": "rule_v1",
     "eval_benchmarks": [
-      "heuristic_free"
+      "heuristic_free",
+      {
+        "type": "arnak_ai",
+        "name": "arnak_ai_l0",
+        "level": 0,
+        "games": 40,
+        "simulations": 400
+      }
     ],
     "mcts_eval_overrides": {
       "simulations": 3000,

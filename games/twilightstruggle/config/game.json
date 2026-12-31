@@ -1,0 +1,23 @@
+{
+  "game_id": "twilightstruggle",
+  "display_name": "冷战热斗（豪华版 110 卡）",
+  "display_name_en": "Twilight Struggle (Deluxe Edition)",
+  "victory_mode": "winner_takes_all",
+  "players": {
+    "min": 2,
+    "max": 2
+  },
+  "max_game_plies": 800,
+  "web_variants": {
+    "2": "twilightstruggle"
+  },
+  "variants": {
+    "twilightstruggle": {
+      "num_players": 2,
+      "feature_dim": 0,
+      "action_space": 221,
+      "belief_feature_dim": 12288,
+      "belief_logit_count": 110
+    }
+  }
+}

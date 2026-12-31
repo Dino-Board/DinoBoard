@@ -330,6 +330,9 @@ GreedyRealizablePlan compute_greedy_realizable_plan(const TheWhiteCastleState& s
       case PendingKind::kPendEndRoundGarden:
         opt_plant_slot = pf.params[0];
         break;
+      case PendingKind::kPendEorChooseGarden:
+        ++plan.pending_quota;
+        break;
       case PendingKind::kPendResolveCardBlock:
       case PendingKind::kPendChooseMatchingRow:
       case PendingKind::kPendChooseLightBlock:
@@ -832,8 +835,10 @@ GreedyRealizablePlan compute_greedy_realizable_plan(const TheWhiteCastleState& s
     std::array<bool, kNumBridges> left_avail{};
     std::array<bool, kNumBridges> right_avail{};
     for (int b = 0; b < kNumBridges; ++b) {
-      left_avail[at(b)] = st.bridge_count[at(b)] > 0;
-      right_avail[at(b)] = st.bridge_count[at(b)] >= 2;
+      const int cnt = st.bridge_count[at(b)];
+      const bool single_right = ((st.bridge_single_right_mask >> b) & 1u) != 0;
+      left_avail[at(b)] = cnt >= 2 || (cnt == 1 && !single_right);
+      right_avail[at(b)] = cnt >= 2 || (cnt == 1 && single_right);
     }
 
     int s_coins = plan.rem_coins;
@@ -980,7 +985,12 @@ void TheWhiteCastleEncoder::encode_features(const IGameState& masked_state,
     const int ph = static_cast<int>(st.phase);
     if (ph >= 0 && ph < 4) f[16 + ph] = 1.0f;
     const PendingFrame pf = st.has_pending() ? st.top_pending() : PendingFrame{};
-    if (pf.kind >= 0 && pf.kind <= 24) f[20 + pf.kind] = 1.0f;
+    if (pf.kind >= 0 && pf.kind <= 24) {
+      f[20 + pf.kind] = 1.0f;
+    } else if (pf.kind == static_cast<int>(PendingKind::kPendEorChooseGarden)) {
+      f[44] = 1.0f;
+      f[69] = 1.0f;
+    }
     f[45] = static_cast<float>(st.pending_len) / 12.0f;
     f[46] = static_cast<float>(pf.params[0]) / 10.0f;
     f[47] = static_cast<float>(pf.params[1]) / 10.0f;
@@ -1225,9 +1235,10 @@ void TheWhiteCastleEncoder::encode_features(const IGameState& masked_state,
           }
           const int b_cnt = st.bridge_count[at(b)];
           if (b_cnt <= 0) continue;
+          const bool single_right = ((st.bridge_single_right_mask >> b) & 1u) != 0;
           has_match_bridge = true;
           for (int er = 0; er < 2; ++er) {
-            if (er == 1 && b_cnt <= 1) continue;
+            if (b_cnt == 1 && ((er != 0) != single_right)) continue;
             const int idx = (er == 0) ? 0 : (b_cnt - 1);
             const int val = static_cast<int>(st.bridge_dice[at(b)][at(idx)]);
             if (static_cast<int>(self_ps.coins) + val - base_val >= 0) die_coin_ok = true;
@@ -1548,8 +1559,9 @@ void TheWhiteCastleEncoder::encode_features(const IGameState& masked_state,
       bool dom_liq_ok = false;
       if (enc_d == kEmptyDie && ps.domain_row_used_die[at(row)] == 0) {
         const int b_cnt = st.bridge_count[at(row)];
+        const bool single_right = ((st.bridge_single_right_mask >> row) & 1u) != 0;
         for (int er = 0; er < 2; ++er) {
-          if (b_cnt <= 0 || (er == 1 && b_cnt <= 1)) continue;
+          if (b_cnt <= 0 || (b_cnt == 1 && ((er != 0) != single_right))) continue;
           const int idx = (er == 0) ? 0 : (b_cnt - 1);
           const int val = static_cast<int>(st.bridge_dice[at(row)][at(idx)]);
           if (static_cast<int>(ps.coins) + val - 6 >= 0) dom_coin_ok = true;
@@ -1604,6 +1616,9 @@ void TheWhiteCastleEncoder::encode_features(const IGameState& masked_state,
       f[12 + static_cast<int>(dc.back_lantern)] = 1.0f;
       for (int b = 0; b < 2; ++b) {
         encode_action_block(f + 19 + b * kBlockVecDim, dc.blocks[at(b)]);
+      }
+      for (int r = 0; r < kNumColors; ++r) {
+        f[61 + r] = static_cast<float>(dc.domain_row_to_block[at(r)]);
       }
     }
   }

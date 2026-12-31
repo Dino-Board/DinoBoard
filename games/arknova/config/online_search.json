@@ -15,7 +15,7 @@
       "world_cap": 100,
       "c_puct": 1.6,
       "fpu_reduction": null,
-      "opponent_selection": "prior",
+      "opponent_selection": "mmd:0.20:4.0",
       "temperature": 0.0,
       "gpu": {
         "leaf_batch_size": 32,

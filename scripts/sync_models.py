@@ -394,7 +394,7 @@ def cmd_publish(manifest_path: Path, doc: dict, args: argparse.Namespace, root: 
             "url": f"https://github.com/{repo}/releases/download/{tag}/{asset_name}",
         }
         if want_fp16:
-            ensure_fp16_files([p], force=True)
+            ensure_fp16_files([p], force=args.force)
 
     doc["models"] = list(by_path.values())
     save_manifest(manifest_path, doc)

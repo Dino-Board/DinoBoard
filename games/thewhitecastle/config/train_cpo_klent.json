@@ -1,10 +1,10 @@
 {
   "network": {
     "type": "token_transformer",
-    "d_model": 288,
-    "num_layers": 8,
-    "num_heads": 6,
-    "ffn_dim": 672,
+    "d_model": 256,
+    "num_layers": 6,
+    "num_heads": 8,
+    "ffn_dim": 640,
     "attention": "fused",
     "value_pool": "type_pool",
     "anchor_embedding": false
@@ -15,11 +15,10 @@
       "alpha": 0.042,
       "alpha_schedule": {
         "type": "cosine",
-        "alpha_min": 0.016,
-        "hold_steps": 300,
-        "end_step": 5000
+        "alpha_min": 0.018,
+        "hold_steps": 300
       },
-      "beta": 1.5,
+      "beta": 0.85,
       "epochs": 1,
       "minibatch_size": 4096,
       "q_loss_weight": 1.0,
@@ -27,7 +26,7 @@
       "zero_init_q": true,
       "cpo": {
         "num_followers": 3,
-        "kl_to_leader": 0.09,
+        "kl_to_leader": 0.085,
         "ess_target": 0.88,
         "kl_to_leader_lr": 0.02,
         "kl_to_leader_min": 0.01,
@@ -56,21 +55,19 @@
       "ns_steps": 5
     },
     "steps": 5000,
-    "episodes_per_step": 768,
+    "episodes_per_step": 1024,
     "batch_size": 4096,
-    "belief_target_replay_ratio": 0.8,
-    "replay_buffer_size": 262144,
-    "learning_rate": 0.00018,
+    "belief_target_replay_ratio": 0.25,
+    "replay_buffer_size": 131072,
+    "learning_rate": 0.0002,
     "lr_schedule": {
       "type": "cosine",
-      "lr_min": 1e-05,
-      "start_step": 101,
-      "end_step": 5000
+      "lr_min": 1e-05
     },
     "grad_clip_norm": 1.0,
     "weight_decay": 0.0001,
     "on_policy_amp": "bf16",
-    "on_policy_microbatch_size": 2048,
+    "on_policy_microbatch_size": 1024,
     "async_selfplay": true,
     "compact_replay": {
       "features_dtype": "float16"
@@ -84,18 +81,18 @@
     },
     "midgame_start": {
       "episode_ratio": 0.15,
-      "min_plies": 18,
-      "max_plies": 115,
+      "min_plies": 20,
+      "max_plies": 95,
       "temperature": 0.75,
       "fork_min_choices": 3,
       "fork_max_choices": 8
     },
     "score_head": {
       "loss_weight": 0.5,
-      "scale": 25.0
+      "scale": 35.0
     },
     "ema": {
-      "decay": 0.99
+      "decay": 0.992
     },
     "opponent_pool_enabled": true,
     "opponent_pool_self_ratio": 0.8,
@@ -108,7 +105,7 @@
       "heuristic_free"
     ],
     "mcts_eval_overrides": {
-      "simulations": 3000,
+      "simulations": 2500,
       "c_puct": 1.4,
       "fpu_reduction": 0.2,
       "world_cap": 64,
@@ -122,8 +119,8 @@
       "eval_leaf_batch_size": 16,
       "opponent_pool_max_distinct": 4,
       "evaluator": {
-        "batch_size": 2048,
-        "batch_timeout_us": 45,
+        "batch_size": 1024,
+        "batch_timeout_us": 35,
         "max_queue_size": 65536,
         "intra_op_num_threads": 1,
         "num_inference_threads": 2,
@@ -139,10 +136,10 @@
     "temperature": 0.0
   },
   "runtime": {
-    "workers": 768,
+    "workers": 1024,
     "eval_every": 500,
     "eval_games": 200,
-    "save_every": 250,
+    "save_every": 500,
     "seed": 202612251,
     "recommended_env": {
       "DINO_PREFER_FP16": "1",

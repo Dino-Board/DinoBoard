@@ -22,7 +22,7 @@ from training.model import (
     export_belief_onnx,
     export_onnx,
 )
-from training.pipeline import pad_token_rows, rows_to_tensor, score_margin_targets
+from training.pipeline import _parse_arnak_ai_benchmark, pad_token_rows, rows_to_tensor, score_margin_targets
 
 ROOT = Path(__file__).resolve().parents[2]
 GAME_ID = "arnak"
@@ -699,3 +699,230 @@ def test_type_pool_greedy_budget_no_value_hacking_ablation() -> None:
     assert float(s5_after_g[FEAT_OFFSET + 55]) == pytest.approx(0.0, abs=1e-6)
     assert pm_after_guard >= pm_before_guard - 1e-5
     assert pm_after_guard == pytest.approx(pm_before_guard, abs=1e-5)
+
+
+def test_arnak_ai_diff_rule_fixes_and_v4_pool_leak_free() -> None:
+    """Verify the 5 Arnak AI rule fixes, V4 unrevealed pool masks, afterstate features, and zero-leak invariance."""
+
+    def _new_turn_state(variant: str = "arnak_bird", seed: int = 77) -> eng.GameSession:
+        gs = eng.GameSession(variant, seed=seed, model_path="", use_filter=False)
+        gs._force_write_field("current_player", [], 0)
+        gs._force_write_field("turn_owner", [], 0)
+        gs._force_write_field("passed", [0], 0)
+        gs._force_write_field("sub_phase", [], 0)
+        gs._force_write_field("main_action_done", [], 0)
+        return gs
+
+    # --- Fix 1: Torch (design 18 -> inst 40) grants +1 Tablet (not 2) + optional kExileCard ---
+    gs1 = _new_turn_state(seed=301)
+    for r in range(5):
+        gs1._force_write_field("resources", [0, r], 0)
+    gs1._force_write_field("hand_count", [0], 2)
+    gs1._force_write_field("hand", [0, 0], 40)  # Torch (design 18)
+    gs1._force_write_field("hand", [0, 1], 0)
+    gs1.apply_action(40)
+    st1 = gs1.get_state_dict()
+    assert st1["players"][0]["resources"][2] == 1  # +1 Tablet
+    assert st1["sub_phase"] == 2  # kExileCard
+    assert 328 in set(gs1.get_legal_actions())  # optional skip
+
+    # --- Fix 2: Trader's Scales (design 56 -> inst 78) & Trader's Coins (design 68 -> inst 90) ---
+    gs2a = _new_turn_state(seed=302)
+    for r, v in enumerate([0, 0, 2, 0, 0]):  # 1 Tablet to play Artifact + 1 Tablet to upgrade
+        gs2a._force_write_field("resources", [0, r], v)
+    gs2a._force_write_field("hand_count", [0], 1)
+    gs2a._force_write_field("hand", [0, 0], 78)  # Trader's Scales
+    gs2a.apply_action(78)
+    st2a = gs2a.get_state_dict()
+    assert st2a["players"][0]["resources"][0] == 3  # +3 Coins
+    assert st2a["sub_phase"] == 6  # kResourceUpgrade
+    legal2a = set(gs2a.get_legal_actions())
+    assert 336 in legal2a and 328 in legal2a  # Tab->Arr and optional skip
+
+    gs2b = _new_turn_state(seed=303)
+    for r, v in enumerate([0, 0, 2, 0, 0]):
+        gs2b._force_write_field("resources", [0, r], v)
+    gs2b._force_write_field("hand_count", [0], 1)
+    gs2b._force_write_field("hand", [0, 0], 90)  # Trader's Coins
+    gs2b.apply_action(90)
+    st2b = gs2b.get_state_dict()
+    assert st2b["players"][0]["resources"][0] == 2  # +2 Coins
+    assert st2b["sub_phase"] == 6  # kResourceUpgrade
+    legal2b = set(gs2b.get_legal_actions())
+    assert 336 in legal2b and 328 in legal2b
+
+    # --- Fix 3: Ancient Wine (design 57 -> inst 79) & Coconut Flask (design 58 -> inst 80) ---
+    for inst, expected_coins in ((79, 1), (80, 2)):
+        gs3 = _new_turn_state(seed=304 + inst)
+        for r, v in enumerate([0, 0, 1, 0, 0]):
+            gs3._force_write_field("resources", [0, r], v)
+        gs3._force_write_field("hand_count", [0], 1)
+        gs3._force_write_field("hand", [0, 0], inst)
+        gs3.apply_action(inst)
+        st3 = gs3.get_state_dict()
+        assert st3["players"][0]["resources"][0] == expected_coins
+        assert st3["sub_phase"] == 7  # kSelectAssistant
+
+    # --- Fix 4: L2 discovery grants +2 supply_idols but resolves IdolBonus ONLY for site_faceup_idol ---
+    gs4 = _new_turn_state("arnak_bird", seed=305)
+    for r, v in enumerate([0, 6, 0, 0, 0]):  # 6 Compasses
+        gs4._force_write_field("resources", [0, r], v)
+    gs4._force_write_field("free_archaeologists", [0], 1)
+    gs4._force_write_field("hand_count", [0], 2)
+    gs4._force_write_field("hand", [0, 0], 1)  # Funding (Boat)
+    gs4._force_write_field("hand", [0, 1], 3)  # Exploration (Boat)
+    gs4._force_write_field("site_faceup_idol", [15], 1)     # IdolBonus::kCoin (+1 Coin)
+    gs4._force_write_field("site_facedown_idol", [15], 2)   # IdolBonus::kTablet (must NOT fire!)
+    gs4._force_write_field("site_has_facedown_idol", [15], 1)
+    gs4._force_write_field("l2_site_deck", [0], 1)          # L2 tile 1 gives Arrowhead+Jewel (no Coin/Tablet)
+    idols_before = gs4.get_state_dict()["players"][0]["supply_idols"]
+    gs4.apply_action(212 + 15)  # Discover site 15
+    assert gs4.get_state_dict()["sub_phase"] == 1  # kPayTravel
+    gs4.apply_action(102 + 1)
+    gs4.apply_action(102 + 3)
+    st4 = gs4.get_state_dict()
+    assert st4["players"][0]["supply_idols"] == idols_before + 2
+    assert st4["players"][0]["resources"][0] == 1  # Face-up kCoin fired
+    assert st4["players"][0]["resources"][2] == 0  # Face-down kTablet did NOT fire
+
+    # --- Fix 5: ocarina_active[0]=1 lets Car/Boat Guardian boon pay Plane requirement ---
+    gs5 = _new_turn_state("arnak_snake", seed=306)
+    for r in range(5):
+        gs5._force_write_field("resources", [0, r], 0)
+    gs5._force_write_field("free_archaeologists", [0], 1)
+    gs5._force_write_field("hand_count", [0], 0)
+    gs5._force_write_field("site_discovered", [11], 1)
+    gs5._force_write_field("site_tile", [11], 0)
+    gs5._force_write_field("site_occupant", [11], -1)
+    gs5._force_write_field("player_guardian_count", [0], 1)
+    gs5._force_write_field("player_guardians", [0, 0], 4)  # Guardian 4 (boon = kTravelCar)
+    gs5._force_write_field("player_guardian_boon_used", [0, 0], 0)
+    gs5._force_write_field("ocarina_active", [0], 0)
+    assert (212 + 11) not in set(gs5.get_legal_actions())
+    gs5._force_write_field("ocarina_active", [0], 1)
+    assert (212 + 11) in set(gs5.get_legal_actions())
+    gs5.apply_action(212 + 11)
+    assert gs5.get_state_dict()["sub_phase"] == 1
+    assert (312 + 4) in set(gs5.get_legal_actions())
+    gs5.apply_action(312 + 4)
+    assert gs5.get_state_dict()["sub_phase"] == 0
+    assert gs5._read_field("site_occupant", [11]) == 0
+
+    # --- V4 Pool Masks + Afterstate Features + Strict Leak Audit ---
+    gs_v4 = eng.GameSession("arnak_bird", seed=42, model_path="", use_filter=False)
+    toks0 = _encode_tokens(gs_v4, 0, use_tracker=False)
+    g0 = toks0[np.round(toks0[:, 3]).astype(np.int32) == 0][0]
+    p0_0 = toks0[np.round(toks0[:, 3]).astype(np.int32) == 1][0]
+    p1_0 = toks0[np.round(toks0[:, 3]).astype(np.int32) == 1][1]
+    assert float(g0[FEAT_OFFSET + 59 : FEAT_OFFSET + 69].sum()) == pytest.approx(10.0)
+    assert float(g0[FEAT_OFFSET + 69 : FEAT_OFFSET + 75].sum()) == pytest.approx(6.0)
+    assert float(p0_0[FEAT_OFFSET + 52 : FEAT_OFFSET + 67].sum()) == pytest.approx(15.0)
+    assert float(p1_0[FEAT_OFFSET + 52 : FEAT_OFFSET + 67].sum()) == pytest.approx(0.0)
+
+    # Research immediate delta VP & discover stochastic flag on initial state
+    r_toks0 = toks0[np.round(toks0[:, 3]).astype(np.int32) == 3]
+    assert float(r_toks0[1, FEAT_OFFSET + 70]) > 0.0  # Bird node 1 next reachable mag_vp=1
+    s_toks0 = toks0[np.round(toks0[:, 3]).astype(np.int32) == 2]
+    assert float(s_toks0[5, FEAT_OFFSET + 57]) == pytest.approx(1.0)  # kDiscoverIsStochastic
+
+    # Discover L1 site 5 (3 Compasses + 1 Car)
+    gs_v4._force_write_field("resources", [0, 1], 3)
+    gs_v4._force_write_field("hand_count", [0], 1)
+    gs_v4._force_write_field("hand", [0, 0], 0)  # Funding (Car)
+    gs_v4.apply_action(212 + 5)
+    gs_v4.apply_action(102 + 0)
+    rev_tile = int(gs_v4._read_field("site_tile", [5]))
+    rev_guard = int(gs_v4._read_field("site_guardian", [5]))
+    toks1 = _encode_tokens(gs_v4, 0, use_tracker=False)
+    g1 = toks1[np.round(toks1[:, 3]).astype(np.int32) == 0][0]
+    p0_1 = toks1[np.round(toks1[:, 3]).astype(np.int32) == 1][0]
+    s_toks1 = toks1[np.round(toks1[:, 3]).astype(np.int32) == 2]
+    assert float(g1[FEAT_OFFSET + 59 + rev_tile]) == pytest.approx(0.0)
+    assert float(g1[FEAT_OFFSET + 59 : FEAT_OFFSET + 69].sum()) == pytest.approx(9.0)
+    assert float(p0_1[FEAT_OFFSET + 52 + rev_guard]) == pytest.approx(0.0)
+    assert float(p0_1[FEAT_OFFSET + 52 : FEAT_OFFSET + 67].sum()) == pytest.approx(14.0)
+    assert float(p0_1[FEAT_OFFSET + 51]) > 0.0  # kNextIdolSlotVpCost (>0 with supply_idols>0 & slots<4)
+    assert float(s_toks1[5, FEAT_OFFSET + 57]) == pytest.approx(0.0)  # Site 5 now discovered
+    assert float(s_toks1[6, FEAT_OFFSET + 57]) == pytest.approx(1.0)  # Site 6 still undiscovered
+
+    # Strict Leak Audit: mutating hidden site_tile on undiscovered site & hidden decks must not change features
+    feat_before = np.asarray(gs_v4._encode(0, False)["features"], dtype=np.float32).copy()
+    assert int(gs_v4._read_field("site_discovered", [6])) == 0
+    assert int(gs_v4._read_field("site_discovered", [15])) == 0
+    gs_v4._force_write_field("site_tile", [6], 7)
+    gs_v4._force_write_field("site_tile", [15], 4)
+    gs_v4._force_write_field("l1_site_deck", [0], 8)
+    gs_v4._force_write_field("l2_site_deck", [0], 5)
+    gs_v4._force_write_field("guardian_deck", [0], 14)
+    feat_after = np.asarray(gs_v4._encode(0, False)["features"], dtype=np.float32)
+    np.testing.assert_array_equal(feat_before, feat_after)
+
+    # Overcome site 5 guardian and verify its unrevealed bit remains 0.0
+    gs_v4._force_write_field("sub_phase", [], 0)
+    gs_v4._force_write_field("main_action_done", [], 0)
+    for r in range(5):
+        gs_v4._force_write_field("resources", [0, r], 5)
+    gs_v4._force_write_field("hand_count", [0], 2)
+    gs_v4._force_write_field("hand", [0, 0], 0)
+    gs_v4._force_write_field("hand", [0, 1], 1)
+    gs_v4.apply_action(229 + 5)  # Overcome guardian at site 5
+    # Finish any travel/discard subphase if guardian requires one
+    for _ in range(4):
+        if gs_v4.get_state_dict()["sub_phase"] == 0:
+            break
+        acts = gs_v4.get_legal_actions()
+        gs_v4.apply_action(int(acts[0]))
+    toks2 = _encode_tokens(gs_v4, 0, use_tracker=False)
+    p0_2 = toks2[np.round(toks2[:, 3]).astype(np.int32) == 1][0]
+    assert float(p0_2[FEAT_OFFSET + 52 + rev_guard]) == pytest.approx(0.0)
+
+
+def test_arnak_ai_benchmark_hook_and_cli() -> None:
+    """Verify train*.json eval_benchmarks parsing and 4-game paired Arnak-AI benchmark."""
+    import math
+    from scripts.benchmark_arnak_ai import format_benchmark_table, run_arnak_ai_benchmark
+
+    for cfg_name in ("train_klent.json", "train_puct800_finetune.json"):
+        cfg = json.loads((ROOT / "games/arnak/config" / cfg_name).read_text())
+        benches = cfg["training"]["eval_benchmarks"]
+        assert "heuristic_free" in benches
+        parsed = [p for b in benches if (p := _parse_arnak_ai_benchmark(b)) is not None]
+        assert len(parsed) == 1
+        assert parsed[0]["name"] == "arnak_ai_l0"
+        assert parsed[0]["level"] == 0
+        assert parsed[0]["games"] == 40
+        assert parsed[0]["simulations"] == 400
+
+    assert _parse_arnak_ai_benchmark("arnak_ai_l0") == {"name": "arnak_ai_l0", "level": 0, "workers": 1}
+    assert _parse_arnak_ai_benchmark("arnak_ai_l1") == {"name": "arnak_ai_l1", "level": 1, "workers": 1}
+    assert _parse_arnak_ai_benchmark("heuristic_free") is None
+
+    model_p = ROOT / "games/arnak/model/arnak_2p.onnx"
+    belief_p = ROOT / "games/arnak/model/arnak_belief_2p.onnx"
+    if not model_p.is_file():
+        pytest.skip("no trained arnak model deployed")
+
+    res = run_arnak_ai_benchmark(
+        model_path=str(model_p),
+        belief_path=str(belief_p) if belief_p.is_file() else "",
+        level=0,
+        games=4,
+        simulations=16,
+        temple="both",
+        seed_base=12000,
+    )
+    assert res["games"] == 4
+    assert res["wins"] + res["draws"] + res["losses"] == 4
+    assert 0.0 <= res["win_rate"] <= 1.0
+    assert res["dinoboard_mean_vp"] > 0.0
+    assert res["arnak_ai_mean_vp"] > 0.0
+    assert math.isfinite(res["vp_diff_mean"])
+    assert math.isfinite(res["vp_diff_se"])
+    assert math.isfinite(res["elo_diff"])
+    assert res["by_temple"]["bird"]["games"] == 2
+    assert res["by_temple"]["snake"]["games"] == 2
+    assert res["fallback_rate"] < 0.02
+    table = format_benchmark_table(res, "arnak_ai_l0")
+    assert "overall" in table and "bird" in table and "snake" in table
+
+

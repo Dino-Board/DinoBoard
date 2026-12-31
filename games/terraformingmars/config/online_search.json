@@ -17,7 +17,7 @@
       "world_cap": 64,
       "c_puct": 1.4,
       "fpu_reduction": 0.2,
-      "opponent_selection": "puct",
+      "opponent_selection": "mmd:0.20:4.0",
       "temperature": 0.0,
       "gpu": {
         "leaf_batch_size": 64,
@@ -47,7 +47,7 @@
       "world_cap": 64,
       "c_puct": 1.4,
       "fpu_reduction": 0.2,
-      "opponent_selection": "puct",
+      "opponent_selection": "mmd:0.20:4.0",
       "temperature": 0.0,
       "gpu": {
         "leaf_batch_size": 64,

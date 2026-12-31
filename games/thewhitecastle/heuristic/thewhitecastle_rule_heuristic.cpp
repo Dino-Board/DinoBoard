@@ -146,9 +146,17 @@ constexpr int kRolloutMaxSteps = 12;
 constexpr int kRolloutLookaheadDepth = 3;
 constexpr double kSealExchangeFriction = 0.002;
 constexpr double kEndSealToCoinPenalty = 0.005;
+constexpr double kClanSkipFriction = 0.005;
 
 constexpr bool is_seal_exchange_action(ActionId action) noexcept {
   return action >= kActSealExchangeBase && action <= kActSealsToPearl;
+}
+
+constexpr bool is_clan_skip_action(PendingKind pk, ActionId action) noexcept {
+  return action == kActConfirmEndSealPhase &&
+         (pk == PendingKind::kPendActCourtier ||
+          pk == PendingKind::kPendActGardener ||
+          pk == PendingKind::kPendActWarrior);
 }
 
 constexpr bool is_deferred_reward_pending(PendingKind pk) noexcept {
@@ -160,7 +168,10 @@ constexpr bool is_deferred_reward_pending(PendingKind pk) noexcept {
     case PendingKind::kPendChooseClanAction:
     case PendingKind::kPendActCourtier:
     case PendingKind::kPendActGardener:
+    case PendingKind::kPendActWarrior:
+    case PendingKind::kPendChooseYardTileOrder:
     case PendingKind::kPendOptPlantGarden:
+    case PendingKind::kPendEorChooseGarden:
       return true;
     default:
       return false;
@@ -210,9 +221,23 @@ void rollout_own_turn_impl(TheWhiteCastleState& sim_state,
       continue;
     }
 
-    const std::vector<ActionId> sub_actions = rules.legal_actions(sim_state);
+    std::vector<ActionId> sub_actions = rules.legal_actions(sim_state);
     if (sub_actions.empty()) {
       break;
+    }
+    if (pk != PendingKind::kPendTurnPreSeal && pk != PendingKind::kPendTurnEndSeal) {
+      const bool allow_rollout_seal =
+          (step == 0 && sim_state.players[seat].seals_exchanged_this_turn < 2);
+      std::vector<ActionId> filtered;
+      filtered.reserve(sub_actions.size());
+      for (ActionId sub : sub_actions) {
+        if (!is_seal_exchange_action(sub) || allow_rollout_seal) {
+          filtered.push_back(sub);
+        }
+      }
+      if (!filtered.empty()) {
+        sub_actions.swap(filtered);
+      }
     }
     if (sub_actions.size() == 1) {
       sim_state.apply_action(sub_actions.front());
@@ -233,6 +258,8 @@ void rollout_own_turn_impl(TheWhiteCastleState& sim_state,
             static_cast<double>(evaluate_thewhitecastle_position(cand, seat));
         if (is_seal_exchange_action(sub)) {
           score -= kSealExchangeFriction;
+        } else if (is_clan_skip_action(pk, sub)) {
+          score -= kClanSkipFriction;
         }
         if (!found || score > best_score) {
           found = true;
@@ -256,6 +283,8 @@ void rollout_own_turn_impl(TheWhiteCastleState& sim_state,
           static_cast<double>(evaluate_thewhitecastle_position(cand, seat));
       if (is_seal_exchange_action(sub)) {
         score -= kSealExchangeFriction;
+      } else if (is_clan_skip_action(pk, sub)) {
+        score -= kClanSkipFriction;
       }
       if (!found || score > best_score) {
         found = true;
@@ -375,6 +404,8 @@ HeuristicResult TheWhiteCastleRuleHeuristic::pick(
       } else {
         eval -= kSealExchangeFriction;
       }
+    } else if (is_clan_skip_action(root_pk, action)) {
+      eval -= kClanSkipFriction;
     }
     result.scores.push_back(eval + tie_jitter(rng));
   }

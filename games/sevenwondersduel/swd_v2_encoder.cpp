@@ -1382,6 +1382,7 @@ void SevenWondersDuelV2TokenEncoder::encode_features(
     int min_extra_shortfall = 999, min_wonder_shortfall = 999;
     const int p_spendable = spendable_coins(d, p);
     std::array<int, 8> sci_sym_counts{};
+
     for (MaterialIndex m = 0; m < sevenwondersduel::kMaterialCount; ++m) {
       const auto& pl = d.materials[m];
       if (pl.zone == Zone::kExcluded || pl.owner != p) continue;
@@ -1394,13 +1395,14 @@ void SevenWondersDuelV2TokenEncoder::encode_features(
             fixed_trade[static_cast<std::size_t>(r - 1)] = true;
           }
         }
+        if (bd.item.scientific_symbol >= 1 && bd.item.scientific_symbol <= 7) {
+          ++sci_sym_counts[static_cast<std::size_t>(bd.item.scientific_symbol)];
+        }
         if (bd.item.resource_choice_mask != 0) {
           if (bd.item.resource_choice_mask & 0x0E) ++brown_choice;
           if (bd.item.resource_choice_mask & 0x30) ++grey_choice;
         }
-        if (bd.item.scientific_symbol >= 1 && bd.item.scientific_symbol <= 7) {
-          ++sci_sym_counts[static_cast<std::size_t>(bd.item.scientific_symbol)];
-        }
+
       } else if (ref->kind == MaterialKind::kWonder && pl.zone == Zone::kPlayerArea) {
         const auto& wd = kWonders[ref->id - 1];
         if ((pl.flags & static_cast<MaterialFlags>(MaterialFlag::kConstructed)) != 0) {
@@ -1514,7 +1516,7 @@ void SevenWondersDuelV2TokenEncoder::encode_features(
         const auto& pl = d.materials[m];
         if (pl.zone == Zone::kPantheon && pl.position >= 1 && pl.position <= 6) {
           const int dt = kDivinities[static_cast<std::size_t>(m - div_off)].type;
-          const int mult = (is_visible_to(pl, p) && dt == 6) ? 2 : 1;
+          const int mult = (is_visible_to(pl, me) && dt == 6) ? 2 : 1;
           const int eff = std::max(
               0, pantheon_base_cost(d, pl.position, p) * mult -
                      (is_constructed_wonder(d, mat_idx(MaterialKind::kWonder, 15), p) ? 2 : 0) -
@@ -1532,35 +1534,99 @@ void SevenWondersDuelV2TokenEncoder::encode_features(
     for (int s = 1; s <= 7; ++s) {
       if (sci_sym_counts[static_cast<std::size_t>(s)] > 0) sym_reach[static_cast<std::size_t>(s)] = true;
     }
+    const auto& mausoleum = d.materials[mat_idx(MaterialKind::kWonder, 5)];
+    const bool mausoleum_reach =
+        mausoleum.zone != Zone::kExcluded && is_visible_to(mausoleum, me) &&
+        built_wonders_total < 7 &&
+        ((mausoleum.zone == Zone::kPlayerArea && mausoleum.owner == p &&
+          (mausoleum.flags & static_cast<MaterialFlags>(MaterialFlag::kConstructed)) == 0) ||
+         mausoleum.zone == Zone::kSelection);
+    const auto& gate = d.materials[mat_idx(MaterialKind::kDivinity, 16)];
+    const auto& div_theater = d.materials[mat_idx(MaterialKind::kWonder, 16)];
+    const bool div_theater_reach =
+        has_pantheon && div_theater.zone != Zone::kExcluded && is_visible_to(div_theater, me) &&
+        built_wonders_total < 7 &&
+        ((div_theater.zone == Zone::kPlayerArea && div_theater.owner == p &&
+          (div_theater.flags & static_cast<MaterialFlags>(MaterialFlag::kConstructed)) == 0) ||
+         div_theater.zone == Zone::kSelection);
+    const bool div_deck_reach =
+        has_pantheon &&
+        (cur_age <= 1 || gate.zone == Zone::kPantheon || div_theater_reach ||
+         (d.current.actor == p &&
+          (d.current.kind == NodeKind::kChooseAndPlaceDivinity ||
+           d.current.kind == NodeKind::kChooseDivinityDeck ||
+           d.current.kind == NodeKind::kChooseDivinityFromDeck ||
+           d.current.kind == NodeKind::kChooseDivinityFromTopCards)));
+    const auto& hades = d.materials[mat_idx(MaterialKind::kDivinity, 8)];
+    const bool hades_reach =
+        has_pantheon && hades.zone != Zone::kExcluded && is_visible_to(hades, me) &&
+        (hades.zone == Zone::kPantheon || hades.zone == Zone::kSelection ||
+         (hades.zone == Zone::kDeck && div_deck_reach));
+    const bool can_resurrect_discard =
+        (d.current.kind == NodeKind::kChooseDiscardedBuilding && d.current.actor == p) ||
+        mausoleum_reach || hades_reach;
     for (int bi = 0; bi < atom::kBuildingCount; ++bi) {
       const auto& bpl = d.materials[b_off + static_cast<MaterialIndex>(bi)];
-      if (bpl.zone == Zone::kExcluded) continue;
+      if (bpl.zone == Zone::kExcluded || !is_visible_to(bpl, me)) continue;
       const auto& bd = kBuildings[static_cast<std::size_t>(bi)];
       const int sym = bd.item.scientific_symbol;
       if (sym < 1 || sym > 7) continue;
-      if (bpl.zone == Zone::kDraftPool || (bpl.zone == Zone::kBox && bd.age <= 3 && bd.age >= display_age)) {
+      const bool draft_vis = (bpl.zone == Zone::kDraftPool);
+      const bool treason_box_vis =
+          (bpl.zone == Zone::kBox &&
+           d.current.kind == NodeKind::kConstructBuildingFromBox &&
+           d.current.actor == p);
+      const bool discard_vis = (bpl.zone == Zone::kDiscard && can_resurrect_discard);
+      if (draft_vis || treason_box_vis || discard_vis) {
         sym_reach[static_cast<std::size_t>(sym)] = true;
       }
     }
     for (std::int16_t pid = 1; pid <= static_cast<std::int16_t>(kProgressTokens.size()); ++pid) {
-      if (kProgressTokens[static_cast<std::size_t>(pid - 1)].scientific_symbol == 7) {
-        const auto& ppl = d.materials[mat_idx(MaterialKind::kProgress, pid)];
-        if (ppl.zone != Zone::kExcluded && ppl.owner != (1 - p)) {
-          sym_reach[7] = true;
+      const int sym = kProgressTokens[static_cast<std::size_t>(pid - 1)].scientific_symbol;
+      if (sym < 1 || sym > 7) continue;
+      const auto& ppl = d.materials[mat_idx(MaterialKind::kProgress, pid)];
+      if (ppl.zone == Zone::kExcluded || !is_visible_to(ppl, me)) continue;
+      const bool on_board = (ppl.zone == Zone::kBoard);
+      const bool on_enki = (ppl.zone == Zone::kSelection && ppl.position > 2800 && ppl.position <= 2802);
+      const bool box_choice =
+          (ppl.zone == Zone::kSelection &&
+           d.current.kind == NodeKind::kChooseProgressTokenFromBox &&
+           d.current.actor == p);
+      if (on_board || on_enki || box_choice) {
+        sym_reach[static_cast<std::size_t>(sym)] = true;
+      }
+    }
+    if (has_pantheon) {
+      const auto& ishtar = d.materials[mat_idx(MaterialKind::kDivinity, 2)];
+      if (ishtar.zone != Zone::kExcluded && is_visible_to(ishtar, me) &&
+          (ishtar.zone == Zone::kPantheon || ishtar.zone == Zone::kSelection ||
+           (ishtar.zone == Zone::kDeck && div_deck_reach))) {
+        const int ishtar_sym = kDivinities[1].item.scientific_symbol;
+        if (ishtar_sym >= 1 && ishtar_sym <= 7) {
+          sym_reach[static_cast<std::size_t>(ishtar_sym)] = true;
+        }
+      }
+      const auto& nisaba = d.materials[mat_idx(MaterialKind::kDivinity, 3)];
+      const bool nisaba_reach =
+          nisaba.zone != Zone::kExcluded && is_visible_to(nisaba, me) &&
+          ((nisaba.zone == Zone::kPantheon || nisaba.zone == Zone::kSelection ||
+            (nisaba.zone == Zone::kDeck && div_deck_reach)) ||
+           (nisaba.zone == Zone::kPlayerArea && nisaba.owner == p &&
+            d.current.kind == NodeKind::kPlaceSnakeToken && d.current.actor == p));
+      if (nisaba_reach) {
+        for (int bi = 0; bi < atom::kBuildingCount; ++bi) {
+          const auto& bpl = d.materials[b_off + static_cast<MaterialIndex>(bi)];
+          if (bpl.zone == Zone::kPlayerArea && bpl.owner == (1 - p) &&
+              (bpl.flags & static_cast<MaterialFlags>(MaterialFlag::kConstructed)) != 0) {
+            const int sym = kBuildings[static_cast<std::size_t>(bi)].item.scientific_symbol;
+            if (sym >= 1 && sym <= 7) sym_reach[static_cast<std::size_t>(sym)] = true;
+          }
         }
       }
     }
     int max_reach_sci = 0;
     for (int s = 1; s <= 7; ++s) {
       if (sym_reach[static_cast<std::size_t>(s)]) ++max_reach_sci;
-    }
-    if (has_pantheon) {
-      const auto& ishtar = d.materials[mat_idx(MaterialKind::kDivinity, 2)];
-      const auto& nisaba = d.materials[mat_idx(MaterialKind::kDivinity, 3)];
-      if ((ishtar.zone != Zone::kExcluded && ishtar.owner != (1 - p)) ||
-          (nisaba.zone != Zone::kExcluded && nisaba.owner != (1 - p))) {
-        max_reach_sci = std::min(7, max_reach_sci + 1);
-      }
     }
     t[kF + 83] = clamp01(static_cast<float>(max_reach_sci) / 6.0f);
     t[kF + 84] = (max_reach_sci >= 6) ? 1.0f : 0.0f;

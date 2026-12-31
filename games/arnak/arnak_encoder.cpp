@@ -189,9 +189,13 @@ void fill_card_effect_profile(int design_id, float* out12) noexcept {
     case 56:
     case 68:
       out12[0] = 1.0f;
+      out12[7] = 1.0f;
       break;
     case 57:
     case 58:
+      out12[0] = 1.0f;
+      out12[11] = 1.0f;
+      break;
     case 59:
     case 70:
     case 75:
@@ -233,8 +237,7 @@ void add_card_capability_links(float* tok, int design_id) noexcept {
   if (prof[9] > 0.0f) add_rel_link(tok, kRelSpecGuard);
   if (prof[10] > 0.0f) add_rel_link(tok, kRelSpecResearch);
   if (prof[11] > 0.0f) add_rel_link(tok, kRelSpecAsst);
-  if (design_id == 13 || design_id == 39 || design_id == 56 || design_id == 62 ||
-      design_id == 63 || design_id == 68) {
+  if (design_id == 13 || design_id == 39 || design_id == 62 || design_id == 63) {
     add_rel_link(tok, kRelSpecItemDisc);
   }
   if (design_id == 23 || design_id == 42) {
@@ -636,6 +639,24 @@ void ArnakEncoder::encode_features(const IGameState& masked_state, int perspecti
       set_feat(tok, global_feat::kTurnOwnerIsMe, s.turn_owner == me ? 1.0f : 0.0f);
       set_feat(tok, global_feat::kPassedMe, s.passed[me] ? 1.0f : 0.0f);
       set_feat(tok, global_feat::kPassedOpp, s.passed[opp] ? 1.0f : 0.0f);
+      for (int i = 0; i < kNumL1SiteTiles; ++i) {
+        set_feat(tok, global_feat::kUnrevealedL1Tiles + i, 1.0f);
+      }
+      for (int site = kL1SiteFirst; site < kL2SiteFirst; ++site) {
+        if (s.site_discovered[site] != 0 && s.site_tile[site] >= 0 &&
+            s.site_tile[site] < kNumL1SiteTiles) {
+          set_feat(tok, global_feat::kUnrevealedL1Tiles + s.site_tile[site], 0.0f);
+        }
+      }
+      for (int i = 0; i < kNumL2SiteTiles; ++i) {
+        set_feat(tok, global_feat::kUnrevealedL2Tiles + i, 1.0f);
+      }
+      for (int site = kL2SiteFirst; site < kNumBoardSites; ++site) {
+        if (s.site_discovered[site] != 0 && s.site_tile[site] >= 0 &&
+            s.site_tile[site] < kNumL2SiteTiles) {
+          set_feat(tok, global_feat::kUnrevealedL2Tiles + s.site_tile[site], 0.0f);
+        }
+      }
 
       if (s.turn_owner == me) add_rel_link(tok, kRelPlayerMe);
       else add_rel_link(tok, kRelPlayerOpp);
@@ -811,6 +832,31 @@ void ArnakEncoder::encode_features(const IGameState& masked_state, int perspecti
       tie_lead = std::clamp(static_cast<float>(bd.research_vp - other_bd.research_vp) / 10.0f, -1.0f, 1.0f);
     }
     set_feat(tok, player_feat::kTiebreakerLead, tie_lead);
+    const float next_idol_cost =
+        (s.supply_idols[p] > 0 && used_idols < kIdolSlotsPerPlayer)
+            ? static_cast<float>(kIdolSlotsPerPlayer - used_idols) / 4.0f
+            : 0.0f;
+    set_feat(tok, player_feat::kNextIdolSlotVpCost, next_idol_cost);
+    if (is_me) {
+      for (int i = 0; i < kNumGuardians; ++i) {
+        set_feat(tok, player_feat::kUnrevealedGuardians + i, 1.0f);
+      }
+      for (int site = 0; site < kNumBoardSites; ++site) {
+        const int g = s.site_guardian[site];
+        if (g >= 0 && g < kNumGuardians) {
+          set_feat(tok, player_feat::kUnrevealedGuardians + g, 0.0f);
+        }
+      }
+      for (int pl = 0; pl < kNumPlayers; ++pl) {
+        const int gcnt = std::clamp<int>(s.player_guardian_count[pl], 0, kNumGuardians);
+        for (int i = 0; i < gcnt; ++i) {
+          const int g = s.player_guardians[pl][i];
+          if (g >= 0 && g < kNumGuardians) {
+            set_feat(tok, player_feat::kUnrevealedGuardians + g, 0.0f);
+          }
+        }
+      }
+    }
 
     tok[kEncoderRelKeyCol] = static_cast<float>(is_me ? kRelPlayerMe : kRelPlayerOpp);
     add_rel_link(tok, kRelResearchBase + mn);
@@ -923,6 +969,10 @@ void ArnakEncoder::encode_features(const IGameState& masked_state, int perspecti
                            s.sub_phase == kDiscardCard) &&
                           (s.pending_target == site || s.pending_source == site));
     set_feat(tok, site_feat::kIsPendingTargetOrSource, is_pend ? 1.0f : 0.0f);
+    set_feat(tok, site_feat::kOvercomeAvoidsRound5Fear,
+             (s.round == kNumRounds - 1 && occ == me && gid >= 0) ? 1.0f : 0.0f);
+    set_feat(tok, site_feat::kDiscoverIsStochastic, (!disc) ? 1.0f : 0.0f);
+    set_feat(tok, site_feat::kActionEndsTurn, (s.sub_phase == kTurnAction) ? 1.0f : 0.0f);
 
     tok[kEncoderRelKeyCol] = static_cast<float>(kRelSiteBase + site);
     if (occ == me) add_rel_link(tok, kRelPlayerMe);
@@ -944,6 +994,16 @@ void ArnakEncoder::encode_features(const IGameState& masked_state, int perspecti
 
   // 4. kTokResearchNode (15 Bird or 17 Snake)
   const int node_ent_base = (temple_id == TempleId::kSnake) ? kEntSnakeNodeBase : kEntBirdNodeBase;
+  const int cur_mag_vp =
+      (s.lost_temple_rank[me] >= 1 && s.lost_temple_rank[me] <= 4)
+          ? track.lost_temple_rank_vp[static_cast<std::size_t>(s.lost_temple_rank[me] - 1)]
+          : track.nodes[static_cast<std::size_t>(
+                std::clamp<int>(s.mag_node[me], 0, track.num_nodes - 1))]
+                .mag_vp;
+  const int cur_note_vp =
+      track.nodes[static_cast<std::size_t>(
+          std::clamp<int>(s.note_node[me], 0, track.num_nodes - 1))]
+          .note_vp;
   for (int n = 0; n < track.num_nodes; ++n) {
     const auto& node = track.nodes[static_cast<std::size_t>(n)];
     float* tok = em.push(node_ent_base + n, kAnchorResearchBase + n, kTokResearchNode,
@@ -960,6 +1020,7 @@ void ArnakEncoder::encode_features(const IGameState& masked_state, int perspecti
     ResourceVec min_cost = {99, 99, 99, 99, 99};
     bool mag_me_next = false, note_me_next = false, mag_opp_next = false, note_opp_next = false;
     int min_mag_def = 99, min_note_def = 99;
+    float mag_delta_vp = 0.0f, note_delta_vp = 0.0f;
 
     for (int e_idx = 0; e_idx < track.num_edges; ++e_idx) {
       const auto& e = track.edges[static_cast<std::size_t>(e_idx)];
@@ -978,6 +1039,13 @@ void ArnakEncoder::encode_features(const IGameState& masked_state, int perspecti
         for (int r = 0; r < kNumResources; ++r) def += std::max(0, dc[r] - s.resources[me][r]);
         if (e.sacrifice_supply_idol && s.supply_idols[me] <= 0) def += 3;
         min_mag_def = std::min(min_mag_def, def);
+        const int nxt_vp =
+            (n == lost_temple_node)
+                ? ((s.lost_temple_rank[opp] > 0) ? track.lost_temple_rank_vp[1]
+                                                 : track.lost_temple_rank_vp[0])
+                : static_cast<int>(node.mag_vp);
+        mag_delta_vp = std::clamp(
+            static_cast<float>(nxt_vp - cur_mag_vp - e.gain_fear) / 15.0f, -1.0f, 1.0f);
       }
       if (e.from_node == s.note_node[me]) {
         note_me_next = true;
@@ -986,6 +1054,12 @@ void ArnakEncoder::encode_features(const IGameState& masked_state, int perspecti
         for (int r = 0; r < kNumResources; ++r) def += std::max(0, dc[r] - s.resources[me][r]);
         if (e.sacrifice_supply_idol && s.supply_idols[me] <= 0) def += 3;
         min_note_def = std::min(min_note_def, def);
+        if (node.allow_notebook) {
+          note_delta_vp = std::clamp(
+              static_cast<float>(static_cast<int>(node.note_vp) - cur_note_vp - e.gain_fear) /
+                  15.0f,
+              -1.0f, 1.0f);
+        }
       }
       if (e.from_node == s.mag_node[opp]) mag_opp_next = true;
       if (e.from_node == s.note_node[opp]) note_opp_next = true;
@@ -1044,6 +1118,9 @@ void ArnakEncoder::encode_features(const IGameState& masked_state, int perspecti
              mag_me_next ? static_cast<float>(min_mag_def) / 6.0f : 1.0f);
     set_feat(tok, research_feat::kMeNoteResDeficit,
              (note_me_next && node.allow_notebook) ? static_cast<float>(min_note_def) / 6.0f : 1.0f);
+    set_feat(tok, research_feat::kMeMagImmediateDeltaVp, mag_delta_vp);
+    set_feat(tok, research_feat::kMeNoteImmediateDeltaVp, note_delta_vp);
+    set_feat(tok, research_feat::kAdvanceEndsTurn, (s.sub_phase == kTurnAction) ? 1.0f : 0.0f);
 
     tok[kEncoderRelKeyCol] = static_cast<float>(kRelResearchBase + n);
     for (int e_idx = 0; e_idx < track.num_edges; ++e_idx) {

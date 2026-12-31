@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -54,17 +55,115 @@ using namespace board_ai;
 namespace dinoboard_py {
 
 
-// Parse the user-facing string into the OpponentSelection enum. Unknown
-// values raise — never silently fall back to puct (no_silent_degradation).
-inline search::OpponentSelection parse_opponent_selection(
-    const std::string& s) {
+inline void validate_opponent_mmd_params(float tau, float shrink) {
+  if (!(std::isfinite(tau) && tau > 0.0f)) {
+    throw std::invalid_argument(
+        "opponent_mmd_tau must be a finite value > 0, got " +
+        std::to_string(tau));
+  }
+  if (!(std::isfinite(shrink) && shrink >= 0.0f)) {
+    throw std::invalid_argument(
+        "opponent_mmd_shrink must be a finite value >= 0, got " +
+        std::to_string(shrink));
+  }
+}
+
+inline float parse_opponent_mmd_float(const std::string& token,
+                                      const char* field_name,
+                                      const std::string& full_spec) {
+  if (token.empty()) {
+    throw std::invalid_argument(
+        std::string("opponent_selection: empty ") + field_name +
+        " in '" + full_spec + "'");
+  }
+  for (unsigned char ch : token) {
+    if (std::isspace(ch)) {
+      throw std::invalid_argument(
+          std::string("opponent_selection: invalid ") + field_name +
+          " '" + token + "' in '" + full_spec + "'");
+    }
+  }
+  size_t pos = 0;
+  float val = 0.0f;
+  try {
+    val = std::stof(token, &pos);
+  } catch (const std::exception&) {
+    throw std::invalid_argument(
+        std::string("opponent_selection: invalid ") + field_name +
+        " '" + token + "' in '" + full_spec + "'");
+  }
+  if (pos != token.size() || !std::isfinite(val)) {
+    throw std::invalid_argument(
+        std::string("opponent_selection: invalid ") + field_name +
+        " '" + token + "' in '" + full_spec + "'");
+  }
+  return val;
+}
+
+// Parse the user-facing string into OpponentSelection (plus optional
+// "mmd:<tau>" / "mmd:<tau>:<shrink>" overrides). Unknown or malformed values
+// raise — never silently fall back to puct (no_silent_degradation).
+inline search::OpponentSelection parse_opponent_selection_spec(
+    const std::string& s,
+    float* out_tau = nullptr,
+    float* out_shrink = nullptr) {
   if (s == "puct") return search::OpponentSelection::kPuct;
   if (s == "prior" || s == "frozen_prior") {
     return search::OpponentSelection::kFrozenPrior;
   }
+  if (s == "mmd") return search::OpponentSelection::kMmd;
+  if (s.rfind("mmd:", 0) == 0) {
+    const std::string rest = s.substr(4);
+    const size_t colon = rest.find(':');
+    if (colon == std::string::npos) {
+      const float tau = parse_opponent_mmd_float(rest, "tau", s);
+      if (!(tau > 0.0f)) {
+        throw std::invalid_argument(
+            "opponent_selection: mmd tau must be > 0 in '" + s + "'");
+      }
+      if (out_tau) *out_tau = tau;
+      return search::OpponentSelection::kMmd;
+    }
+    const std::string tau_str = rest.substr(0, colon);
+    const std::string shrink_str = rest.substr(colon + 1);
+    if (shrink_str.find(':') != std::string::npos) {
+      throw std::invalid_argument(
+          "opponent_selection: too many ':' segments in '" + s + "'");
+    }
+    const float tau = parse_opponent_mmd_float(tau_str, "tau", s);
+    const float shrink = parse_opponent_mmd_float(shrink_str, "shrink", s);
+    if (!(tau > 0.0f)) {
+      throw std::invalid_argument(
+          "opponent_selection: mmd tau must be > 0 in '" + s + "'");
+    }
+    if (!(shrink >= 0.0f)) {
+      throw std::invalid_argument(
+          "opponent_selection: mmd shrink must be >= 0 in '" + s + "'");
+    }
+    if (out_tau) *out_tau = tau;
+    if (out_shrink) *out_shrink = shrink;
+    return search::OpponentSelection::kMmd;
+  }
   throw std::invalid_argument(
       "opponent_selection: unknown value '" + s +
-      "' (expected 'puct' or 'prior')");
+      "' (expected 'puct', 'prior', 'mmd', 'mmd:<tau>', or 'mmd:<tau>:<shrink>')");
+}
+
+inline search::OpponentSelection parse_opponent_selection(
+    const std::string& s) {
+  return parse_opponent_selection_spec(s, nullptr, nullptr);
+}
+
+inline const char* opponent_selection_name(search::OpponentSelection sel) {
+  switch (sel) {
+    case search::OpponentSelection::kPuct:
+      return "puct";
+    case search::OpponentSelection::kFrozenPrior:
+      return "prior";
+    case search::OpponentSelection::kMmd:
+      return "mmd";
+  }
+  return "puct";
 }
 
 // seat_configs flag that must be a real bool. cast<bool>() would also accept
@@ -538,7 +637,9 @@ inline runtime::SelfplayConfig build_selfplay_config(
     bool safe_mode,
     int top_k,
     std::optional<float> fpu_reduction,
-    bool uct2_arrival_visits) {
+    bool uct2_arrival_visits,
+    float opponent_mmd_tau = 0.20f,
+    float opponent_mmd_shrink = 4.0f) {
   runtime::SelfplayConfig cfg{};
   cfg.simulations = simulations;
   cfg.world_cap = world_cap;
@@ -558,6 +659,8 @@ inline runtime::SelfplayConfig build_selfplay_config(
   cfg.heuristic_temperature = heuristic_temperature;
   cfg.training_filter_ratio = training_filter_ratio;
   cfg.opponent_selection = opp_sel;
+  cfg.opponent_mmd_tau = opponent_mmd_tau;
+  cfg.opponent_mmd_shrink = opponent_mmd_shrink;
   cfg.safe_mode = safe_mode;
   cfg.top_k = top_k;
   if (temperature_initial >= 0.0 || temperature_final >= 0.0) {
@@ -730,6 +833,7 @@ inline const std::unordered_set<std::string>& arena_seat_reserved_keys() {
   static const std::unordered_set<std::string> k = {
       "model_path", "simulations", "world_cap", "c_puct", "fpu_reduction",
       "uct2_arrival_visits", "temperature", "opponent_selection",
+      "opponent_mmd_tau", "opponent_mmd_shrink",
       "tail_solve_enabled", "tail_solve_depth_limit", "tail_solve_node_budget",
       "tail_solve_auxiliary_weight", "safe_mode", "top_k", "leaf_batch_size",
       "belief_model_path", "encoder_variant", "variant",

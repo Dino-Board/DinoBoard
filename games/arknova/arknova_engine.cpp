@@ -898,6 +898,11 @@ bool should_auto_pop(const State& s, int fi) {
     case FrameKind::ab_pouch:
     case FrameKind::ab_sun:
       return s.players[f.player].hand_size == 0;
+    case FrameKind::discard_hand: {
+      const int limit = f.d[fd::discard_limit];
+      const int hs = s.players[f.player].hand_size;
+      return hs == 0 || (limit != kNull && hs <= limit) || (limit == kNull && f.d[fd::discard_count] <= 0);
+    }
     case FrameKind::okapi_stable:
       return !okapi_stable_open(s, f.player);
     case FrameKind::person_sponsor:

@@ -92,17 +92,7 @@ bool can_dig_or_discover_with_card(const ArnakStateData& s, int p, int exclude_c
     const auto& slot = board_site_slots()[static_cast<std::size_t>(site)];
     const TravelVec req = apply_travel_discount(slot.travel_cost[s.temple_id], avail, travel_disc);
     if (s.site_discovered[site] != 0) {
-      const bool is_camp5 =
-          (site < kNumCampsites &&
-           campsite_specs()[static_cast<std::size_t>(site)].pay_card_for_jewel);
-      if (is_camp5) {
-        // Need at least 1 card remaining in hand after travel payment.
-        ArnakStateData tmp = s;
-        if (exclude_cid >= 0) remove_card_from_hand(tmp, p, exclude_cid);
-        if (can_dig_site(tmp, p, site, travel_disc)) return true;
-      } else if (hall_travel_covers(avail, req)) {
-        return true;
-      }
+      if (hall_travel_covers(avail, req)) return true;
     } else if (site >= kL1SiteFirst) {
       if (slot.tier == 1 && s.l1_site_deck_count <= 0) continue;
       if (slot.tier == 2 && s.l2_site_deck_count <= 0) continue;
@@ -198,7 +188,7 @@ bool has_crown_move(const ArnakStateData& s, int p, int played_cid) noexcept {
     const int tier = board_site_slots()[static_cast<std::size_t>(site)].tier;
     if (tier <= 1 && s.site_discovered[site] != 0 && s.site_occupant[site] == -1 &&
         s.site_guardian[site] < 0 &&
-        can_activate_site_after_playing(s, p, tier, s.site_tile[site], played_cid)) {
+        can_activate_site_after_playing(s, p, tier, effective_site_tile(s, site), played_cid)) {
       has_dst = true;
     }
   }
@@ -212,7 +202,7 @@ bool has_relocate_move(const ArnakStateData& s, int p, int max_tier, int played_
     if (s.site_occupant[site] == p) has_src = true;
     const int tier = board_site_slots()[static_cast<std::size_t>(site)].tier;
     if (tier <= max_tier && s.site_discovered[site] != 0 && s.site_occupant[site] == -1 &&
-        can_activate_site_after_playing(s, p, tier, s.site_tile[site], played_cid)) {
+        can_activate_site_after_playing(s, p, tier, effective_site_tile(s, site), played_cid)) {
       has_dst = true;
     }
   }
@@ -261,14 +251,15 @@ bool can_play_card_effect(const ArnakStateData& s, int p, int card_inst, bool is
         if (s.site_occupant[site] != p) continue;
         const int tier = board_site_slots()[static_cast<std::size_t>(site)].tier;
         if (tier == 2 && comps < 2) continue;
-        if (can_activate_site_after_playing(s, p, tier, s.site_tile[site], card_inst)) return true;
+        if (can_activate_site_after_playing(s, p, tier, effective_site_tile(s, site), card_inst))
+          return true;
       }
       return false;
     }
     case 29: {  // Binoculars: Activate any discovered Level I site
       for (int site = kL1SiteFirst; site < kL2SiteFirst; ++site) {
         if (s.site_discovered[site] != 0 &&
-            can_activate_site_after_playing(s, p, 1, s.site_tile[site], card_inst)) {
+            can_activate_site_after_playing(s, p, 1, effective_site_tile(s, site), card_inst)) {
           return true;
         }
       }
@@ -276,7 +267,8 @@ bool can_play_card_effect(const ArnakStateData& s, int p, int card_inst, bool is
     }
     case 34: {  // Lantern: Activate any Campsite
       for (int site = 0; site < kNumCampsites; ++site) {
-        if (can_activate_site_after_playing(s, p, 0, s.site_tile[site], card_inst)) return true;
+        if (can_activate_site_after_playing(s, p, 0, effective_site_tile(s, site), card_inst))
+          return true;
       }
       return false;
     }
@@ -321,7 +313,7 @@ bool can_play_card_effect(const ArnakStateData& s, int p, int card_inst, bool is
       if (s.free_archaeologists[p] <= 0) return false;
       for (int site = 0; site < kNumCampsites; ++site) {
         if (s.site_occupant[site] == -1 &&
-            can_activate_site_after_playing(s, p, 0, s.site_tile[site], card_inst)) {
+            can_activate_site_after_playing(s, p, 0, effective_site_tile(s, site), card_inst)) {
           return true;
         }
       }
@@ -423,7 +415,7 @@ void begin_earring_draw(ArnakStateData& s, int p, int max_draw, bool from_bottom
 bool has_any_activatable_campsite(const ArnakStateData& s, int p, bool unoccupied_only) noexcept {
   for (int site = 0; site < kNumCampsites; ++site) {
     if (unoccupied_only && s.site_occupant[site] != -1) continue;
-    if (can_activate_site_effect(s, p, 0, s.site_tile[site])) return true;
+    if (can_activate_site_effect(s, p, 0, effective_site_tile(s, site))) return true;
   }
   return false;
 }
@@ -514,7 +506,7 @@ void resolve_card_effect(ArnakStateData& s, int p, int design_id, bool from_arti
       add_res(s, p, Resource::kTablet, 2);
       return;
     case 18:  // Torch
-      add_res(s, p, Resource::kTablet, 2);
+      add_res(s, p, Resource::kTablet, 1);
       enter_or_queue_subphase(s, kExileCard, kPendNone, 2, true, trace);
       return;
     case 19:  // Axe
@@ -540,7 +532,8 @@ void resolve_card_effect(ArnakStateData& s, int p, int design_id, bool from_arti
       for (int site = 0; site < kNumBoardSites; ++site) {
         if (s.site_occupant[site] != p) continue;
         const int tier = board_site_slots()[static_cast<std::size_t>(site)].tier;
-        if ((tier < 2 || comps >= 2) && can_activate_site_effect(s, p, tier, s.site_tile[site])) {
+        if ((tier < 2 || comps >= 2) &&
+            can_activate_site_effect(s, p, tier, effective_site_tile(s, site))) {
           enter_or_queue_subphase(s, kSelectSite, kSiteActivateOccupied, -1, true, trace);
           return;
         }
@@ -564,7 +557,8 @@ void resolve_card_effect(ArnakStateData& s, int p, int design_id, bool from_arti
       return;
     case 29: {  // Binoculars
       for (int site = kL1SiteFirst; site < kL2SiteFirst; ++site) {
-        if (s.site_discovered[site] != 0 && can_activate_site_effect(s, p, 1, s.site_tile[site])) {
+        if (s.site_discovered[site] != 0 &&
+            can_activate_site_effect(s, p, 1, effective_site_tile(s, site))) {
           enter_or_queue_subphase(s, kSelectSite, kSiteActivateL1, -1, true, trace);
           return;
         }
@@ -680,8 +674,11 @@ void resolve_card_effect(ArnakStateData& s, int p, int design_id, bool from_arti
       return;
     case 48:  // Star Charts
       if (coins >= 1 && has_any_activatable_campsite(s, p, false)) {
-        add_res(s, p, Resource::kCoin, -1);
-        enter_or_queue_subphase(s, kSelectSite, kSiteStarChartsFirst, -1, true, trace);
+        if (!from_artifact_buy) {
+          add_res(s, p, Resource::kCoin, -1);
+        }
+        enter_or_queue_subphase(s, kSelectSite, kSiteStarChartsFirst,
+                                from_artifact_buy ? 1 : 0, true, trace);
       }
       return;
     case 49:  // War Club
@@ -723,10 +720,11 @@ void resolve_card_effect(ArnakStateData& s, int p, int design_id, bool from_arti
       return;
     case 56:  // Trader's Scales
       add_res(s, p, Resource::kCoin, 3);
-      begin_custom_market(s, p, kMarketItemDiscount, 99, true, trace);
+      enter_or_queue_subphase(s, kResourceUpgrade, kPendNone, 0, true, trace);
       return;
     case 57:  // Ancient Wine
     case 58: {  // Coconut Flask
+      add_res(s, p, Resource::kCoin, (design_id == 57) ? 1 : 2);
       const PendingMode m = (design_id == 57) ? kAsstSupplyGoldUse : kAsstSupplySilverUse;
       ArnakStateData probe = s;
       probe.sub_phase = kSelectAssistant;
@@ -811,7 +809,7 @@ void resolve_card_effect(ArnakStateData& s, int p, int design_id, bool from_arti
       return;
     case 68:  // Trader's Coins
       add_res(s, p, Resource::kCoin, 2);
-      begin_custom_market(s, p, kMarketItemDiscount, 99, true, trace);
+      enter_or_queue_subphase(s, kResourceUpgrade, kPendNone, 0, true, trace);
       return;
     case 69:  // Stone Key
       if (s.idol_slots_used[p] > 0) {
@@ -988,7 +986,7 @@ void legal_select_site_actions(const ArnakStateData& s, std::vector<ActionId>* o
       for (int site = 0; site < kNumCampsites; ++site) {
         if (s.pending_target == -2 && s.site_occupant[site] != -1) continue;
         if (s.pending_target >= 0 && site != s.pending_target) continue;
-        if (can_activate_site_effect(s, p, 0, s.site_tile[site])) {
+        if (can_activate_site_effect(s, p, 0, effective_site_tile(s, site))) {
           out->push_back(encode_site_primary(site));
         }
       }
@@ -997,14 +995,15 @@ void legal_select_site_actions(const ArnakStateData& s, std::vector<ActionId>* o
     case kSiteStarChartsSecond:
       for (int site = 0; site < kNumCampsites; ++site) {
         if (mode == kSiteStarChartsSecond && site == s.pending_target) continue;
-        if (can_activate_site_effect(s, p, 0, s.site_tile[site])) {
+        if (can_activate_site_effect(s, p, 0, effective_site_tile(s, site))) {
           out->push_back(encode_site_primary(site));
         }
       }
       break;
     case kSiteActivateL1:
       for (int site = kL1SiteFirst; site < kL2SiteFirst; ++site) {
-        if (s.site_discovered[site] != 0 && can_activate_site_effect(s, p, 1, s.site_tile[site])) {
+        if (s.site_discovered[site] != 0 &&
+            can_activate_site_effect(s, p, 1, effective_site_tile(s, site))) {
           out->push_back(encode_site_primary(site));
         }
       }
@@ -1013,7 +1012,8 @@ void legal_select_site_actions(const ArnakStateData& s, std::vector<ActionId>* o
       for (int site = 0; site < kNumBoardSites; ++site) {
         if (s.site_occupant[site] != p) continue;
         const int tier = board_site_slots()[static_cast<std::size_t>(site)].tier;
-        if ((tier < 2 || comps >= 2) && can_activate_site_effect(s, p, tier, s.site_tile[site])) {
+        if ((tier < 2 || comps >= 2) &&
+            can_activate_site_effect(s, p, tier, effective_site_tile(s, site))) {
           out->push_back(encode_site_primary(site));
         }
       }
@@ -1021,7 +1021,8 @@ void legal_select_site_actions(const ArnakStateData& s, std::vector<ActionId>* o
     case kSitePlaceWorkerFree:
       if (s.free_archaeologists[p] > 0) {
         for (int site = 0; site < kNumCampsites; ++site) {
-          if (s.site_occupant[site] == -1 && can_activate_site_effect(s, p, 0, s.site_tile[site])) {
+          if (s.site_occupant[site] == -1 &&
+              can_activate_site_effect(s, p, 0, effective_site_tile(s, site))) {
             out->push_back(encode_site_primary(site));
           }
         }
@@ -1038,7 +1039,8 @@ void legal_select_site_actions(const ArnakStateData& s, std::vector<ActionId>* o
       for (int site = 0; site < kL2SiteFirst; ++site) {
         const int tier = board_site_slots()[static_cast<std::size_t>(site)].tier;
         if (s.site_discovered[site] != 0 && s.site_occupant[site] == -1 &&
-            s.site_guardian[site] < 0 && can_activate_site_effect(s, p, tier, s.site_tile[site])) {
+            s.site_guardian[site] < 0 &&
+            can_activate_site_effect(s, p, tier, effective_site_tile(s, site))) {
           out->push_back(encode_site_primary(site));
         }
       }
@@ -1058,7 +1060,7 @@ void legal_select_site_actions(const ArnakStateData& s, std::vector<ActionId>* o
       for (int site = 0; site < kNumBoardSites; ++site) {
         const int tier = board_site_slots()[static_cast<std::size_t>(site)].tier;
         if (tier <= max_tier && s.site_discovered[site] != 0 && s.site_occupant[site] == -1 &&
-            can_activate_site_effect(s, p, tier, s.site_tile[site])) {
+            can_activate_site_effect(s, p, tier, effective_site_tile(s, site))) {
           out->push_back(encode_site_primary(site));
         }
       }
@@ -1117,22 +1119,25 @@ void apply_select_site_action(ArnakStateData& s, ActionId action, std::mt19937_6
       if (pri < 0 || pri >= kNumCampsites) return;
       clear_pending_registers(s);
       s.sub_phase = kTurnAction;
-      resolve_site_tile_effect(s, p, 0, s.site_tile[pri], rng, trace);
+      resolve_site_tile_effect(s, p, 0, effective_site_tile(s, pri), rng, trace);
       if (s.sub_phase == kTurnAction) advance_continuation(s, rng, trace);
       return;
     case kSiteStarChartsFirst:
       if (pri < 0 || pri >= kNumCampsites) return;
+      if (s.pending_target != 0) {
+        add_res(s, p, Resource::kCoin, -1);
+      }
       clear_pending_registers(s);
       s.sub_phase = kTurnAction;
       push_continuation_front(s, kSelectSite, kSiteStarChartsSecond, pri);
-      resolve_site_tile_effect(s, p, 0, s.site_tile[pri], rng, trace);
+      resolve_site_tile_effect(s, p, 0, effective_site_tile(s, pri), rng, trace);
       if (s.sub_phase == kTurnAction) advance_continuation(s, rng, trace);
       return;
     case kSiteActivateL1:
       if (pri < kL1SiteFirst || pri >= kL2SiteFirst) return;
       clear_pending_registers(s);
       s.sub_phase = kTurnAction;
-      resolve_site_tile_effect(s, p, 1, s.site_tile[pri], rng, trace);
+      resolve_site_tile_effect(s, p, 1, effective_site_tile(s, pri), rng, trace);
       if (s.sub_phase == kTurnAction) advance_continuation(s, rng, trace);
       return;
     case kSiteActivateOccupied: {
@@ -1141,7 +1146,7 @@ void apply_select_site_action(ArnakStateData& s, ActionId action, std::mt19937_6
       if (tier == 2) add_res(s, p, Resource::kCompass, -2);
       clear_pending_registers(s);
       s.sub_phase = kTurnAction;
-      resolve_site_tile_effect(s, p, tier, s.site_tile[pri], rng, trace);
+      resolve_site_tile_effect(s, p, tier, effective_site_tile(s, pri), rng, trace);
       if (s.sub_phase == kTurnAction) advance_continuation(s, rng, trace);
       return;
     }
@@ -1152,7 +1157,7 @@ void apply_select_site_action(ArnakStateData& s, ActionId action, std::mt19937_6
       clear_pending_registers(s);
       s.sub_phase = kTurnAction;
       push_continuation_front(s, kSelectSite, kSiteActivateCampsite, pri);
-      resolve_site_tile_effect(s, p, 0, s.site_tile[pri], rng, trace);
+      resolve_site_tile_effect(s, p, 0, effective_site_tile(s, pri), rng, trace);
       if (s.sub_phase == kTurnAction) advance_continuation(s, rng, trace);
       return;
     case kSiteCrownPickSource:
@@ -1171,7 +1176,7 @@ void apply_select_site_action(ArnakStateData& s, ActionId action, std::mt19937_6
       const int tier = board_site_slots()[static_cast<std::size_t>(pri)].tier;
       clear_pending_registers(s);
       s.sub_phase = kTurnAction;
-      resolve_site_tile_effect(s, p, tier, s.site_tile[pri], rng, trace);
+      resolve_site_tile_effect(s, p, tier, effective_site_tile(s, pri), rng, trace);
       if (s.sub_phase == kTurnAction) advance_continuation(s, rng, trace);
       return;
     }
@@ -1197,7 +1202,7 @@ void apply_select_site_action(ArnakStateData& s, ActionId action, std::mt19937_6
       const int tier = board_site_slots()[static_cast<std::size_t>(pri)].tier;
       clear_pending_registers(s);
       s.sub_phase = kTurnAction;
-      resolve_site_tile_effect(s, p, tier, s.site_tile[pri], rng, trace);
+      resolve_site_tile_effect(s, p, tier, effective_site_tile(s, pri), rng, trace);
       if (s.sub_phase == kTurnAction) advance_continuation(s, rng, trace);
       return;
     }

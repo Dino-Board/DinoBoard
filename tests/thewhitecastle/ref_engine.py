@@ -38,6 +38,8 @@ PEND_CHOOSE_ANY_LIGHT_BLOCK = 21
 PEND_PASSAGE_CHECKPOINT = 22
 PEND_TURN_END_SEAL = 23
 PEND_END_ROUND_GARDEN = 24
+PEND_EOR_CHOOSE_GARDEN = 25
+PEND_REFILL_CASTLE_ROOM = 26
 
 # Card kinds & Decree IDs
 CARD_NONE = 0
@@ -204,6 +206,7 @@ class RefWhiteCastleEngine:
         self.turn_order: List[int] = list(d["turn_order"])
         self.draft_pairs: List[Dict[str, int]] = [dict(dp) for dp in d["draft_pairs"]]
         self.bridge_dice: List[List[int]] = [list(b) for b in d["bridge_dice"]]
+        self.bridge_single_right_mask: int = int(d.get("bridge_single_right_mask", 0))
         self.action_space_dice: List[List[int]] = [list(sp) for sp in d["action_space_dice"]]
         self.well_dice: List[int] = list(d["well_dice"])
         self.steward_slots: List[int] = list(d["steward_slots"])
@@ -262,6 +265,7 @@ class RefWhiteCastleEngine:
         self.diplomat_slots = list(post_d["diplomat_slots"])
         if self.phase == PHASE_MAIN and not self.pending and all(len(b) == 0 for b in self.bridge_dice):
             self.bridge_dice = [list(b) for b in post_d["bridge_dice"]]
+            self.bridge_single_right_mask = int(post_d.get("bridge_single_right_mask", 0))
             self._begin_player_main_turn(self.turn_order[0])
             self._resolve_auto_pending()
 
@@ -285,8 +289,12 @@ class RefWhiteCastleEngine:
             return False, 0
         b_dice = self.bridge_dice[bridge]
         cnt = len(b_dice)
-        if cnt <= 0 or (from_right and cnt == 1):
+        if cnt <= 0:
             return False, 0
+        if cnt == 1:
+            single_is_right = ((self.bridge_single_right_mask >> bridge) & 1) != 0
+            if from_right != single_is_right:
+                return False, 0
         die_val = b_dice[-1] if from_right else b_dice[0]
         ps = self.players[player]
         if space < NUM_REG_SPACES:
@@ -325,6 +333,40 @@ class RefWhiteCastleEngine:
 
     def _has_any_seal_exchange(self, ps: RefPlayerState) -> bool:
         return any(self._can_do_seal_exchange(ps, a) for a in (ACT_SEAL_TO_COIN, ACT_SEALS_TO_FOOD, ACT_SEALS_TO_IRON, ACT_SEALS_TO_PEARL))
+
+    def _is_inline_seal_exchange_frame(self, kind: int) -> bool:
+        return kind in (
+            PEND_MAIN_PLACE_DIE, PEND_CHOOSE_MATCHING_ROW, PEND_CHOOSE_CLAN_ACTION,
+            PEND_ACT_COURTIER, PEND_CHOOSE_LIGHT_BLOCK, PEND_CHOOSE_DAIMYO_SLOT,
+            PEND_ACT_WARRIOR, PEND_CHOOSE_YARD_TILE_ORDER, PEND_ACT_GARDENER,
+            PEND_OPT_PLANT_GARDEN, PEND_BONUS_PERSONAL_DOMAIN, PEND_CHOOSE_CASTLE_DIE_TILE,
+            PEND_CHOOSE_ANY_LIGHT_BLOCK, PEND_EOR_CHOOSE_GARDEN,
+        )
+
+    def _any_light_block_slot_valid(self, c: int) -> bool:
+        if 0 <= c < 6:
+            return 1 <= self.steward_slots[c // 2] <= 15
+        if 6 <= c < 8:
+            return 1 <= self.diplomat_slots[c - 6] <= 12
+        return False
+
+    def _castle_die_tile_slot_target(self, slot_idx: int, filt: int) -> Optional[Tuple[int, int, int]]:
+        if not (0 <= slot_idx < NUM_CASTLE_DIE_SLOTS):
+            return None
+        tid = self.die_tile_ids[slot_idx]
+        if not (1 <= tid <= 15) or (filt != -1 and rd.DIE_TILES[tid - 1][1] != filt):
+            return None
+        sd = rd.DIE_TILE_SLOTS[slot_idx]
+        room, card_row = sd[2], sd[3]
+        if rd.ROOM_STEWARD0 <= room <= rd.ROOM_STEWARD2:
+            cid = self.steward_slots[room - rd.ROOM_STEWARD0]
+            if 1 <= cid <= 15 and 0 <= card_row < 3:
+                return CARD_STEWARD, cid, card_row
+        elif room in (rd.ROOM_DIPLOMAT0, rd.ROOM_DIPLOMAT1):
+            cid = self.diplomat_slots[room - rd.ROOM_DIPLOMAT0]
+            if 1 <= cid <= 12 and 0 <= card_row < 2:
+                return CARD_DIPLOMAT, cid, card_row
+        return None
 
     def _is_courtier_move_legal(self, player: int, move_idx: int, mode_flags: int) -> bool:
         if not (0 <= move_idx < 17):
@@ -461,6 +503,7 @@ class RefWhiteCastleEngine:
             for m in range(17):
                 if self._is_courtier_move_legal(p, m, params[0]):
                     acts.append(ACT_COURTIER_MOVE_BASE + m)
+            acts.append(ACT_CONFIRM_SEAL_END)
         elif kind == PEND_CHOOSE_LIGHT_BLOCK:
             for r in range(3):
                 if (params[2] & (1 << r)) != 0:
@@ -473,12 +516,14 @@ class RefWhiteCastleEngine:
             for y in range(3):
                 if self._is_warrior_yard_legal(p, y):
                     acts.append(ACT_ASSIGN_WARRIOR_BASE + y)
+            acts.append(ACT_CONFIRM_SEAL_END)
         elif kind == PEND_CHOOSE_YARD_TILE_ORDER:
             acts.extend((ACT_YARD_ORDER_LEFT_FIRST, ACT_YARD_ORDER_RIGHT_FIRST))
         elif kind == PEND_ACT_GARDENER:
             for g in range(6):
                 if self._is_gardener_slot_legal(p, g):
                     acts.append(ACT_ASSIGN_GARDENER_BASE + g)
+            acts.append(ACT_CONFIRM_SEAL_END)
         elif kind == PEND_OPT_PLANT_GARDEN:
             g = params[0]
             if 0 <= g < 6:
@@ -488,20 +533,31 @@ class RefWhiteCastleEngine:
             acts.append(ACT_PLANT_SKIP)
         elif kind == PEND_BONUS_PERSONAL_DOMAIN:
             for r in range(3):
-                acts.append(ACT_BONUS_DOMAIN_BASE + r)
+                if ps.domain_row_used_bonus[r] == 0:
+                    acts.append(ACT_BONUS_DOMAIN_BASE + r)
         elif kind == PEND_CHOOSE_CASTLE_DIE_TILE:
             filt = params[0]
             for s in range(NUM_CASTLE_DIE_SLOTS):
-                tid = self.die_tile_ids[s]
-                if 1 <= tid <= 15 and (filt == -1 or rd.DIE_TILES[tid - 1][1] == filt):
+                if self._castle_die_tile_slot_target(s, filt) is not None:
                     acts.append(ACT_CHOOSE_DIE_TILE_BASE + s)
         elif kind == PEND_CHOOSE_ANY_LIGHT_BLOCK:
-            acts.extend(ACT_CHOOSE_ANY_LIGHT_BASE + c for c in range(8))
+            for c in range(8):
+                if self._any_light_block_slot_valid(c):
+                    acts.append(ACT_CHOOSE_ANY_LIGHT_BASE + c)
+        elif kind == PEND_EOR_CHOOSE_GARDEN:
+            mask = params[0]
+            for g in range(6):
+                if (mask & (1 << g)) != 0:
+                    acts.append(ACT_ASSIGN_GARDENER_BASE + g)
         elif kind == PEND_PASSAGE_CHECKPOINT:
             acts.append(ACT_PASSAGE_STOP)
             cost = params[2]
             if 1 <= cost <= 3 and ps.seals >= cost:
                 acts.append(ACT_PASSAGE_STOP + cost)
+        if self._is_inline_seal_exchange_frame(kind):
+            for a in range(ACT_SEAL_TO_COIN, ACT_SEALS_TO_PEARL + 1):
+                if self._can_do_seal_exchange(ps, a):
+                    acts.append(a)
         return acts
 
     def _push_pending(self, kind: int, player: int, p0: int = 0, p1: int = 0, p2: int = 0) -> None:
@@ -580,9 +636,8 @@ class RefWhiteCastleEngine:
                 self._push_pending(PEND_TRIGGER_LANTERNS, player)
         elif kind == rd.EFF_WELL:
             for _ in range(amt):
-                self._grant(ps, rd.EFF_SEAL, 1)
-                self._push_pending(PEND_RESOLVE_WELL_TILE, player, 14)
-                self._push_pending(PEND_RESOLVE_WELL_TILE, player, 13)
+                self._push_pending(PEND_RESOLVE_WELL_TILE, player, 14, 0)
+                self._push_pending(PEND_RESOLVE_WELL_TILE, player, 13, 1)
         elif kind == rd.EFF_COURTIER:
             self._push_pending(PEND_ACT_COURTIER, player, 0)
         elif kind == rd.EFF_GARDENER:
@@ -635,8 +690,7 @@ class RefWhiteCastleEngine:
             if ps.action_card_kind == CARD_STEWARD:
                 blk_idx = row
             elif ps.action_card_kind == CARD_DIPLOMAT:
-                dark_row = rd.DIPLOMAT_CARDS[ps.action_card_id - 1][3]
-                blk_idx = (0 if row == 0 else 1) if dark_row == 0 else (1 if row == 2 else 0)
+                blk_idx = rd.DIPLOMAT_CARDS[ps.action_card_id - 1][4][row]
             self._push_pending(PEND_RESOLVE_CARD_BLOCK, player, ps.action_card_kind, ps.action_card_id, blk_idx)
         for _ in range(lantern_cnt):
             self._push_pending(PEND_TRIGGER_LANTERNS, player)
@@ -656,7 +710,7 @@ class RefWhiteCastleEngine:
         elif kind == CARD_STEWARD:
             rew = rd.STEWARD_CARDS[cid - 1][5]
         elif kind == CARD_DIPLOMAT:
-            rew = rd.DIPLOMAT_CARDS[cid - 1][5]
+            rew = rd.DIPLOMAT_CARDS[cid - 1][6]
         else:
             return
         ps.lantern_counts[rew] += 1
@@ -677,8 +731,8 @@ class RefWhiteCastleEngine:
                     self._add_known_lantern(player, ps.action_card_kind, ps.action_card_id)
                 ps.action_card_kind = CARD_STEWARD
                 ps.action_card_id = cid
-                self.steward_deck_len -= 1
-                self.steward_slots[su] = 0  # revealed via sync_random_reveals
+                self.steward_slots[su] = 0
+                self._push_pending(PEND_REFILL_CASTLE_ROOM, player, to_room)
             self._push_pending(PEND_CHOOSE_LIGHT_BLOCK, player, CARD_STEWARD, cid, mask)
         elif to_room in (rd.ROOM_DIPLOMAT0, rd.ROOM_DIPLOMAT1):
             du = to_room - rd.ROOM_DIPLOMAT0
@@ -689,8 +743,8 @@ class RefWhiteCastleEngine:
                     self._add_known_lantern(player, ps.action_card_kind, ps.action_card_id)
                 ps.action_card_kind = CARD_DIPLOMAT
                 ps.action_card_id = cid
-                self.diplomat_deck_len -= 1
-                self.diplomat_slots[du] = 0  # revealed via sync_random_reveals
+                self.diplomat_slots[du] = 0
+                self._push_pending(PEND_REFILL_CASTLE_ROOM, player, to_room)
             self._push_pending(PEND_RESOLVE_CARD_BLOCK, player, CARD_DIPLOMAT, cid, light_blk)
         elif to_room == rd.ROOM_DAIMYO:
             if any(o < 0 for o in self.daimyo_slot_owner):
@@ -705,30 +759,34 @@ class RefWhiteCastleEngine:
         else:
             self._push_pending(PEND_OPT_PLANT_GARDEN, player, g_slot, 0, 0)
 
-    def _enqueue_next_eor_garden(self) -> bool:
+    def _enqueue_next_eor_player(self) -> bool:
         n = self.num_players
-        while self.eor_bridge_idx < 3:
-            b = self.eor_bridge_idx
-            if len(self.bridge_dice[b]) <= 0:
-                self.eor_bridge_idx += 1
-                self.eor_turn_idx = 0
-                self.eor_garden_sub = 0
-                continue
-            if self.eor_turn_idx >= n:
-                self.eor_bridge_idx += 1
-                self.eor_turn_idx = 0
-                self.eor_garden_sub = 0
-                continue
-            if self.eor_garden_sub >= 2:
-                self.eor_turn_idx += 1
-                self.eor_garden_sub = 0
-                continue
-            sub = self.eor_garden_sub
-            self.eor_garden_sub += 1
+        while self.eor_turn_idx < n:
             p = self.turn_order[self.eor_turn_idx]
-            g_slot = b * 2 + sub
-            if 0 <= p < n and (self.garden_occupants[g_slot] & (1 << p)) != 0:
-                self._push_pending(PEND_END_ROUND_GARDEN, p, g_slot, p)
+            self.eor_turn_idx += 1
+            if not (0 <= p < n):
+                continue
+            p_bit = 1 << p
+            mask = 0
+            cnt = 0
+            single_slot = -1
+            for g_slot in range(6):
+                b = g_slot // 2
+                if len(self.bridge_dice[b]) <= 0:
+                    continue
+                if (self.garden_occupants[g_slot] & p_bit) != 0:
+                    mask |= (1 << g_slot)
+                    single_slot = g_slot
+                    cnt += 1
+            if cnt == 1:
+                cid = self.garden_card_ids[single_slot]
+                ps = self.players[p]
+                self._push_pending(PEND_END_ROUND_GARDEN, p, single_slot, p)
+                if 1 <= cid <= 10 and rd.GARDEN_CARDS[cid - 1][5][0] == rd.EFF_SEAL and ps.seals >= 4:
+                    self._push_pending(PEND_TURN_PRE_SEAL, p, 0)
+                return True
+            if cnt >= 2:
+                self._push_pending(PEND_EOR_CHOOSE_GARDEN, p, mask, 0, 0)
                 return True
         return False
 
@@ -770,10 +828,7 @@ class RefWhiteCastleEngine:
     def _begin_player_main_turn(self, player: int) -> None:
         self.current_player = player
         self._reset_turn_locks(player)
-        if self._seals_can_unlock_die(player):
-            self._push_pending(PEND_TURN_PRE_SEAL, player, 1)
-        else:
-            self._push_pending(PEND_MAIN_PLACE_DIE, player)
+        self._push_pending(PEND_MAIN_PLACE_DIE, player)
 
     def compute_score_breakdown(self, player: int) -> List[int]:
         ps = self.players[player]
@@ -814,7 +869,12 @@ class RefWhiteCastleEngine:
                 if kind == PEND_NONE:
                     self._pop_pending()
                     continue
-                if kind in (PEND_DRAFT_PICK_PAIR, PEND_MAIN_PLACE_DIE, PEND_CHOOSE_YARD_TILE_ORDER, PEND_CHOOSE_ANY_LIGHT_BLOCK):
+                if kind in (PEND_DRAFT_PICK_PAIR, PEND_MAIN_PLACE_DIE, PEND_CHOOSE_YARD_TILE_ORDER):
+                    return
+                if kind == PEND_CHOOSE_ANY_LIGHT_BLOCK:
+                    if not any(self._any_light_block_slot_valid(c) for c in range(8)):
+                        self._pop_pending()
+                        continue
                     return
                 if kind == PEND_GAIN_ANY_RESOURCE:
                     if params[0] <= 0 or not (ps.food < MAX_RES or ps.iron < MAX_RES or ps.pearl < MAX_RES):
@@ -851,10 +911,13 @@ class RefWhiteCastleEngine:
                         self._pop_pending()
                         row = (mask & -mask).bit_length() - 1
                         room = params[0]
+                        saved_cid = params[2]
                         if rd.ROOM_STEWARD0 <= room <= rd.ROOM_STEWARD2:
-                            self._push_pending(PEND_RESOLVE_CARD_BLOCK, p, CARD_STEWARD, self.steward_slots[room - rd.ROOM_STEWARD0], row)
+                            cid = saved_cid if saved_cid > 0 else self.steward_slots[room - rd.ROOM_STEWARD0]
+                            self._push_pending(PEND_RESOLVE_CARD_BLOCK, p, CARD_STEWARD, cid, row)
                         else:
-                            self._push_pending(PEND_RESOLVE_CARD_BLOCK, p, CARD_DIPLOMAT, self.diplomat_slots[room - rd.ROOM_DIPLOMAT0], row)
+                            cid = saved_cid if saved_cid > 0 else self.diplomat_slots[room - rd.ROOM_DIPLOMAT0]
+                            self._push_pending(PEND_RESOLVE_CARD_BLOCK, p, CARD_DIPLOMAT, cid, row)
                         continue
                     return
                 if kind == PEND_RESOLVE_CARD_BLOCK:
@@ -865,7 +928,7 @@ class RefWhiteCastleEngine:
                     elif ck == CARD_STEWARD and 1 <= cid <= 15 and 0 <= blk < 3:
                         self._exec_card_block(p, rd.STEWARD_CARDS[cid - 1][4][blk])
                     elif ck == CARD_DIPLOMAT and 1 <= cid <= 12 and 0 <= blk < 2:
-                        self._exec_card_block(p, rd.DIPLOMAT_CARDS[cid - 1][4][blk])
+                        self._exec_card_block(p, rd.DIPLOMAT_CARDS[cid - 1][5][blk])
                     continue
                 if kind == PEND_CONFIRM_SEAL_ACTION:
                     if ps.seals < params[2]:
@@ -883,6 +946,8 @@ class RefWhiteCastleEngine:
                     return
                 if kind == PEND_RESOLVE_WELL_TILE:
                     self._pop_pending()
+                    if params[1] != 0:
+                        self._grant(ps, rd.EFF_SEAL, 1)
                     s_idx = params[0]
                     if 0 <= s_idx < 15:
                         tid = self.die_tile_ids[s_idx]
@@ -890,10 +955,6 @@ class RefWhiteCastleEngine:
                             self._push_effect(p, rd.DIE_TILES[tid - 1][2])
                     continue
                 if kind in (PEND_ACT_COURTIER, PEND_ACT_WARRIOR, PEND_ACT_GARDENER, PEND_OPT_PLANT_GARDEN):
-                    if params[2] == 0 and self._seals_can_unlock_option(kind, p, params):
-                        params[2] = 1
-                        self._push_pending(PEND_TURN_PRE_SEAL, p, 0)
-                        continue
                     if kind == PEND_ACT_COURTIER:
                         has_opt = any(self._is_courtier_move_legal(p, m, params[0]) for m in range(17))
                     elif kind == PEND_ACT_WARRIOR:
@@ -903,7 +964,7 @@ class RefWhiteCastleEngine:
                     else:
                         g = params[0]
                         has_opt = (0 <= g < 6 and 1 <= self.garden_card_ids[g] <= 10 and ps.coins >= rd.GARDEN_CARDS[self.garden_card_ids[g] - 1][4])
-                    if not has_opt:
+                    if not has_opt and not self._seals_can_unlock_option(kind, p, params):
                         self._pop_pending()
                         continue
                     return
@@ -927,10 +988,18 @@ class RefWhiteCastleEngine:
                             self._push_effect(p, yt[1] if self.yard_tile_sides[ys] == 0 else yt[2])
                     continue
                 if kind == PEND_BONUS_PERSONAL_DOMAIN:
+                    if params[0] == 1:
+                        row = params[1]
+                        self._pop_pending()
+                        self._activate_domain_row(p, row)
+                        continue
+                    if all(ps.domain_row_used_bonus[r] != 0 for r in range(3)):
+                        self._pop_pending()
+                        continue
                     return
                 if kind == PEND_CHOOSE_CASTLE_DIE_TILE:
                     filt = params[0]
-                    if not any(1 <= self.die_tile_ids[s] <= 15 and (filt == -1 or rd.DIE_TILES[self.die_tile_ids[s] - 1][1] == filt) for s in range(NUM_CASTLE_DIE_SLOTS)):
+                    if not any(self._castle_die_tile_slot_target(s, filt) is not None for s in range(NUM_CASTLE_DIE_SLOTS)):
                         self._pop_pending()
                         continue
                     return
@@ -952,6 +1021,33 @@ class RefWhiteCastleEngine:
                 if kind == PEND_END_ROUND_GARDEN:
                     self._pop_pending()
                     self._trigger_garden_card(params[1], params[0])
+                    continue
+                if kind == PEND_EOR_CHOOSE_GARDEN:
+                    mask = params[0]
+                    cnt = mask.bit_count()
+                    if cnt <= 0:
+                        self._pop_pending()
+                        continue
+                    if cnt == 1:
+                        self._pop_pending()
+                        single_slot = (mask & -mask).bit_length() - 1
+                        cid = self.garden_card_ids[single_slot]
+                        self._push_pending(PEND_END_ROUND_GARDEN, p, single_slot, p)
+                        if 1 <= cid <= 10 and rd.GARDEN_CARDS[cid - 1][5][0] == rd.EFF_SEAL and ps.seals >= 4:
+                            self._push_pending(PEND_TURN_PRE_SEAL, p, 0)
+                        continue
+                    return
+                if kind == PEND_REFILL_CASTLE_ROOM:
+                    self._pop_pending()
+                    room = params[0]
+                    if rd.ROOM_STEWARD0 <= room <= rd.ROOM_STEWARD2:
+                        su = room - rd.ROOM_STEWARD0
+                        if self.steward_slots[su] == 0 and self.steward_deck_len > 0:
+                            self.steward_deck_len -= 1
+                    elif room in (rd.ROOM_DIPLOMAT0, rd.ROOM_DIPLOMAT1):
+                        du = room - rd.ROOM_DIPLOMAT0
+                        if self.diplomat_slots[du] == 0 and self.diplomat_deck_len > 0:
+                            self.diplomat_deck_len -= 1
                     continue
             # Pending stack is empty
             if self.phase == PHASE_DRAFT:
@@ -982,6 +1078,7 @@ class RefWhiteCastleEngine:
                     self._begin_player_main_turn(next_p)
                     continue
                 self.phase = PHASE_EOR
+                self._reorder_turn_order_from_passage()
                 self.eor_bridge_idx = 0
                 self.eor_turn_idx = 0
                 self.eor_garden_sub = 0
@@ -989,9 +1086,8 @@ class RefWhiteCastleEngine:
                     self._reset_turn_locks(i)
                 continue
             if self.phase == PHASE_EOR:
-                if self.round < 3 and self._enqueue_next_eor_garden():
+                if self.round < 3 and self._enqueue_next_eor_player():
                     continue
-                self._reorder_turn_order_from_passage()
                 if self.round < 3:
                     self.action_space_dice = [[] for _ in range(NUM_REG_SPACES)]
                     self.well_dice = []
@@ -1033,6 +1129,14 @@ class RefWhiteCastleEngine:
         pf = self.pending[-1]
         kind, p, params = int(pf["kind"]), int(pf["player"]), pf["params"]
         ps = self.players[p]
+        if self._is_inline_seal_exchange_frame(kind) and ACT_SEAL_TO_COIN <= action <= ACT_SEALS_TO_PEARL:
+            assert self._can_do_seal_exchange(ps, action)
+            self._exec_seal_exchange(ps, action)
+            ps.seals_exchanged_this_turn += 1
+            if kind == PEND_MAIN_PLACE_DIE:
+                ps.seal_exchange_flags |= SEAL_FLAG_USED_PRE_DIE
+            self._resolve_auto_pending()
+            return
 
         if kind == PEND_DRAFT_PICK_PAIR:
             k = action - ACT_DRAFT_BASE
@@ -1092,16 +1196,26 @@ class RefWhiteCastleEngine:
             self._pop_pending()
             ps.seal_exchange_flags |= SEAL_FLAG_PLACED_DIE
             self._grant(ps, rd.EFF_COIN, delta)
+            b_cnt = len(self.bridge_dice[b])
             dval = self.bridge_dice[b].pop(-1 if from_right else 0)
+            if b_cnt == 2:
+                if not from_right:
+                    self.bridge_single_right_mask |= (1 << b)
+                else:
+                    self.bridge_single_right_mask &= ~(1 << b)
+            elif b_cnt == 1:
+                self.bridge_single_right_mask &= ~(1 << b)
             die_enc = _encode_die(b, dval)
             if sp < NUM_REG_SPACES:
                 self.action_space_dice[sp].append(die_enc)
                 if sp <= 2:
                     room = rd.ROOM_STEWARD0 + sp
-                    self._push_pending(PEND_CHOOSE_MATCHING_ROW, p, room, self._matching_room_row_mask(room, b))
+                    cid = self.steward_slots[room - rd.ROOM_STEWARD0]
+                    self._push_pending(PEND_CHOOSE_MATCHING_ROW, p, room, self._matching_room_row_mask(room, b), cid)
                 elif sp <= 4:
                     room = rd.ROOM_DIPLOMAT0 + (sp - 3)
-                    self._push_pending(PEND_CHOOSE_MATCHING_ROW, p, room, self._matching_room_row_mask(room, b))
+                    cid = self.diplomat_slots[room - rd.ROOM_DIPLOMAT0]
+                    self._push_pending(PEND_CHOOSE_MATCHING_ROW, p, room, self._matching_room_row_mask(room, b), cid)
                 elif sp == 5:
                     self._push_pending(PEND_CHOOSE_CLAN_ACTION, p, 1 | 2)
                 else:
@@ -1113,18 +1227,27 @@ class RefWhiteCastleEngine:
                 row = sp - 8
                 ps.domain_dice[row] = die_enc
                 ps.domain_row_used_die[row] = 1
-                self._activate_domain_row(p, row)
+                if not from_right:
+                    self._push_pending(PEND_BONUS_PERSONAL_DOMAIN, p, 1, row)
+                else:
+                    self._activate_domain_row(p, row)
             if not from_right:
                 self._push_pending(PEND_TRIGGER_LANTERNS, p)
         elif kind == PEND_CHOOSE_MATCHING_ROW:
             row = action - ACT_CHOOSE_MATCHING_ROW_BASE
             assert 0 <= row < 3 and (params[1] & (1 << row)) != 0
+            rem_mask = params[1] & ~(1 << row)
+            saved_cid = params[2]
             self._pop_pending()
             room = params[0]
+            if rem_mask != 0:
+                self._push_pending(PEND_CHOOSE_MATCHING_ROW, p, room, rem_mask, saved_cid)
             if rd.ROOM_STEWARD0 <= room <= rd.ROOM_STEWARD2:
-                self._push_pending(PEND_RESOLVE_CARD_BLOCK, p, CARD_STEWARD, self.steward_slots[room - rd.ROOM_STEWARD0], row)
+                cid = saved_cid if saved_cid > 0 else self.steward_slots[room - rd.ROOM_STEWARD0]
+                self._push_pending(PEND_RESOLVE_CARD_BLOCK, p, CARD_STEWARD, cid, row)
             else:
-                self._push_pending(PEND_RESOLVE_CARD_BLOCK, p, CARD_DIPLOMAT, self.diplomat_slots[room - rd.ROOM_DIPLOMAT0], row)
+                cid = saved_cid if saved_cid > 0 else self.diplomat_slots[room - rd.ROOM_DIPLOMAT0]
+                self._push_pending(PEND_RESOLVE_CARD_BLOCK, p, CARD_DIPLOMAT, cid, row)
         elif kind == PEND_CONFIRM_SEAL_ACTION:
             if action == ACT_SKIP_SEAL_ACTION:
                 self._pop_pending()
@@ -1144,6 +1267,10 @@ class RefWhiteCastleEngine:
             else:
                 self._push_pending(PEND_ACT_GARDENER, p)
         elif kind == PEND_ACT_COURTIER:
+            if action == ACT_CONFIRM_SEAL_END:
+                self._pop_pending()
+                self._resolve_auto_pending()
+                return
             m = action - ACT_COURTIER_MOVE_BASE
             assert self._is_courtier_move_legal(p, m, params[0])
             mv = rd.COURTIER_MOVES[m]
@@ -1173,6 +1300,10 @@ class RefWhiteCastleEngine:
             if 1 <= self.daimyo_card_id <= 9:
                 self._push_effect(p, rd.DAIMYO_CARDS[self.daimyo_card_id - 1][1][s])
         elif kind == PEND_ACT_WARRIOR:
+            if action == ACT_CONFIRM_SEAL_END:
+                self._pop_pending()
+                self._resolve_auto_pending()
+                return
             y = action - ACT_ASSIGN_WARRIOR_BASE
             assert self._is_warrior_yard_legal(p, y)
             self._pop_pending()
@@ -1195,6 +1326,10 @@ class RefWhiteCastleEngine:
                 self._push_pending(PEND_RESOLVE_YARD_TILE, p, yd[5][0])
                 self._push_pending(PEND_RESOLVE_YARD_TILE, p, yd[5][1])
         elif kind == PEND_ACT_GARDENER:
+            if action == ACT_CONFIRM_SEAL_END:
+                self._pop_pending()
+                self._resolve_auto_pending()
+                return
             g = action - ACT_ASSIGN_GARDENER_BASE
             assert self._is_gardener_slot_legal(p, g)
             self._pop_pending()
@@ -1215,25 +1350,34 @@ class RefWhiteCastleEngine:
                 raise ValueError(f"Illegal plant garden action: {action}")
         elif kind == PEND_BONUS_PERSONAL_DOMAIN:
             r = action - ACT_BONUS_DOMAIN_BASE
-            assert 0 <= r < 3
+            assert 0 <= r < 3 and ps.domain_row_used_bonus[r] == 0
             self._pop_pending()
             ps.domain_row_used_bonus[r] = 1
             self._activate_domain_row(p, r)
         elif kind == PEND_CHOOSE_CASTLE_DIE_TILE:
             s = action - ACT_CHOOSE_DIE_TILE_BASE
-            tid = self.die_tile_ids[s]
-            assert 0 <= s < NUM_CASTLE_DIE_SLOTS and 1 <= tid <= 15
+            target = self._castle_die_tile_slot_target(s, params[0])
+            assert target is not None
             self._pop_pending()
-            self._push_effect(p, rd.DIE_TILES[tid - 1][2])
+            self._push_pending(PEND_RESOLVE_CARD_BLOCK, p, target[0], target[1], target[2])
         elif kind == PEND_CHOOSE_ANY_LIGHT_BLOCK:
             c = action - ACT_CHOOSE_ANY_LIGHT_BASE
-            assert 0 <= c < 8
+            assert self._any_light_block_slot_valid(c)
             self._pop_pending()
             room, blk = _decode_any_light_block_slot(c, self.steward_slots, self.diplomat_slots)
             if rd.ROOM_STEWARD0 <= room <= rd.ROOM_STEWARD2:
                 self._push_pending(PEND_RESOLVE_CARD_BLOCK, p, CARD_STEWARD, self.steward_slots[room - rd.ROOM_STEWARD0], blk)
             else:
                 self._push_pending(PEND_RESOLVE_CARD_BLOCK, p, CARD_DIPLOMAT, self.diplomat_slots[room - rd.ROOM_DIPLOMAT0], blk)
+        elif kind == PEND_EOR_CHOOSE_GARDEN:
+            g = action - ACT_ASSIGN_GARDENER_BASE
+            assert 0 <= g < 6 and (params[0] & (1 << g)) != 0
+            rem_mask = params[0] & ~(1 << g)
+            if rem_mask != 0:
+                params[0] = rem_mask
+            else:
+                self._pop_pending()
+            self._trigger_garden_card(p, g)
         elif kind == PEND_PASSAGE_CHECKPOINT:
             rem, gate_pos, cost = params
             if action == ACT_PASSAGE_STOP:

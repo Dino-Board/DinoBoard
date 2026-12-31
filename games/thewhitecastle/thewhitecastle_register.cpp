@@ -371,6 +371,9 @@ void load_thewhitecastle_external(IGameState& state, const std::string& json) {
       fill_int_vec(&bd->arr[b], snap.bridge_dice[b]);
     }
   }
+  if (const auto* v = root.get("bridge_single_right_mask")) {
+    snap.bridge_single_right_mask = static_cast<std::uint8_t>(v->as_int(0));
+  }
   if (const auto* ad = root.get("action_space_dice"); ad && ad->kind == JsonVal::Kind::kArr) {
     for (std::size_t s = 0; s < std::min<std::size_t>(kNumMainBoardRegularSpaces, ad->arr.size()); ++s) {
       fill_int_vec(&ad->arr[s], snap.action_space_dice[s]);
@@ -711,6 +714,7 @@ AnyMap serialize_thewhitecastle_state(const IGameState& state) {
     }
   }
   m["bridge_dice"] = std::any(std::move(bridges));
+  m["bridge_single_right_mask"] = std::any(static_cast<int>(s.bridge_single_right_mask));
 
   std::vector<std::vector<int>> spaces(kNumMainBoardRegularSpaces);
   for (int sp = 0; sp < kNumMainBoardRegularSpaces; ++sp) {
@@ -917,17 +921,71 @@ board_ai::GameBundle make_thewhitecastle(const std::string& game_id,
     int max_vp = -999999;
     int min_vp = 999999;
     std::array<double, kNumScoreCategories> cat_sum{};
+    std::array<ScoreBreakdown, kMaxPlayers> p_bd{};
+    std::array<int, kMaxPlayers> p_vp{};
     const auto computed = st.compute_final_scores();
     for (int p = 0; p < n; ++p) {
       const int vp = st.is_terminal() ? st.final_vp[uz(p)] : computed[uz(p)];
+      p_vp[uz(p)] = vp;
       sum_vp += static_cast<double>(vp);
       max_vp = std::max(max_vp, vp);
       min_vp = std::min(min_vp, vp);
-      const ScoreBreakdown bd = st.compute_score_breakdown(p);
+      p_bd[uz(p)] = st.compute_score_breakdown(p);
       for (int c = 0; c < kNumScoreCategories; ++c) {
-        cat_sum[uz(c)] += static_cast<double>(bd[uz(c)]);
+        cat_sum[uz(c)] += static_cast<double>(p_bd[uz(p)][uz(c)]);
       }
     }
+
+    int w = st.is_terminal() ? st.winner() : -1;
+    if (!st.is_terminal()) {
+      int cnt_max = 0;
+      for (int p = 0; p < n; ++p) {
+        if (p_vp[uz(p)] == max_vp) {
+          w = p;
+          ++cnt_max;
+        }
+      }
+      if (cnt_max != 1) w = -1;
+    }
+
+    double win_arch_warrior_castle = 0.0;
+    double win_arch_courtier_daimyo = 0.0;
+    double win_arch_gardener_engine = 0.0;
+    double win_arch_lantern_time = 0.0;
+    double win_arch_balanced = 0.0;
+    double win_draw = 0.0;
+    if (w < 0 || w >= n) {
+      win_draw = 1.0;
+    } else {
+      const auto& wbd = p_bd[uz(w)];
+      const double tot = std::max(1.0, static_cast<double>(p_vp[uz(w)]));
+      const double vp_war = static_cast<double>(wbd[kScoreWarriorsMult]);
+      const double vp_crt = static_cast<double>(wbd[kScoreCourtiers]);
+      const double vp_gar = static_cast<double>(wbd[kScoreGardeners]);
+      const double vp_lt =
+          static_cast<double>(wbd[kScoreInstantAndLantern] + wbd[kScoreTimeTrack]);
+      const double aff_war =
+          (vp_war >= 14.0 && vp_war / tot >= 0.30) ? (vp_war / tot) / 0.30 : 0.0;
+      const double aff_crt =
+          (vp_crt >= 18.0 && vp_crt / tot >= 0.35) ? (vp_crt / tot) / 0.35 : 0.0;
+      const double aff_gar =
+          (vp_gar >= 18.0 && vp_gar / tot >= 0.35) ? (vp_gar / tot) / 0.35 : 0.0;
+      const double aff_lt =
+          (vp_lt >= 16.0 && vp_lt / tot >= 0.33) ? (vp_lt / tot) / 0.33 : 0.0;
+      const double affs[4] = {aff_war, aff_crt, aff_gar, aff_lt};
+      double* const flags[4] = {&win_arch_warrior_castle, &win_arch_courtier_daimyo,
+                                &win_arch_gardener_engine, &win_arch_lantern_time};
+      int best_i = 0;
+      for (int i = 1; i < 4; ++i) {
+        if (affs[i] > affs[best_i]) best_i = i;
+      }
+      if (affs[best_i] >= 1.0) {
+        *flags[best_i] = 1.0;
+      } else {
+        win_arch_balanced = 1.0;
+      }
+    }
+
     return {
         {"max_vp", static_cast<double>(max_vp)},
         {"min_vp", static_cast<double>(min_vp)},
@@ -939,6 +997,12 @@ board_ai::GameBundle make_thewhitecastle(const std::string& game_id,
         {"time_track_vp", cat_sum[kScoreTimeTrack] * inv_n},
         {"leftover_resources_vp", cat_sum[kScoreLeftoverResources] * inv_n},
         {"round", static_cast<double>(st.round)},
+        {"win_arch_warrior_castle", win_arch_warrior_castle},
+        {"win_arch_courtier_daimyo", win_arch_courtier_daimyo},
+        {"win_arch_gardener_engine", win_arch_gardener_engine},
+        {"win_arch_lantern_time", win_arch_lantern_time},
+        {"win_arch_balanced", win_arch_balanced},
+        {"win_draw", win_draw},
     };
   };
 

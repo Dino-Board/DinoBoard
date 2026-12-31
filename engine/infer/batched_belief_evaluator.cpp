@@ -2,12 +2,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
 #include <utility>
 #include <vector>
 
@@ -79,12 +82,23 @@ std::string get_io_name_b(OrtSession* session, size_t index, OrtAllocator* alloc
 
 #if defined(BOARD_AI_WITH_ONNX) && BOARD_AI_WITH_ONNX
 struct BatchedBeliefEvaluator::Impl {
+  std::uint64_t instance_id = 0;
   OrtEnvPtrB env{};
   OrtSessionOptionsPtrB opts{};
   OrtSessionPtrB session{};
   std::string input_name;   // the single input, or the autoregressive model's "features"
   std::string prefix_name;  // the autoregressive model's "prefix"; empty for a single-input model
   std::string logits_output_name;
+
+  // Optional split autoregressive mode (`<model>.enc.onnx` on GPU batch queue +
+  // `<model>.step.onnx` lightweight 2-layer head on CPU thread): encodes each
+  // root's `features` once on GPU instead of re-running an 11-layer Transformer
+  // 8-10 times on single-threaded CPU across sequential hidden-card steps.
+  bool split_autoregressive = false;
+  OrtSessionPtrB step_session{};
+  std::string step_ctx_name;
+  std::string step_prefix_name;
+  std::string step_output_name;
 };
 #endif
 
@@ -102,7 +116,9 @@ BatchedBeliefEvaluator::BatchedBeliefEvaluator(
 
 #if defined(BOARD_AI_WITH_ONNX) && BOARD_AI_WITH_ONNX
   try {
+    static std::atomic<std::uint64_t> next_instance_id{1};
     auto impl = std::make_unique<Impl>();
+    impl->instance_id = next_instance_id.fetch_add(1, std::memory_order_relaxed);
     OrtEnv* raw_env = nullptr;
     throw_on_ort_error_b(ort_api_b().CreateEnv(
         ORT_LOGGING_LEVEL_WARNING, "dino_batched_belief", &raw_env));
@@ -150,15 +166,15 @@ BatchedBeliefEvaluator::BatchedBeliefEvaluator(
           "BatchedBeliefEvaluator: unknown execution provider '" + provider + "'");
     }
 
-    auto create_session = [&](OrtSessionOptions* options) {
+    auto create_session_from = [&](const std::string& path, OrtSessionOptions* options) {
       OrtSession* raw_session = nullptr;
 #if defined(_WIN32)
-      std::wstring model_path_w(model_path_.begin(), model_path_.end());
+      std::wstring path_w(path.begin(), path.end());
       throw_on_ort_error_b(ort_api_b().CreateSession(
-          impl->env.get(), model_path_w.c_str(), options, &raw_session));
+          impl->env.get(), path_w.c_str(), options, &raw_session));
 #else
       throw_on_ort_error_b(ort_api_b().CreateSession(
-          impl->env.get(), model_path_.c_str(), options, &raw_session));
+          impl->env.get(), path.c_str(), options, &raw_session));
 #endif
       return OrtSessionPtrB(raw_session);
     };
@@ -168,9 +184,6 @@ BatchedBeliefEvaluator::BatchedBeliefEvaluator(
       return n;
     };
 
-    // An autoregressive model (two inputs) is run by evaluate_steps on the
-    // calling thread, on the CPU whatever the providers (see there): load it
-    // on the CPU first to find out which kind this is.
     OrtSessionOptions* raw_cpu_opts = nullptr;
     throw_on_ort_error_b(ort_api_b().CreateSessionOptions(&raw_cpu_opts));
     OrtSessionOptionsPtrB cpu_opts(raw_cpu_opts);
@@ -178,30 +191,63 @@ BatchedBeliefEvaluator::BatchedBeliefEvaluator(
     throw_on_ort_error_b(ort_api_b().SetInterOpNumThreads(cpu_opts.get(), 1));
     throw_on_ort_error_b(ort_api_b().SetSessionGraphOptimizationLevel(
         cpu_opts.get(), GraphOptimizationLevel::ORT_ENABLE_EXTENDED));
-    impl->session = create_session(accelerated ? cpu_opts.get() : impl->opts.get());
-    const size_t inputs = input_count(impl->session.get());
-    if (inputs == 1 && accelerated) {
-      impl->session = create_session(impl->opts.get());
-    }
 
     OrtAllocator* allocator = nullptr;
     throw_on_ort_error_b(ort_api_b().GetAllocatorWithDefaultOptions(&allocator));
-    if (inputs == 1) {
+
+    const std::string enc_path = model_path_ + ".enc.onnx";
+    const std::string step_path = model_path_ + ".step.onnx";
+    struct stat enc_st{}, step_st{};
+    if (::stat(enc_path.c_str(), &enc_st) == 0 && ::stat(step_path.c_str(), &step_st) == 0) {
+      // Split autoregressive Transformer belief net:
+      //   1. `enc.onnx` (1-input `[B, F] -> [B, D_ctx]`) runs on GPU via `inference_loop` batch queue;
+      //   2. `step.onnx` (2-input `[1, D_ctx], [R, P] -> [R, K]`) runs lightweight MLP dot-product on CPU.
+      impl->split_autoregressive = true;
+      impl->session = create_session_from(enc_path, impl->opts.get());
+      if (input_count(impl->session.get()) != 1) {
+        throw std::runtime_error("BatchedBeliefEvaluator: split encoder '" + enc_path + "' must have 1 input");
+      }
       impl->input_name = get_io_name_b(impl->session.get(), 0, allocator, true);
-    } else if (inputs == 2) {
-      impl->input_name = "features";
-      impl->prefix_name = "prefix";
-      for (size_t i = 0; i < inputs; ++i) {
-        const std::string name = get_io_name_b(impl->session.get(), i, allocator, true);
-        if (name != impl->input_name && name != impl->prefix_name) {
+      impl->logits_output_name = get_io_name_b(impl->session.get(), 0, allocator, false);
+
+      impl->step_session = create_session_from(step_path, cpu_opts.get());
+      if (input_count(impl->step_session.get()) != 2) {
+        throw std::runtime_error("BatchedBeliefEvaluator: split step head '" + step_path + "' must have 2 inputs");
+      }
+      impl->step_ctx_name = "encoded_ctx";
+      impl->step_prefix_name = "prefix";
+      for (size_t i = 0; i < 2; ++i) {
+        const std::string name = get_io_name_b(impl->step_session.get(), i, allocator, true);
+        if (name != impl->step_ctx_name && name != impl->step_prefix_name) {
           throw std::runtime_error(
-              "a two-input belief model must name its inputs 'features' and 'prefix', got '" + name + "'");
+              "split belief step head must name its inputs 'encoded_ctx' and 'prefix', got '" + name + "'");
         }
       }
+      impl->step_output_name = get_io_name_b(impl->step_session.get(), 0, allocator, false);
     } else {
-      throw std::runtime_error("a belief model has one or two inputs, got " + std::to_string(inputs));
+      // Legacy path: single-input belief net (GPU batched) or unsplit autoregressive net (CPU).
+      impl->session = create_session_from(model_path_, accelerated ? cpu_opts.get() : impl->opts.get());
+      const size_t inputs = input_count(impl->session.get());
+      if (inputs == 1 && accelerated) {
+        impl->session = create_session_from(model_path_, impl->opts.get());
+      }
+      if (inputs == 1) {
+        impl->input_name = get_io_name_b(impl->session.get(), 0, allocator, true);
+      } else if (inputs == 2) {
+        impl->input_name = "features";
+        impl->prefix_name = "prefix";
+        for (size_t i = 0; i < inputs; ++i) {
+          const std::string name = get_io_name_b(impl->session.get(), i, allocator, true);
+          if (name != impl->input_name && name != impl->prefix_name) {
+            throw std::runtime_error(
+                "a two-input belief model must name its inputs 'features' and 'prefix', got '" + name + "'");
+          }
+        }
+      } else {
+        throw std::runtime_error("a belief model has one or two inputs, got " + std::to_string(inputs));
+      }
+      impl->logits_output_name = get_io_name_b(impl->session.get(), 0, allocator, false);
     }
-    impl->logits_output_name = get_io_name_b(impl->session.get(), 0, allocator, false);
 
     impl_ = impl.release();
     ready_ = true;
@@ -257,7 +303,7 @@ bool BatchedBeliefEvaluator::evaluate(
     throw std::runtime_error("BatchedBeliefEvaluator::evaluate: shut down");
   }
 #if defined(BOARD_AI_WITH_ONNX) && BOARD_AI_WITH_ONNX
-  if (!impl_->prefix_name.empty()) {
+  if (!impl_->prefix_name.empty() || impl_->split_autoregressive) {
     throw std::runtime_error(
         "BatchedBeliefEvaluator::evaluate: '" + model_path_ + "' is an autoregressive model (use evaluate_steps)");
   }
@@ -367,13 +413,104 @@ void BatchedBeliefEvaluator::evaluate_steps(
   if (!ready_) {
     throw std::runtime_error("BatchedBeliefEvaluator::evaluate_steps: not ready");
   }
-  if (impl_->prefix_name.empty()) {
+  if (impl_->prefix_name.empty() && !impl_->split_autoregressive) {
     throw std::runtime_error(
         "BatchedBeliefEvaluator::evaluate_steps: '" + model_path_ + "' is not an autoregressive model");
   }
   if (features.empty() || rows <= 0 || prefixes.empty() ||
       prefixes.size() % static_cast<std::size_t>(rows) != 0) {
     throw std::runtime_error("BatchedBeliefEvaluator::evaluate_steps: prefixes do not divide into rows");
+  }
+  if (impl_->split_autoregressive) {
+    if (shutdown_.load(std::memory_order_acquire)) {
+      throw std::runtime_error("BatchedBeliefEvaluator::evaluate_steps: shut down");
+    }
+    struct ThreadCtxCache {
+      std::uint64_t instance_id = 0;
+      std::vector<float> features;
+      std::vector<float> encoded_ctx;
+    };
+    thread_local ThreadCtxCache tl_cache;
+    if (tl_cache.instance_id != impl_->instance_id || tl_cache.features != features) {
+      auto req = std::make_unique<PendingRequest>();
+      req->features = features;
+      req->enqueued_at = std::chrono::steady_clock::now();
+      auto future = req->promise.get_future();
+      auto* self = const_cast<BatchedBeliefEvaluator*>(this);
+      {
+        std::unique_lock<std::mutex> lk(self->mu_);
+        if (self->queue_.size() >= cfg_.max_queue_size) {
+          throw std::runtime_error(
+              "BatchedBeliefEvaluator: queue overflow (max_queue_size=" +
+              std::to_string(cfg_.max_queue_size) + ")");
+        }
+        self->queue_.push_back(std::move(req));
+      }
+      self->cv_.notify_one();
+      EvalResult result = future.get();
+      if (result.error) {
+        std::rethrow_exception(result.error);
+      }
+      tl_cache.encoded_ctx = std::move(result.logits);
+      tl_cache.features = features;
+      tl_cache.instance_id = impl_->instance_id;
+    }
+
+    OrtMemoryInfo* raw_meminfo = nullptr;
+    throw_on_ort_error_b(ort_api_b().CreateCpuMemoryInfo(
+        OrtArenaAllocator, OrtMemTypeDefault, &raw_meminfo));
+    OrtMemoryInfoPtrB meminfo(raw_meminfo);
+
+    const std::size_t batch_n = static_cast<std::size_t>(rows);
+    std::array<int64_t, 2> ctx_shape = {1, static_cast<int64_t>(tl_cache.encoded_ctx.size())};
+    std::array<int64_t, 2> pre_shape = {
+        static_cast<int64_t>(batch_n), static_cast<int64_t>(prefixes.size() / batch_n)};
+    OrtValue* raw_ctx = nullptr;
+    throw_on_ort_error_b(ort_api_b().CreateTensorWithDataAsOrtValue(
+        meminfo.get(), tl_cache.encoded_ctx.data(),
+        tl_cache.encoded_ctx.size() * sizeof(float),
+        ctx_shape.data(), ctx_shape.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &raw_ctx));
+    OrtValuePtrB ctx_val(raw_ctx);
+
+    OrtValue* raw_pre = nullptr;
+    throw_on_ort_error_b(ort_api_b().CreateTensorWithDataAsOrtValue(
+        meminfo.get(), const_cast<float*>(prefixes.data()),
+        prefixes.size() * sizeof(float),
+        pre_shape.data(), pre_shape.size(), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, &raw_pre));
+    OrtValuePtrB pre_val(raw_pre);
+
+    const char* in_names[] = {impl_->step_ctx_name.c_str(), impl_->step_prefix_name.c_str()};
+    const char* out_names[] = {impl_->step_output_name.c_str()};
+    const OrtValue* input_values[] = {ctx_val.get(), pre_val.get()};
+    OrtValue* raw_outputs[1] = {nullptr};
+    throw_on_ort_error_b(ort_api_b().Run(
+        impl_->step_session.get(), nullptr, in_names, input_values, 2, out_names, 1, raw_outputs));
+    OrtValuePtrB logits_output(raw_outputs[0]);
+
+    OrtTensorTypeAndShapeInfo* raw_lshape = nullptr;
+    throw_on_ort_error_b(ort_api_b().GetTensorTypeAndShape(logits_output.get(), &raw_lshape));
+    OrtTensorShapePtrB lshape(raw_lshape);
+    size_t ldims = 0;
+    throw_on_ort_error_b(ort_api_b().GetDimensionsCount(lshape.get(), &ldims));
+    if (ldims < 2) {
+      throw std::runtime_error("BatchedBeliefEvaluator: step logits dims < 2");
+    }
+    std::vector<int64_t> l_dim_arr(ldims, 0);
+    throw_on_ort_error_b(ort_api_b().GetDimensions(lshape.get(), l_dim_arr.data(), l_dim_arr.size()));
+    if (l_dim_arr[0] != static_cast<int64_t>(batch_n) || l_dim_arr.back() <= 0) {
+      throw std::runtime_error("BatchedBeliefEvaluator: step logits shape mismatch");
+    }
+    const std::size_t logit_len = static_cast<std::size_t>(l_dim_arr.back());
+    void* logits_raw = nullptr;
+    throw_on_ort_error_b(ort_api_b().GetTensorMutableData(logits_output.get(), &logits_raw));
+    const float* logits_ptr = static_cast<const float*>(logits_raw);
+    logits->assign(logits_ptr, logits_ptr + batch_n * logit_len);
+    for (float v : *logits) {
+      if (!std::isfinite(v)) {
+        throw std::runtime_error("BatchedBeliefEvaluator: non-finite step logit");
+      }
+    }
+    return;
   }
   // The caller's rows are already a batch: one run on the calling thread
   // (sessions are safe to run from several threads), not the queue, and on

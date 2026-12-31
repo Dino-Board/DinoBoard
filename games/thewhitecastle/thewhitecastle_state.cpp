@@ -41,6 +41,7 @@ enum : viz::FieldId {
   kFidDraftTakenBy,
   kFidBridgeDice,
   kFidBridgeCount,
+  kFidBridgeSingleRightMask,
   kFidActionSpaceDice,
   kFidActionSpaceCount,
   kFidWellDice,
@@ -128,6 +129,7 @@ viz::VisibilitySchema build_schema(int n_players) {
   viz::declare_field(schema, "draft_taken_by",     viz::all_public({kMaxDraftPairs}, n_players));
   viz::declare_field(schema, "bridge_dice",        viz::all_public({kNumBridges, kMaxDicePerBridge}, n_players));
   viz::declare_field(schema, "bridge_count",       viz::all_public({kNumBridges}, n_players));
+  viz::declare_field(schema, "bridge_single_right_mask", viz::all_public({}, n_players));
   viz::declare_field(schema, "action_space_dice",  viz::all_public({kNumMainBoardRegularSpaces, kMaxActionSpaceStack}, n_players));
   viz::declare_field(schema, "action_space_count", viz::all_public({kNumMainBoardRegularSpaces}, n_players));
   viz::declare_field(schema, "well_dice",          viz::all_public({kMaxWellDice}, n_players));
@@ -249,6 +251,7 @@ void TheWhiteCastleState::clear_all_pods() noexcept {
   for (auto& dp : draft_pairs) dp = DraftPair{};
   for (auto& bd : bridge_dice) bd.fill(0);
   bridge_count.fill(0);
+  bridge_single_right_mask = 0;
   for (auto& sp : action_space_dice) sp.fill(kEmptyDie);
   action_space_count.fill(0);
   well_dice.fill(kEmptyDie);
@@ -289,25 +292,13 @@ void TheWhiteCastleState::reset_with_seed(std::uint64_t seed) {
 
   std::mt19937_64 rng(seed);
 
-  // 1. 1F Steward cards (remove ♦ in 2P; reshuffle if all 3 dark clans match)
+  // 1 & 2. 1F Steward & 2F Diplomat cards (remove ♦ in 2P; reshuffle only if all 5 castle dark clans match)
   std::vector<int> s_pool;
   s_pool.reserve(kNumStewardCards);
   for (const auto& sc : steward_cards()) {
     if (num_players_ == 2 && sc.remove_in_2p) continue;
     s_pool.push_back(sc.id);
   }
-  do {
-    fisher_yates_shuffle(s_pool, static_cast<int>(s_pool.size()), rng);
-  } while (steward_card(s_pool[0]).dark_clan == steward_card(s_pool[1]).dark_clan &&
-           steward_card(s_pool[1]).dark_clan == steward_card(s_pool[2]).dark_clan);
-  for (std::size_t i = 0; i < 3; ++i) steward_slots[i] = static_cast<std::int8_t>(s_pool[i]);
-  steward_deck_len = static_cast<std::int8_t>(s_pool.size() - 3);
-  for (int i = 0; i < steward_deck_len; ++i) {
-    steward_deck[static_cast<std::size_t>(i)] =
-        static_cast<std::int8_t>(s_pool[static_cast<std::size_t>(3 + i)]);
-  }
-
-  // 2. 2F Diplomat cards (remove ♦ in 2P; reshuffle if both dark clans match)
   std::vector<int> d_pool;
   d_pool.reserve(kNumDiplomatCards);
   for (const auto& dc : diplomat_cards()) {
@@ -315,11 +306,23 @@ void TheWhiteCastleState::reset_with_seed(std::uint64_t seed) {
     d_pool.push_back(dc.id);
   }
   do {
+    fisher_yates_shuffle(s_pool, static_cast<int>(s_pool.size()), rng);
     fisher_yates_shuffle(d_pool, static_cast<int>(d_pool.size()), rng);
-  } while (diplomat_card(d_pool[0]).dark_clan == diplomat_card(d_pool[1]).dark_clan);
+  } while (steward_card(s_pool[0]).dark_clan == steward_card(s_pool[1]).dark_clan &&
+           steward_card(s_pool[1]).dark_clan == steward_card(s_pool[2]).dark_clan &&
+           steward_card(s_pool[0]).dark_clan == diplomat_card(d_pool[0]).dark_clan &&
+           diplomat_card(d_pool[0]).dark_clan == diplomat_card(d_pool[1]).dark_clan);
+  for (std::size_t i = 0; i < 3; ++i) steward_slots[i] = static_cast<std::int8_t>(s_pool[i]);
+  steward_deck_len = static_cast<std::int8_t>(
+      std::min<int>(static_cast<int>(s_pool.size()) - 3, kMaxStewardDeck));
+  for (int i = 0; i < steward_deck_len && i < kMaxStewardDeck; ++i) {
+    steward_deck[static_cast<std::size_t>(i)] =
+        static_cast<std::int8_t>(s_pool[static_cast<std::size_t>(3 + i)]);
+  }
   for (std::size_t i = 0; i < 2; ++i) diplomat_slots[i] = static_cast<std::int8_t>(d_pool[i]);
-  diplomat_deck_len = static_cast<std::int8_t>(d_pool.size() - 2);
-  for (int i = 0; i < diplomat_deck_len; ++i) {
+  diplomat_deck_len = static_cast<std::int8_t>(
+      std::min<int>(static_cast<int>(d_pool.size()) - 2, kMaxDiplomatDeck));
+  for (int i = 0; i < diplomat_deck_len && i < kMaxDiplomatDeck; ++i) {
     diplomat_deck[static_cast<std::size_t>(i)] =
         static_cast<std::int8_t>(d_pool[static_cast<std::size_t>(2 + i)]);
   }
@@ -455,13 +458,14 @@ void TheWhiteCastleState::reset_with_seed(std::uint64_t seed) {
   unused_box_belief_len = static_cast<std::int8_t>(box_n);
 
   // 8. Random Round 1 turn_order & reverse-stacked passage_prio at space 0
-  for (int i = 0; i < num_players_; ++i) {
+  const int n_players_clamped = std::clamp(num_players_, 0, kMaxPlayers);
+  for (int i = 0; i < n_players_clamped; ++i) {
     turn_order[static_cast<std::size_t>(i)] = static_cast<std::int8_t>(i);
   }
-  fisher_yates_shuffle(turn_order, num_players_, rng);
+  fisher_yates_shuffle(turn_order, n_players_clamped, rng);
   game_first_player_ = turn_order[0];
   next_passage_prio = 0;
-  for (int i = num_players_ - 1; i >= 0; --i) {
+  for (int i = n_players_clamped - 1; i >= 0; --i) {
     const int p = turn_order[static_cast<std::size_t>(i)];
     players[static_cast<std::size_t>(p)].passage_pos = 0;
     players[static_cast<std::size_t>(p)].passage_prio = ++next_passage_prio;
@@ -556,6 +560,7 @@ void TheWhiteCastleState::reorder_turn_order_from_passage() noexcept {
 }
 
 void TheWhiteCastleState::roll_round_bridges(std::mt19937_64& rng) noexcept {
+  bridge_single_right_mask = 0;
   const int cnt = std::clamp(dice_per_bridge(num_players_), 0, kMaxDicePerBridge);
   for (int b = 0; b < kNumBridges; ++b) {
     const auto bu = static_cast<std::size_t>(b);
@@ -594,6 +599,15 @@ std::int8_t TheWhiteCastleState::take_bridge_die(int bridge, bool from_right) {
           bridge_dice[bu][static_cast<std::size_t>(i + 1)];
     }
     bridge_dice[bu][static_cast<std::size_t>(cnt - 1)] = 0;
+  }
+  if (cnt == 2) {
+    if (!from_right) {
+      bridge_single_right_mask |= static_cast<std::uint8_t>(1u << bridge);
+    } else {
+      bridge_single_right_mask &= static_cast<std::uint8_t>(~(1u << bridge));
+    }
+  } else if (cnt == 1) {
+    bridge_single_right_mask &= static_cast<std::uint8_t>(~(1u << bridge));
   }
   --bridge_count[bu];
   return encode_die(static_cast<DieColor>(bridge), val);
@@ -873,6 +887,7 @@ void TheWhiteCastleState::apply_snapshot(const TheWhiteCastleSnapshot& snap,
       bridge_dice[bu][static_cast<std::size_t>(j + 1)] = val;
     }
   }
+  bridge_single_right_mask = snap.bridge_single_right_mask;
   for (int s = 0; s < kNumMainBoardRegularSpaces; ++s) {
     const auto su = static_cast<std::size_t>(s);
     const int n = std::min<int>(static_cast<int>(snap.action_space_dice[su].size()),
@@ -1071,6 +1086,7 @@ TheWhiteCastleSnapshot TheWhiteCastleState::export_snapshot() const {
       snap.bridge_dice[bu].push_back(bridge_dice[bu][static_cast<std::size_t>(i)]);
     }
   }
+  snap.bridge_single_right_mask = bridge_single_right_mask;
   for (int s = 0; s < kNumMainBoardRegularSpaces; ++s) {
     const auto su = static_cast<std::size_t>(s);
     for (int i = 0; i < action_space_count[su]; ++i) {
@@ -1310,6 +1326,7 @@ StateHash64 TheWhiteCastleState::state_hash() const {
   h.add_pod_array(draft_pairs.data(), draft_pairs.size());
   for (const auto& bd : bridge_dice) h.add_pod_array(bd.data(), bd.size());
   h.add_pod_array(bridge_count.data(), bridge_count.size());
+  h.add(static_cast<int>(bridge_single_right_mask));
   for (const auto& sp : action_space_dice) h.add_pod_array(sp.data(), sp.size());
   h.add_pod_array(action_space_count.data(), action_space_count.size());
   h.add_pod_array(well_dice.data(), well_dice.size());
@@ -1400,6 +1417,7 @@ void TheWhiteCastleState::hash_field_slot(
     case kFidDraftTakenBy:        h.add(static_cast<int>(draft_pairs[i0].taken_by)); return;
     case kFidBridgeDice:          h.add(static_cast<int>(bridge_dice[i0][i1])); return;
     case kFidBridgeCount:         h.add(static_cast<int>(bridge_count[i0])); return;
+    case kFidBridgeSingleRightMask: h.add(static_cast<int>(bridge_single_right_mask)); return;
     case kFidActionSpaceDice:     h.add(static_cast<int>(action_space_dice[i0][i1])); return;
     case kFidActionSpaceCount:    h.add(static_cast<int>(action_space_count[i0])); return;
     case kFidWellDice:            h.add(static_cast<int>(well_dice[i0])); return;
@@ -1552,6 +1570,7 @@ std::any TheWhiteCastleState::read_field_slot(
     case kFidDraftTakenBy:        return std::any(static_cast<int>(draft_pairs[i0].taken_by));
     case kFidBridgeDice:          return std::any(static_cast<int>(bridge_dice[i0][i1]));
     case kFidBridgeCount:         return std::any(static_cast<int>(bridge_count[i0]));
+    case kFidBridgeSingleRightMask: return std::any(static_cast<int>(bridge_single_right_mask));
     case kFidActionSpaceDice:     return std::any(static_cast<int>(action_space_dice[i0][i1]));
     case kFidActionSpaceCount:    return std::any(static_cast<int>(action_space_count[i0]));
     case kFidWellDice:            return std::any(static_cast<int>(well_dice[i0]));
@@ -1651,6 +1670,7 @@ void TheWhiteCastleState::write_field_slot(
     case kFidDraftTakenBy:        draft_pairs[i0].taken_by = static_cast<std::int8_t>(as_int()); return;
     case kFidBridgeDice:          bridge_dice[i0][i1] = static_cast<std::int8_t>(as_int()); return;
     case kFidBridgeCount:         bridge_count[i0] = static_cast<std::int8_t>(as_int()); return;
+    case kFidBridgeSingleRightMask: bridge_single_right_mask = static_cast<std::uint8_t>(as_int()); return;
     case kFidActionSpaceDice:     action_space_dice[i0][i1] = static_cast<std::int8_t>(as_int()); return;
     case kFidActionSpaceCount:    action_space_count[i0] = static_cast<std::int8_t>(as_int()); return;
     case kFidWellDice:            well_dice[i0] = static_cast<std::int8_t>(as_int()); return;

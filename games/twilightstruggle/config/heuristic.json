@@ -1,0 +1,28 @@
+{
+  "_doc": "rule_v1 implements Twilight Struggle domain-heuristic move evaluation (DEFCON survival, battleground/region scoring, coup/realignment/influence priority, headline/event timing, and space race scoring-card protection).",
+  "named": {
+    "rule_v1": {
+      "type": "rule"
+    },
+    "rule": {
+      "type": "rule"
+    },
+    "random": {
+      "type": "rule"
+    }
+  },
+  "selectors": {
+    "guidance": {
+      "name": "rule_v1",
+      "temperature": 0.0
+    },
+    "eval_vs_heuristic": {
+      "name": "rule_v1",
+      "temperature": 0.0
+    },
+    "web": {
+      "name": "rule_v1",
+      "temperature": 0.0
+    }
+  }
+}

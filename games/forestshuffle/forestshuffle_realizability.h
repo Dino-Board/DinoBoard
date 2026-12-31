@@ -74,9 +74,46 @@ inline int v2_species_free_args(int sp, bool bonus_ok, std::array<int, 2>* args)
 
 inline bool v2_matches_free_arg(int sp, int free_arg) noexcept {
   if (free_arg < 0) return false;
+  if (free_arg == kFreeArgSapling) return true;
   if (free_arg == kFreeArgSqueaker) return is_squeaker_species(sp);
   if (free_arg < kNumTags) return species_has_tag(sp, static_cast<std::uint16_t>(1u << free_arg));
   return false;
+}
+
+inline bool v2_kind_vole_allowed(const ForestShuffleData& d, int persp, int kind) noexcept {
+  if (persp < 0 || persp >= kNumPlayers || kind < 0 || kind >= kNumCardKinds) return false;
+  for (int cid = 0; cid < kNumCards; ++cid) {
+    if (d.hand_cards[r_at(persp)][r_at(cid)] == 1 &&
+        kPhysicalCards[r_at(cid)].kind == kind &&
+        d.vole_allowed[r_at(persp)][r_at(cid)] != 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+inline int estimate_round_deck_burn(const ForestShuffleData& d) noexcept {
+  int burn = 3;
+  for (int pl = 0; pl < kNumPlayers; ++pl) {
+    int passive_engines = 0;
+    const int tc = std::min<int>(kMaxTreesPerPlayer, d.tree_count[r_at(pl)]);
+    for (int t = 0; t < tc; ++t) {
+      const int tsp = d.tree_species[r_at(pl)][r_at(t)];
+      if (is_shrub_species(tsp)) passive_engines++;
+      const int bc = std::min<int>(kMaxToadsPerSlot, d.slot_bot_count[r_at(pl)][r_at(t)]);
+      for (int i = 0; i < bc; ++i) {
+        const int cid = d.slot_bot_cards[r_at(pl)][r_at(t)][r_at(i)];
+        if (cid < 0 || cid >= kNumCards) continue;
+        const int k = kPhysicalCards[r_at(cid)].kind;
+        if (k < 0 || k >= kNumCardKinds) continue;
+        if (is_mushroom_species(kCardKindSpecs[r_at(k)].species[1])) passive_engines++;
+      }
+    }
+    if (passive_engines >= 1) burn += 1;
+    if (passive_engines >= 2) burn += 1;
+    if (passive_engines >= 4) burn += 1;
+  }
+  return std::clamp(burn, 3, 9);
 }
 
 struct TurnBudget {
@@ -93,6 +130,7 @@ inline TurnBudget compute_turn_budget(const ForestShuffleData& d, int p) noexcep
     if (d.pending_q_type[r_at(i)] == kPendPlayAgain) q_pa++;
     if (d.pending_q_type[r_at(i)] == kPendMole) q_mole = true;
   }
+  const int active_round_burn = estimate_round_deck_burn(d);
   const int eff_ds = std::min<int>(d.deck_size, w1_idx + 1);
   if (d.terminal || d.winter_revealed >= 3) {
     tb.future_plays = 0;
@@ -100,15 +138,15 @@ inline TurnBudget compute_turn_budget(const ForestShuffleData& d, int p) noexcep
   } else if (d.winter_revealed == 2) {
     tb.future_plays = (eff_ds <= 0) ? 0
                       : ((eff_ds == 1) ? ((d.current_player == p) ? 0 : ((d.clearing_count > 0 && q_pa == 0) ? 1 : 0))
-                                       : std::min<int>(kHandLimit, (eff_ds + 1) / 3));
-    tb.safe_deck_draws_left = (d.deck_size <= 2) ? 0 : std::max(0, (eff_ds - 1) / 3);
+                                       : std::min<int>(kHandLimit, (eff_ds + active_round_burn - 2) / active_round_burn));
+    tb.safe_deck_draws_left = (d.deck_size <= 2) ? 0 : std::max(0, (eff_ds - 1) / active_round_burn);
   } else {
     const int top_safe = std::max(0, static_cast<int>(d.deck_size) - (w1_idx + 1));
     const int wz = std::min<int>(d.deck_size, w1_idx + 1);
     const int rem_w = 3 - static_cast<int>(d.winter_revealed);
     const int exp_nw = top_safe + ((wz > rem_w) ? ((wz - rem_w) * rem_w) / (rem_w + 1) : 0);
-    tb.future_plays = std::clamp((exp_nw + 2) / 3, 1, kHandLimit);
-    tb.safe_deck_draws_left = std::min<int>(kHandLimit, top_safe + std::max(0, wz - rem_w) / 3);
+    tb.future_plays = std::clamp((exp_nw + active_round_burn - 1) / active_round_burn, 1, kHandLimit);
+    tb.safe_deck_draws_left = std::min<int>(kHandLimit, top_safe + std::max(0, wz - rem_w) / active_round_burn);
   }
   if (!d.terminal && d.winter_revealed < 3 && d.current_player == p) {
     tb.mole_active = (d.phase == kPhaseMole || d.pending_play_mode == kPlayMole || q_mole);

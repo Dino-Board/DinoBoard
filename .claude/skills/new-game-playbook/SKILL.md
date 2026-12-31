@@ -1,6 +1,6 @@
 ---
 name: new-game-playbook
-description: DinoBoard 新游戏开发与 V2 迭代端到端手册 — 官方规则书与开源实现差分测试、基于社区高阶策略的 Token Transformer / 稀疏注意力 / RelationBias 编码设计、自回归 Transformer 信念网络、轻量启发式或 V1 教师引导、主推 CPO-KLENT（+ Muon / 开局与中盘探索 / 异步多卡）及备选 AlphaZero MCTS 训练配置、CUDA FP16 吞吐调优，以及基于 V1 的大预算裸 Gumbel（c / m / w）搜索调优（对照 AlphaGo puct=1.4）。凡涉及添加新游戏、设计编码器/信念网络、CPO-KLENT/AlphaZero/KataGo 配置、样本增强/对称增强、启发式引导、防过拟合调参、吞吐调优、搜索调参或训练 V2 模型时使用。
+description: DinoBoard 新游戏开发与 V2 迭代端到端手册 — 官方规则书与开源实现差分测试、基于社区高阶策略的 Token Transformer / 稀疏注意力 / RelationBias 编码设计与流派（显式/隐式）胜利占比监控、自回归 Transformer 信念网络、轻量启发式或 V1 教师引导、主推 CPO-KLENT（+ Muon / 开局与中盘探索 / 异步多卡）及备选 AlphaZero MCTS 训练配置、CUDA FP16 吞吐调优，以及基于 V1 的大预算裸 Gumbel（c / m / w）搜索调优（对照 AlphaGo puct=1.4）。凡涉及添加新游戏、设计编码器/信念网络、流派生态统计与失衡排查、CPO-KLENT/AlphaZero/KataGo 配置、样本增强/对称增强、启发式引导、防过拟合调参、吞吐调优、搜索调参或训练 V2 模型时使用。
 ---
 
 # DinoBoard 新游戏与 V2 迭代工程手册
@@ -11,7 +11,7 @@ description: DinoBoard 新游戏开发与 V2 迭代端到端手册 — 官方规
 
 ```text
 - [ ] Step 1：官方规则书 PDF + 开源引擎差分测试（≥ 1,000 局，0 差异）
-- [ ] Step 2：社区高阶策略调研 + 主仓同类游戏对标 → Token Transformer 编码器（稠密 vs 稀疏注意力、RelationBias、棋盘无关泛化、状态规范化）
+- [ ] Step 2：社区高阶策略调研 + 主仓同类游戏对标 → ① Token Transformer 编码器（稠密 vs 稀疏注意力、RelationBias、棋盘无关泛化、状态规范化）；② 提炼社区核心流派并在 `episode_stats_extractor` 埋点每种流派胜利比例（显式胜利路径 / 隐式流派分类），监控训练是否失衡
 - [ ] Step 3：社区高阶策略调研 + 主仓同类游戏对标 → 信念追踪器与自回归 Transformer 信念网络（仅当隐藏信息与玩家决策强相关时）
 - [ ] Step 4：轻量教师引导（冻结 V1 / 开源强 AI / 策略规则启发式）— 极小预算，尽早切回纯自弈
 - [ ] Step 5：训练与防过拟合（分两节）— **5.1 无搜索训练路线（主推 `CPO-KLENT`）**：On-Policy 纯终局 z + `alpha/beta` 熵与信任域 + `cpo` 多 Follower + `opening_exploration`/`midgame_start` + `opponent_pool` + `score_head`/`ema`；**5.2 搜索训练路线（备选 `AlphaZero`）**：MCTS + 回放池 `reuse < 1.0` + 对称增强 + 全套 KataGo 防过拟合
@@ -24,6 +24,10 @@ description: DinoBoard 新游戏开发与 V2 迭代端到端手册 — 官方规
 1. **规则与差分校验**：下载官方规则书 PDF（如对接 BGA 则核对 BGA 勘误与平局细则）。寻找开源实现跑 `>= 1,000` 局同随机种子差分测试，严格比对状态转移、合法动作集、计分与平局判定。
 2. **Token Transformer 编码器**：先读 BGG/论坛高阶攻略并参考主仓现代 `token_transformer` 游戏（`harmonies`、`carcassonne`、`brass`、`burgundy`、`arknova`、`6nimmit`、`forestshuffle`）。当 token 数 `<= ~120` 时优先**全稠密注意力**；仅当 token 极多或强图局部结构时才开 `graph_sparse_mask = true`。务必单测验证 `RelationBias`（`links @ key^T`）存在非零边；**保留 `"value_pool": "type_pool"` 并遵循「逐牌独立事实 / 共享预算规划标志 / 去重预估收益」三层分离原则（防 Value Hacking 且不蒙蔽 Policy 视野，详见下文专节）**——严禁用贪心预算结果去抹零单卡真实的 `affordable / has_place / can_build / synergy` 独立可行事实，只在可累加的计划收益通道与全局手牌预估总分上按共享预算和终局剩余行动硬上限去重，并显式单列 `in_budget_plan` 规划选中标志；在状态层规范化顺序无关状态（如骰子排序）；将 `token_dim` 对齐到 8 的倍数以吃满 FP16 Tensor Core。
 3. **信念网络（统一自回归 Transformer）**：仅当对手暗牌/隐藏目标与公开行动强相关时训练信念网，**统一采用自回归 Transformer 信念网络**（将视角掩码后的公开实体、未知牌池统计与公开行动/选秀/弃牌事件编码为结构化 Token，按 `sequence_nll` 在均匀合法发牌对数先验上逐元素自回归联合采样整套隐藏状态；禁止沿用旧式 `mlp` 分类/边际+IPF、`per_entity` 或定长倒序填充扁平向量编码）；纯公开随机抽袋/盲摸无需神经信念网。
+   - **规模上限（严禁反超 PV 主网，方舟 16M 实战红线）**：自回归信念网络的层数**严禁超过 PV 主干网络**；大桌游推荐 **`4~6` 层**（如 `d256×4` 或 `d384×5`），**绝不配成 `10+` 层反超主网**。
+   - **Stage 1 跟训开销红线（`belief_target_replay_ratio = 0.20 ~ 0.30`）**：
+     - Stage 1 `CPO-KLENT` 无搜索自弈期间，**自弈本身不调用信念网推理**，信念网仅在 GPU 上顺带跟训。
+     - 必须将 Stage 1 的 `belief_target_replay_ratio` 控制在 **`0.20 ~ 0.30`**，并监控每步日志确认 `train` 总耗时与 `selfplay` 耗时匹配；**严禁因跟训过深的信念网吃掉 `> 50%` 单步墙钟时间反客为主拖慢主网迭代**。
 4. **仅做轻量引导**：教师优先级为冻结 V1 > 强开源 AI > 紧凑策略 C++ 启发式。比例克制、尽早退出（如 `initial_ratio ~0.5–0.7`，短 `hold_steps`，总步数 `< 3%` 内衰减至 0），避免继承教师盲区。走 `klent`/`ppo` 时优先短跑 AlphaZero 引导热启动后，再以 `--init-from <warmstart>/checkpoint.pt` 接纯自弈（`initial_ratio: 0.0`）。
 5. **训练与防过拟合**（全路线强制纯终局回报 `z` — **绝不**使用 TD(λ)/GAE 自举；`token_transformer` 优先 `"optimizer": {"type": "muon"}`）：
    - **5.1 无搜索训练路线（主推：`CPO-KLENT`，见 `docs/TRAINING_ALGORITHMS.md`）**：
@@ -89,7 +93,7 @@ description: DinoBoard 新游戏开发与 V2 迭代端到端手册 — 官方规
 - **KLENT 段默认**：`alpha 0.04 → 0.02` 余弦退火（`kl_to_leader` 初值取约 `2×alpha_start`，如 `0.08`，由 `ess_target` 自适应调节），`epochs=1, minibatch_size=4096`，`score_head` + `ema`，`opponent_pool`，周期评测用 `PUCT (c_puct=1.4)` 大搜索量（`S_bench 2000–4000`，`w≈64`）约每 2 `4090 * 天`（`4 * 4090` 下每 12h）200 局。
 - **引导默认**：轻量启发式 `hold_steps ≈ 50, steps ≈ 100`（置于 Stage 0 `alphazero` PUCT 热启动）；有可用旧版网络时优先用旧网络做 `PUCT`（严禁 Gumbel）热启动，引导时长可适当拉长。
 - **微调段默认**：`PUCT-800`（严禁 Gumbel），`target_replay_ratio ≈ 0.85`（`< 1.0`）、`replay_buffer ≥ 100` 步样本、随机/隐藏信息游戏必须设 `world_cap`、`dirichlet_alpha=0` + `dirichlet_total_alpha≈10`、`ema` 沿用该档值。
-- **信念网络（若需要）**：信念网编码（视角掩码后的公开实体 + 对手近若干回合行动历史等）通常与主网络输入不同，**默认不共享主干、采用独立 `AdamW` 训练**；**规模建议与主网络同档或相近**（主网 12M/16M → 信念网约 12M/16M），共用主网学习率调度与 `weight_decay`（当前框架信念网无独立 EMA），单独设 `belief_target_replay_ratio ≈ 0.8`。
+- **信念网络（若需要）**：信念网编码（视角掩码后的公开实体 + 对手近若干回合行动历史等）通常与主网络输入不同，**默认不共享主干、采用独立 `AdamW` 训练**，共用主网学习率调度与 `weight_decay`（当前框架信念网无独立 EMA）；**层数严禁超过 PV 主网**（大桌游推荐 `4~6` 层，如 `d256×4` 或 `d384×5`，绝不配 `10+` 层），Stage 1 无搜索期设 **`belief_target_replay_ratio = 0.20 ~ 0.30`**（详见第 3 节红线）。
 
 ## 三段式管线用法：PUCT 热启动（KLENT Q 引导）→ CPO-KLENT → PUCT-800 微调
 
@@ -97,16 +101,21 @@ description: DinoBoard 新游戏开发与 V2 迭代端到端手册 — 官方规
 ```json
 "training": {
   "algorithm": "alphazero",
+  "ema": null,
   "klent_q_warmstart": {"loss_weight": 1.0, "zero_init_q": true},
   "mcts_selfplay_overrides": {"simulations": 256}
 }
 ```
 - 仅 `algorithm: "alphazero"` 合法（`klent`/`ppo` 下配置会直接报错——KLENT 自身原生训练 Q 头）；`true` 等价 `{"loss_weight": 1.0, "zero_init_q": true}`。
-- 作用：热启动期间额外训练 `klent_q_head`，目标为 **MCTS 根节点 completed-Q**（已访问子节点取搜索 Q，未访问子节点统一填 FPU 值，范围 `[-1, 1]`）；启发式/旧网络教师步（`pv_*`、`rule_*` selector）同样产出 completed-Q 目标；`ema_klent_q_head` 同步平滑；回放池持久化 completed-Q（带 schema 校验，旧回放池不兼容会报错）；支持对称增强同步变换 Q。
+- 作用：热启动期间额外训练 `klent_q_head`，目标为 **MCTS 根节点 completed-Q**（已访问子节点取搜索 Q，未访问子节点统一填 FPU 值，范围 `[-1, 1]`）；启发式/旧网络教师步（`pv_*`、`rule_*` selector）同样产出 completed-Q 目标；若开 EMA 则 `ema_klent_q_head` 同步平滑；回放池持久化 completed-Q（带 schema 校验，旧回放池不兼容会报错）；支持对称增强同步变换 Q。
 - 意义：不开时，切入 KLENT 的 Q 头是零初始化的，Stage 0→1 交接处会出现明显掉点（璀璨宝石 V2 `Step 1,000` 对 `s600` 一度 `0/60`）；开启后 Q 头已有合理初值，交接平滑。
 - 引导教师：优先旧版网络（冻结 V1，走 `PUCT`，**严禁 Gumbel**），其次轻量启发式；`heuristic_guidance` 按常规 `initial_ratio / hold_steps / steps` 衰减。
+- **Stage 0 严禁开启 EMA（方舟 16M 实战红线）**：
+  - Stage 0（PUCT 启发式引导/预热，通常仅跑 `100~200` 步、总梯度更新仅数百至上千次）**必须关闭 EMA**（不配 `ema` 字段或设为 `null`）。
+  - **原因**：`pipeline.py` 导出自弈与评测模型优先使用 EMA 权重，若误配 `ema.decay = 0.995~0.997`（例如 $0.997^{500} = 22.3\%$），会导致整个引导阶段的自弈与评测模型长期掺杂高比例随机初始化噪声而失效。
+  - **启用时机**：EMA **仅在进入长周期的 Stage 1 `CPO-KLENT` 主训练时开启**。
 
-**Stage 1 — CPO-KLENT 主训练**：`algorithm: "klent"`，用 **`--init-from <stage0_dir>/checkpoint.pt`** 新开运行目录（加载主干 + 已预训练的 `klent_q_head` / `ema_klent_q_head` 及同目录 `belief_checkpoint.pt` / `belief_buffer.npz`，重置优化器；**注意 `klent.py` 要求纯 on-policy 采样，`heuristic_guidance.initial_ratio` 必须设为 `0.0`**）。
+**Stage 1 — CPO-KLENT 主训练**：`algorithm: "klent"`，用 **`--init-from <stage0_dir>/checkpoint.pt`** 新开运行目录（加载主干 + 已预训练的 `klent_q_head` / `ema_klent_q_head` 及同目录 `belief_checkpoint.pt` / `belief_buffer.npz`，重置优化器并**在此阶段按档位开启 `ema`**；**注意 `klent.py` 要求纯 on-policy 采样，`heuristic_guidance.initial_ratio` 必须设为 `0.0`**）。
 
 **Stage 2 — PUCT-800 搜索微调**：对 Stage 1 **同一运行目录原生 `--resume`**，配置改为 `"algorithm": "alphazero"`：
 - **累计步数公式（必核防 0 步空跑）**：`--resume` 使用全局累计步数！设 Stage 1 实际结束 checkpoint 步数为 $S$、计划微调新增轮数为 $K$，必须设置 **`steps = S + K`、`lr_schedule.start_step = S + 1`、`lr_schedule.end_step = S + K`**（监工脚本应在 Stage 1 结束时自动读取 `checkpoint.pt['step']` 与末步实际 `lr` 动态写入 Stage 2 运行配置，同时静态模板 JSON 的占位 `steps` 也须 `> Stage 1 steps`）；
@@ -125,6 +134,26 @@ description: DinoBoard 新游戏开发与 V2 迭代端到端手册 — 官方规
 3. **开训前必做双项校验**：
    - **逐牌事实与顺序无关性单测**：两张都能进唯一空位（当前只够打一张）的候选牌，逐牌独立事实通道均应为 `1`，交换手牌顺序后按卡牌对应比较事实特征与总计划收益严格一致；
    - **互斥囤牌预算封顶消融**：构造终盘临界局面（仅 `1` 个空位 / 仅够 `1` 张牌的钱 / 终局仅剩 `1` 回合），断言手握 `1` vs `2` vs `4` 张抢同一预算的候选牌时，`in_budget_plan` 选中总数与第三层预估收益总和严格封顶不随冗余囤牌翻倍；长局游戏配齐 `midgame_start.max_plies` 覆盖后盘并在 KLENT 后按 `5:1` 接 `PUCT-800` 微调。
+
+## 社区高阶流派提炼与终局流派胜利占比监控（防策略坍缩与生态失衡）
+
+整体测试胜率或场均得分（`mean_vp`）稳步上升，**并不代表策略生态健康**——AI 极易在某条主力算分线上越练越精，却将另一条高阶流派彻底丢弃而形成严重战术盲区（如 `7 Wonders Duel` 对基准涨至 `87.8%` 时科技胜率却坍缩至 `< 2%`）。因此开训前必须把“社区高阶攻略流派总结 → 终局流派胜率埋点 → 训练期失衡巡检”做成标准闭环：
+
+1. **开训前必做：从社区高阶攻略总结 3～6 个核心流派（Archetypes）并零开销埋点**：
+   - 在 Step 2 研读 BGG 攻略、锦标赛战报与高玩复盘时，除提取编码特征外，必须**显式列出该游戏公认的核心致胜流派及其预期生态占比区间**。
+   - 统一在 `<game>_register.cpp` 的 **`b.episode_stats_extractor(final_state, initial_state, samples)`** 中埋点（每局仅在终局调用 1 次，**MCTS 树搜索零开销**，`KlentTrainer` 与 `AlphaZeroTrainer` 每步自动求均值打入 `train.log`；对 `midgame_start` 残局若需区分全盘统计，可按 `initial_state` 过滤或单独打标）。
+2. **显式胜利路径 vs 隐式流派统一分类规范（互斥完备，完赛有胜负局之和 `= 1.0`）**：
+   - **显式流派游戏（规则原生区分多种获胜条件）**：直接按终局 `TerminalReason` 输出各路径胜局占比 `win_<type>`，例如 `7 Wonders Duel` 的 `win_scientific`（科技杀）、`win_military`（军事杀）、`win_political`（政治杀）、`win_civilian`（算分胜）。
+   - **隐式流派游戏（规则仅有单一 VP 结算，流派灭绝最易被总分曲线掩盖）**：读取**胜者（`winner`）**的终局盘面组件构成、分项得分主导项（`score_breakdown` 占比大头）或行动轨迹（`samples`），编写轻量确定性互斥分类器（按优先级或最大贡献分项归入唯一主标签 `win_arch_<name> ∈ {0.0, 1.0}`，平局单列 `win_draw` 或半胜分摊）：
+     - *璀璨宝石（Splendor）*：`win_arch_rush`（低购牌数直扣 T3 大牌快冲 15 分）、`win_arch_engine`（多张 T1/T2 折扣基建滚雪球 + 贵族）、`win_arch_midrange`（中速均衡）。
+     - *森森不息（Forest Shuffle）*：按胜者最高生态得分簇归类，如 `win_arch_deer_wolf`（鹿狼体系）、`win_arch_butterfly`（蝴蝶植物流）、`win_arch_canopy`（树栖鸟类流）、`win_arch_cave`（洞穴塞牌流）、`win_arch_mixed`（混搭均衡）。
+     - *方舟动物园（Ark Nova）*：按胜者升级卡牌组合与保护分/魅力分主轴归类，如 `win_arch_conservation`（协会保护快冲）、`win_arch_sponsor`（赞助商控休息引擎）、`win_arch_big_animal`（大动物魅力爆发）、`win_arch_icon_swarm`（小动物/鸟爬图标铺场）。
+     - *勃艮第城堡（Burgundy）*：按胜者得分主轴归类，如 `win_arch_pasture`（牧场同种动物连刷）、`win_arch_knowledge`（知识黄片终局倍率）、`win_arch_city_rush`（填满区域抢早期阶段奖分）。
+   - **配套埋点流派前置组件量**：同步输出关键前置资源的场均获取数（如 7WD 绿卡/发展标记数、璀璨 T3 预留兑现数、森森洞穴牌数），失衡时一眼区分“根本不拿组件（先验坍缩）”还是“拿了组件赢不下终局（转化断链）”。
+3. **训练期流派失衡告警阈值与纠偏处方**：
+   - **流派灭绝坍缩（任一社区主流流派长期 `< 2% ~ 3%`）**：重点排查三类根因 —— ① **无搜索长链条断链**：多步凑牌 Combo / 即死斩杀流在无搜索 `CPO-KLENT` 期因探索扰动凑不齐组件，期望回报低于稳健算分而被压灭；② **镜像自弈稀缺资源互锁**：公共牌池组件有限时，双边同先验对抢 `4:4` 两败俱伤；③ **规则/编码特征缺陷**：漏算间接获取渠道的手写剪枝特征反向毒化先验。**纠偏处方**：先核查规则与编码无误伤（宁让 Transformer 自悟，勿写易漏算的硬剪枝特征）→ 在 `opponent_pool` 保留弱防异质快照（`self_ratio ≈ 0.78~0.80`）持续提供流派斩杀正反馈 → 配齐 `midgame_start` 或转入 `PUCT` 深搜微调看穿多步连招（已坍缩模型可用冻结主干零空间先验解锁 + 状态条件对称破缺恢复生态位）。
+     - **标准抢救流程（必读）**：一旦 `episode_stats_extractor` 监控到主流流派长期坍缩 `< 2% ~ 3%`，立即调用 **`dinoboard-specialist-injection`**（仓内 **`specialist-injection`**）技能：用 `scripts/build_nullspace_specialist.py` 构造零空间专家并配置 `opponent_pool_pinned_models` + `opponent_pool_seat_ingest`（P+V 双视角在线注入）。
+   - **单一流派垄断（单一套路长期 `> 75% ~ 85%` 挤压其余高阶流派）**：排查是否存在规则分值错算、`alpha` 退火过快过早锁死短视快攻局部最优、自弈模拟数过浅看不穿长线引擎反超，或启发式教师偏置未退净。
 
 ## 详细参考与理论附录
 

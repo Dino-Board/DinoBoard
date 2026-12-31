@@ -1,0 +1,69 @@
+{
+  "game_id": "twilightstruggle",
+  "target_move_budget_sec": 3.0,
+  "reference_hardware": "NVIDIA RTX 4070 Ti SUPER (CUDA + DINO_PREFER_FP16=1 + CUDA Graphs) / AMD Ryzen 9 9950X3D (8 intra threads on CPU)",
+  "default_profile": "default",
+  "profiles": {
+    "default": {
+      "status": "timed_puct_baseline",
+      "variant": "twilightstruggle",
+      "model": null,
+      "belief_model": null,
+      "model_path": "games/twilightstruggle/model/twilightstruggle_2p.onnx",
+      "belief_model_path": "games/twilightstruggle/model/twilightstruggle_belief_2p.onnx",
+      "budget_mode": "wall_clock_ms",
+      "time_limit_ms": 3000,
+      "simulation_ceiling": 1000000,
+      "world_cap": 64,
+      "c_puct": 1.4,
+      "fpu_reduction": 0.2,
+      "opponent_selection": "mmd:0.20:4.0",
+      "temperature": 0.0,
+      "gpu": {
+        "leaf_batch_size": 64,
+        "prefer_fp16": true
+      },
+      "cpu": {
+        "leaf_batch_size": 16,
+        "intra_op_num_threads": 8
+      },
+      "search": {},
+      "notes": "Default 3.0s PUCT (c_puct=1.4, fpu_reduction=0.2, world_cap=64, opponent_selection=mmd:0.20:4.0) gatekeeper baseline for Twilight Struggle (Deluxe 110 cards)."
+    },
+    "gumbel_tuned_ref": {
+      "status": "calibrated_3s_gumbel",
+      "variant": "twilightstruggle",
+      "model": null,
+      "belief_model": null,
+      "model_path": "games/twilightstruggle/model/twilightstruggle_2p.onnx",
+      "belief_model_path": "games/twilightstruggle/model/twilightstruggle_belief_2p.onnx",
+      "budget_mode": "fixed_simulations",
+      "simulations_3s": 36000,
+      "time_limit_ms": 0,
+      "world_cap": 64,
+      "c_puct": 1.4,
+      "fpu_reduction": 0.2,
+      "opponent_selection": "mmd:0.20:4.0",
+      "temperature": 0.0,
+      "gpu": {
+        "leaf_batch_size": 64,
+        "sims_per_sec": 12000,
+        "prefer_fp16": true
+      },
+      "cpu": {
+        "leaf_batch_size": 16,
+        "sims_per_sec": 1200,
+        "intra_op_num_threads": 8
+      },
+      "search": {
+        "algorithm": "gumbel",
+        "gumbel_num_considered": 16,
+        "gumbel_c_visit": 50.0,
+        "gumbel_c_scale": 0.5,
+        "gumbel_batch_slices": true,
+        "gumbel_noise": false
+      },
+      "notes": "Reference 3.0s bare-Gumbel profile (m=16, c_visit=50.0, c_scale=0.5, world_cap=64, opponent_selection=mmd:0.20:4.0); must pass 1.0s c->m->w sweep and equal-wall-clock 3.0s PUCT=1.4 gatekeeper before promotion."
+    }
+  }
+}

@@ -1,7 +1,8 @@
 {
-  "simulations": 43500,
+  "simulations": 38000,
   "world_cap": 128,
   "c_puct": 1.4,
+  "fpu_reduction": 0.2,
   "temperature": 0.0,
   "opponent_selection": "puct",
   "search": {
@@ -9,7 +10,7 @@
     "gumbel_batch_slices": true,
     "gumbel_c_visit": 50.0,
     "gumbel_c_scale": 1.0,
-    "gumbel_num_considered": 16,
+    "gumbel_num_considered": 32,
     "gumbel_noise": false
   }
 }

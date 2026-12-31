@@ -33,9 +33,15 @@ py::dict run_selfplay_episode_py(
     int top_k,
     std::optional<float> fpu_reduction,
     bool uct2_arrival_visits,
-    const py::dict& exploration) {
+    const py::dict& exploration,
+    float opponent_mmd_tau = 0.20f,
+    float opponent_mmd_shrink = 4.0f) {
   // Validate before releasing the GIL — exception propagation is cleaner.
-  const auto opp_sel = parse_opponent_selection(opponent_selection);
+  float mmd_tau = opponent_mmd_tau;
+  float mmd_shrink = opponent_mmd_shrink;
+  const auto opp_sel = parse_opponent_selection_spec(
+      opponent_selection, &mmd_tau, &mmd_shrink);
+  validate_opponent_mmd_params(mmd_tau, mmd_shrink);
   const auto exploration_args = parse_selfplay_exploration(exploration);
   py::gil_scoped_release release;
 
@@ -115,7 +121,7 @@ py::dict run_selfplay_episode_py(
       temperature_initial, temperature_final, temperature_halflife_plies,
       heuristic_guidance_ratio, heuristic_temperature,
       training_filter_ratio, opp_sel, safe_mode, top_k, fpu_reduction,
-      uct2_arrival_visits);
+      uct2_arrival_visits, mmd_tau, mmd_shrink);
   apply_selfplay_exploration(cfg, exploration_args);
 
   auto pp = create_per_seat_bundles(game_id, seed, num_players_sp);
@@ -195,8 +201,14 @@ py::dict run_selfplay_episodes_batch_py(
     const std::vector<std::string>& belief_model_paths,
     std::optional<float> fpu_reduction,
     bool uct2_arrival_visits,
-    const py::dict& exploration) {
-  const auto opp_sel = parse_opponent_selection(opponent_selection);
+    const py::dict& exploration,
+    float opponent_mmd_tau = 0.20f,
+    float opponent_mmd_shrink = 4.0f) {
+  float mmd_tau = opponent_mmd_tau;
+  float mmd_shrink = opponent_mmd_shrink;
+  const auto opp_sel = parse_opponent_selection_spec(
+      opponent_selection, &mmd_tau, &mmd_shrink);
+  validate_opponent_mmd_params(mmd_tau, mmd_shrink);
   const auto exploration_args = parse_selfplay_exploration(exploration);
   py::gil_scoped_release release;
 
@@ -365,7 +377,7 @@ py::dict run_selfplay_episodes_batch_py(
       temperature_initial, temperature_final, temperature_halflife_plies,
       heuristic_guidance_ratio, heuristic_temperature,
       training_filter_ratio, opp_sel, safe_mode, top_k, fpu_reduction,
-      uct2_arrival_visits);
+      uct2_arrival_visits, mmd_tau, mmd_shrink);
   apply_selfplay_exploration(cfg, exploration_args);
   std::vector<runtime::SelfplayEpisodeResult> results;
   results.reserve(seeds.size());
@@ -534,8 +546,14 @@ py::dict run_concurrent_selfplay_step_py(
     bool compact_fp16 = false,
     int fused_num_heads = 1,
     const std::vector<int>& episode_cpo_agent_ids = {},
-    const std::vector<int>& episode_cpo_opp_modes = {}) {
-  const auto opp_sel = parse_opponent_selection(opponent_selection);
+    const std::vector<int>& episode_cpo_opp_modes = {},
+    float opponent_mmd_tau = 0.20f,
+    float opponent_mmd_shrink = 4.0f) {
+  float mmd_tau = opponent_mmd_tau;
+  float mmd_shrink = opponent_mmd_shrink;
+  const auto opp_sel = parse_opponent_selection_spec(
+      opponent_selection, &mmd_tau, &mmd_shrink);
+  validate_opponent_mmd_params(mmd_tau, mmd_shrink);
   const auto exploration_args = parse_selfplay_exploration(exploration);
   const auto search_args = parse_selfplay_search(search_options);
   py::gil_scoped_release release;
@@ -835,7 +853,7 @@ py::dict run_concurrent_selfplay_step_py(
       temperature_initial, temperature_final, temperature_halflife_plies,
       heuristic_guidance_ratio, heuristic_temperature,
       training_filter_ratio, opp_sel, safe_mode, top_k, fpu_reduction,
-      uct2_arrival_visits);
+      uct2_arrival_visits, mmd_tau, mmd_shrink);
   cfg.leaf_batch_size = leaf_batch_size;
   cfg.fast_simulations = fast_simulations;
   cfg.full_search_prob = full_search_prob;
@@ -1113,7 +1131,9 @@ void register_selfplay_bindings(py::module_& m) {
       py::arg("top_k") = 0,
       py::arg("fpu_reduction") = py::none(),
       py::arg("uct2_arrival_visits").noconvert() = true,
-      py::arg("exploration") = py::dict());
+      py::arg("exploration") = py::dict(),
+      py::arg("opponent_mmd_tau") = 0.20f,
+      py::arg("opponent_mmd_shrink") = 4.0f);
 
   m.def("run_selfplay_episodes_batch", &run_selfplay_episodes_batch_py,
       py::arg("game_id"),
@@ -1146,7 +1166,9 @@ void register_selfplay_bindings(py::module_& m) {
       py::arg("belief_model_paths") = std::vector<std::string>{},
       py::arg("fpu_reduction") = py::none(),
       py::arg("uct2_arrival_visits").noconvert() = true,
-      py::arg("exploration") = py::dict());
+      py::arg("exploration") = py::dict(),
+      py::arg("opponent_mmd_tau") = 0.20f,
+      py::arg("opponent_mmd_shrink") = 4.0f);
 
   m.def("run_concurrent_selfplay_step", &run_concurrent_selfplay_step_py,
       py::arg("game_id"),
@@ -1199,7 +1221,9 @@ void register_selfplay_bindings(py::module_& m) {
       py::arg("compact_fp16") = false,
       py::arg("fused_num_heads") = 1,
       py::arg("episode_cpo_agent_ids") = std::vector<int>{},
-      py::arg("episode_cpo_opp_modes") = std::vector<int>{});
+      py::arg("episode_cpo_opp_modes") = std::vector<int>{},
+      py::arg("opponent_mmd_tau") = 0.20f,
+      py::arg("opponent_mmd_shrink") = 4.0f);
 
   m.def("clear_evaluator_cache", []() {
     py::gil_scoped_release release;

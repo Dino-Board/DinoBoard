@@ -13,8 +13,8 @@
   "training": {
     "algorithm": "klent",
     "klent": {
-      "alpha": 0.04,
-      "alpha_schedule": { "type": "cosine", "alpha_min": 0.02, "start_step": 1, "end_step": 8600 },
+      "alpha": 0.022,
+      "alpha_schedule": { "type": "cosine", "alpha_min": 0.012, "start_step": 1800, "end_step": 8600 },
       "beta": 0.75,
       "epochs": 1,
       "minibatch_size": 4096,

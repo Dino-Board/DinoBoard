@@ -2,41 +2,26 @@
   "game_id": "castlecombo",
   "target_move_budget_sec": 3.0,
   "reference_hardware": "NVIDIA RTX 4070 Ti SUPER (CUDA + DINO_PREFER_FP16=1 + CUDA Graphs) / AMD Ryzen 9 9950X3D (8 intra threads on CPU)",
-  "default_profile": "puct_3s_14",
+  "default_profile": "gumbel_tuned_ref",
   "profiles": {
-    "puct_3s_14": {
-      "status": "timed_puct_baseline",
-      "variant": "castlecombo",
-      "model": "games/castlecombo/model/castlecombo_2p.onnx",
-      "model_path": "games/castlecombo/model/castlecombo_2p.onnx",
-      "budget_mode": "wall_clock_ms",
-      "time_limit_ms": 3000,
-      "simulation_ceiling": 1000000,
-      "world_cap": 128,
-      "c_puct": 1.4,
-      "fpu_reduction": 0.2,
-      "opponent_selection": "puct",
-      "temperature": 0.0,
-      "gpu": {
-        "leaf_batch_size": 128,
-        "sims_per_sec": 5900,
-        "prefer_fp16": true
-      },
-      "cpu": {
-        "leaf_batch_size": 16,
-        "sims_per_sec": 500,
-        "intra_op_num_threads": 8
-      },
-      "search": {},
-      "notes": "3.0s timed PUCT (c_puct=1.4, fpu_reduction=0.2, world_cap=128) hard-gatekeeper default profile over unified Base + Out of the Oubliette! Castle Combo. Promote gumbel_tuned_ref to default_profile only after post-training 1.0s c->m->w sweep and held-out 3.0s equal-wall-clock victory/tie vs puct_3s_14."
-    },
     "gumbel_tuned_ref": {
-      "status": "calibrated_3s_gumbel",
+      "status": "tuned_3s_gumbel",
       "variant": "castlecombo",
       "model": "games/castlecombo/model/castlecombo_2p.onnx",
       "model_path": "games/castlecombo/model/castlecombo_2p.onnx",
+      "model_sha256": "9e0be6a7d2bc9aac965aecba75896a4a1b4c7daa6a17847f761fb86e35149c00",
+      "fp16_sha256": "5d2f4c491d9961b35defe1209a6ea35d8d96d877f66e9004e72c5039b0105323",
+      "belief": false,
+      "terminal_margin_weight": 0.015,
       "budget_mode": "fixed_simulations",
-      "simulations_3s": 75000,
+      "simulations_3s": 46600,
+      "simulations_by_strength": {
+        "low": 15500,
+        "medium": 46600,
+        "high": 77600,
+        "strong": 124200,
+        "max": 155200
+      },
       "time_limit_ms": 0,
       "world_cap": 128,
       "c_puct": 1.4,
@@ -45,7 +30,7 @@
       "temperature": 0.0,
       "gpu": {
         "leaf_batch_size": 128,
-        "sims_per_sec": 25000,
+        "sims_per_sec": 15524,
         "prefer_fp16": true
       },
       "cpu": {
@@ -61,16 +46,25 @@
         "gumbel_batch_slices": true,
         "gumbel_noise": false
       },
-      "notes": "Candidate 3.0s bare-Gumbel profile (m=16, c_visit=50.0, c_scale=0.5 aligned to alpha*c_visit*c_scale~1, world_cap=128, time_limit_ms=0). Held as candidate reference behind puct_3s_14 until post-training held-out 3.0s gatekeeper arena."
+      "notes": "Step 17204 (castlecombo_4m_6d, 9e0be6a7... / FP16 5d2f4c49...) 3.0s bare-Gumbel champion over unified Base + Out of the Oubliette! (c*=0.5, c_visit=50.0, m*=16, batch_slices=true, noise=false, opponent_selection=puct, w*=128, lb*=128, time_limit_ms=0, DINO_TERMINAL_MARGIN_WEIGHT=0.015). Calibrated on Ryzen 9 9950X3D + RTX 4070 Ti SUPER FP16 at 15,524 sims/s (1.0s low=15500, 3.0s medium=46600, 5.0s high=77600, 8.0s strong=124200, 10.0s max=155200; single-table P50 2664ms). Beat 3.0s Gumbel c_scale=1.0 anchor 55.00% ± 5.05% (76-62-2, +1.15 VP, +35 Elo) in Phase 3 (140 games) and beat previous online production model (76f62fa8...) + puct_3s_14 (47400 sims) 61.46% ± 5.12% (147W-92L-1D, 1st 55.83% / 2nd 67.08%, +2.87 ± 1.71 VP, +81.1 Elo) in Phase 4 (240 paired games)."
     },
     "base": {
-      "status": "timed_puct_baseline",
+      "status": "tuned_3s_gumbel",
       "variant": "castlecombo_base",
       "model": "games/castlecombo/model/castlecombo_2p.onnx",
       "model_path": "games/castlecombo/model/castlecombo_2p.onnx",
-      "budget_mode": "wall_clock_ms",
-      "time_limit_ms": 3000,
-      "simulation_ceiling": 1000000,
+      "belief": false,
+      "terminal_margin_weight": 0.015,
+      "budget_mode": "fixed_simulations",
+      "simulations_3s": 46600,
+      "simulations_by_strength": {
+        "low": 15500,
+        "medium": 46600,
+        "high": 77600,
+        "strong": 124200,
+        "max": 155200
+      },
+      "time_limit_ms": 0,
       "world_cap": 128,
       "c_puct": 1.4,
       "fpu_reduction": 0.2,
@@ -78,20 +72,69 @@
       "temperature": 0.0,
       "gpu": {
         "leaf_batch_size": 128,
-        "sims_per_sec": 5900,
+        "sims_per_sec": 15524,
         "prefer_fp16": true
       },
       "cpu": {
         "leaf_batch_size": 16,
-        "sims_per_sec": 500,
+        "sims_per_sec": 1900,
         "intra_op_num_threads": 8
       },
-      "search": {},
-      "notes": "Fixed Base-only (78 cards, no Padlocks) 3.0s timed PUCT profile sharing the unified castlecombo_2p.onnx model."
+      "search": {
+        "algorithm": "gumbel",
+        "gumbel_num_considered": 16,
+        "gumbel_c_visit": 50.0,
+        "gumbel_c_scale": 0.5,
+        "gumbel_batch_slices": true,
+        "gumbel_noise": false
+      },
+      "notes": "Fixed Base-only (78 cards, no Padlocks) 3.0s tuned bare-Gumbel profile (46,600 sims @ 3.0s, c_scale=0.5, m=16, w=128, lb=128) sharing unified Step 17204 castlecombo_2p.onnx."
     },
     "oubliette": {
-      "status": "timed_puct_baseline",
+      "status": "tuned_3s_gumbel",
       "variant": "castlecombo_e",
+      "model": "games/castlecombo/model/castlecombo_2p.onnx",
+      "model_path": "games/castlecombo/model/castlecombo_2p.onnx",
+      "belief": false,
+      "terminal_margin_weight": 0.015,
+      "budget_mode": "fixed_simulations",
+      "simulations_3s": 46600,
+      "simulations_by_strength": {
+        "low": 15500,
+        "medium": 46600,
+        "high": 77600,
+        "strong": 124200,
+        "max": 155200
+      },
+      "time_limit_ms": 0,
+      "world_cap": 128,
+      "c_puct": 1.4,
+      "fpu_reduction": 0.2,
+      "opponent_selection": "puct",
+      "temperature": 0.0,
+      "gpu": {
+        "leaf_batch_size": 128,
+        "sims_per_sec": 15524,
+        "prefer_fp16": true
+      },
+      "cpu": {
+        "leaf_batch_size": 16,
+        "sims_per_sec": 1900,
+        "intra_op_num_threads": 8
+      },
+      "search": {
+        "algorithm": "gumbel",
+        "gumbel_num_considered": 16,
+        "gumbel_c_visit": 50.0,
+        "gumbel_c_scale": 0.5,
+        "gumbel_batch_slices": true,
+        "gumbel_noise": false
+      },
+      "notes": "Fixed Out of the Oubliette! expansion (90 cards, Padlocks enabled) 3.0s tuned bare-Gumbel profile (46,600 sims @ 3.0s, c_scale=0.5, m=16, w=128, lb=128) sharing unified Step 17204 castlecombo_2p.onnx."
+    },
+    "puct_3s_14": {
+      "status": "timed_puct_baseline",
+      "variant": "castlecombo",
       "model": "games/castlecombo/model/castlecombo_2p.onnx",
       "model_path": "games/castlecombo/model/castlecombo_2p.onnx",
       "budget_mode": "wall_clock_ms",
@@ -104,7 +147,7 @@
       "temperature": 0.0,
       "gpu": {
         "leaf_batch_size": 128,
-        "sims_per_sec": 5900,
+        "sims_per_sec": 15786,
         "prefer_fp16": true
       },
       "cpu": {
@@ -113,7 +156,7 @@
         "intra_op_num_threads": 8
       },
       "search": {},
-      "notes": "Fixed Out of the Oubliette! expansion (90 cards, Padlocks enabled) 3.0s timed PUCT profile sharing the unified castlecombo_2p.onnx model."
+      "notes": "Historical 3.0s timed PUCT (c_puct=1.4, fpu_reduction=0.2, world_cap=128, ~47,400 sims/3s on RTX 4070 Ti SUPER FP16) baseline; superseded by gumbel_tuned_ref (+81.1 Elo in 240-game Phase 4 arena)."
     }
   }
 }

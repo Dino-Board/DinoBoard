@@ -394,7 +394,7 @@ class GraphSparseMaskBuilder(MaskBuilder):
         global_token_types: int = 0,
         token_positions: bool = False,
         graph_sparse_hex_radius: int = 0,
-        max_tokens: int = 512,
+        max_tokens: int = 1024,
     ):
         super().__init__()
         self.global_token_types = int(global_token_types)
@@ -1443,6 +1443,33 @@ class TokenTransformerAutoregressiveBeliefNet(nn.Module):
         bias = self.card_bias(card_h).squeeze(-1)
         return dot + bias
 
+    @property
+    def encoded_context_dim(self) -> int:
+        return self.classes * self.d_model + self.d_model + self.classes
+
+    def encode_position_flat(self, features: torch.Tensor) -> torch.Tensor:
+        card_h, ctx_h = self.encode_position(features)
+        bias = self.card_bias(card_h).squeeze(-1)
+        return torch.cat([card_h.reshape(card_h.shape[0], -1), ctx_h, bias], dim=1)
+
+    def step_from_encoded(self, encoded_ctx: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
+        cd_end = self.classes * self.d_model
+        ctx_end = cd_end + self.d_model
+        card_mat = encoded_ctx[0, :cd_end].reshape(self.classes, self.d_model)
+        ctx_h = encoded_ctx[:, cd_end:ctx_end]
+        bias = encoded_ctx[:, ctx_end:]
+        ctx_exp = ctx_h.expand(prefix.shape[0], -1)
+        if self.prefix_card_pool:
+            sampled_cards = prefix[:, :self.card_tokens]
+            denom = torch.clamp(sampled_cards.sum(dim=-1, keepdim=True), min=1.0).sqrt()
+            pooled_prefix_h = torch.matmul(sampled_cards, card_mat) / denom
+            head_in = torch.cat([ctx_exp, pooled_prefix_h, prefix], dim=1)
+        else:
+            head_in = torch.cat([ctx_exp, prefix], dim=1)
+        q_vec = self.head(head_in)
+        dot = torch.matmul(q_vec, card_mat.transpose(0, 1))
+        return dot + bias
+
 
 class _BeliefTokenTransformerTrunk(nn.Module):
     """Fixed-token pre-LN Transformer encoder trunk for AutoregressiveTransformerBeliefNet.
@@ -1523,6 +1550,39 @@ class AutoregressiveTransformerBeliefNet(nn.Module):
     def forward_one_position(self, features: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
         context = self.trunk(features).expand(prefix.shape[0], -1)
         return self.head(torch.cat([context, prefix], dim=1))
+
+    @property
+    def encoded_context_dim(self) -> int:
+        return self.d_model
+
+    def encode_position_flat(self, features: torch.Tensor) -> torch.Tensor:
+        return self.trunk(features)
+
+    def step_from_encoded(self, encoded_ctx: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
+        context = encoded_ctx.expand(prefix.shape[0], -1)
+        return self.head(torch.cat([context, prefix], dim=1))
+
+
+class _BeliefEncoderOnly(nn.Module):
+    """Single-input GPU-batchable position encoder wrapper for autoregressive Transformer belief nets."""
+
+    def __init__(self, net: TokenTransformerAutoregressiveBeliefNet | AutoregressiveTransformerBeliefNet):
+        super().__init__()
+        self.net = net
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        return self.net.encode_position_flat(features)
+
+
+class _BeliefStepOnly(nn.Module):
+    """Lightweight CPU autoregressive step head consuming cached `encoded_ctx` + `prefix`."""
+
+    def __init__(self, net: TokenTransformerAutoregressiveBeliefNet | AutoregressiveTransformerBeliefNet):
+        super().__init__()
+        self.net = net
+
+    def forward(self, encoded_ctx: torch.Tensor, prefix: torch.Tensor) -> torch.Tensor:
+        return self.net.step_from_encoded(encoded_ctx, prefix)
 
 
 class _OnePositionBelief(nn.Module):
@@ -1633,6 +1693,56 @@ def _torchscript_onnx_export(*args, **kwargs) -> None:
             category=DeprecationWarning,
         )
         torch.onnx.export(*args, dynamo=False, **kwargs)
+
+def export_belief_encoder_onnx(net: nn.Module, path: Path, input_dim: int) -> str:
+    net.eval()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    saved_device = next(net.parameters()).device
+    if saved_device.type != "cpu":
+        net.to("cpu")
+    try:
+        if input_dim != net.feature_dim:
+            raise ValueError(f"export_belief_encoder_onnx: input_dim={input_dim}, net reads {net.feature_dim}")
+        _torchscript_onnx_export(
+            _BeliefEncoderOnly(net).eval(),
+            (torch.zeros((2, input_dim), dtype=torch.float32),),
+            str(path),
+            input_names=["features"],
+            output_names=["encoded_ctx"],
+            dynamic_axes={"features": {0: "batch"}, "encoded_ctx": {0: "batch"}},
+            opset_version=17,
+        )
+    finally:
+        if saved_device.type != "cpu":
+            net.to(saved_device)
+    return str(path)
+
+
+def export_belief_step_onnx(net: nn.Module, path: Path, input_dim: int) -> str:
+    del input_dim
+    net.eval()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    saved_device = next(net.parameters()).device
+    if saved_device.type != "cpu":
+        net.to("cpu")
+    try:
+        _torchscript_onnx_export(
+            _BeliefStepOnly(net).eval(),
+            (
+                torch.zeros((1, net.encoded_context_dim), dtype=torch.float32),
+                torch.zeros((2, net.prefix_dim), dtype=torch.float32),
+            ),
+            str(path),
+            input_names=["encoded_ctx", "prefix"],
+            output_names=["logits"],
+            dynamic_axes={"prefix": {0: "rows"}, "logits": {0: "rows"}},
+            opset_version=17,
+        )
+    finally:
+        if saved_device.type != "cpu":
+            net.to(saved_device)
+    return str(path)
+
 
 def export_belief_onnx(net: nn.Module, path: Path, input_dim: int) -> str:
     net.eval()
@@ -1813,7 +1923,38 @@ def convert_onnx_fp16(src: Path, dst: Path) -> str:
     evaluator feeds and reads it unchanged."""
     import onnx
     from onnxconverter_common import float16
-    model = float16.convert_float_to_float16(onnx.load(str(src)), keep_io_types=True)
+    # onnxconverter_common 1.16.0's remove_unnecessary_cast_node crashes with
+    # AttributeError ('list' object has no attribute 'input') when a Cast node
+    # fans out to multiple downstream nodes.
+    orig_rm = getattr(float16, "remove_unnecessary_cast_node", None)
+    def _safe_rm(graph_proto):
+        try:
+            return orig_rm(graph_proto)
+        except AttributeError:
+            return None
+    if orig_rm is not None:
+        float16.remove_unnecessary_cast_node = _safe_rm
+    try:
+        model = float16.convert_float_to_float16(
+            onnx.load(str(src)),
+            keep_io_types=True,
+            op_block_list=[
+                "LayerNormalization",
+                "SkipLayerNormalization",
+                "SimplifiedLayerNormalization",
+                "Pow",
+                "ReduceMean",
+                "ReduceSum",
+                "Sqrt",
+                "Div",
+                "Softmax",
+                "LogSoftmax",
+                "Exp",
+            ],
+        )
+    finally:
+        if orig_rm is not None:
+            float16.remove_unnecessary_cast_node = orig_rm
     # onnxconverter_common converts internal value_info types to FLOAT16 without
     # updating Cast(to=FLOAT) attributes emitted by nn.TransformerEncoderLayer.
     vi_types = {

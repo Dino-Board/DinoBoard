@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from training.mcts_profile import clear_cache, resolve_profile
+from training.mcts_profile import clear_cache, resolve_profile, validate_opponent_selection
 from training.search_schema import validate_search_dict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -25,7 +25,6 @@ GAMES_DIR = PROJECT_ROOT / "games"
 
 _VALID_STATUS = {"tuned_3s_gumbel", "calibrated_3s_gumbel", "timed_puct_baseline"}
 _VALID_BUDGET_MODES = {"fixed_simulations", "wall_clock_ms"}
-_VALID_OPP_SEL = {"puct", "prior"}
 
 
 def _all_game_dirs() -> list[Path]:
@@ -84,7 +83,7 @@ def test_every_game_has_valid_online_search_json(game_dir: Path):
 
         assert isinstance(prof["world_cap"], int) and prof["world_cap"] >= 0
         assert float(prof["c_puct"]) > 0
-        assert prof["opponent_selection"] in _VALID_OPP_SEL
+        validate_opponent_selection(prof["opponent_selection"], where=f"{where}.opponent_selection")
         assert 1 <= int(prof["gpu"]["leaf_batch_size"]) <= 2048
         assert 1 <= int(prof["cpu"]["leaf_batch_size"]) <= 2048
 

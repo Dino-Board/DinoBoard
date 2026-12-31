@@ -95,10 +95,18 @@ PHASE_GAMEOVER = 3
 PEND_GAIN_ANY_RES = 2
 PEND_TURN_PRE_SEAL = 3
 PEND_MAIN_PLACE_DIE = 4
+PEND_CHOOSE_MATCHING_ROW = 6
 PEND_ACT_COURTIER = 11
+PEND_CHOOSE_LIGHT_BLOCK = 12
+PEND_ACT_WARRIOR = 14
+PEND_ACT_GARDENER = 17
 PEND_BONUS_DOMAIN = 19
+PEND_CHOOSE_CASTLE_DIE_TILE = 20
 PEND_PASSAGE_CKPT = 22
 PEND_TURN_END_SEAL = 23
+PEND_EOR_CHOOSE_GARDEN = 25
+ACT_CHOOSE_MATCHING_ROW_BASE = 74
+ACT_CHOOSE_DIE_TILE_BASE = 119
 
 
 def encode_place_die(bridge: int, end_right: int, space: int) -> int:
@@ -162,6 +170,7 @@ def _base_main_snapshot(num_players: int = 2, round_num: int = 1) -> dict:
         ],
         "draft_step": num_players,
         "bridge_dice": [[3, 5], [2, 6], [1, 4]],
+        "bridge_single_right_mask": 0,
         "action_space_dice": [[] for _ in range(7)],
         "well_dice": [],
         "steward_slots": [2, 4, 7],   # dark clans: 0(C), 2(W), 1(G)
@@ -389,11 +398,10 @@ def test_03_setup_target_configuration_150_seeds() -> None:
             cols = {(dt[i] - 1) // 5 for i in idxs}
             assert len(cols) >= 2, f"seed {seed}: monochrome room {rname} colors={cols}"
 
-        # 3c) 1F/2F opening dark main action clans cannot all match
+        # 3c) All 5 castle cards (1F + 2F) cannot share the exact same dark clan
         st_clans = {STEWARD_DARK_CLAN[cid] for cid in sd["steward_slots"]}
         dp_clans = {DIPLOMAT_DARK_CLAN[cid] for cid in sd["diplomat_slots"]}
-        assert len(st_clans) >= 2, f"seed {seed}: all 1F dark clans identical"
-        assert len(dp_clans) == 2, f"seed {seed}: both 2F dark clans identical"
+        assert len(st_clans | dp_clans) >= 2, f"seed {seed}: all 5 castle dark clans identical"
 
         # 4) Training yard sides fixed as [front, back, front, back] = [0, 1, 0, 1]
         assert sd["yard_tile_sides"] == [0, 1, 0, 1], f"seed {seed}: yard_tile_sides={sd['yard_tile_sides']}"
@@ -515,8 +523,8 @@ def test_05_die_placement_coin_delta_lantern_priority_and_capacities() -> None:
 
 
 def test_06_personal_domain_official_errata_lock() -> None:
-    # Case 1 (BGA replay verified): Die placement on Red row (0) does NOT lock row 0 for BonusPersonalDomain,
-    # and consecutive BonusPersonalDomain triggers can repeatedly activate the same row!
+    # Case 1: Die placement on Red row (0) does NOT lock row 0 for BonusPersonalDomain,
+    # but domain_row_used_bonus[r] caps each row to at most once per turn for BonusPersonalDomain.
     snap = _base_main_snapshot()
     snap["bridge_dice"] = [[6, 6], [4, 5], [3, 4]]
     snap["players"][0]["coins"] = 5
@@ -537,10 +545,12 @@ def test_06_personal_domain_official_errata_lock() -> None:
     assert ACT_BONUS_DOMAIN_BASE + 1 in leg_bonus
     assert ACT_BONUS_DOMAIN_BASE + 2 in leg_bonus
     s.apply_action(ACT_BONUS_DOMAIN_BASE + 0)
-    # Second kPendBonusPersonalDomain in same turn: row 0 is STILL legal!
+    # Second kPendBonusPersonalDomain in same turn: row 0 is now locked by domain_row_used_bonus[0]
     leg_bonus2 = s.get_legal_actions()
-    assert ACT_BONUS_DOMAIN_BASE + 0 in leg_bonus2
-    s.apply_action(ACT_BONUS_DOMAIN_BASE + 0)
+    assert ACT_BONUS_DOMAIN_BASE + 0 not in leg_bonus2
+    assert ACT_BONUS_DOMAIN_BASE + 1 in leg_bonus2
+    assert ACT_BONUS_DOMAIN_BASE + 2 in leg_bonus2
+    s.apply_action(ACT_BONUS_DOMAIN_BASE + 1)
     assert s.get_state_dict()["current_player"] == 1
 
     # Case 2: Bonus action used first on row 0 -> placing die on DomainRed is STILL legal if domain_dice[0] is empty!
@@ -974,3 +984,199 @@ def test_12_rule_v1_rollout_low_die_and_no_seal_loop() -> None:
     s_end_r3.load_external_state(json.dumps(snap_end_r3))
     act_end_r3 = int(s_end_r3.get_heuristic_action("rule_v1", temperature=0.0)["action"])
     assert act_end_r3 == ACT_CONFIRM_SEAL_END, f"Expected 148 in R3 end-seal, got {act_end_r3}"
+
+
+def test_13_bridge_single_right_mask_and_left_die_lantern_order() -> None:
+    """Bug #11 & Bug #13: physical single-die bridge endpoint + lantern before Well/Domain scalars."""
+    # A. 2-die bridge: taking left die leaves 1 die on physical RIGHT end (no lantern!)
+    snap = _base_main_snapshot()
+    snap["bridge_dice"] = [[6, 6], [6, 6], [6, 6]]
+    snap["bridge_single_right_mask"] = 0
+    snap["players"][0]["lantern_counts"][5] = 1  # +1 VP per lantern trigger
+    snap["players"][1]["lantern_counts"][5] = 1
+    s = eng.GameSession("thewhitecastle", seed=1, model_path="", use_filter=False)
+    s.load_external_state(json.dumps(snap))
+    # P0 takes Red LEFT die (from_right=0) -> Well (space 7)
+    s.apply_action(encode_place_die(0, 0, 7))
+    # Resolve Well tiles if any auto/any-resource pending, until P1's turn
+    while s.current_player == 0:
+        s.apply_action(s.get_legal_actions()[0])
+    sd = s.get_state_dict()
+    assert sd["players"][0]["vp_during_game"] == 1  # P0 got lantern (+1 VP)
+    assert sd["bridge_single_right_mask"] == 1      # Bit 0 set: remaining Red die sits on right!
+    leg_p1 = s.get_legal_actions()
+    assert encode_place_die(0, 1, 7) in leg_p1      # Right-end Red IS legal
+    assert encode_place_die(0, 0, 7) not in leg_p1  # Left-end Red is NOT legal
+    # P1 takes remaining Red RIGHT die -> Well: must NOT trigger lantern!
+    s.apply_action(encode_place_die(0, 1, 7))
+    while s.current_player == 1 and not s.is_terminal:
+        s.apply_action(s.get_legal_actions()[0])
+    sd2 = s.get_state_dict()
+    assert sd2["players"][1]["vp_during_game"] == 0
+    assert (sd2["bridge_single_right_mask"] & 1) == 0
+
+    # B. Bug #13 (Well): Left bridge die to Well with 5 seals & 1 Time lantern at passage_pos=5:
+    # Lantern crosses gate 5->6 (-1 seal: 5->4) BEFORE Well grants +1 seal (4->5)!
+    snap_w = _base_main_snapshot()
+    snap_w["bridge_dice"] = [[6, 6], [6, 6], [6, 6]]
+    snap_w["die_tile_ids"][13] = 5  # Red#5: +1 Iron (no seal)
+    snap_w["die_tile_ids"][14] = 15 # White#15: +2 Iron (no seal)
+    snap_w["players"][0].update({"seals": 5, "passage_pos": 5})
+    snap_w["players"][0]["lantern_counts"][6] = 1  # +1 Time on lantern
+    s_w = eng.GameSession("thewhitecastle", seed=1, model_path="", use_filter=False)
+    s_w.load_external_state(json.dumps(snap_w))
+    s_w.apply_action(encode_place_die(0, 0, 7))  # Left Red die -> Well
+    # Should pause at passage checkpoint 5->6 (cost 1 seal) with 5 seals BEFORE Well +1 seal!
+    assert s_w.get_state_dict()["pending"][-1]["kind"] == PEND_PASSAGE_CKPT
+    assert s_w.get_state_dict()["players"][0]["seals"] == 5
+    s_w.apply_action(ACT_PASSAGE_PAY1)  # Pay 1 seal (5->4), cross to pos 6, then Well +1 seal (4->5)!
+    p0w = s_w.get_state_dict()["players"][0]
+    assert p0w["passage_pos"] == 6
+    assert p0w["seals"] == 5
+
+    # C. Bug #13 (Personal Domain): Left bridge die to DomainRed with 5 seals & Time lantern at pos=5:
+    # Row 0 with 5 courtiers deployed gives +1 seal on 5th slot; must fire AFTER lantern gate spend (5->4->5).
+    snap_dom = _base_main_snapshot()
+    snap_dom["bridge_dice"] = [[6, 6], [6, 6], [6, 6]]
+    snap_dom["players"][0].update({
+        "seals": 5,
+        "passage_pos": 5,
+        "courtiers_supply": 0,  # 5 deployed -> 5th reveal slot grants +1 Seal
+        "action_card_kind": 0,
+        "action_card_id": 0,
+    })
+    snap_dom["players"][0]["lantern_counts"][6] = 1
+    s_dom = eng.GameSession("thewhitecastle", seed=1, model_path="", use_filter=False)
+    s_dom.load_external_state(json.dumps(snap_dom))
+    s_dom.apply_action(encode_place_die(0, 0, 8))  # Left Red die -> DomainRed
+    assert s_dom.get_state_dict()["pending"][-1]["kind"] == PEND_PASSAGE_CKPT
+    assert s_dom.get_state_dict()["players"][0]["seals"] == 5
+    s_dom.apply_action(ACT_PASSAGE_PAY1)
+    p0d = s_dom.get_state_dict()["players"][0]
+    assert p0d["passage_pos"] == 6
+    assert p0d["seals"] == 5
+
+
+def test_14_matching_rows_both_execute_castle_die_tile_and_diplomat7() -> None:
+    """Bug #10, Bug #12, Diplomat #7/#8 middle row, and 1F delayed refill."""
+    # A. Bug #10 + 1F delayed refill:
+    # Steward0 holds Steward #2 (row 0 = Dark Courtier (1 seal); row 1 = 1 Time; row 2 = 2 Iron).
+    # Put Red die tiles on Steward0 row 0 (slot 0 -> tid=1) AND row 2 (slot 10 -> tid=2).
+    snap = _base_main_snapshot()
+    snap["bridge_dice"] = [[6, 6], [6, 6], [6, 6]]
+    snap["steward_slots"] = [2, 4, 7]
+    snap["steward_deck_len"] = 6
+    snap["die_tile_ids"][0] = 1   # Steward0 row 0 = Red
+    snap["die_tile_ids"][5] = 6   # Steward0 row 1 = Black
+    snap["die_tile_ids"][10] = 2  # Steward0 row 2 = Red
+    snap["players"][0].update({"coins": 6, "seals": 2, "pearl": 2})
+    snap["courtiers_in_room"][0][0] = 1  # Gate courtier ready to climb into Steward0
+    s = eng.GameSession("thewhitecastle", seed=1, model_path="", use_filter=False)
+    s.load_external_state(json.dumps(snap))
+    # Inline seal exchanges 144..147 are legal directly on PEND_MAIN_PLACE_DIE
+    leg0 = s.get_legal_actions()
+    assert ACT_SEAL_TO_COIN in leg0 and ACT_SEALS_TO_FOOD in leg0
+
+    # Place Red right-end die on Steward0 (space 0) -> matching rows 0 & 2
+    s.apply_action(encode_place_die(0, 1, 0))
+    leg_rows = s.get_legal_actions()
+    assert ACT_CHOOSE_MATCHING_ROW_BASE + 0 in leg_rows
+    assert ACT_CHOOSE_MATCHING_ROW_BASE + 2 in leg_rows
+
+    # Choose row 0 first (Dark Courtier, seal_cost=1): confirm seal payment (150), then climb Gate -> Steward0
+    s.apply_action(ACT_CHOOSE_MATCHING_ROW_BASE + 0)
+    assert ACT_PAY_SEAL_ACTION in s.get_legal_actions()
+    s.apply_action(ACT_PAY_SEAL_ACTION)
+    assert ACT_CONFIRM_SEAL_END in s.get_legal_actions()  # Voluntary 148 skip legal on courtier
+    s.apply_action(ACT_COURTIER_GATE_TO_S0)
+    # During light block choice of Steward #2, Steward0 slot MUST be temporarily empty (0), deck unchanged!
+    sd_mid = s.get_state_dict()
+    assert sd_mid["pending"][-1]["kind"] == PEND_CHOOSE_LIGHT_BLOCK
+    assert sd_mid["steward_slots"][0] == 0
+    assert sd_mid["steward_deck_len"] == 6
+    # Pick Steward #2 light row 1 (1 Time):
+    s.apply_action(ACT_CHOOSE_LIGHT_BLOCK_BASE + 1)
+    # Light block finished -> Steward0 refilled (!= 0), while Courtier action awaits optional audience (82) or skip (148)
+    assert s.get_state_dict()["steward_slots"][0] != 0
+    assert ACT_CONFIRM_SEAL_END in s.get_legal_actions()
+    s.apply_action(ACT_CONFIRM_SEAL_END)
+    # Now courtier resolved AND remaining matching row 2 of ORIGINAL Steward #2 auto-executed (2 Iron)!
+    sd_after = s.get_state_dict()
+    assert sd_after["steward_slots"][0] != 0        # Refilled now!
+    assert sd_after["steward_deck_len"] == 5        # Deck decremented after light chain
+    assert sd_after["players"][0]["passage_pos"] == 1  # From Steward #2 light row 1 (+1 Time)
+    assert sd_after["players"][0]["pearl"] == 0        # 2 - 2 (climb)
+    assert sd_after["players"][0]["iron"] == 2         # From ORIGINAL Steward #2 matching row 2 (Bug #10)!
+
+    # B. Bug #12: PEND_CHOOSE_CASTLE_DIE_TILE triggers adjacent card block, NOT die tile back_reward.
+    # Steward0 = #2 (row 0 = Dark Courtier; row 1 = 1 Time; row 2 = 2 Iron).
+    # Slot 5 (Steward0 row 1) has die_tile_id = 1 (Red#1, back_reward = 1 Coin).
+    snap_dt = _base_main_snapshot()
+    snap_dt["steward_slots"] = [2, 4, 7]
+    snap_dt["die_tile_ids"][5] = 1   # Steward0 row 1 = Red#1 (back_reward = +1 Coin)
+    snap_dt["die_tile_ids"][0] = 6   # Steward0 row 0 = Black
+    snap_dt["die_tile_ids"][3] = 7   # Diplomat0 row 0 = Black
+    snap_dt["die_tile_ids"][1] = 8   # Steward1 row 0 = Black
+    snap_dt["die_tile_ids"][2] = 9   # Steward2 row 0 = Black
+    snap_dt["die_tile_ids"][11] = 10 # Steward1 row 2 = Black
+    snap_dt["die_tile_ids"][12] = 11 # Steward2 row 2 = White
+    snap_dt["players"][0]["coins"] = 5
+    snap_dt["pending"] = [{"kind": PEND_CHOOSE_CASTLE_DIE_TILE, "player": 0, "params": [0, 0, 0]}]  # Red filter
+    s_dt = eng.GameSession("thewhitecastle", seed=1, model_path="", use_filter=False)
+    s_dt.load_external_state(json.dumps(snap_dt))
+    assert ACT_CHOOSE_DIE_TILE_BASE + 5 in s_dt.get_legal_actions()
+    s_dt.apply_action(ACT_CHOOSE_DIE_TILE_BASE + 5)
+    p0_dt = s_dt.get_state_dict()["players"][0]
+    assert p0_dt["passage_pos"] == 1  # Adjacent Steward #2 row 1 = +1 Time!
+    assert p0_dt["coins"] == 5        # NOT back_reward (+1 Coin)!
+
+    # C. Diplomat #7 middle personal domain row -> blocks[1] (Dark Gardener), NOT blocks[0] (2 Time)
+    snap_d7 = _base_main_snapshot()
+    snap_d7["bridge_dice"] = [[6, 6], [6, 6], [6, 6]]
+    snap_d7["players"][0]["action_card_kind"] = 3  # CARD_DIPLOMAT
+    snap_d7["players"][0]["action_card_id"] = 7    # Diplomat #7: domain_row_to_block = [0, 1, 1]
+    snap_d7["players"][0]["food"] = 1              # Can place Gardener on Rock #6 (cost 1)
+    s_d7 = eng.GameSession("thewhitecastle", seed=1, model_path="", use_filter=False)
+    s_d7.load_external_state(json.dumps(snap_d7))
+    s_d7.apply_action(encode_place_die(1, 1, 9))   # Black right die -> DomainBlack (row 1)
+    sd_d7 = s_d7.get_state_dict()
+    assert sd_d7["pending"][-1]["kind"] == PEND_ACT_GARDENER  # Triggered Dark Gardener!
+    assert sd_d7["players"][0]["passage_pos"] == 0            # Did NOT trigger 2 Time!
+
+
+def test_15_eor_passage_reorder_first_and_multi_garden_choice() -> None:
+    """R1/R2 EOR reorders turn_order from passage FIRST, then lets each player choose multi-garden order."""
+    snap = _base_main_snapshot(num_players=2, round_num=1)
+    snap["turn_order"] = [0, 1, -1, -1]
+    snap["turns_taken_in_round"] = 5  # Last turn of Round 1
+    snap["current_player"] = 1
+    snap["bridge_dice"] = [[3], [4], [1]]  # All 3 bridges > 0 after P1 takes White [1] -> Red & Black active!
+    snap["garden_card_ids"] = [7, 1, 8, 2, 6, 3]
+    # Both P0 and P1 occupy slot 0 (Red Rock #7: +3 Coins) AND slot 2 (Black Rock #8: +2 Seals)
+    snap["garden_occupants"] = [3, 0, 3, 0, 0, 0]
+    snap["players"][0].update({"passage_pos": 0, "coins": 5})
+    snap["players"][1].update({"passage_pos": 4, "coins": 5})  # P1 ahead on Time Track!
+    snap["pending"] = [{"kind": PEND_MAIN_PLACE_DIE, "player": 1, "params": [0, 0, 0]}]
+    s = eng.GameSession("thewhitecastle", seed=1, model_path="", use_filter=False)
+    s.load_external_state(json.dumps(snap))
+    # P1 takes the ONLY White die [1] -> Well
+    s.apply_action(encode_place_die(2, 0, 7))
+    # Confirm end-of-turn seal phase (148) to enter EOR without converting Well seal to coin
+    while s.get_state_dict()["phase"] == 1:
+        leg = s.get_legal_actions()
+        s.apply_action(ACT_CONFIRM_SEAL_END if ACT_CONFIRM_SEAL_END in leg else leg[0])
+    sd_eor = s.get_state_dict()
+    assert sd_eor["phase"] == 2  # PHASE_EOR
+    assert sd_eor["turn_order"][:2] == [1, 0]  # Reordered from passage FIRST!
+    assert sd_eor["current_player"] == 1       # P1 goes FIRST in EOR!
+    assert sd_eor["pending"][-1]["kind"] == PEND_EOR_CHOOSE_GARDEN
+    assert set(sd_eor["legal_actions"] if "legal_actions" in sd_eor else s.get_legal_actions()) >= {
+        ACT_ASSIGN_GARDENER_BASE + 0, ACT_ASSIGN_GARDENER_BASE + 2
+    }
+    # P1 picks slot 2 (+2 Seals) first, then slot 0 auto-resolves; then P0 chooses!
+    s.apply_action(ACT_ASSIGN_GARDENER_BASE + 2)
+    sd_p0_eor = s.get_state_dict()
+    assert sd_p0_eor["current_player"] == 0
+    assert sd_p0_eor["pending"][-1]["kind"] == PEND_EOR_CHOOSE_GARDEN
+    assert sd_p0_eor["players"][1]["seals"] >= 2
+    assert sd_p0_eor["players"][1]["coins"] == 8  # P1 resolved both gardens before P0!

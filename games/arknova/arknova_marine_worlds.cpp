@@ -1344,6 +1344,8 @@ bool can_use_gray_tile(const State& s, int p, int bit) {
   const Player& pl = s.players[p];
   if (!(pl.gray_tiles >> bit & 1)) return false;
   if (bit == kGraySponsor) {
+    const FrameKind tk = s.top().kind;
+    if (tk != FrameKind::turn && tk != FrameKind::extra_action && tk != FrameKind::multiplier_repeat) return false;
     for (CardIdx c : pl.hand_cards()) {
       if (can_play_sponsor(s, p, c) && pl.money >= sr::sponsor_level(s, p, c)) return true;
     }
@@ -1367,6 +1369,7 @@ bool can_use_gray_tile(const State& s, int p, int bit) {
     return false;
   }
   if (bit == kGrayExtraShift) {
+    if (!harbor_allowed_frame(s.top().kind)) return false;
     for (int t = 0; t < kNumTasks; ++t) {
       if (pl.workers_out[t] > 0) return true;
     }
@@ -1396,7 +1399,7 @@ void turn_options(State& s, std::vector<Option>& out) {
   const Frame& f = s.top();
   if (f.player != s.current) return;
   if (f.kind == FrameKind::setup_keep || f.kind == FrameKind::setup_draft ||
-      f.kind == FrameKind::discard_final || f.kind == FrameKind::break_) {
+      f.kind == FrameKind::discard_final || f.kind == FrameKind::discard_hand || f.kind == FrameKind::break_) {
     return;
   }
   // Allow gray tiles only on clean turn-level or action frames (avoid during opponent/break/draft).

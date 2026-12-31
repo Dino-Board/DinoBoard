@@ -60,7 +60,7 @@
     "batch_size": 4096,
     "on_policy_amp": "bf16",
     "on_policy_microbatch_size": 1024,
-    "belief_microbatch_size": 64,
+    "belief_microbatch_size": 24,
     "async_selfplay": true,
     "belief_target_replay_ratio": 0.8,
     "replay_buffer_size": 393216,
@@ -111,10 +111,10 @@
     ],
     "eval_heuristic": "rule_v1",
     "mcts_eval_overrides": {
-      "simulations": 2000,
+      "simulations": 600,
       "c_puct": 1.4,
       "fpu_reduction": 0.2,
-      "world_cap": 64,
+      "world_cap": 32,
       "temperature": 0.0,
       "search": {
         "algorithm": "puct"
@@ -144,9 +144,9 @@
   },
   "runtime": {
     "workers": 288,
-    "eval_every": 400,
+    "eval_every": 1000,
     "eval_games": 200,
-    "save_every": 100,
+    "save_every": 50,
     "seed": 202612271
   }
 }

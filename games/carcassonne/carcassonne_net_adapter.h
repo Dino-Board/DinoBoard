@@ -46,7 +46,7 @@ class CarcassonneFeatureEncoder final : public IFeatureEncoder {
 // kRelationColumns columns are token relations (TokenLayout::relation_*):
 // a region's id, and the regions a frontier cell is open to / the
 // incomplete cities a farm touches.
-enum class CarcassonneTokenMode { kBasic = 0, kRegions = 1, kSparseRegionsV2 = 2 };
+enum class CarcassonneTokenMode { kBasic = 0, kRegions = 1, kSparseRegionsV2 = 2, kDenseConnV3 = 3 };
 
 class CarcassonneTokenEncoder final : public IFeatureEncoder {
  public:
@@ -55,6 +55,22 @@ class CarcassonneTokenEncoder final : public IFeatureEncoder {
   //   0=Global, 1=Current, 2=Frontier, 3=City, 4=Road, 5=Farm, 6=Cloister.
   static constexpr int kV2FrontierToken = 2;
   static constexpr int kV2RegionToken = 3;
+  // Token types for kDenseConnV3 (all-dense + RelativePositionBias + RelationBias):
+  //   0=Global, 1=CurrentTile, 2=MeepleSlot, 3=Tile, 4=Frontier,
+  //   5=CityRegion, 6=RoadRegion, 7=FarmRegion, 8=CloisterRegion.
+  static constexpr int kV3MeepleSlotToken = 2;
+  static constexpr int kV3TileToken = 3;
+  static constexpr int kV3FrontierToken = 4;
+  static constexpr int kV3RegionToken = 5;
+  static constexpr int kV3NumTokenTypes = 9;
+  static constexpr int kV3PointerHeadCount = 4;
+  static constexpr int kV3NumAnchorIds = kBoardCells + kMeeplePositions;  // 413
+  static constexpr int kV3TokenFeatures = 104;
+  static constexpr int kV3RelationMaxId = 192;
+  static constexpr int kV3RelationLinks = 24;
+  static constexpr int kV3RelationColumns = 1 + kV3RelationLinks;         // 25
+  static constexpr int kV3TokenDim = 7 + kV3TokenFeatures + kV3RelationColumns;  // 136
+  static constexpr int kBoardSymmetriesV3 = 8;
   static constexpr int kRegionKinds = 4;  // region token type = kRegionToken + kind
   // Heads [0, 4): place at rotation r. Heads [4, 17): meeple position p.
   static constexpr int kMeepleHeadBase = 4;
@@ -112,11 +128,17 @@ class CarcassonneTokenEncoder final : public IFeatureEncoder {
   // the lowest side / half-edge of its city, road or farm, so the image of a
   // rotation or meeple action depends on the tile it is about.
   static constexpr int kBoardSymmetries = 4;
-  int sample_symmetry_count() const override { return kBoardSymmetries; }
+  int sample_symmetry_count() const override {
+    return dense_v3_ ? kBoardSymmetriesV3 : kBoardSymmetries;
+  }
   void apply_sample_symmetry(int g, float* features, std::size_t feature_len,
                              float* const* action_rows, int num_action_rows) const override;
 
  private:
+  void encode_features_v3(const IGameState& masked_state, int perspective_player,
+                          std::vector<float>* out) const;
+  void apply_sample_symmetry_v3(int g, float* features, std::size_t feature_len,
+                                float* const* action_rows, int num_action_rows) const;
   void encode_slots(const IGameState& masked_state, int perspective_player, std::vector<float>* out) const;
   void compact(const IGameState& masked_state, const float* slots, std::vector<float>* out) const;
 
@@ -125,6 +147,7 @@ class CarcassonneTokenEncoder final : public IFeatureEncoder {
 
   bool regions_;
   bool sparse_v2_;
+  bool dense_v3_;
   int var_dim_;  // kVarHeader + the widest token's features
   TokenLayout layout_;
 };

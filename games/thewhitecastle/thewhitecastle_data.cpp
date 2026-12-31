@@ -89,30 +89,30 @@ constexpr std::array<StewardCardDef, kNumStewardCards> kStewardCards = {{
 }};
 
 constexpr std::array<DiplomatCardDef, kNumDiplomatCards> kDiplomatCards = {{
-    // #1 (♦): [Dark] Courtier | [Light] 3 AnyResource
-    {1, true, kClanCourtier, 0, {{Dark(kClanCourtier, 0), Light(E(EffectKind::kAnyResource, 3))}}, kLanternVp},
-    // #2: [Dark] Courtier | [Light] 2 Time
-    {2, false, kClanCourtier, 0, {{Dark(kClanCourtier, 0), Light(E(EffectKind::kTime, 2))}}, kLanternVp},
-    // #3: [Dark] Courtier | [Light] 2 VP + Well
-    {3, false, kClanCourtier, 0, {{Dark(kClanCourtier, 0), Light(E(EffectKind::kVp, 2), E(EffectKind::kWell, 1))}}, kLanternVp},
-    // #4: [Dark] Courtier | [Light] 1 Seal + Lantern
-    {4, false, kClanCourtier, 0, {{Dark(kClanCourtier, 0), Light(E(EffectKind::kSeal, 1), E(EffectKind::kLantern, 1))}}, kLanternVp},
-    // #5: [Dark] Warrior | [Light] 3 AnyResource
-    {5, false, kClanWarrior, 0, {{Dark(kClanWarrior, 0), Light(E(EffectKind::kAnyResource, 3))}}, kLanternVp},
-    // #6: [Dark] Warrior | [Light] 2 Time
-    {6, false, kClanWarrior, 0, {{Dark(kClanWarrior, 0), Light(E(EffectKind::kTime, 2))}}, kLanternVp},
-    // #7: [Light] 2 Time | [Dark] Gardener
-    {7, false, kClanGardener, 1, {{Light(E(EffectKind::kTime, 2)), Dark(kClanGardener, 0)}}, kLanternVp},
-    // #8: [Light] 2 VP + Well | [Dark] Gardener
-    {8, false, kClanGardener, 1, {{Light(E(EffectKind::kVp, 2), E(EffectKind::kWell, 1)), Dark(kClanGardener, 0)}}, kLanternVp},
-    // #9 (♦): [Light] 2 VP + Well | [Dark] Warrior
-    {9, true, kClanWarrior, 1, {{Light(E(EffectKind::kVp, 2), E(EffectKind::kWell, 1)), Dark(kClanWarrior, 0)}}, kLanternVp},
-    // #10: [Light] 2 Coins + Lantern | [Dark] Warrior
-    {10, false, kClanWarrior, 1, {{Light(E(EffectKind::kCoin, 2), E(EffectKind::kLantern, 1)), Dark(kClanWarrior, 0)}}, kLanternVp},
-    // #11: [Light] 1 Time + Lantern | [Dark] Gardener
-    {11, false, kClanGardener, 1, {{Light(E(EffectKind::kTime, 1), E(EffectKind::kLantern, 1)), Dark(kClanGardener, 0)}}, kLanternVp},
-    // #12 (♦): [Light] 3 AnyResource | [Dark] Gardener
-    {12, true, kClanGardener, 1, {{Light(E(EffectKind::kAnyResource, 3)), Dark(kClanGardener, 0)}}, kLanternVp},
+    // #1 (♦): [Dark] Courtier ["top"] | [Light] 3 AnyResource ["middle","bottom"]
+    {1, true, kClanCourtier, 0, {{0, 1, 1}}, {{Dark(kClanCourtier, 0), Light(E(EffectKind::kAnyResource, 3))}}, kLanternVp},
+    // #2: [Dark] Courtier ["top"] | [Light] 2 Time ["middle","bottom"]
+    {2, false, kClanCourtier, 0, {{0, 1, 1}}, {{Dark(kClanCourtier, 0), Light(E(EffectKind::kTime, 2))}}, kLanternVp},
+    // #3: [Dark] Courtier ["top"] | [Light] 2 VP + Well ["middle","bottom"]
+    {3, false, kClanCourtier, 0, {{0, 1, 1}}, {{Dark(kClanCourtier, 0), Light(E(EffectKind::kVp, 2), E(EffectKind::kWell, 1))}}, kLanternVp},
+    // #4: [Dark] Courtier ["top"] | [Light] 1 Seal + Lantern ["middle","bottom"]
+    {4, false, kClanCourtier, 0, {{0, 1, 1}}, {{Dark(kClanCourtier, 0), Light(E(EffectKind::kSeal, 1), E(EffectKind::kLantern, 1))}}, kLanternVp},
+    // #5: [Dark] Warrior ["top"] | [Light] 3 AnyResource ["middle","bottom"]
+    {5, false, kClanWarrior, 0, {{0, 1, 1}}, {{Dark(kClanWarrior, 0), Light(E(EffectKind::kAnyResource, 3))}}, kLanternVp},
+    // #6: [Dark] Warrior ["top"] | [Light] 2 Time ["middle","bottom"]
+    {6, false, kClanWarrior, 0, {{0, 1, 1}}, {{Dark(kClanWarrior, 0), Light(E(EffectKind::kTime, 2))}}, kLanternVp},
+    // #7: [Light] 2 Time ["top"] | [Dark] Gardener ["middle","bottom"]
+    {7, false, kClanGardener, 1, {{0, 1, 1}}, {{Light(E(EffectKind::kTime, 2)), Dark(kClanGardener, 0)}}, kLanternVp},
+    // #8: [Light] 2 VP + Well ["top"] | [Dark] Gardener ["middle","bottom"]
+    {8, false, kClanGardener, 1, {{0, 1, 1}}, {{Light(E(EffectKind::kVp, 2), E(EffectKind::kWell, 1)), Dark(kClanGardener, 0)}}, kLanternVp},
+    // #9 (♦): [Light] 2 VP + Well ["top","middle"] | [Dark] Warrior ["bottom"]
+    {9, true, kClanWarrior, 1, {{0, 0, 1}}, {{Light(E(EffectKind::kVp, 2), E(EffectKind::kWell, 1)), Dark(kClanWarrior, 0)}}, kLanternVp},
+    // #10: [Light] 2 Coins + Lantern ["top","middle"] | [Dark] Warrior ["bottom"]
+    {10, false, kClanWarrior, 1, {{0, 0, 1}}, {{Light(E(EffectKind::kCoin, 2), E(EffectKind::kLantern, 1)), Dark(kClanWarrior, 0)}}, kLanternVp},
+    // #11: [Light] 1 Time + Lantern ["top","middle"] | [Dark] Gardener ["bottom"]
+    {11, false, kClanGardener, 1, {{0, 0, 1}}, {{Light(E(EffectKind::kTime, 1), E(EffectKind::kLantern, 1)), Dark(kClanGardener, 0)}}, kLanternVp},
+    // #12 (♦): [Light] 3 AnyResource ["top","middle"] | [Dark] Gardener ["bottom"]
+    {12, true, kClanGardener, 1, {{0, 0, 1}}, {{Light(E(EffectKind::kAnyResource, 3)), Dark(kClanGardener, 0)}}, kLanternVp},
 }};
 
 constexpr std::array<DaimyoCardDef, kNumDaimyoCards> kDaimyoCards = {{

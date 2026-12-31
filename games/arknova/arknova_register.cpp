@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <any>
 #include <map>
 #include <memory>
@@ -202,6 +203,81 @@ class ArknovaHost final : public board_ai::IExternalHost {
   std::mt19937_64 rng_;
 };
 
+struct SeatTelemetry {
+  int final_cp = 0;
+  int card_cp = 0;
+  int card_appeal = 0;
+  int play_appeal = 0;
+  int play_cp = 0;
+  int n_animals = 0;
+  int n_sponsors = 0;
+  int n_large_animals = 0;
+  int n_small_animals = 0;
+  int sea_icons = 0;
+  int bird_icons = 0;
+  int reptile_icons = 0;
+  int predator_icons = 0;
+  int herbivore_icons = 0;
+  int primate_icons = 0;
+  int science_icons = 0;
+  int n_projects = 0;
+  int n_partner_zoos = 0;
+  int n_universities = 0;
+  double upg_animals = 0.0;
+  double upg_build = 0.0;
+  double upg_cards = 0.0;
+  double upg_association = 0.0;
+  double upg_sponsors = 0.0;
+};
+
+SeatTelemetry analyze_seat(const State& core, int p) {
+  SeatTelemetry t;
+  const Player& pl = core.players[p];
+  State scratch = core;
+  for (int i = 0; i < pl.n_final; ++i) {
+    if (has_endgame(pl.final_cards[i])) {
+      t.final_cp += endgame_yield(scratch, pl.final_cards[i], p).second;
+    }
+  }
+  for (int i = 0; i < pl.n_zoo_cards; ++i) {
+    const CardIdx c = pl.zoo_cards[i];
+    if (is_animal(c)) {
+      ++t.n_animals;
+      if (is_large(c)) ++t.n_large_animals;
+      if (is_small(c)) ++t.n_small_animals;
+    } else if (is_sponsor(c)) {
+      ++t.n_sponsors;
+    }
+    if (has_endgame(c)) {
+      const auto [appeal, conservation] = endgame_yield(scratch, c, p);
+      t.card_appeal += appeal;
+      t.card_cp += conservation;
+    }
+  }
+  t.play_appeal = pl.appeal - t.card_appeal;
+  t.play_cp = pl.conservation - t.final_cp - t.card_cp;
+
+  const IconCounts ic = icons(pl);
+  t.sea_icons = ic[kIcon_sea_animal];
+  t.bird_icons = ic[kIcon_bird];
+  t.reptile_icons = ic[kIcon_reptile];
+  t.predator_icons = ic[kIcon_predator];
+  t.herbivore_icons = ic[kIcon_herbivore];
+  t.primate_icons = ic[kIcon_primate];
+  t.science_icons = ic[kIcon_science];
+
+  t.n_projects = pl.projects_supported();
+  t.n_partner_zoos = pl.n_partner_zoos;
+  t.n_universities = pl.n_universities;
+
+  t.upg_animals = pl.is_upgraded(kAnimals) ? 1.0 : 0.0;
+  t.upg_build = pl.is_upgraded(kBuild) ? 1.0 : 0.0;
+  t.upg_cards = pl.is_upgraded(kCards) ? 1.0 : 0.0;
+  t.upg_association = pl.is_upgraded(kAssociation) ? 1.0 : 0.0;
+  t.upg_sponsors = pl.is_upgraded(kSponsors) ? 1.0 : 0.0;
+  return t;
+}
+
 board_ai::GameBundle make_arknova(const std::string& game_id, std::uint64_t seed) {
   board_ai::GameBundle b;
   b.game_id = game_id;
@@ -236,10 +312,95 @@ board_ai::GameBundle make_arknova(const std::string& game_id, std::uint64_t seed
         init_core.stack_n > 0 &&
         (init_core.top().kind == FrameKind::setup_keep || init_core.top().kind == FrameKind::setup_draft);
     if (!from_game_start && init_core.main_turns == 0) return {};
-    const State& core = board_ai::checked_cast<ArknovaState>(final_state).core;
+    const State& core = board_ai::checked_cast<ArknovaState>(final_state).synced_core();
+    const double turns = static_cast<double>(core.main_turns) / static_cast<double>(kPlayers);
+    const SeatTelemetry seats[kPlayers] = {analyze_seat(core, 0), analyze_seat(core, 1)};
+
+    double win_arch_conservation_rush = 0.0;
+    double win_arch_marine_aquarium = 0.0;
+    double win_arch_sponsor_engine = 0.0;
+    double win_arch_big_appeal = 0.0;
+    double win_arch_icon_swarm = 0.0;
+    double win_arch_balanced = 0.0;
+    double win_draw = 0.0;
+
+    if (core.scores[0] == core.scores[1]) {
+      win_draw = 1.0;
+    } else {
+      const int w = core.scores[0] > core.scores[1] ? 0 : 1;
+      const Player& wpl = core.players[w];
+      const SeatTelemetry& wt = seats[w];
+      const double cp_share = (wpl.conservation * 2.8) /
+                              std::max(1.0, static_cast<double>(wpl.appeal) + wpl.conservation * 2.8);
+      const bool fast_cp_rush =
+          ((turns <= 46.0 || core.breaks <= 6) && wt.upg_association > 0.5 && wt.play_cp >= 15);
+      const double rush_aff =
+          ((cp_share >= 0.46 && wpl.conservation >= 19) || fast_cp_rush)
+              ? std::max({1.0, cp_share / 0.46,
+                          fast_cp_rush ? (46.0 / std::max(28.0, turns)) * (wt.play_cp / 15.0) : 0.0})
+              : 0.0;
+      const double marine_aff =
+          wt.sea_icons >= 4 ? static_cast<double>(wt.sea_icons) / 4.0 : 0.0;
+      const double spon_cp_equiv =
+          static_cast<double>(wt.card_cp) + (wt.upg_sponsors > 0.5 ? 3.0 : 0.0);
+      const double sponsor_aff =
+          (wt.n_sponsors >= 5 && (wt.upg_sponsors > 0.5 || wt.card_cp >= 3 || wt.n_sponsors >= 6))
+              ? (static_cast<double>(wt.n_sponsors) / 5.0) * 0.60 + (spon_cp_equiv / 3.0) * 0.40
+              : 0.0;
+      const double big_aff =
+          (wt.n_large_animals >= 2 && wt.play_appeal >= 45)
+              ? (static_cast<double>(wt.n_large_animals) / 2.0) * 0.55 +
+                    (static_cast<double>(wt.play_appeal) / 52.0) * 0.45
+              : 0.0;
+      const double swarm_aff =
+          (wt.n_animals >= 9 && wt.n_small_animals >= 6 &&
+           wt.n_small_animals * 5 >= wt.n_animals * 3)
+              ? (static_cast<double>(wt.n_small_animals) / 6.0) * 0.65 +
+                    (static_cast<double>(wt.n_animals) / 10.0) * 0.35
+              : 0.0;
+
+      const double scores_arr[5] = {rush_aff, marine_aff, sponsor_aff, big_aff, swarm_aff};
+      double* const flags[5] = {&win_arch_conservation_rush, &win_arch_marine_aquarium,
+                                &win_arch_sponsor_engine, &win_arch_big_appeal,
+                                &win_arch_icon_swarm};
+      int best_i = 0;
+      for (int i = 1; i < 5; ++i) {
+        if (scores_arr[i] > scores_arr[best_i]) best_i = i;
+      }
+      if (scores_arr[best_i] >= 1.0) {
+        *flags[best_i] = 1.0;
+      } else {
+        win_arch_balanced = 1.0;
+      }
+    }
+
+    const double inv_p = 1.0 / static_cast<double>(kPlayers);
     return {
         {"breaks", static_cast<double>(core.breaks)},
-        {"turns", static_cast<double>(core.main_turns) / static_cast<double>(kPlayers)},
+        {"turns", turns},
+        {"win_arch_conservation_rush", win_arch_conservation_rush},
+        {"win_arch_marine_aquarium", win_arch_marine_aquarium},
+        {"win_arch_sponsor_engine", win_arch_sponsor_engine},
+        {"win_arch_big_appeal", win_arch_big_appeal},
+        {"win_arch_icon_swarm", win_arch_icon_swarm},
+        {"win_arch_balanced", win_arch_balanced},
+        {"win_draw", win_draw},
+        {"upg_animals", (seats[0].upg_animals + seats[1].upg_animals) * inv_p},
+        {"upg_build", (seats[0].upg_build + seats[1].upg_build) * inv_p},
+        {"upg_cards", (seats[0].upg_cards + seats[1].upg_cards) * inv_p},
+        {"upg_association", (seats[0].upg_association + seats[1].upg_association) * inv_p},
+        {"upg_sponsors", (seats[0].upg_sponsors + seats[1].upg_sponsors) * inv_p},
+        {"avg_score", (core.scores[0] + core.scores[1]) * inv_p},
+        {"avg_appeal", (core.players[0].appeal + core.players[1].appeal) * inv_p},
+        {"avg_conservation", (core.players[0].conservation + core.players[1].conservation) * inv_p},
+        {"avg_final_cp", (seats[0].final_cp + seats[1].final_cp) * inv_p},
+        {"avg_card_cp", (seats[0].card_cp + seats[1].card_cp) * inv_p},
+        {"avg_animals", (seats[0].n_animals + seats[1].n_animals) * inv_p},
+        {"avg_large_animals", (seats[0].n_large_animals + seats[1].n_large_animals) * inv_p},
+        {"avg_small_animals", (seats[0].n_small_animals + seats[1].n_small_animals) * inv_p},
+        {"avg_projects", (seats[0].n_projects + seats[1].n_projects) * inv_p},
+        {"avg_sponsors", (seats[0].n_sponsors + seats[1].n_sponsors) * inv_p},
+        {"avg_sea_icons", (seats[0].sea_icons + seats[1].sea_icons) * inv_p},
     };
   };
   b.final_score_extractor = [](const IGameState& state) -> std::vector<float> {
@@ -252,21 +413,10 @@ board_ai::GameBundle make_arknova(const std::string& game_id, std::uint64_t seed
   b.score_breakdown_categories = 5;
   b.final_score_breakdown_extractor = [](const IGameState& state) -> std::vector<float> {
     const State& core = board_ai::checked_cast<ArknovaState>(state).synced_core();
-    State scratch = core;
     std::vector<float> out;
     for (int p = 0; p < kPlayers; ++p) {
-      const Player& pl = core.players[p];
-      int final_cp = 0, card_cp = 0, card_appeal = 0;
-      for (int i = 0; i < pl.n_final; ++i) {
-        if (has_endgame(pl.final_cards[i])) final_cp += endgame_yield(scratch, pl.final_cards[i], p).second;
-      }
-      for (int i = 0; i < pl.n_zoo_cards; ++i) {
-        if (!has_endgame(pl.zoo_cards[i])) continue;
-        const auto [appeal, conservation] = endgame_yield(scratch, pl.zoo_cards[i], p);
-        card_appeal += appeal;
-        card_cp += conservation;
-      }
-      for (int v : {pl.appeal - card_appeal, pl.conservation - final_cp - card_cp, final_cp, card_cp, card_appeal}) {
+      const SeatTelemetry st = analyze_seat(core, p);
+      for (int v : {st.play_appeal, st.play_cp, st.final_cp, st.card_cp, st.card_appeal}) {
         out.push_back(static_cast<float>(v));
       }
     }

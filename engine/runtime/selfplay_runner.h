@@ -247,6 +247,8 @@ struct SelfplayConfig {
   // multinomial sample from the policy head's prior, mitigating
   // strategy fusion in ISMCTS for hidden-info games.
   search::OpponentSelection opponent_selection = search::OpponentSelection::kPuct;
+  float opponent_mmd_tau = 0.20f;
+  float opponent_mmd_shrink = 4.0f;
 
   // Top-k action selection: only the k most-visited actions participate
   // in the temperature-weighted sample. 0 = all, 1 = argmax. Default 0 —

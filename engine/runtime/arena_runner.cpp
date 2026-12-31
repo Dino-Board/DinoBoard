@@ -29,7 +29,8 @@ ArenaMatchResult run_arena_match(
     PublicStateApplier public_state_applier,
     EventsOnlyExtractor events_only_extractor,
     const IBeliefFeatureExtractor* belief_extractor,
-    std::vector<const IBeliefEvaluator*> per_seat_belief_evaluators) {
+    std::vector<const IBeliefEvaluator*> per_seat_belief_evaluators,
+    std::vector<const IBeliefFeatureExtractor*> per_seat_belief_extractors) {
   ArenaMatchResult result{};
   auto state = initial_state.clone_state();
   int ply = 0;
@@ -109,6 +110,8 @@ ArenaMatchResult run_arena_match(
     mcts_cfg.max_depth = pcfg.max_depth;
     mcts_cfg.value_clip = pcfg.value_clip;
     mcts_cfg.opponent_selection = pcfg.opponent_selection;
+    mcts_cfg.opponent_mmd_tau = pcfg.opponent_mmd_tau;
+    mcts_cfg.opponent_mmd_shrink = pcfg.opponent_mmd_shrink;
     mcts_cfg.safe_mode = pcfg.safe_mode;
     mcts_cfg.leaf_batch_size = pcfg.leaf_batch_size;
     mcts_cfg.time_limit_ms = pcfg.time_limit_ms;
@@ -128,8 +131,15 @@ ArenaMatchResult run_arena_match(
            player < static_cast<int>(per_seat_belief_evaluators.size()))
               ? per_seat_belief_evaluators[player]
               : nullptr;
-      if (belief_extractor && seat_belief_eval) {
-        mcts_cfg.belief_extractor = belief_extractor;
+      const IBeliefFeatureExtractor* seat_belief_ext =
+          (!per_seat_belief_extractors.empty() &&
+           player >= 0 &&
+           player < static_cast<int>(per_seat_belief_extractors.size()) &&
+           per_seat_belief_extractors[player] != nullptr)
+              ? per_seat_belief_extractors[player]
+              : belief_extractor;
+      if (seat_belief_ext && seat_belief_eval) {
+        mcts_cfg.belief_extractor = seat_belief_ext;
         mcts_cfg.belief_evaluator = seat_belief_eval;
       }
     }

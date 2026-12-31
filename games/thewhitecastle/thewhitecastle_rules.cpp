@@ -42,9 +42,10 @@ bool can_place_die_on_space(const TheWhiteCastleState& st,
   const auto bu = static_cast<std::size_t>(bridge);
   const int b_cnt = st.bridge_count[bu];
   if (b_cnt <= 0) return false;
-  // When only 1 die remains on a bridge, it sits on the leftmost lantern space;
-  // disable from_right=true to avoid duplicate actions and ensure lantern fires.
-  if (from_right && b_cnt == 1) return false;
+  if (b_cnt == 1) {
+    const bool single_is_right = ((st.bridge_single_right_mask >> bridge) & 1u) != 0;
+    if (from_right != single_is_right) return false;
+  }
 
   const int die_val = from_right
                           ? st.bridge_dice[bu][static_cast<std::size_t>(b_cnt - 1)]
@@ -137,6 +138,82 @@ bool has_any_seal_exchange(const PlayerState& ps) noexcept {
          can_do_seal_exchange(ps, kActSealsToPearl);
 }
 
+void append_seal_exchange_actions(const PlayerState& ps,
+                                  std::vector<ActionId>& acts) {
+  for (int act = kActSealToCoin; act <= kActSealsToPearl; ++act) {
+    if (can_do_seal_exchange(ps, act)) acts.push_back(act);
+  }
+}
+
+constexpr bool is_inline_seal_exchange_frame(PendingKind pk) noexcept {
+  switch (pk) {
+    case PendingKind::kPendMainPlaceDie:
+    case PendingKind::kPendChooseMatchingRow:
+    case PendingKind::kPendChooseClanAction:
+    case PendingKind::kPendActCourtier:
+    case PendingKind::kPendChooseLightBlock:
+    case PendingKind::kPendChooseDaimyoSlot:
+    case PendingKind::kPendActWarrior:
+    case PendingKind::kPendChooseYardTileOrder:
+    case PendingKind::kPendActGardener:
+    case PendingKind::kPendOptPlantGarden:
+    case PendingKind::kPendBonusPersonalDomain:
+    case PendingKind::kPendChooseCastleDieTile:
+    case PendingKind::kPendChooseAnyLightBlock:
+    case PendingKind::kPendEorChooseGarden:
+      return true;
+    default:
+      return false;
+  }
+}
+
+constexpr int popcount6(int mask) noexcept {
+  int cnt = 0;
+  for (int i = 0; i < kNumGardenSlots; ++i) {
+    if ((mask & (1 << i)) != 0) ++cnt;
+  }
+  return cnt;
+}
+
+bool any_light_block_slot_valid(const TheWhiteCastleState& st, int c) noexcept {
+  if (c < 0 || c >= kActChooseAnyLightBlockCount) return false;
+  if (c < 6) {
+    const int cid = st.steward_slots[static_cast<std::size_t>(c / 2)];
+    return cid >= 1 && cid <= kNumStewardCards;
+  }
+  const int cid = st.diplomat_slots[static_cast<std::size_t>(c - 6)];
+  return cid >= 1 && cid <= kNumDiplomatCards;
+}
+
+bool castle_die_tile_slot_target(const TheWhiteCastleState& st, int slot_idx,
+                                 DieColor filt, ActionCardKind& out_kind,
+                                 int& out_cid, int& out_row) noexcept {
+  if (slot_idx < 0 || slot_idx >= kNumCastleDieSlots) return false;
+  const int tid = st.die_tile_ids[static_cast<std::size_t>(slot_idx)];
+  if (tid < 1 || tid > kNumDieTiles ||
+      (filt != kColorAny && die_tile(tid).front_color != filt)) {
+    return false;
+  }
+  const auto& slot = die_tile_slots()[static_cast<std::size_t>(slot_idx)];
+  if (slot.room >= kRoomSteward0 && slot.room <= kRoomSteward2) {
+    const int cid = st.steward_slots[static_cast<std::size_t>(slot.room - kRoomSteward0)];
+    if (cid < 1 || cid > kNumStewardCards || slot.card_row < 0 || slot.card_row >= 3) return false;
+    out_kind = ActionCardKind::kSteward;
+    out_cid = cid;
+    out_row = slot.card_row;
+    return true;
+  }
+  if (slot.room == kRoomDiplomat0 || slot.room == kRoomDiplomat1) {
+    const int cid = st.diplomat_slots[static_cast<std::size_t>(slot.room - kRoomDiplomat0)];
+    if (cid < 1 || cid > kNumDiplomatCards || slot.card_row < 0 || slot.card_row >= 2) return false;
+    out_kind = ActionCardKind::kDiplomat;
+    out_cid = cid;
+    out_row = slot.card_row;
+    return true;
+  }
+  return false;
+}
+
 bool is_courtier_move_legal(const TheWhiteCastleState& st, int player,
                             int move_idx, int mode_flags) noexcept {
   if (move_idx < 0 || move_idx >= kNumCourtierMoves) return false;
@@ -200,8 +277,8 @@ bool has_legal_clan_move(const TheWhiteCastleState& st, int player,
 }
 int diplomat_block_for_domain_row(const DiplomatCardDef& dc,
                                   int domain_row) noexcept {
-  if (dc.dark_row == 0) return domain_row == 0 ? 0 : 1;
-  return domain_row == 2 ? 1 : 0;
+  if (domain_row < 0 || domain_row >= kNumColors) return 0;
+  return dc.domain_row_to_block[static_cast<std::size_t>(domain_row)];
 }
 
 bool seals_can_unlock_option(const TheWhiteCastleState& st,
@@ -334,9 +411,8 @@ void push_effect_atom(TheWhiteCastleState& st, int player, EffectAtom atom) {
       return;
     case EffectKind::kWell:
       for (int i = 0; i < atom.amount; ++i) {
-        grant_seals(ps, 1);
-        st.push_pending(PendingKind::kPendResolveWellTile, player, 14);
-        st.push_pending(PendingKind::kPendResolveWellTile, player, 13);
+        st.push_pending(PendingKind::kPendResolveWellTile, player, 14, 0);
+        st.push_pending(PendingKind::kPendResolveWellTile, player, 13, 1);
       }
       return;
     case EffectKind::kCourtier:
@@ -424,54 +500,6 @@ void activate_personal_domain_row(TheWhiteCastleState& st, int player, int row) 
     st.push_pending(PendingKind::kPendTriggerLanterns, player);
   }
 }
-bool seals_can_unlock_die_placement(const TheWhiteCastleState& st,
-                                    int player) noexcept {
-  const auto& ps = st.players[static_cast<std::size_t>(player)];
-  if (ps.seals <= 0 || ps.coins >= 5) return false;
-  for (int b = 0; b < kNumBridges; ++b) {
-    const auto bu = static_cast<std::size_t>(b);
-    const int cnt = st.bridge_count[bu];
-    if (cnt <= 0) continue;
-    for (int end_r = 0; end_r < 2; ++end_r) {
-      if (end_r == 1 && cnt == 1) continue;
-      const int die_val = end_r ? st.bridge_dice[bu][static_cast<std::size_t>(cnt - 1)]
-                                : st.bridge_dice[bu][0];
-      const auto die_col = static_cast<DieColor>(b);
-      for (int sp = 0; sp < kNumActionSpaces; ++sp) {
-        if (sp < kNumMainBoardRegularSpaces) {
-          if (st.action_space_count[static_cast<std::size_t>(sp)] >=
-              regular_space_die_cap(st.num_players())) {
-            continue;
-          }
-          if (sp <= kSpaceSteward2 &&
-              matching_room_row_mask(st, static_cast<CastleRoomId>(kRoomSteward0 + sp),
-                                     die_col) == 0) {
-            continue;
-          }
-          if (sp >= kSpaceDiplomat0 && sp <= kSpaceDiplomat1 &&
-              matching_room_row_mask(
-                  st, static_cast<CastleRoomId>(kRoomDiplomat0 + (sp - kSpaceDiplomat0)),
-                  die_col) == 0) {
-            continue;
-          }
-        } else if (sp >= kSpaceDomainRed) {
-          const int row = sp - kSpaceDomainRed;
-          const auto ru = static_cast<std::size_t>(row);
-          if (static_cast<int>(die_col) != row ||
-              ps.domain_dice[ru] != kEmptyDie ||
-              ps.domain_row_used_die[ru] != 0) {
-            continue;
-          }
-        }
-        const int delta = die_val - kActionSpaceBaseValues[static_cast<std::size_t>(sp)];
-        if (ps.coins + delta < 0 && ps.coins + ps.seals + delta >= 0) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
-}
 
 bool clan_playable_or_unlockable(const TheWhiteCastleState& st, int player,
                                  ClanKind clan) noexcept {
@@ -510,14 +538,15 @@ void enter_castle_room(TheWhiteCastleState& st, int player,
       if (!sc.rows[static_cast<std::size_t>(r)].is_dark) light_mask |= (1 << r);
     }
     // Official rule & BGA: only claim & replace the room card if deck is non-empty;
-    // if deck is empty, card stays in room, personal card unchanged, light action still fires.
+    // defer revealing the replacement card until after the light block (and its chain) resolves.
     if (st.steward_deck_len > 0) {
       if (ps.action_card_kind != ActionCardKind::kNone && ps.action_card_id > 0) {
         st.add_known_lantern_card(player, ps.action_card_kind, ps.action_card_id);
       }
       ps.action_card_kind = ActionCardKind::kSteward;
       ps.action_card_id = static_cast<std::int8_t>(room_cid);
-      st.steward_slots[su] = static_cast<std::int8_t>(st.draw_steward_card());
+      st.steward_slots[su] = 0;
+      st.push_pending(PendingKind::kPendRefillCastleRoom, player, static_cast<int>(to_room));
     }
     st.push_pending(PendingKind::kPendChooseLightBlock, player,
                     static_cast<int>(ActionCardKind::kSteward), room_cid, light_mask);
@@ -535,7 +564,8 @@ void enter_castle_room(TheWhiteCastleState& st, int player,
       }
       ps.action_card_kind = ActionCardKind::kDiplomat;
       ps.action_card_id = static_cast<std::int8_t>(room_cid);
-      st.diplomat_slots[du] = static_cast<std::int8_t>(st.draw_diplomat_card());
+      st.diplomat_slots[du] = 0;
+      st.push_pending(PendingKind::kPendRefillCastleRoom, player, static_cast<int>(to_room));
     }
     st.push_pending(PendingKind::kPendResolveCardBlock, player,
                     static_cast<int>(ActionCardKind::kDiplomat), room_cid, light_blk);
@@ -561,34 +591,37 @@ void clear_placed_dice_for_new_round(TheWhiteCastleState& st) noexcept {
   }
 }
 
-bool enqueue_next_eor_garden(TheWhiteCastleState& st) {
+bool enqueue_next_eor_player(TheWhiteCastleState& st) {
   const int n = st.num_players();
-  while (st.eor_bridge_idx < kNumBridges) {
-    const int b = st.eor_bridge_idx;
-    if (st.bridge_count[static_cast<std::size_t>(b)] <= 0) {
-      ++st.eor_bridge_idx;
-      st.eor_turn_idx = 0;
-      st.eor_garden_sub = 0;
-      continue;
+  while (st.eor_turn_idx < n) {
+    const int p = st.turn_order[static_cast<std::size_t>(st.eor_turn_idx++)];
+    if (p < 0 || p >= n) continue;
+    const auto p_bit = static_cast<std::uint8_t>(1u << p);
+    int mask = 0;
+    int cnt = 0;
+    int single_slot = -1;
+    for (int g_slot = 0; g_slot < kNumGardenSlots; ++g_slot) {
+      const int b = g_slot / 2;
+      if (st.bridge_count[static_cast<std::size_t>(b)] <= 0) continue;
+      if ((st.garden_occupants[static_cast<std::size_t>(g_slot)] & p_bit) != 0) {
+        mask |= (1 << g_slot);
+        single_slot = g_slot;
+        ++cnt;
+      }
     }
-    if (st.eor_turn_idx >= n) {
-      ++st.eor_bridge_idx;
-      st.eor_turn_idx = 0;
-      st.eor_garden_sub = 0;
-      continue;
+    if (cnt == 1) {
+      const int cid = st.garden_card_ids[static_cast<std::size_t>(single_slot)];
+      const auto& ps = st.players[static_cast<std::size_t>(p)];
+      st.push_pending(PendingKind::kPendEndRoundGarden, p, single_slot, p);
+      if (cid >= 1 && cid <= kNumGardenCards &&
+          garden_card(cid).effect.kind == EffectKind::kSeal &&
+          ps.seals >= 4) {
+        st.push_pending(PendingKind::kPendTurnPreSeal, p, 0);
+      }
+      return true;
     }
-    if (st.eor_garden_sub >= 2) {
-      ++st.eor_turn_idx;
-      st.eor_garden_sub = 0;
-      continue;
-    }
-    const int sub = st.eor_garden_sub++;
-    const int p = st.turn_order[static_cast<std::size_t>(st.eor_turn_idx)];
-    const int g_slot = b * 2 + sub;
-    if (p >= 0 && p < n &&
-        (st.garden_occupants[static_cast<std::size_t>(g_slot)] &
-         static_cast<std::uint8_t>(1u << p)) != 0) {
-      st.push_pending(PendingKind::kPendEndRoundGarden, p, g_slot, p);
+    if (cnt >= 2) {
+      st.push_pending(PendingKind::kPendEorChooseGarden, p, mask, 0, 0);
       return true;
     }
   }
@@ -597,11 +630,7 @@ bool enqueue_next_eor_garden(TheWhiteCastleState& st) {
 void begin_player_main_turn(TheWhiteCastleState& st, int player) {
   st.current_player_ = player;
   st.reset_turn_locks(player);
-  if (seals_can_unlock_die_placement(st, player)) {
-    st.push_pending(PendingKind::kPendTurnPreSeal, player, 1);  // p0=1: pre-die
-  } else {
-    st.push_pending(PendingKind::kPendMainPlaceDie, player);
-  }
+  st.push_pending(PendingKind::kPendMainPlaceDie, player);
 }
 
 void resolve_auto_pending(TheWhiteCastleState& st, std::mt19937_64* rng) {
@@ -619,8 +648,21 @@ void resolve_auto_pending(TheWhiteCastleState& st, std::mt19937_64* rng) {
         case PendingKind::kPendDraftPickPair:
         case PendingKind::kPendMainPlaceDie:
         case PendingKind::kPendChooseYardTileOrder:
-        case PendingKind::kPendChooseAnyLightBlock:
           return;
+        case PendingKind::kPendChooseAnyLightBlock: {
+          bool any_valid = false;
+          for (int c = 0; c < kActChooseAnyLightBlockCount; ++c) {
+            if (any_light_block_slot_valid(st, c)) {
+              any_valid = true;
+              break;
+            }
+          }
+          if (!any_valid) {
+            st.pop_pending();
+            continue;
+          }
+          return;
+        }
         case PendingKind::kPendGainAnyResource:
           if (pf.params[0] <= 0 || !can_gain_any_basic_resource(ps)) {
             st.pop_pending();
@@ -664,11 +706,15 @@ void resolve_auto_pending(TheWhiteCastleState& st, std::mt19937_64* rng) {
             while (((mask >> row) & 1) == 0) ++row;
             const auto room = static_cast<CastleRoomId>(pf.params[0]);
             if (room >= kRoomSteward0 && room <= kRoomSteward2) {
-              const int cid = st.steward_slots[static_cast<std::size_t>(room - kRoomSteward0)];
+              const int cid = pf.params[2] > 0
+                                  ? static_cast<int>(pf.params[2])
+                                  : st.steward_slots[static_cast<std::size_t>(room - kRoomSteward0)];
               st.push_pending(PendingKind::kPendResolveCardBlock, p,
                               static_cast<int>(ActionCardKind::kSteward), cid, row);
             } else if (room == kRoomDiplomat0 || room == kRoomDiplomat1) {
-              const int cid = st.diplomat_slots[static_cast<std::size_t>(room - kRoomDiplomat0)];
+              const int cid = pf.params[2] > 0
+                                  ? static_cast<int>(pf.params[2])
+                                  : st.diplomat_slots[static_cast<std::size_t>(room - kRoomDiplomat0)];
               st.push_pending(PendingKind::kPendResolveCardBlock, p,
                               static_cast<int>(ActionCardKind::kDiplomat), cid, row);
             }
@@ -712,6 +758,7 @@ void resolve_auto_pending(TheWhiteCastleState& st, std::mt19937_64* rng) {
         }
         case PendingKind::kPendResolveWellTile: {
           st.pop_pending();
+          if (pf.params[1] != 0) grant_seals(ps, 1);
           const int s_idx = pf.params[0];
           if (s_idx >= 0 && s_idx < kNumDieTiles) {
             const int tid = st.die_tile_ids[static_cast<std::size_t>(s_idx)];
@@ -725,11 +772,6 @@ void resolve_auto_pending(TheWhiteCastleState& st, std::mt19937_64* rng) {
         case PendingKind::kPendActWarrior:
         case PendingKind::kPendActGardener:
         case PendingKind::kPendOptPlantGarden: {
-          if (pf.params[2] == 0 && seals_can_unlock_option(st, pf)) {
-            st.pending[static_cast<std::size_t>(st.pending_len - 1)].params[2] = 1;
-            st.push_pending(PendingKind::kPendTurnPreSeal, p, 0);
-            continue;
-          }
           bool has_opt = false;
           const auto pk = static_cast<PendingKind>(pf.kind);
           if (pk == PendingKind::kPendActCourtier) {
@@ -754,7 +796,7 @@ void resolve_auto_pending(TheWhiteCastleState& st, std::mt19937_64* rng) {
               }
             }
           }
-          if (!has_opt) {
+          if (!has_opt && !seals_can_unlock_option(st, pf)) {
             st.pop_pending();
             continue;
           }
@@ -793,15 +835,33 @@ void resolve_auto_pending(TheWhiteCastleState& st, std::mt19937_64* rng) {
           continue;
         }
         case PendingKind::kPendBonusPersonalDomain: {
+          if (pf.params[0] == 1) {
+            const int row = pf.params[1];
+            st.pop_pending();
+            activate_personal_domain_row(st, p, row);
+            continue;
+          }
+          bool any_unused = false;
+          for (int r = 0; r < kNumColors; ++r) {
+            if (ps.domain_row_used_bonus[static_cast<std::size_t>(r)] == 0) {
+              any_unused = true;
+              break;
+            }
+          }
+          if (!any_unused) {
+            st.pop_pending();
+            continue;
+          }
           return;
         }
         case PendingKind::kPendChooseCastleDieTile: {
           const auto filt = static_cast<DieColor>(pf.params[0]);
           bool any_match = false;
+          ActionCardKind dummy_kind = ActionCardKind::kSteward;
+          int dummy_cid = 0;
+          int dummy_row = 0;
           for (int s = 0; s < kNumCastleDieSlots; ++s) {
-            const int tid = st.die_tile_ids[static_cast<std::size_t>(s)];
-            if (tid >= 1 && tid <= kNumDieTiles &&
-                (filt == kColorAny || die_tile(tid).front_color == filt)) {
+            if (castle_die_tile_slot_target(st, s, filt, dummy_kind, dummy_cid, dummy_row)) {
               any_match = true;
               break;
             }
@@ -834,6 +894,44 @@ void resolve_auto_pending(TheWhiteCastleState& st, std::mt19937_64* rng) {
         case PendingKind::kPendEndRoundGarden: {
           st.pop_pending();
           trigger_garden_card(st, pf.params[1], pf.params[0]);
+          continue;
+        }
+        case PendingKind::kPendEorChooseGarden: {
+          const int mask = pf.params[0];
+          const int cnt = popcount6(mask);
+          if (cnt <= 0) {
+            st.pop_pending();
+            continue;
+          }
+          if (cnt == 1) {
+            st.pop_pending();
+            int single_slot = 0;
+            while (((mask >> single_slot) & 1) == 0) ++single_slot;
+            const int cid = st.garden_card_ids[static_cast<std::size_t>(single_slot)];
+            st.push_pending(PendingKind::kPendEndRoundGarden, p, single_slot, p);
+            if (cid >= 1 && cid <= kNumGardenCards &&
+                garden_card(cid).effect.kind == EffectKind::kSeal &&
+                ps.seals >= 4) {
+              st.push_pending(PendingKind::kPendTurnPreSeal, p, 0);
+            }
+            continue;
+          }
+          return;
+        }
+        case PendingKind::kPendRefillCastleRoom: {
+          st.pop_pending();
+          const int room = pf.params[0];
+          if (room >= kRoomSteward0 && room <= kRoomSteward2) {
+            const auto su = static_cast<std::size_t>(room - kRoomSteward0);
+            if (st.steward_slots[su] == 0 && st.steward_deck_len > 0) {
+              st.steward_slots[su] = static_cast<std::int8_t>(st.draw_steward_card());
+            }
+          } else if (room == kRoomDiplomat0 || room == kRoomDiplomat1) {
+            const auto du = static_cast<std::size_t>(room - kRoomDiplomat0);
+            if (st.diplomat_slots[du] == 0 && st.diplomat_deck_len > 0) {
+              st.diplomat_slots[du] = static_cast<std::int8_t>(st.draw_diplomat_card());
+            }
+          }
           continue;
         }
       }
@@ -892,6 +990,7 @@ void resolve_auto_pending(TheWhiteCastleState& st, std::mt19937_64* rng) {
         continue;
       }
       st.phase = Phase::kPhaseEndOfRound;
+      st.reorder_turn_order_from_passage();
       st.eor_bridge_idx = 0;
       st.eor_turn_idx = 0;
       st.eor_garden_sub = 0;
@@ -900,10 +999,9 @@ void resolve_auto_pending(TheWhiteCastleState& st, std::mt19937_64* rng) {
     }
 
     if (st.phase == Phase::kPhaseEndOfRound) {
-      if (st.round < kNumRounds && enqueue_next_eor_garden(st)) {
+      if (st.round < kNumRounds && enqueue_next_eor_player(st)) {
         continue;
       }
-      st.reorder_turn_order_from_passage();
       if (st.round < kNumRounds) {
         clear_placed_dice_for_new_round(st);
         ++st.round;
@@ -1015,6 +1113,7 @@ std::vector<ActionId> legal_actions_impl(const TheWhiteCastleState& st) {
           acts.push_back(kActCourtierMoveBase + m);
         }
       }
+      acts.push_back(kActConfirmEndSealPhase);
       break;
     }
     case PendingKind::kPendChooseLightBlock: {
@@ -1040,6 +1139,7 @@ std::vector<ActionId> legal_actions_impl(const TheWhiteCastleState& st) {
           acts.push_back(kActAssignWarriorBase + y);
         }
       }
+      acts.push_back(kActConfirmEndSealPhase);
       break;
     }
     case PendingKind::kPendChooseYardTileOrder: {
@@ -1053,6 +1153,7 @@ std::vector<ActionId> legal_actions_impl(const TheWhiteCastleState& st) {
           acts.push_back(kActAssignGardenerBase + g);
         }
       }
+      acts.push_back(kActConfirmEndSealPhase);
       break;
     }
     case PendingKind::kPendOptPlantGarden: {
@@ -1069,16 +1170,19 @@ std::vector<ActionId> legal_actions_impl(const TheWhiteCastleState& st) {
     }
     case PendingKind::kPendBonusPersonalDomain: {
       for (int r = 0; r < kNumColors; ++r) {
-        acts.push_back(kActBonusPersonalDomainBase + r);
+        if (ps.domain_row_used_bonus[static_cast<std::size_t>(r)] == 0) {
+          acts.push_back(kActBonusPersonalDomainBase + r);
+        }
       }
       break;
     }
     case PendingKind::kPendChooseCastleDieTile: {
       const auto filt = static_cast<DieColor>(pf.params[0]);
+      ActionCardKind dummy_kind = ActionCardKind::kSteward;
+      int dummy_cid = 0;
+      int dummy_row = 0;
       for (int s = 0; s < kNumCastleDieSlots; ++s) {
-        const int tid = st.die_tile_ids[static_cast<std::size_t>(s)];
-        if (tid >= 1 && tid <= kNumDieTiles &&
-            (filt == kColorAny || die_tile(tid).front_color == filt)) {
+        if (castle_die_tile_slot_target(st, s, filt, dummy_kind, dummy_cid, dummy_row)) {
           acts.push_back(kActChooseCastleDieTileBase + s);
         }
       }
@@ -1086,7 +1190,18 @@ std::vector<ActionId> legal_actions_impl(const TheWhiteCastleState& st) {
     }
     case PendingKind::kPendChooseAnyLightBlock: {
       for (int c = 0; c < kActChooseAnyLightBlockCount; ++c) {
-        acts.push_back(kActChooseAnyLightBlockBase + c);
+        if (any_light_block_slot_valid(st, c)) {
+          acts.push_back(kActChooseAnyLightBlockBase + c);
+        }
+      }
+      break;
+    }
+    case PendingKind::kPendEorChooseGarden: {
+      const int mask = pf.params[0];
+      for (int g = 0; g < kNumGardenSlots; ++g) {
+        if ((mask & (1 << g)) != 0) {
+          acts.push_back(kActAssignGardenerBase + g);
+        }
       }
       break;
     }
@@ -1100,6 +1215,9 @@ std::vector<ActionId> legal_actions_impl(const TheWhiteCastleState& st) {
     }
     default:
       break;
+  }
+  if (is_inline_seal_exchange_frame(static_cast<PendingKind>(pf.kind))) {
+    append_seal_exchange_actions(ps, acts);
   }
   return acts;
 }
@@ -1142,8 +1260,24 @@ void apply_action_impl(TheWhiteCastleState& st, ActionId action, std::mt19937_64
   }
   const auto pu = static_cast<std::size_t>(p);
   auto& ps = st.players[pu];
+  const auto pk = static_cast<PendingKind>(pf.kind);
 
-  switch (static_cast<PendingKind>(pf.kind)) {
+  if (is_inline_seal_exchange_frame(pk) &&
+      action >= kActSealExchangeBase && action <= kActSealsToPearl) {
+    if (!can_do_seal_exchange(ps, action)) {
+      throw std::invalid_argument("thewhitecastle::apply_action: illegal seal exchange");
+    }
+    execute_seal_exchange(ps, action);
+    ++ps.seals_exchanged_this_turn;
+    if (pk == PendingKind::kPendMainPlaceDie) {
+      ps.seal_exchange_flags = static_cast<std::uint8_t>(
+          ps.seal_exchange_flags | kSealFlagUsedPreDie);
+    }
+    resolve_auto_pending(st, rng);
+    return;
+  }
+
+  switch (pk) {
     case PendingKind::kPendDraftPickPair: {
       const int k = action - kActDraftPickBase;
       const int n_pairs = draft_pair_count(st.num_players());
@@ -1248,13 +1382,15 @@ void apply_action_impl(TheWhiteCastleState& st, ActionId action, std::mt19937_64
         if (sp <= kSpaceSteward2) {
           const auto room = static_cast<CastleRoomId>(kRoomSteward0 + sp);
           const int mask = matching_room_row_mask(st, room, die_col);
+          const int cid = st.steward_slots[static_cast<std::size_t>(room - kRoomSteward0)];
           st.push_pending(PendingKind::kPendChooseMatchingRow, p,
-                          static_cast<int>(room), mask);
+                          static_cast<int>(room), mask, cid);
         } else if (sp <= kSpaceDiplomat1) {
           const auto room = static_cast<CastleRoomId>(kRoomDiplomat0 + (sp - kSpaceDiplomat0));
           const int mask = matching_room_row_mask(st, room, die_col);
+          const int cid = st.diplomat_slots[static_cast<std::size_t>(room - kRoomDiplomat0)];
           st.push_pending(PendingKind::kPendChooseMatchingRow, p,
-                          static_cast<int>(room), mask);
+                          static_cast<int>(room), mask, cid);
         } else if (sp == kSpaceOutside0) {
           st.push_pending(PendingKind::kPendChooseClanAction, p, 1 | 2);
         } else {
@@ -1268,7 +1404,11 @@ void apply_action_impl(TheWhiteCastleState& st, ActionId action, std::mt19937_64
         const auto ru = static_cast<std::size_t>(row);
         ps.domain_dice[ru] = die_enc;
         ps.domain_row_used_die[ru] = 1;
-        activate_personal_domain_row(st, p, row);
+        if (!from_right) {
+          st.push_pending(PendingKind::kPendBonusPersonalDomain, p, 1, row);
+        } else {
+          activate_personal_domain_row(st, p, row);
+        }
       }
 
       if (!from_right) {
@@ -1282,14 +1422,24 @@ void apply_action_impl(TheWhiteCastleState& st, ActionId action, std::mt19937_64
       if (row < 0 || row >= 3 || (pf.params[1] & (1 << row)) == 0) {
         throw std::invalid_argument("thewhitecastle::apply_action: illegal matching row");
       }
+      const int rem_mask = pf.params[1] & ~(1 << row);
+      const int saved_cid = pf.params[2];
       st.pop_pending();
       const auto room = static_cast<CastleRoomId>(pf.params[0]);
+      if (rem_mask != 0) {
+        st.push_pending(PendingKind::kPendChooseMatchingRow, p,
+                        static_cast<int>(room), rem_mask, saved_cid);
+      }
       if (room >= kRoomSteward0 && room <= kRoomSteward2) {
-        const int cid = st.steward_slots[static_cast<std::size_t>(room - kRoomSteward0)];
+        const int cid = saved_cid > 0
+                            ? saved_cid
+                            : st.steward_slots[static_cast<std::size_t>(room - kRoomSteward0)];
         st.push_pending(PendingKind::kPendResolveCardBlock, p,
                         static_cast<int>(ActionCardKind::kSteward), cid, row);
       } else if (room == kRoomDiplomat0 || room == kRoomDiplomat1) {
-        const int cid = st.diplomat_slots[static_cast<std::size_t>(room - kRoomDiplomat0)];
+        const int cid = saved_cid > 0
+                            ? saved_cid
+                            : st.diplomat_slots[static_cast<std::size_t>(room - kRoomDiplomat0)];
         st.push_pending(PendingKind::kPendResolveCardBlock, p,
                         static_cast<int>(ActionCardKind::kDiplomat), cid, row);
       }
@@ -1331,6 +1481,10 @@ void apply_action_impl(TheWhiteCastleState& st, ActionId action, std::mt19937_64
     }
 
     case PendingKind::kPendActCourtier: {
+      if (action == kActConfirmEndSealPhase) {
+        st.pop_pending();
+        break;
+      }
       const int m = action - kActCourtierMoveBase;
       if (!is_courtier_move_legal(st, p, m, pf.params[0])) {
         throw std::invalid_argument("thewhitecastle::apply_action: illegal courtier move");
@@ -1379,6 +1533,10 @@ void apply_action_impl(TheWhiteCastleState& st, ActionId action, std::mt19937_64
     }
 
     case PendingKind::kPendActWarrior: {
+      if (action == kActConfirmEndSealPhase) {
+        st.pop_pending();
+        break;
+      }
       const int y = action - kActAssignWarriorBase;
       if (!is_warrior_yard_legal(st, p, y)) {
         throw std::invalid_argument("thewhitecastle::apply_action: illegal warrior yard");
@@ -1415,6 +1573,10 @@ void apply_action_impl(TheWhiteCastleState& st, ActionId action, std::mt19937_64
     }
 
     case PendingKind::kPendActGardener: {
+      if (action == kActConfirmEndSealPhase) {
+        st.pop_pending();
+        break;
+      }
       const int g = action - kActAssignGardenerBase;
       if (!is_gardener_slot_legal(st, p, g)) {
         throw std::invalid_argument("thewhitecastle::apply_action: illegal gardener slot");
@@ -1449,7 +1611,8 @@ void apply_action_impl(TheWhiteCastleState& st, ActionId action, std::mt19937_64
 
     case PendingKind::kPendBonusPersonalDomain: {
       const int r = action - kActBonusPersonalDomainBase;
-      if (r < 0 || r >= kNumColors) {
+      if (r < 0 || r >= kNumColors ||
+          ps.domain_row_used_bonus[static_cast<std::size_t>(r)] != 0) {
         throw std::invalid_argument("thewhitecastle::apply_action: illegal domain row bonus");
       }
       st.pop_pending();
@@ -1460,23 +1623,22 @@ void apply_action_impl(TheWhiteCastleState& st, ActionId action, std::mt19937_64
 
     case PendingKind::kPendChooseCastleDieTile: {
       const int s = action - kActChooseCastleDieTileBase;
-      if (s < 0 || s >= kNumCastleDieSlots) {
-        throw std::invalid_argument("thewhitecastle::apply_action: illegal die tile slot");
-      }
-      const int tid = st.die_tile_ids[static_cast<std::size_t>(s)];
       const auto filt = static_cast<DieColor>(pf.params[0]);
-      if (tid < 1 || tid > kNumDieTiles ||
-          (filt != kColorAny && die_tile(tid).front_color != filt)) {
-        throw std::invalid_argument("thewhitecastle::apply_action: die tile color mismatch");
+      ActionCardKind kind = ActionCardKind::kSteward;
+      int cid = 0;
+      int row = 0;
+      if (!castle_die_tile_slot_target(st, s, filt, kind, cid, row)) {
+        throw std::invalid_argument("thewhitecastle::apply_action: illegal or mismatched castle die tile slot");
       }
       st.pop_pending();
-      push_effect_atom(st, p, die_tile(tid).back_reward);
+      st.push_pending(PendingKind::kPendResolveCardBlock, p,
+                      static_cast<int>(kind), cid, row);
       break;
     }
 
     case PendingKind::kPendChooseAnyLightBlock: {
       const int c = action - kActChooseAnyLightBlockBase;
-      if (c < 0 || c >= kActChooseAnyLightBlockCount) {
+      if (!any_light_block_slot_valid(st, c)) {
         throw std::invalid_argument("thewhitecastle::apply_action: illegal any light block");
       }
       st.pop_pending();
@@ -1492,6 +1654,22 @@ void apply_action_impl(TheWhiteCastleState& st, ActionId action, std::mt19937_64
         st.push_pending(PendingKind::kPendResolveCardBlock, p,
                         static_cast<int>(ActionCardKind::kDiplomat), cid, blk);
       }
+      break;
+    }
+
+    case PendingKind::kPendEorChooseGarden: {
+      const int g = action - kActAssignGardenerBase;
+      if (g < 0 || g >= kNumGardenSlots || (pf.params[0] & (1 << g)) == 0) {
+        throw std::invalid_argument("thewhitecastle::apply_action: illegal EOR garden choice");
+      }
+      const int rem_mask = pf.params[0] & ~(1 << g);
+      if (rem_mask != 0) {
+        st.pending[static_cast<std::size_t>(st.pending_len - 1)].params[0] =
+            static_cast<std::int8_t>(rem_mask);
+      } else {
+        st.pop_pending();
+      }
+      trigger_garden_card(st, p, g);
       break;
     }
 

@@ -10,16 +10,16 @@
       "game_id": "harmonies_b_v2",
       "model": "games/harmonies/model/harmonies_mix_2p.onnx",
       "budget_mode": "fixed_simulations",
-      "simulations_3s": 43500,
+      "simulations_3s": 38000,
       "time_limit_ms": 0,
       "world_cap": 128,
       "c_puct": 1.4,
-      "fpu_reduction": null,
+      "fpu_reduction": 0.2,
       "opponent_selection": "puct",
       "temperature": 0.0,
       "gpu": {
         "leaf_batch_size": 128,
-        "sims_per_sec": 14500,
+        "sims_per_sec": 12700,
         "prefer_fp16": true
       },
       "cpu": {
@@ -29,13 +29,13 @@
       },
       "search": {
         "algorithm": "gumbel",
-        "gumbel_num_considered": 16,
+        "gumbel_num_considered": 32,
         "gumbel_c_visit": 50.0,
         "gumbel_c_scale": 1.0,
         "gumbel_batch_slices": true,
         "gumbel_noise": false
       },
-      "notes": "Unified V2 Side A/B + Harmonies: Pulse (42 cards, 1248 actions) tuned 3.0s bare-Gumbel profile (c*=1.0, m*=16, w*=128, 43,500 sims @ 3.0s)."
+      "notes": "Unified V2 8M Step 19,113 (6d CPO-KLENT + PUCT-800) tuned 3.0s bare-Gumbel profile (c*=1.0, m*=32, w*=128, lb*=128, 38,000 sims @ 3.0s multi-table safe / 12,700 sims/s on RTX 4070 Ti SUPER FP16). Passed 200-game 3.0s PUCT=1.4 gatekeeper (50.75%, +5.2 Elo) and beat previous deployed online full-spec model 118W-82L-0D (59.00% ± 5.97%, +62.9 Elo [+17.3, +110.8])."
     },
     "side_a": {
       "status": "tuned_3s_gumbel",
@@ -43,16 +43,16 @@
       "game_id": "harmonies_a_v2",
       "model": "games/harmonies/model/harmonies_mix_2p.onnx",
       "budget_mode": "fixed_simulations",
-      "simulations_3s": 43500,
+      "simulations_3s": 38000,
       "time_limit_ms": 0,
       "world_cap": 128,
       "c_puct": 1.4,
-      "fpu_reduction": null,
+      "fpu_reduction": 0.2,
       "opponent_selection": "puct",
       "temperature": 0.0,
       "gpu": {
         "leaf_batch_size": 128,
-        "sims_per_sec": 14500,
+        "sims_per_sec": 12700,
         "prefer_fp16": true
       },
       "cpu": {
@@ -62,13 +62,13 @@
       },
       "search": {
         "algorithm": "gumbel",
-        "gumbel_num_considered": 16,
+        "gumbel_num_considered": 32,
         "gumbel_c_visit": 50.0,
         "gumbel_c_scale": 1.0,
         "gumbel_batch_slices": true,
         "gumbel_noise": false
       },
-      "notes": "Unified V2 Side A/B + Harmonies: Pulse (42 cards, 1248 actions) tuned 3.0s bare-Gumbel profile (c*=1.0, m*=16, w*=128, 43,500 sims @ 3.0s)."
+      "notes": "Unified V2 8M Step 19,113 (6d CPO-KLENT + PUCT-800) tuned 3.0s bare-Gumbel profile (c*=1.0, m*=32, w*=128, lb*=128, 38,000 sims @ 3.0s multi-table safe / 12,700 sims/s on RTX 4070 Ti SUPER FP16). Passed 200-game 3.0s PUCT=1.4 gatekeeper (50.75%, +5.2 Elo) and beat previous deployed online full-spec model 118W-82L-0D (59.00% ± 5.97%, +62.9 Elo [+17.3, +110.8])."
     },
     "mix_v2": {
       "status": "tuned_3s_gumbel",
@@ -76,16 +76,16 @@
       "game_id": "harmonies_mix",
       "model": "games/harmonies/model/harmonies_mix_2p.onnx",
       "budget_mode": "fixed_simulations",
-      "simulations_3s": 43500,
+      "simulations_3s": 38000,
       "time_limit_ms": 0,
       "world_cap": 128,
       "c_puct": 1.4,
-      "fpu_reduction": null,
+      "fpu_reduction": 0.2,
       "opponent_selection": "puct",
       "temperature": 0.0,
       "gpu": {
         "leaf_batch_size": 128,
-        "sims_per_sec": 14500,
+        "sims_per_sec": 12700,
         "prefer_fp16": true
       },
       "cpu": {
@@ -95,13 +95,13 @@
       },
       "search": {
         "algorithm": "gumbel",
-        "gumbel_num_considered": 16,
+        "gumbel_num_considered": 32,
         "gumbel_c_visit": 50.0,
         "gumbel_c_scale": 1.0,
         "gumbel_batch_slices": true,
         "gumbel_noise": false
       },
-      "notes": "Unified V2 Side A/B + Harmonies: Pulse (42 cards, 1248 actions) tuned 3.0s bare-Gumbel profile (c*=1.0, m*=16, w*=128, 43,500 sims @ 3.0s)."
+      "notes": "Unified V2 8M Step 19,113 (6d CPO-KLENT + PUCT-800) tuned 3.0s bare-Gumbel profile (c*=1.0, m*=32, w*=128, lb*=128, 38,000 sims @ 3.0s multi-table safe / 12,700 sims/s on RTX 4070 Ti SUPER FP16). Passed 200-game 3.0s PUCT=1.4 gatekeeper (50.75%, +5.2 Elo) and beat previous deployed online full-spec model 118W-82L-0D (59.00% ± 5.97%, +62.9 Elo [+17.3, +110.8])."
     },
     "side_b_pulse": {
       "status": "tuned_3s_gumbel",
@@ -109,16 +109,16 @@
       "game_id": "harmonies_pulse",
       "model": "games/harmonies/model/harmonies_mix_2p.onnx",
       "budget_mode": "fixed_simulations",
-      "simulations_3s": 43500,
+      "simulations_3s": 38000,
       "time_limit_ms": 0,
       "world_cap": 128,
       "c_puct": 1.4,
-      "fpu_reduction": null,
+      "fpu_reduction": 0.2,
       "opponent_selection": "puct",
       "temperature": 0.0,
       "gpu": {
         "leaf_batch_size": 128,
-        "sims_per_sec": 14500,
+        "sims_per_sec": 12700,
         "prefer_fp16": true
       },
       "cpu": {
@@ -128,13 +128,13 @@
       },
       "search": {
         "algorithm": "gumbel",
-        "gumbel_num_considered": 16,
+        "gumbel_num_considered": 32,
         "gumbel_c_visit": 50.0,
         "gumbel_c_scale": 1.0,
         "gumbel_batch_slices": true,
         "gumbel_noise": false
       },
-      "notes": "Unified V2 Side A/B + Harmonies: Pulse (42 cards, 1248 actions) tuned 3.0s bare-Gumbel profile (c*=1.0, m*=16, w*=128, 43,500 sims @ 3.0s)."
+      "notes": "Unified V2 8M Step 19,113 (6d CPO-KLENT + PUCT-800) tuned 3.0s bare-Gumbel profile (c*=1.0, m*=32, w*=128, lb*=128, 38,000 sims @ 3.0s multi-table safe / 12,700 sims/s on RTX 4070 Ti SUPER FP16). Passed 200-game 3.0s PUCT=1.4 gatekeeper (50.75%, +5.2 Elo) and beat previous deployed online full-spec model 118W-82L-0D (59.00% ± 5.97%, +62.9 Elo [+17.3, +110.8])."
     },
     "side_a_pulse": {
       "status": "tuned_3s_gumbel",
@@ -142,16 +142,16 @@
       "game_id": "harmonies_a_pulse",
       "model": "games/harmonies/model/harmonies_mix_2p.onnx",
       "budget_mode": "fixed_simulations",
-      "simulations_3s": 43500,
+      "simulations_3s": 38000,
       "time_limit_ms": 0,
       "world_cap": 128,
       "c_puct": 1.4,
-      "fpu_reduction": null,
+      "fpu_reduction": 0.2,
       "opponent_selection": "puct",
       "temperature": 0.0,
       "gpu": {
         "leaf_batch_size": 128,
-        "sims_per_sec": 14500,
+        "sims_per_sec": 12700,
         "prefer_fp16": true
       },
       "cpu": {
@@ -161,13 +161,13 @@
       },
       "search": {
         "algorithm": "gumbel",
-        "gumbel_num_considered": 16,
+        "gumbel_num_considered": 32,
         "gumbel_c_visit": 50.0,
         "gumbel_c_scale": 1.0,
         "gumbel_batch_slices": true,
         "gumbel_noise": false
       },
-      "notes": "Unified V2 Side A/B + Harmonies: Pulse (42 cards, 1248 actions) tuned 3.0s bare-Gumbel profile (c*=1.0, m*=16, w*=128, 43,500 sims @ 3.0s)."
+      "notes": "Unified V2 8M Step 19,113 (6d CPO-KLENT + PUCT-800) tuned 3.0s bare-Gumbel profile (c*=1.0, m*=32, w*=128, lb*=128, 38,000 sims @ 3.0s multi-table safe / 12,700 sims/s on RTX 4070 Ti SUPER FP16). Passed 200-game 3.0s PUCT=1.4 gatekeeper (50.75%, +5.2 Elo) and beat previous deployed online full-spec model 118W-82L-0D (59.00% ± 5.97%, +62.9 Elo [+17.3, +110.8])."
     }
   }
 }

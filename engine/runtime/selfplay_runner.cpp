@@ -926,6 +926,8 @@ SelfplayEpisodeResult run_selfplay_episode(
     mcts_cfg.root_policy_temperature =
         full_search ? root_policy_temperature_at(ply) : 1.0f;
     mcts_cfg.opponent_selection = config.opponent_selection;
+    mcts_cfg.opponent_mmd_tau = config.opponent_mmd_tau;
+    mcts_cfg.opponent_mmd_shrink = config.opponent_mmd_shrink;
     mcts_cfg.safe_mode = config.safe_mode;
     mcts_cfg.leaf_batch_size = config.leaf_batch_size;
     mcts_cfg.search_spec = config.search_spec;

@@ -1,7 +1,7 @@
 {
-  "world_cap": 32,
+  "world_cap": 64,
   "c_puct": 1.4,
   "fpu_reduction": 0.2,
-  "opponent_selection": "prior",
+  "opponent_selection": "puct",
   "search": {}
 }

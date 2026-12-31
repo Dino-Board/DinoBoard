@@ -25,7 +25,7 @@
     "batch_size": 4096,
     "alphazero_amp": "bf16",
     "alphazero_microbatch_size": 1024,
-    "belief_microbatch_size": 64,
+    "belief_microbatch_size": 24,
     "target_replay_ratio": 0.85,
     "belief_target_replay_ratio": 0.8,
     "replay_buffer_size": 393216,
@@ -103,10 +103,10 @@
       }
     },
     "mcts_eval_overrides": {
-      "simulations": 2000,
+      "simulations": 600,
       "c_puct": 1.4,
       "fpu_reduction": 0.2,
-      "world_cap": 64,
+      "world_cap": 32,
       "temperature": 0.0,
       "search": {
         "algorithm": "puct"

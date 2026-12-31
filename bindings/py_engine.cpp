@@ -505,9 +505,9 @@ PYBIND11_MODULE(dinoboard_engine, m) {
     }
     out["uct2_arrival_visits"] = cfg.uct2_arrival_visits;
     out["tail_solve_enabled"] = cfg.tail_solve_enabled;
-    out["opponent_selection"] =
-        cfg.opponent_selection == search::OpponentSelection::kFrozenPrior
-            ? "prior" : "puct";
+    out["opponent_selection"] = opponent_selection_name(cfg.opponent_selection);
+    out["opponent_mmd_tau"] = as_config_number(cfg.opponent_mmd_tau);
+    out["opponent_mmd_shrink"] = as_config_number(cfg.opponent_mmd_shrink);
     out["leaf_batch_size"] = cfg.leaf_batch_size;
     return out;
   }, py::arg("game_id"), py::arg("name"));

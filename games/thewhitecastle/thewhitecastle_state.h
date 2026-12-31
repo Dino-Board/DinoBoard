@@ -91,6 +91,8 @@ enum class PendingKind : std::uint8_t {
   kPendPassageCheckpoint = 22,   // Action 140..143 (params[0]=rem_steps, params[1]=gate_pos, params[2]=cost)
   kPendTurnEndSeal = 23,         // Action 144..148
   kPendEndRoundGarden = 24,      // params[0]=garden_slot (0..5), params[1]=owner_player
+  kPendEorChooseGarden = 25,     // Action 108..113 (params[0]=6-bit garden_slot mask)
+  kPendRefillCastleRoom = 26,    // Auto-resolve: params[0]=CastleRoomId (1..5) to refill from deck
 };
 
 struct PendingFrame {
@@ -166,6 +168,7 @@ struct TheWhiteCastleSnapshot {
   int draft_step = 0;
 
   std::array<std::vector<int>, kNumBridges> bridge_dice{};
+  std::uint8_t bridge_single_right_mask = 0;
   std::array<std::vector<int>, kNumMainBoardRegularSpaces> action_space_dice{};
   std::vector<int> well_dice{};
 
@@ -183,7 +186,7 @@ struct TheWhiteCastleSnapshot {
 
   std::array<std::int8_t, kNumDieTiles> die_tile_ids{};
   std::array<std::int8_t, kNumYardTileSlots> yard_tile_ids{};
-  std::array<std::int8_t, kNumYardTileSlots> yard_tile_sides{{1, 0, 0, 1}};
+  std::array<std::int8_t, kNumYardTileSlots> yard_tile_sides{{0, 1, 0, 1}};
   std::array<std::array<std::int8_t, kMaxPlayers>, kNumTrainingYards> yard_warriors{};
 
   std::array<std::int8_t, kNumGardenSlots> garden_card_ids{};
@@ -198,7 +201,7 @@ struct TheWhiteCastleSnapshot {
 
 class TheWhiteCastleState final : public CloneableState<TheWhiteCastleState> {
  public:
-  static constexpr int kNumSchemaFields = 74;
+  static constexpr int kNumSchemaFields = 75;
 
   explicit TheWhiteCastleState(int num_players = kDefaultPlayers,
                                bool restrict_res4_cfg = true);
@@ -239,6 +242,7 @@ class TheWhiteCastleState final : public CloneableState<TheWhiteCastleState> {
   std::array<DraftPair, kMaxDraftPairs> draft_pairs{};
   std::array<std::array<std::int8_t, kMaxDicePerBridge>, kNumBridges> bridge_dice{};
   std::array<std::int8_t, kNumBridges> bridge_count{};
+  std::uint8_t bridge_single_right_mask = 0;
   std::array<std::array<std::int8_t, kMaxActionSpaceStack>, kNumMainBoardRegularSpaces> action_space_dice{};
   std::array<std::int8_t, kNumMainBoardRegularSpaces> action_space_count{};
   std::array<std::int8_t, kMaxWellDice> well_dice{};
@@ -249,7 +253,7 @@ class TheWhiteCastleState final : public CloneableState<TheWhiteCastleState> {
   std::array<std::array<std::int8_t, kMaxPlayers>, kNumCastleRooms> courtiers_in_room{};
   std::array<std::int8_t, kNumDieTiles> die_tile_ids{};
   std::array<std::int8_t, kNumYardTileSlots> yard_tile_ids{};
-  std::array<std::int8_t, kNumYardTileSlots> yard_tile_sides{{1, 0, 0, 1}};
+  std::array<std::int8_t, kNumYardTileSlots> yard_tile_sides{{0, 1, 0, 1}};
   std::array<std::array<std::int8_t, kMaxPlayers>, kNumTrainingYards> yard_warriors{};
   std::array<std::int8_t, kNumGardenSlots> garden_card_ids{};
   std::array<std::uint8_t, kNumGardenSlots> garden_occupants{};

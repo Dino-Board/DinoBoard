@@ -227,7 +227,7 @@ def test_second_order_encoding_invariants():
         _put_hand(s, 0, _find_cids("Roe Deer", 1, 2, u) + _find_cids("Red Deer", 1, 1, u))
         dim = 56 if "v1" in variant else 72
         hm = enc(s, dim)[enc(s, dim)[:, 3] == 3]
-        assert np.all(hm[:, 49:52] == 0.0) if dim == 56 else np.all(hm[:, [30, 52, 57]] == 0.0)
+        assert np.all(hm[:, 49:52] == 0.0) if dim == 56 else (np.all((hm[:, [30, 52, 57]] >= 0.0) & (hm[:, [30, 52, 57]] <= 2.0)) and np.all(hm[:, 57] > 0.0))
         for fld, val in (("phase", 3), ("pending_pay_left", 1), ("pending_pay_min_kind", 0)):
             s._force_write_field(fld, [], val)
         hp = enc(s, dim)[enc(s, dim)[:, 3] == 3]

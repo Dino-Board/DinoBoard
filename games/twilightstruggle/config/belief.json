@@ -1,0 +1,20 @@
+{
+  "type": "autoregressive",
+  "backbone": "token_transformer",
+  "num_tokens": 128,
+  "token_dim": 96,
+  "card_tokens": 110,
+  "prefix_card_pool": true,
+  "d_model": 256,
+  "num_layers": 5,
+  "num_heads": 8,
+  "ffn_dim": 640,
+  "head": [
+    384,
+    256
+  ],
+  "activation": "relu",
+  "training": {
+    "loss": "sequence_nll"
+  }
+}

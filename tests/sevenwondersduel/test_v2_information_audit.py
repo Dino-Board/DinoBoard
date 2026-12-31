@@ -477,4 +477,169 @@ def test_endgame_hoarding_budget_cap_ablation() -> None:
             assert in_plan_sum == 1.0 and l3_sum > 0.0 and gt_l3_sum > 0.0 and gt_vp > 0.0 and proj_vp > 0.0
         else:
             assert (in_plan_sum, l3_sum, gt_l3_sum, gt_vp, proj_vp) == d_ref
+def _encode_custom_swd_obs(
+    *,
+    seed: int = 1,
+    expansion_mask: int = 3,
+    age: int = 3,
+    actor: int = 0,
+    pub_overrides: dict[int, tuple[int, int, int, int]] | None = None,
+    unseen_mats: dict[int, tuple[int, int, int, int, int, int, int]] | None = None,
+) -> np.ndarray:
+    """Encode perspective 0 from an observation snapshot with explicit public & unseen (anon_slots) placements."""
+    variant = {0: "sevenwondersduel_base", 1: "sevenwondersduel_pantheon", 2: "sevenwondersduel_agora", 3: "sevenwondersduel_pa"}[expansion_mask]
+    sess = eng.GameSession(variant, seed=seed, model_path="", use_filter=False)
+    init0 = sess.extract_initial_observation(0)
 
+    # Default all 183 materials to public Zone::kBox (0) or Zone::kExcluded (11) for disabled expansions.
+    pub_mats: dict[int, tuple[int, int, int, int]] = {}
+    for m in range(183):
+        is_pan_mat = (12 <= m <= 15) or (101 <= m <= 105) or (117 <= m <= 119) or (122 <= m <= 137) or (170 <= m <= 182)
+        is_ago_mat = (12 <= m <= 15 and False) or (89 <= m <= 100) or (120 <= m <= 121) or (138 <= m <= 169)
+        if m in (12, 13):  # Pantheon wonders 13..16? Wait: keep enabled in PA (mask=3) or Base (mask=0: wonders 13..16=m 12..15)
+            pass
+        if expansion_mask == 0 and (m >= 89 and m <= 105 or m >= 117):
+            pub_mats[m] = (11, 0, -1, 0)
+        else:
+            pub_mats[m] = (0, 0, -1, 0)
+
+    for m, val in (pub_overrides or {}).items():
+        pub_mats[m] = val
+
+    anon_slots: list[tuple[int, int, int, int, int, int, int]] = []
+    for m, slot in (unseen_mats or {}).items():
+        pub_mats.pop(m, None)
+        anon_slots.append(slot)
+
+    pub_vec: list[int] = [
+        0x7D04, expansion_mask,
+        6, actor, 0,
+        0,
+        10, 0, 12 if (expansion_mask & 2) else 0, 0, 0, 0, 0, 0, 0,
+        10, 0, 12 if (expansion_mask & 2) else 0, 0, 0, 0, 0, 0, 0,
+        age, 0, 0, 0, -99, 0, 0, 0, 0,
+        0, -1,
+        0, -1, 0,
+        0, 0,
+        0, 0,
+        len(pub_mats),
+    ]
+    for m in sorted(pub_mats):
+        z, pos, own, flg = pub_mats[m]
+        pub_vec.extend([m, z, pos, own, flg])
+    pub_vec.append(len(anon_slots))
+    for s in sorted(anon_slots):
+        pub_vec.extend(s)
+
+    init0["public_snapshot"]["public"] = [init0["public_snapshot"]["public"][0], pub_vec]
+    init0["public_snapshot"]["private"] = [x for m in range(183) for x in ([0, m], 0)]
+    sess.apply_initial_observation(0, init0)
+    feats = np.asarray(sess._encode(0)["features"], dtype=np.float32).reshape(-1, 112)
+    assert np.all(np.isfinite(feats))
+    return feats
+
+
+def _player_sci_cols(toks: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return (me_tok, opp_tok) from kTokPlayer tokens."""
+    pl = toks[np.round(toks[:, 3]).astype(np.int32) == 2]
+    assert len(pl) == 2
+    me_tok = pl[pl[:, 7] > 0.5][0]
+    opp_tok = pl[pl[:, 7] < 0.5][0]
+    return me_tok, opp_tok
+
+
+def test_science_reach_law_and_box_facedown_filtering() -> None:
+    """Regression test for V2 encoder science reachability (kTokPlayer cols 90..92 = kF+83..85):
+    1) Progress token Law (pid=4, m=110, scientific_symbol=2) increments max_reach_sci when owned or on board,
+       is ignored when boxed, and does not double-count Scales (symbol 2) alongside Ishtar (div=2, m=123).
+    2) Green buildings in Zone::kBox or face-down pyramid slots (Zone::kDraftPool with !is_visible_to) do NOT
+       leak into max_reach_sci, and are counted immediately once flipped face-up.
+    """
+    # Building material indices (b_off = 16, m = 16 + (id - 1)):
+    #   id=13 (m=28, sym=6), id=14 (m=29, sym=5), id=15 (m=30, sym=4), id=16 (m=31, sym=7),
+    #   id=52 (m=67, sym=3), id=53 (m=68, sym=1), id=55 Observatory (m=70, sym=1),
+    #   id=62 (m=77, blue non-green), id=63 (m=78, blue non-green).
+    # Progress token Law: id=4 -> pt_off=107 -> m = 107 + 3 = 110 (scientific_symbol=2).
+    # Divinity Ishtar: id=2 -> div_off=122 -> m = 122 + 1 = 123 (scientific_symbol=2).
+
+    # --- Part 1: Law (id=4, m=110) reachability & Scales deduplication ---
+    five_green_p0 = {
+        28: (6, 13, 0, 3),  # sym 6 built by p0
+        29: (6, 14, 0, 3),  # sym 5 built by p0
+        30: (6, 15, 0, 3),  # sym 4 built by p0
+        67: (6, 52, 0, 3),  # sym 3 built by p0
+        68: (6, 53, 0, 3),  # sym 1 built by p0
+        77: (4, 3706, -1, 1),  # exposed non-green card on Age 3 pyramid
+    }
+    # 1a) Law in Zone::kBox (not dealt to board), sym-7 cards in Zone::kBox -> max_reach_sci = 5 (< 6)
+    me_box, opp_box = _player_sci_cols(_encode_custom_swd_obs(pub_overrides=five_green_p0))
+    assert np.isclose(me_box[42], 5.0 / 6.0)   # p_sci = 5
+    assert np.isclose(me_box[90], 5.0 / 6.0)   # kF+83: max_reach_sci = 5
+    assert me_box[91] == 0.0 and me_box[92] == 0.0  # kF+84, kF+85
+
+    # 1b) Law selectable face-up on Zone::kBoard (zone=3, pos=1, owner=-1, flags=1) -> max_reach_sci = 6!
+    me_brd, opp_brd = _player_sci_cols(_encode_custom_swd_obs(
+        pub_overrides={**five_green_p0, 110: (3, 1, -1, 1)},
+    ))
+    assert np.isclose(me_brd[42], 5.0 / 6.0)
+    assert np.isclose(me_brd[90], 1.0)         # max_reach_sci = 6 / 6
+    assert me_brd[91] == 1.0 and me_brd[92] == 1.0  # science win reachable + 5/6 imminent threat!
+    assert np.isclose(opp_brd[90], 1.0 / 6.0) and np.isclose(opp_box[90], 0.0)
+
+    # 1c) Law owned by p0 (Zone::kPlayerArea, zone=6, pos=4, owner=0, flags=1) with 4 green symbols -> p_sci=5, reach=5
+    four_green_plus_law = {k: v for k, v in five_green_p0.items() if k != 68}
+    four_green_plus_law[110] = (6, 4, 0, 1)
+    me_own, opp_own = _player_sci_cols(_encode_custom_swd_obs(pub_overrides=four_green_plus_law))
+    assert np.isclose(me_own[42], 5.0 / 6.0) and np.isclose(me_own[44], 0.5)  # sym 2 owned
+    assert np.isclose(me_own[90], 5.0 / 6.0) and me_own[91] == 0.0
+    assert np.isclose(opp_own[90], 0.0)  # opponent cannot reach Law owned by p0
+
+    # 1d) Law on board + Ishtar (m=123) face-up in Pantheon both give symbol 2 -> must NOT double-count as 6
+    four_green_law_ishtar = {k: v for k, v in five_green_p0.items() if k != 68}
+    four_green_law_ishtar[110] = (3, 1, -1, 1)  # Law on board (sym 2)
+    four_green_law_ishtar[123] = (9, 1, -1, 1)  # Ishtar face-up in Pantheon slot 1 (sym 2)
+    me_dup, _ = _player_sci_cols(_encode_custom_swd_obs(pub_overrides=four_green_law_ishtar))
+    assert np.isclose(me_dup[42], 4.0 / 6.0)
+    assert np.isclose(me_dup[90], 5.0 / 6.0) and me_dup[91] == 0.0
+
+    # --- Part 2: Green card in Zone::kBox vs face-down pyramid (Zone::kDraftPool) vs flipped face-up ---
+    # p0 owns 5 symbols {3, 4, 5, 6, 7}; only symbol 1 (Academy m=68, Observatory m=70, both Age 3 base buildings) is missing.
+    five_no_sym1 = {
+        28: (6, 13, 0, 3),  # sym 6
+        29: (6, 14, 0, 3),  # sym 5
+        30: (6, 15, 0, 3),  # sym 4
+        31: (6, 16, 0, 3),  # sym 7
+        67: (6, 52, 0, 3),  # sym 3
+        77: (4, 3706, -1, 1),  # face-up bottom row card covering 3605
+        78: (4, 3708, -1, 1),  # face-up bottom row card
+    }
+    # 2a) Both symbol-1 green cards (m=68, m=70) removed in Zone::kBox -> max_reach_sci = 5
+    me_kbox, _ = _player_sci_cols(_encode_custom_swd_obs(pub_overrides=five_no_sym1))
+    assert np.isclose(me_kbox[42], 5.0 / 6.0)
+    assert np.isclose(me_kbox[90], 5.0 / 6.0) and me_kbox[91] == 0.0 and me_kbox[92] == 0.0
+
+    # 2b) m=68 & m=70 (Observatory) are unseen Age-3 buildings (kind=1, subtype=3): one is in Zone::kBox (zone=0)
+    #     and one is face-down in Zone::kDraftPool at pos=3605 (zone=4, flags=0, known_to=0).
+    #     Must NOT leak into max_reach_sci, and must be invariant across observer resampling seeds!
+    unseen_sym1 = {
+        68: (1, 3, 0, 0, -1, 0, 0),     # anonymous Age-3 building in Zone::kBox
+        70: (1, 3, 4, 3605, -1, 0, 0),  # anonymous Age-3 building face-down at pyramid slot 3605
+    }
+    toks_fd_a = _encode_custom_swd_obs(seed=101, pub_overrides=five_no_sym1, unseen_mats=unseen_sym1)
+    toks_fd_b = _encode_custom_swd_obs(seed=202, pub_overrides=five_no_sym1, unseen_mats=unseen_sym1)
+    assert np.array_equal(toks_fd_a, toks_fd_b)
+    me_fd, opp_fd = _player_sci_cols(toks_fd_a)
+    assert np.isclose(me_fd[90], 5.0 / 6.0) and me_fd[91] == 0.0 and me_fd[92] == 0.0
+    assert np.isclose(opp_fd[90], 0.0)
+
+    # 2c) Covering card 3706 is discarded and 3605 flips face-up revealing Observatory (id=55, m=70, sym=1)!
+    revealed_obs = {k: v for k, v in five_no_sym1.items() if k != 77}
+    revealed_obs[77] = (5, 62, -1, 1)    # Zone::kDiscard = 5, face-up
+    revealed_obs[70] = (4, 3605, -1, 1)  # Observatory now face-up in Zone::kDraftPool!
+    me_rev, opp_rev = _player_sci_cols(_encode_custom_swd_obs(
+        pub_overrides=revealed_obs,
+        unseen_mats={68: (1, 3, 0, 0, -1, 0, 0)},
+    ))
+    assert np.isclose(me_rev[42], 5.0 / 6.0)
+    assert np.isclose(me_rev[90], 1.0) and me_rev[91] == 1.0 and me_rev[92] == 1.0
+    assert np.isclose(opp_rev[90], 1.0 / 6.0)

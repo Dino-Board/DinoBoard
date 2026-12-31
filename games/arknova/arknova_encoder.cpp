@@ -435,6 +435,43 @@ class Writer {
       }
     }
     if (!top_) return;
+    for (int i = s_.stack_n - 2; i >= 0; --i) {
+      const Frame& pf_below = s_.stack[i];
+      auto pd = [&pf_below](int off) {
+        return pf_below.d[off] == kNull ? 0 : static_cast<int>(pf_below.d[off]);
+      };
+      int grp = -1;
+      float rem = 0.0f;
+      switch (pf_below.kind) {
+        case FrameKind::act_cards:
+          grp = 0;
+          rem = std::max(0, pd(fd::cards_draw) - pd(fd::cards_drawn)) / 4.0f;
+          break;
+        case FrameKind::act_build:
+          grp = 1;
+          rem = std::max(0, pd(fd::build_budget)) / 5.0f;
+          break;
+        case FrameKind::act_animals:
+          grp = 2;
+          rem = std::max(0, pd(fd::animals_remaining)) / 2.0f;
+          break;
+        case FrameKind::act_association:
+          grp = 3;
+          rem = std::max(0, pd(fd::assoc_remaining)) / 5.0f;
+          break;
+        case FrameKind::act_sponsors:
+          grp = 4;
+          rem = std::max(0, pd(sponsors_budget)) / 5.0f;
+          break;
+        default:
+          break;
+      }
+      if (grp >= 0) {
+        f[df::parent_act_group + grp] = 1.0f;
+        f[df::parent_rem_budget] = std::clamp(rem, 0.0f, 1.0f);
+        break;
+      }
+    }
     bool no_mult = false;
     for (int i = s_.stack_n - 1; i >= 0; --i) {
       if (s_.stack[i].kind == FrameKind::turn_end || s_.stack[i].kind == FrameKind::extra_end) {
@@ -624,10 +661,10 @@ class Writer {
     float* f = add(Enc::kPlayerToken, 0, -1);
     f[p == me_ ? pf::me : pf::opponent] = 1.0f;
     f[pf::to_move] = st_.current_player() == p ? 1.0f : 0.0f;
-    f[pf::appeal] = pl.appeal / 60.0f;
+    f[pf::appeal] = pl.appeal / 100.0f;
     f[pf::money] = std::min<int>(pl.money, 50) / 50.0f;
     f[pf::money_extra] = std::min<int>(std::max<int>(0, pl.money - 50), 100) / 100.0f;
-    f[pf::conservation] = pl.conservation / 30.0f;
+    f[pf::conservation] = pl.conservation / 40.0f;
     f[pf::reputation] = pl.reputation / static_cast<float>(kReputationMax);
     f[pf::xtokens] = pl.xtokens / static_cast<float>(kMaxXtokens);
     f[pf::workers] = pl.workers / static_cast<float>(kMaxWorkers);
@@ -645,7 +682,12 @@ class Writer {
     f[pf::victory_points] = std::clamp(pl.victory_points() / 100.0f, -1.0f, 1.0f);
     f[pf::poisoned] = has_venom(s_, p) ? 1.0f : 0.0f;
     f[pf::covered_cells] = popcount(pl.zoo.covered()) / 50.0f;
-    for (int b = 0; b < pl.zoo.n_buildings; ++b) f[pf::buildings + static_cast<int>(pl.zoo.buildings[b].kind)] += 0.1f;
+    int b_cnt[9] = {};
+    for (int b = 0; b < pl.zoo.n_buildings; ++b) {
+      const int bk = static_cast<int>(pl.zoo.buildings[b].kind);
+      if (bk >= 0 && bk < 9) ++b_cnt[bk];
+    }
+    for (int k = 0; k < 9; ++k) f[pf::buildings + k] = std::min(15, b_cnt[k]) / 15.0f;
     f[pf::kiosk_income] = pl.zoo.kiosk_income() / 10.0f;
     f[pf::appeal_income] = appeal_income(pl.appeal) / 40.0f;
     f[pf::display_range] = reputation_folders(pl.reputation) / static_cast<float>(kDisplaySize);
@@ -665,8 +707,8 @@ class Writer {
     // Where the map's special rule stands for this zoo.
     f[pf::map_income] = total_map_break_money(pl) / 5.0f;
     f[pf::can_trade] = harbor_active(pl) ? 1.0f : 0.0f;
-    f[pf::ignore_conditions] = static_cast<float>(map_condition_allowance(pl));
-    f[pf::sponsor_discount] = static_cast<float>(-map_sponsor_level_delta(pl));
+    f[pf::ignore_conditions] = static_cast<float>(map_condition_allowance(pl)) / 4.0f;
+    f[pf::sponsor_discount] = static_cast<float>(-map_sponsor_level_delta(pl)) / 4.0f;
     if (md.rule == MapRule::kIceCream || md.rule == MapRule::kHollywood) {
       f[pf::group_left] = popcount(md.rule_cells & ~pl.zoo.covered()) / 3.0f;
     }
@@ -800,6 +842,8 @@ class Writer {
           for (int y : f_ys) final_cp_cross += y;
         }
       }
+    } else {
+      final_cp_cross = std::clamp(static_cast<int>(std::lround(eg.final_cp)), 0, 4);
     }
     const int cross_c = std::min<int>(kConservationMax, pl.conservation + final_cp_cross);
     f[pf::projected_gap_to_cross] = std::clamp((target_appeal(cross_c) - pl.appeal) / 100.0f, -1.0f, 1.0f);
@@ -835,7 +879,7 @@ class Writer {
   void reward_tokens() {
     const MapDef& md = s_.players[me_].zoo.def();
     for (int i = 0; i < kNumMapTokens; ++i) {
-      float* f = add(Enc::kRewardToken, 0, -1);
+      float* f = add(Enc::kRewardToken, 0, Enc::kAnchorMapReward + i);
       const MapToken& mt = md.tokens[i];
       f[rf::index + i] = 1.0f;
       put_effect(f + rf::effect, mt.effect);
@@ -861,7 +905,7 @@ class Writer {
       used_owner = s_.borrowed_action == used_action ? 1 - s_.current : s_.current;
     }
     for (int a = 0; a < kNumActions; ++a) {
-      float* f = add(Enc::kActionCardToken, Enc::kEntityAction + a, -1);
+      float* f = add(Enc::kActionCardToken, Enc::kEntityAction + a, p == me_ ? Enc::kAnchorActionCard + a : -1);
       f[p == me_ ? af::mine : af::opponent] = 1.0f;
       f[af::action + a] = 1.0f;
       const int slot = static_cast<int>(std::find(pl.slots, pl.slots + kNumActions, a) - pl.slots);
@@ -899,7 +943,18 @@ class Writer {
     if (project ? card_place : w.loc == jf::in_play) {
       throw std::logic_error("arknova encoder: a card at a place its token type has no feature for");
     }
-    float* f = add(project ? Enc::kProjectToken : Enc::kCardToken, known ? Enc::kEntityCard + c : 0, w.anchor);
+    Enc::TokenType tt = Enc::kCardToken;
+    if (project) {
+      tt = Enc::kProjectToken;
+    } else if (w.loc == cf::display) {
+      tt = Enc::kDisplayCardToken;
+    } else if (w.loc == cf::my_zoo) {
+      tt = Enc::kMyZooCardToken;
+    } else if (w.loc == cf::opp_hand || w.loc == cf::opp_maybe_tucked ||
+               w.loc == cf::opp_tucked || w.loc == cf::opp_zoo) {
+      tt = Enc::kOppCardToken;
+    }
+    float* f = add(tt, known ? Enc::kEntityCard + c : 0, w.anchor);
     f[w.loc] = 1.0f;
     if (w.take >= 0 && chosen(w.take)) f[cf::chosen] = 1.0f;
     if (w.discard >= 0 && chosen(w.discard)) f[cf::chosen_discard] = 1.0f;
@@ -1086,7 +1141,7 @@ class Writer {
       const bool special_or_aq = is_special(bb.kind) || is_aquarium(bb);
       if (bb.kind != BuildingKind::kEnclosure && !special_or_aq && !recon_remove) continue;
       float* f = add(Enc::kEnclosureToken, 0, mine ? Enc::kAnchorBuilding + b : -1,
-                     bb.cells ? lowest_cell(bb.cells) : -1, mine ? 1.0f : 2.0f);
+                     bb.cells ? lowest_cell(bb.cells) : -1, mine ? 1.0f : 0.0f);
       set_rel_key(f, enclosure_rel_key(mine, b));
       f[mine ? ef::mine : ef::opponent] = 1.0f;
       f[ef::kind + static_cast<int>(bb.kind)] = 1.0f;
@@ -1569,6 +1624,94 @@ class Writer {
     f[cf::effect + 2] = has_income(c) ? 1.0f : 0.0f;
     f[cf::effect + 3] = has_endgame(c) ? 1.0f : 0.0f;
     f[cf::effect + 4] = d.lasting_effect ? 1.0f : 0.0f;
+    {
+      const int id = d.id;
+      const bool icon_trig = has_icon_trigger(c);
+      const bool build_hook = (id == 221 || id == 241 || id == 242 || id == 279);
+      // cf::lasting_cat[0..11]: multi-label passive/lasting effect taxonomy (indices 244..255).
+      if (icon_trig) f[cf::lasting_cat + 0] = 1.0f;
+      switch (id) {
+        case 210: case 211: case 213: case 217: case 219: case 221: case 241: case 242:
+        case 269: case 279: case 280:
+          f[cf::lasting_cat + 1] = 1.0f;  // Build / placement passive & free-build triggers
+          break;
+        default: break;
+      }
+      switch (id) {
+        case 212: case 214: case 221: case 227: case 248: case 250: case 252: case 253:
+        case 270: case 273:
+          f[cf::lasting_cat + 2] = 1.0f;  // Action-card / token / post-action hooks
+          break;
+        default: break;
+      }
+      switch (id) {
+        case 217: case 219: case 228: case 229: case 230: case 263:
+          f[cf::lasting_cat + 3] = 1.0f;  // Requirement waiver / cost discount passive
+          break;
+        default: break;
+      }
+      switch (id) {
+        case 202: case 203: case 204: case 206: case 215: case 216: case 218: case 224:
+        case 268: case 270: case 273:
+          f[cf::lasting_cat + 4] = 1.0f;  // Association / conservation project / donation modifier
+          break;
+        default: break;
+      }
+      switch (id) {
+        case 201: case 202: case 249: case 252: case 268:
+          f[cf::lasting_cat + 5] = 1.0f;  // Reputation / display / draw-reveal passive
+          break;
+        default: break;
+      }
+      if (has_income(c) && id != 220) f[cf::lasting_cat + 6] = 1.0f;  // Non-money / non-linear break income
+      switch (id) {
+        case 219: case 228: case 229: case 230: case 253: case 263: case 269: case 272: case 279:
+          f[cf::lasting_cat + 7] = 1.0f;  // Special enclosure / animal-holding / housing passive
+          break;
+        default: break;
+      }
+      if (id == 215 || id == 218 || id == 227 || id == 253 || d.n_scoring > 0 ||
+          (s_.marine_worlds && d.type == CardType::kEndgame && mw::final_scoring_thresholds(id, 0) >= 0)) {
+        f[cf::lasting_cat + 8] = 1.0f;  // Card-token / threshold counter passive
+      }
+      switch (id) {
+        case 13: case 17: case 207: case 210: case 211: case 212: case 213: case 214:
+        case 225: case 226: case 262: case 268: case 269:
+          f[cf::lasting_cat + 9] = 1.0f;  // Continent-linked passive
+          break;
+        default: break;
+      }
+      switch (id) {
+        case 9: case 14: case 207: case 208:
+        case 231: case 232: case 233: case 234: case 235: case 236: case 237: case 238: case 239: case 240:
+        case 243: case 244: case 247: case 248: case 249: case 250: case 251: case 252: case 253:
+        case 261: case 262: case 266: case 270: case 275:
+          f[cf::lasting_cat + 10] = 1.0f;  // Animal-category-linked passive
+          break;
+        default: break;
+      }
+      switch (id) {
+        case 3: case 17: case 201: case 202: case 203: case 204: case 208: case 209: case 222: case 273:
+          f[cf::lasting_cat + 11] = 1.0f;  // Science / partner-zoo / university-linked passive
+          break;
+        default: break;
+      }
+      // cf::imm_inc_filter[0..3]: immediate/income/trigger/endgame filter (indices 256..259).
+      bool scaling_imm = false;
+      switch (id) {
+        case 203: case 204: case 206: case 207: case 208: case 210: case 211: case 212: case 213: case 214:
+        case 219: case 222: case 228: case 229: case 230: case 231: case 232: case 233: case 234: case 235:
+        case 241: case 242: case 258: case 259: case 260: case 262: case 264: case 267: case 268: case 273:
+        case 276:
+          scaling_imm = true;
+          break;
+        default: break;
+      }
+      f[cf::imm_inc_filter + 0] = scaling_imm ? 1.0f : 0.0f;
+      f[cf::imm_inc_filter + 1] = has_income(c) ? 1.0f : 0.0f;
+      f[cf::imm_inc_filter + 2] = (icon_trig || build_hook) ? 1.0f : 0.0f;
+      f[cf::imm_inc_filter + 3] = has_endgame(c) ? 1.0f : 0.0f;
+    }
     if (d.building.present) {
       f[cf::building + 0] = 1.0f;
       f[cf::building + 1] = d.building.size / 5.0f;
@@ -1844,7 +1987,8 @@ class Writer {
     const bool income = has_income(c), immediate = !held && has_immediate(c);
     if (income || immediate) {
       const int p = holder_of(w);
-      State x = s_;
+      auto guard = guarded_scratch();
+      State& x = guard.x;
       Player& pl = x.players[p];
       if (!held) add_zoo_card(pl, c);  // the effects run with the card in the zoo
       struct Mark { int money, appeal, conservation, xtokens, workers, frames; };
@@ -2179,6 +2323,15 @@ class Writer {
     return *scratch_;
   }
 
+  struct ScratchGuard {
+    State& x;
+    const State& s;
+    ~ScratchGuard() { x = s; }
+  };
+
+  // Borrows scratch() assuming it equals s_, and restores it to s_ on scope exit.
+  ScratchGuard guarded_scratch() { return {scratch(), s_}; }
+
   int rem_main_turns_of(int p) const {
     if (s_.end_by < 0) return 99;
     bool has_turn = (s_.stack_n == 0 && s_.current == p);
@@ -2215,7 +2368,8 @@ class Writer {
       dc += ec;
     }
     if (has_immediate(c)) {
-      State x = s_;
+      auto guard = guarded_scratch();
+      State& x = guard.x;
       Player& xpl = x.players[p];
       if (xpl.n_zoo_cards < kMaxZooCards) add_zoo_card(xpl, c);
       immediate_effect(x, c, p);
@@ -2646,7 +2800,8 @@ void append_range(std::string& out, const char* name, int base, int count, bool 
 }  // namespace
 
 ArknovaTokenEncoder::ArknovaTokenEncoder() {
-  static_assert(kTokenDim <= 256, "ArknovaTokenEncoder::kTokenDim must stay <= 256");
+  static_assert(kTokenDim <= 272, "ArknovaTokenEncoder::kTokenDim must stay <= 272");
+  static_assert(kTokenDim % 8 == 0, "ArknovaTokenEncoder::kTokenDim must stay 8-aligned");
   check_card_table();
   layout_.variable_tokens = true;
   layout_.token_positions = true;
@@ -2686,6 +2841,10 @@ ArknovaTokenEncoder::ArknovaTokenEncoder() {
   for (int c = 0; c < kMapCells; ++c) {
     for (int h = 0; h < atom::kCellHeads; ++h) bind(kAnchorCell + c, h, atom::cell(c, h));
   }
+  for (int act = 0; act < kNumActions; ++act) {
+    for (int x = 0; x < atom::kMaxX; ++x) bind(kAnchorActionCard + act, x, atom::kAct + act * atom::kMaxX + x);
+  }
+  for (int r = 0; r < kNumMapTokens; ++r) bind(kAnchorMapReward + r, kHeadTake, atom::kMapToken + r);
 }
 
 std::string ArknovaTokenEncoder::layout_json() {
@@ -2709,6 +2868,12 @@ std::string ArknovaTokenEncoder::layout_json() {
   append_type(out, "enclosure", kEnclosureDesc);
   out += ',';
   append_type(out, "reward", kRewardDesc);
+  out += ',';
+  append_type(out, "display_card", kCardDesc);
+  out += ',';
+  append_type(out, "my_zoo_card", kCardDesc);
+  out += ',';
+  append_type(out, "opp_card", kCardDesc);
   out += "],\"entities\":[";
   append_range(out, "card", kEntityCard, kCardSlots);
   append_range(out, "action_card", kEntityAction, kNumActions, true);
@@ -2722,7 +2887,9 @@ std::string ArknovaTokenEncoder::layout_json() {
   append_range(out, "final", 1 + kAnchorFinal, kMaxFinalCards);
   append_range(out, "stored", 1 + kAnchorStored, kMapPackSlots);
   append_range(out, "enclosure", 1 + kAnchorBuilding, kMaxBuildings);
-  append_range(out, "cell", 1 + kAnchorCell, kMapCells, true);
+  append_range(out, "cell", 1 + kAnchorCell, kMapCells);
+  append_range(out, "action_card", 1 + kAnchorActionCard, kNumActions);
+  append_range(out, "map_reward", 1 + kAnchorMapReward, kNumMapTokens, true);
   out += "],\"relation_key_column\":" + std::to_string(kRelKeyCol) +
          ",\"relation_link_column\":" + std::to_string(kRelLinkCol) +
          ",\"relation_link_count\":" + std::to_string(kRelLinkCount) +

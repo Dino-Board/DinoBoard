@@ -1,20 +1,70 @@
 {
   "type": "autoregressive",
-  "architecture": [
-    256,
-    256,
-    256,
-    256
-  ],
+  "backbone": "token_transformer",
+  "card_tokens": 233,
+  "num_tokens": 248,
+  "token_dim": 48,
+  "prefix_card_pool": true,
+  "d_model": 128,
+  "num_layers": 4,
+  "num_heads": 4,
+  "ffn_dim": 320,
   "head": [
     256,
-    256
+    128
   ],
   "activation": "relu",
-  "batch_norm": true,
-  "residual": true,
-  "block_size": 2,
   "training": {
     "loss": "sequence_nll"
+  },
+  "variants": {
+    "forestshuffle_v1": {
+      "backbone": "mlp",
+      "architecture": [256, 256, 256, 256],
+      "head": [256, 256],
+      "batch_norm": true,
+      "residual": true,
+      "block_size": 2
+    },
+    "forestshuffle_v1_both": {
+      "backbone": "mlp",
+      "architecture": [256, 256, 256, 256],
+      "head": [256, 256],
+      "batch_norm": true,
+      "residual": true,
+      "block_size": 2
+    },
+    "forestshuffle_v1_base": {
+      "backbone": "mlp",
+      "architecture": [256, 256, 256, 256],
+      "head": [256, 256],
+      "batch_norm": true,
+      "residual": true,
+      "block_size": 2
+    },
+    "forestshuffle_v1_alpine": {
+      "backbone": "mlp",
+      "architecture": [256, 256, 256, 256],
+      "head": [256, 256],
+      "batch_norm": true,
+      "residual": true,
+      "block_size": 2
+    },
+    "forestshuffle_v1_woodland": {
+      "backbone": "mlp",
+      "architecture": [256, 256, 256, 256],
+      "head": [256, 256],
+      "batch_norm": true,
+      "residual": true,
+      "block_size": 2
+    },
+    "forestshuffle_v1_mix": {
+      "backbone": "mlp",
+      "architecture": [256, 256, 256, 256],
+      "head": [256, 256],
+      "batch_norm": true,
+      "residual": true,
+      "block_size": 2
+    }
   }
 }

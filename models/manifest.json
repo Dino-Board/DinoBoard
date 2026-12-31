@@ -26,6 +26,28 @@
       "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/6nimmit__e298e65242f9__6nimmit_belief_2p.onnx"
     },
     {
+      "game": "arnak",
+      "path": "games/arnak/model/arnak_2p.onnx",
+      "role": "online",
+      "fp16": true,
+      "size_bytes": 33165109,
+      "sha256": "9a24115b2936e858aca5dd96dd37193293ae7b430a1f6d4bb61f962f1823bfca",
+      "release_tag": "models-v1",
+      "asset_name": "arnak__9a24115b2936__arnak_2p.onnx",
+      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/arnak__9a24115b2936__arnak_2p.onnx"
+    },
+    {
+      "game": "arnak",
+      "path": "games/arnak/model/arnak_belief_2p.onnx",
+      "role": "online",
+      "fp16": true,
+      "size_bytes": 4647302,
+      "sha256": "6f508161f86acae352f817f482e449243277f3bee0213af0a69eeab6b1f97c2e",
+      "release_tag": "models-v1",
+      "asset_name": "arnak__6f508161f86a__arnak_belief_2p.onnx",
+      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/arnak__6f508161f86a__arnak_belief_2p.onnx"
+    },
+    {
       "game": "azul",
       "path": "games/azul/model/azul_2p.onnx",
       "role": "online",
@@ -119,10 +141,10 @@
       "role": "online",
       "fp16": true,
       "size_bytes": 16147776,
-      "sha256": "76f62fa8cc26bef365ff627619e055cff667ae7c653e7576713bab6100755f08",
+      "sha256": "9e0be6a7d2bc9aac965aecba75896a4a1b4c7daa6a17847f761fb86e35149c00",
       "release_tag": "models-v1",
-      "asset_name": "castlecombo__76f62fa8cc26__castlecombo_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/castlecombo__76f62fa8cc26__castlecombo_2p.onnx"
+      "asset_name": "castlecombo__9e0be6a7d2bc__castlecombo_2p.onnx",
+      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/castlecombo__9e0be6a7d2bc__castlecombo_2p.onnx"
     },
     {
       "game": "castlecombo",
@@ -140,22 +162,22 @@
       "path": "games/forestshuffle/model/forestshuffle_2p.onnx",
       "role": "online",
       "fp16": true,
-      "size_bytes": 11024740,
-      "sha256": "4dcacc7e91f01ac1b6723271fefe8e0462f1056c40a9ec191a930654afa5c2d2",
+      "size_bytes": 48428946,
+      "sha256": "d55a6f5fe31e5f2ddfcf69fdec03a3fa5d89c5530c145d76c37f14936b006f5d",
       "release_tag": "models-v1",
-      "asset_name": "forestshuffle__4dcacc7e91f0__forestshuffle_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/forestshuffle__4dcacc7e91f0__forestshuffle_2p.onnx"
+      "asset_name": "forestshuffle__d55a6f5fe31e__forestshuffle_2p.onnx",
+      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/forestshuffle__d55a6f5fe31e__forestshuffle_2p.onnx"
     },
     {
       "game": "forestshuffle",
       "path": "games/forestshuffle/model/forestshuffle_belief_2p.onnx",
       "role": "online",
       "fp16": true,
-      "size_bytes": 3275565,
-      "sha256": "898df7e15824e50ce39b6236b56a3151bb4fe1224d091aa6017ba9314d55709a",
+      "size_bytes": 3421316,
+      "sha256": "99d1d67b9aa94134c9b9b964240f5c31f9243c5e1e24b11082aa08ff5cfc9363",
       "release_tag": "models-v1",
-      "asset_name": "forestshuffle__898df7e15824__forestshuffle_belief_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/forestshuffle__898df7e15824__forestshuffle_belief_2p.onnx"
+      "asset_name": "forestshuffle__99d1d67b9aa9__forestshuffle_belief_2p.onnx",
+      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/forestshuffle__99d1d67b9aa9__forestshuffle_belief_2p.onnx"
     },
     {
       "game": "harmonies",
@@ -185,10 +207,10 @@
       "role": "online",
       "fp16": true,
       "size_bytes": 32024726,
-      "sha256": "a3f0643647d3f827e0586c7aaa157f72e302c80ebb97e0a328d1f08da4cfdf5d",
+      "sha256": "9440640f625e7703fa9313575717f79ac91446d0b89ec3e32f15ee1c439814c3",
       "release_tag": "models-v1",
-      "asset_name": "harmonies__a3f0643647d3__harmonies_mix_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/harmonies__a3f0643647d3__harmonies_mix_2p.onnx"
+      "asset_name": "harmonies__9440640f625e__harmonies_mix_2p.onnx",
+      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/harmonies__9440640f625e__harmonies_mix_2p.onnx"
     },
     {
       "game": "harmonies",
@@ -356,15 +378,37 @@
       "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/quoridor__b1a45c2ad1c7__quoridor_2p.onnx"
     },
     {
+      "game": "seasalt",
+      "path": "games/seasalt/model/seasalt_2p.onnx",
+      "role": "online",
+      "fp16": true,
+      "size_bytes": 20401336,
+      "sha256": "5dd28e25a80d487a18351b9c914c784157aae46ff1dce3113eabb299bb2eea2c",
+      "release_tag": "models-v1",
+      "asset_name": "seasalt__5dd28e25a80d__seasalt_2p.onnx",
+      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/seasalt__5dd28e25a80d__seasalt_2p.onnx"
+    },
+    {
+      "game": "seasalt",
+      "path": "games/seasalt/model/seasalt_belief_2p.onnx",
+      "role": "online",
+      "fp16": false,
+      "size_bytes": 15345886,
+      "sha256": "0aee4bbaa0349c077a7896b3388a5dce43a4e54d93143b5863045a33a291c6ff",
+      "release_tag": "models-v1",
+      "asset_name": "seasalt__0aee4bbaa034__seasalt_belief_2p.onnx",
+      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/seasalt__0aee4bbaa034__seasalt_belief_2p.onnx"
+    },
+    {
       "game": "sevenwondersduel",
       "path": "games/sevenwondersduel/model/sevenwondersduel_2p.onnx",
       "role": "online",
       "fp16": true,
       "size_bytes": 32077084,
-      "sha256": "60372b9aa570ec64185eae490e19f6e9106186f9f4c7ab619c3aa77de60a2b50",
+      "sha256": "5e81b34d59422b9a1f61d0795c54a889e65ba16f4fe960830438a28b9e9f60f7",
       "release_tag": "models-v1",
-      "asset_name": "sevenwondersduel__60372b9aa570__sevenwondersduel_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/sevenwondersduel__60372b9aa570__sevenwondersduel_2p.onnx"
+      "asset_name": "sevenwondersduel__5e81b34d5942__sevenwondersduel_2p.onnx",
+      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/sevenwondersduel__5e81b34d5942__sevenwondersduel_2p.onnx"
     },
     {
       "game": "sevenwondersduel",
@@ -372,10 +416,10 @@
       "role": "online",
       "fp16": true,
       "size_bytes": 5674164,
-      "sha256": "52fee9a324c0e6c7540f9218300a7830e8ee9b0c276cf2d189f72c3083ea381d",
+      "sha256": "d3db599376cdc2fc7c3aa6302985425fd3a5d2fa233c70b832a289c2d1248de6",
       "release_tag": "models-v1",
-      "asset_name": "sevenwondersduel__52fee9a324c0__sevenwondersduel_belief_2p.onnx",
-      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/sevenwondersduel__52fee9a324c0__sevenwondersduel_belief_2p.onnx"
+      "asset_name": "sevenwondersduel__d3db599376cd__sevenwondersduel_belief_2p.onnx",
+      "url": "https://github.com/Dino-Board/DinoBoard/releases/download/models-v1/sevenwondersduel__d3db599376cd__sevenwondersduel_belief_2p.onnx"
     },
     {
       "game": "sevenwondersduel",

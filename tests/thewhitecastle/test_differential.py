@@ -52,6 +52,9 @@ def _assert_state_matches(
         f"[{ctx}] terminal mismatch: dict={d['terminal']} prop={session.is_terminal} ref={ref.terminal}"
     )
 
+    assert int(d["bridge_single_right_mask"]) == ref.bridge_single_right_mask, (
+        f"[{ctx}] bridge_single_right_mask mismatch: {d['bridge_single_right_mask']} vs {ref.bridge_single_right_mask}"
+    )
     assert [list(b) for b in d["bridge_dice"]] == ref.bridge_dice, (
         f"[{ctx}] bridge_dice mismatch: {d['bridge_dice']} vs {ref.bridge_dice}"
     )

@@ -456,21 +456,34 @@ def _train_belief_step_sequence(
         rows = dinoboard_engine.belief_sequence_training_rows(
             classes, segments, pool, hands, class_groups=class_groups
         )
-        if rows["target"].shape[0] == 0:
+        total_rows = int(rows["target"].shape[0])
+        if total_rows == 0:
             continue  # nothing hidden in any sampled position
-        f = _belief_feature_batch(batch, device)
-        position = torch.from_numpy(rows["position"]).to(device)
-        prefix = torch.from_numpy(rows["prefix"]).to(device)
-        prior = torch.from_numpy(rows["log_prior"]).to(device)
-        target = torch.from_numpy(rows["target"]).to(device)
-        loss = torch.nn.functional.cross_entropy(net(f, prefix, position) + prior, target)
         optimizer.zero_grad()
-        loss.backward()
+        loss_val = 0.0
+        unif_val = 0.0
+        row_chunk = 1024
+        use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+        for s0 in range(0, total_rows, row_chunk):
+            s1 = min(s0 + row_chunk, total_rows)
+            w = (s1 - s0) / total_rows
+            u_np, inv_np = np.unique(rows["position"][s0:s1], return_inverse=True)
+            f_c = _belief_feature_batch([batch[int(i)] for i in u_np], device)
+            pos_c = torch.from_numpy(inv_np.astype(np.int64, copy=False)).to(device)
+            pre_c = torch.from_numpy(rows["prefix"][s0:s1]).to(device)
+            pri_c = torch.from_numpy(rows["log_prior"][s0:s1]).to(device)
+            tgt_c = torch.from_numpy(rows["target"][s0:s1]).to(device)
+            with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=use_bf16):
+                logits_c = net(f_c, pre_c, pos_c)
+            ce_c = torch.nn.functional.cross_entropy(logits_c.float() + pri_c, tgt_c)
+            (ce_c * w).backward()
+            loss_val += float(ce_c.item()) * w
+            unif_val += float(-pri_c.gather(1, tgt_c.unsqueeze(1)).mean().item()) * w
         if grad_clip > 0:
             torch.nn.utils.clip_grad_norm_(net.parameters(), grad_clip)
         optimizer.step()
-        total += float(loss.item())
-        total_uniform += float(-prior.gather(1, target.unsqueeze(1)).mean().item())
+        total += loss_val
+        total_uniform += unif_val
         done += 1
     net.eval()
     if done == 0:

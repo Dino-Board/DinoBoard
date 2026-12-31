@@ -227,6 +227,7 @@ struct DiplomatCardDef {
   bool remove_in_2p = false;     // ♦ mark (#1,#9,#12)
   ClanKind dark_clan = kClanCourtier;
   std::int8_t dark_row = 0;      // 0=Top (slot 1/2), 1=Bottom (slot 6/7)
+  std::array<std::int8_t, kNumColors> domain_row_to_block{};  // domain row 0..2 -> blocks[0/1]
   std::array<CardActionBlock, 2> blocks{};  // Top, Bottom
   LanternRewardIdx back_lantern = kLanternVp;
 };

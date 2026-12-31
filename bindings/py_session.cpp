@@ -404,7 +404,9 @@ class GameSessionWrapper {
 
   // Test support: the encoder's features and legal mask of the session state
   // from `perspective`, through the same masked path search uses (without a
-  // belief tracker by default, or with `bt_` when `use_tracker=true`).
+  // belief tracker by default, or with `ai_views_[perspective]` +
+  // `ai_trackers_[perspective]` when `use_tracker=true`, falling back to
+  // `bundle_->state` + `bt_` in external_obs_mode_).
   py::dict _encode(int perspective, bool use_tracker = false) {
     if (perspective < 0 || perspective >= bundle_->state->num_players()) {
       throw std::runtime_error("_encode: perspective out of range");
@@ -412,9 +414,22 @@ class GameSessionWrapper {
     std::vector<float> features, legal_mask;
     {
       py::gil_scoped_release release;
-      const auto legal = bundle_->rules->legal_actions(*bundle_->state);
-      const IBeliefTracker* tracker = use_tracker ? bt_ : nullptr;
-      if (!bundle_->encoder->encode(*bundle_->state, perspective, tracker, legal, &features, &legal_mask)) {
+      const IGameState* state = bundle_->state.get();
+      const IBeliefTracker* tracker = nullptr;
+      if (use_tracker) {
+        if (!external_obs_mode_ &&
+            perspective < static_cast<int>(ai_trackers_.size()) &&
+            ai_trackers_[perspective] &&
+            perspective < static_cast<int>(ai_views_.size()) &&
+            ai_views_[perspective]) {
+          state = ai_views_[perspective].get();
+          tracker = ai_trackers_[perspective].get();
+        } else {
+          tracker = bt_;
+        }
+      }
+      const auto legal = bundle_->rules->legal_actions(*state);
+      if (!bundle_->encoder->encode(*state, perspective, tracker, legal, &features, &legal_mask)) {
         throw std::runtime_error("_encode: encoder produced an invalid feature length");
       }
     }
@@ -887,7 +902,9 @@ class GameSessionWrapper {
                          bool uct2_arrival_visits = true,
                          double time_limit_ms = 0.0,
                          int leaf_batch_size = 1,
-                         py::dict search = py::dict()) {
+                         py::dict search = py::dict(),
+                         float opponent_mmd_tau = 0.20f,
+                         float opponent_mmd_shrink = 4.0f) {
     if (!(time_limit_ms >= 0.0)) {
       throw std::invalid_argument("get_ai_action: time_limit_ms must be >= 0");
     }
@@ -901,7 +918,11 @@ class GameSessionWrapper {
                                   std::to_string(kMaxSessionLeafBatch) + "]");
     }
     const SearchAlgorithmArgs search_args = parse_search_algorithm_args(search);
-    const auto opp_sel = parse_opponent_selection(opponent_selection);
+    float mmd_tau = opponent_mmd_tau;
+    float mmd_shrink = opponent_mmd_shrink;
+    const auto opp_sel = parse_opponent_selection_spec(
+        opponent_selection, &mmd_tau, &mmd_shrink);
+    validate_opponent_mmd_params(mmd_tau, mmd_shrink);
     py::gil_scoped_release release;
 
     // Resolve effective temperature from schedule + current ply. When
@@ -977,6 +998,8 @@ class GameSessionWrapper {
     }
     mcts_cfg.cover_root_edges = cover_root_edges;
     mcts_cfg.opponent_selection = opp_sel;
+    mcts_cfg.opponent_mmd_tau = mmd_tau;
+    mcts_cfg.opponent_mmd_shrink = mmd_shrink;
     if (search_bt) {
       mcts_cfg.root_belief_tracker = search_bt;
     }
@@ -1518,7 +1541,9 @@ void register_session_bindings(py::module_& m) {
            py::arg("uct2_arrival_visits").noconvert() = true,
            py::arg("time_limit_ms") = 0.0,
            py::arg("leaf_batch_size") = 1,
-           py::arg("search") = py::dict())
+           py::arg("search") = py::dict(),
+           py::arg("opponent_mmd_tau") = 0.20f,
+           py::arg("opponent_mmd_shrink") = 4.0f)
       .def("get_heuristic_action", &GameSessionWrapper::get_heuristic_action,
            py::arg("selector"),
            py::arg("temperature") = 0.0)

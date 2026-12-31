@@ -96,7 +96,7 @@ namespace board_ai::arknova {
   X(my_draft_pool, 20) X(my_draft_kept, 20) X(mw_stage, 3) X(mw_variant, 5) X(mw_extra_cost, 1)    \
   X(dig_rescue, 1) X(shark_active, 1) X(shark_appeal, 1) X(shark_appeal_odd, 1) X(no_multiplier, 1)\
   X(marker_any, 1) X(marker_areas, 5) X(hypnosis_reach, 1) X(free_build_extra_appeal, 1)           \
-  X(from_gray, 1)
+  X(from_gray, 1) X(parent_act_group, 5) X(parent_rem_budget, 1)
 
 #define ARKNOVA_PLAYER_FEATURES(X)                                                                 \
   X(me, 1) X(opponent, 1) X(to_move, 1) X(appeal, 1) X(money, 1) X(money_extra, 1)                 \
@@ -154,7 +154,8 @@ namespace board_ai::arknova {
   X(dies_on_break, 1) X(build_and_play_cost, 1) X(can_build_and_play, 1) X(hits_opp_now, 1)        \
   X(opp_build_and_play_cost, 1) X(opp_can_build_and_play, 1) X(human, 1)                           \
   X(can_build_place, 1) X(needs_build2_for_place, 1) X(wave_flush_risk, 1)                         \
-  X(project_synergy, 1) X(final_card_synergy, 1) X(in_budget_plan, 1)
+  X(project_synergy, 1) X(final_card_synergy, 1) X(in_budget_plan, 1)                              \
+  X(lasting_cat, 12) X(imm_inc_filter, 4)
 
 #define ARKNOVA_PROJECT_FEATURES(X)                                                                \
   ARKNOVA_LOCATION_FEATURES(X)                                                                     \
@@ -216,7 +217,7 @@ class ArknovaTokenEncoder final : public IFeatureEncoder {
  public:
   enum TokenType {
     kGlobalToken, kDecisionToken, kPlayerToken, kActionCardToken, kCardToken, kProjectToken, kCellToken,
-    kEnclosureToken, kRewardToken, kTokenTypeCount
+    kEnclosureToken, kRewardToken, kDisplayCardToken, kMyZooCardToken, kOppCardToken, kTokenTypeCount
   };
 
   // Token header: valid, entity id, anchor id, token type, has position (board group), q, r.
@@ -253,7 +254,9 @@ class ArknovaTokenEncoder final : public IFeatureEncoder {
   static constexpr int kAnchorStored = kAnchorFinal + kMaxFinalCards;
   static constexpr int kAnchorBuilding = kAnchorStored + kMapPackSlots;
   static constexpr int kAnchorCell = kAnchorBuilding + kMaxBuildings;
-  static constexpr int kNumAnchors = kAnchorCell + kMapCells;
+  static constexpr int kAnchorActionCard = kAnchorCell + kMapCells;
+  static constexpr int kAnchorMapReward = kAnchorActionCard + kNumActions;
+  static constexpr int kNumAnchors = kAnchorMapReward + kNumMapTokens;
 
   ArknovaTokenEncoder();
 

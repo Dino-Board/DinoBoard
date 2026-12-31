@@ -39,6 +39,28 @@ struct ForestShuffleBeliefSummary {
 
 class ForestShuffleBeliefTracker final : public IBeliefTracker {
  public:
+  static constexpr int kMaxRecentEvents = 9;
+  static constexpr int kMaxHeldLedger = 16;
+
+  enum PublicEventKind : int {
+    kEvtNone = 0,
+    kEvtTakeClearing = 1,
+    kEvtPayCard = 2,
+    kEvtPlayCard = 3,
+    kEvtDrawDeck = 4,
+    kEvtFacedownPlay = 5,
+  };
+
+  struct TacticalEvent {
+    int evt_kind = kEvtNone;
+    int ply = 0;
+    int card_kind = -1;
+    int aux_arg = -1;  // target_kind for pay_card, side (0/1) for play_card, else -1
+  };
+
+  ForestShuffleBeliefTracker() { reset(); }
+
+  void reset();
   void init(IGameState& state, int perspective, const AnyMap& payload) override;
   AnyMap pack_init_payload(const IGameState& gt_state, int perspective) const override;
   void observe_public_event(int actor, ActionId action,
@@ -54,6 +76,7 @@ class ForestShuffleBeliefTracker final : public IBeliefTracker {
 
   ForestShuffleBeliefSummary summarize(const ForestShuffleData& d, int perspective) const;
 
+  // V1 & V2 shared cumulative getters (strictly preserved for V1 encoder/extractor compatibility).
   const std::array<int, kNumPlayers>& clearing_takes() const { return clearing_takes_; }
   const std::array<int, kNumPlayers>& deck_draws() const { return deck_draws_; }
   const std::array<int, kNumPlayers>& facedown_plays() const { return facedown_plays_; }
@@ -63,7 +86,43 @@ class ForestShuffleBeliefTracker final : public IBeliefTracker {
   const std::array<std::array<int, kNumTags>, kNumPlayers>& taken_tags() const { return taken_tags_; }
   const std::array<std::array<int, kNumTreeSyms>, kNumPlayers>& taken_syms() const { return taken_syms_; }
 
+  // V2 public-only temporal & per-kind hand-reading getters.
+  int event_clock() const noexcept { return event_clock_; }
+  int kind_taken_open(int p, int k) const noexcept {
+    if (p < 0 || p >= kNumPlayers || k < 0 || k >= kNumCardKinds) return 0;
+    return kind_taken_open_[static_cast<std::size_t>(p)][static_cast<std::size_t>(k)];
+  }
+  int kind_last_take_ply(int p, int k) const noexcept {
+    if (p < 0 || p >= kNumPlayers || k < 0 || k >= kNumCardKinds) return -1;
+    return kind_last_take_ply_[static_cast<std::size_t>(p)][static_cast<std::size_t>(k)];
+  }
+  int kind_paid_count(int p, int k) const noexcept {
+    if (p < 0 || p >= kNumPlayers || k < 0 || k >= kNumCardKinds) return 0;
+    return kind_paid_count_[static_cast<std::size_t>(p)][static_cast<std::size_t>(k)];
+  }
+  int kind_played_count(int p, int k) const noexcept {
+    if (p < 0 || p >= kNumPlayers || k < 0 || k >= kNumCardKinds) return 0;
+    return kind_played_count_[static_cast<std::size_t>(p)][static_cast<std::size_t>(k)];
+  }
+  const std::vector<int>& unknown_draw_plies(int p) const noexcept {
+    return unknown_draw_plies_[static_cast<std::size_t>(p < 0 ? 0 : (p >= kNumPlayers ? kNumPlayers - 1 : p))];
+  }
+  int recent_event_count(int p) const noexcept {
+    if (p < 0 || p >= kNumPlayers) return 0;
+    return recent_count_[static_cast<std::size_t>(p)];
+  }
+  // r = 0 returns most recent event for player p, r = 1 second most recent, ..., up to kMaxRecentEvents - 1.
+  TacticalEvent recent_event(int p, int r) const noexcept {
+    if (p < 0 || p >= kNumPlayers || r < 0 || r >= recent_count_[static_cast<std::size_t>(p)]) {
+      return TacticalEvent{};
+    }
+    return recent_events_[static_cast<std::size_t>(p)][static_cast<std::size_t>(r)];
+  }
+
  private:
+  void push_recent_event(int p, int evt_kind, int card_kind, int aux_arg) noexcept;
+  void consume_unknown_ledger(int p, bool oldest_first) noexcept;
+
   std::array<int, kNumPlayers> clearing_takes_{};
   std::array<int, kNumPlayers> deck_draws_{};
   std::array<int, kNumPlayers> facedown_plays_{};
@@ -75,6 +134,16 @@ class ForestShuffleBeliefTracker final : public IBeliefTracker {
   std::array<std::array<int, kNumTreeSyms>, kNumPlayers> paid_syms_{};
   std::array<std::array<int, kNumTags>, kNumPlayers> taken_tags_{};
   std::array<std::array<int, kNumTreeSyms>, kNumPlayers> taken_syms_{};
+
+  // V2 public-only per-kind & temporal memory (strictly derived from observe_public_event).
+  int event_clock_ = 0;
+  std::array<std::array<int, kNumCardKinds>, kNumPlayers> kind_taken_open_{};
+  std::array<std::array<int, kNumCardKinds>, kNumPlayers> kind_last_take_ply_{};
+  std::array<std::array<int, kNumCardKinds>, kNumPlayers> kind_paid_count_{};
+  std::array<std::array<int, kNumCardKinds>, kNumPlayers> kind_played_count_{};
+  std::array<std::vector<int>, kNumPlayers> unknown_draw_plies_{};
+  std::array<int, kNumPlayers> recent_count_{};
+  std::array<std::array<TacticalEvent, kMaxRecentEvents>, kNumPlayers> recent_events_{};
 
   struct RootSampleStamp {
     bool valid = false;
@@ -107,11 +176,27 @@ class ForestShuffleBeliefTracker final : public IBeliefTracker {
   std::array<float, kNumCardKinds> sampled_unknown_kind_exp_{};
 };
 
-// Autoregressive belief feature extractor over physical card IDs (kNumCards = 233, 1 opp).
-// Winter cards (66, 67, 68) are always marked seen (pool[c] = 0).
-class ForestShuffleBeliefFeatureExtractor final : public IBeliefFeatureExtractor {
+// Frozen V1 928-dim MLP belief feature extractor (kept 100% unchanged for forestshuffle_v1*
+// and games/forestshuffle/model/forestshuffle_belief_2p.onnx backward compatibility).
+class ForestShuffleBeliefFeatureExtractorV1 final : public IBeliefFeatureExtractor {
  public:
   static constexpr int kFeatureDim = 5 * kNumCardKinds + 128;  // 928 (FP16 8-aligned, 0 pad)
+  int feature_dim() const override { return kFeatureDim; }
+  int output_logit_count() const override { return kNumCards; }
+  BeliefSequenceLayout sequence_layout() const override { return {kNumCards, 1}; }
+  void extract(const IGameState& masked_state, int perspective_player,
+               const IBeliefTracker* tracker, std::vector<float>* out) const override;
+};
+
+// V2 structured 248x48 TokenTransformerAutoregressiveBeliefNet feature extractor
+// (233 physical card tokens + 15 global/player/tactical-memory context tokens = 11,904 floats).
+class ForestShuffleBeliefFeatureExtractor final : public IBeliefFeatureExtractor {
+ public:
+  static constexpr int kCardTokens = kNumCards;       // 233
+  static constexpr int kContextTokens = 15;           // 233..247
+  static constexpr int kNumTokens = kCardTokens + kContextTokens;  // 248
+  static constexpr int kTokenDim = 48;
+  static constexpr int kFeatureDim = kNumTokens * kTokenDim;       // 11,904
   int feature_dim() const override { return kFeatureDim; }
   int output_logit_count() const override { return kNumCards; }
   BeliefSequenceLayout sequence_layout() const override { return {kNumCards, 1}; }
